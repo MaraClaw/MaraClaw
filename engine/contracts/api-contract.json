@@ -19946,11 +19946,6 @@
             ],
             "title": "Last Message At"
           },
-          "message_count": {
-            "default": 0,
-            "title": "Message Count",
-            "type": "integer"
-          },
           "participant_type": {
             "default": "user",
             "title": "Participant Type",
@@ -19997,11 +19992,6 @@
           "title": {
             "title": "Title",
             "type": "string"
-          },
-          "unread_count": {
-            "default": 0,
-            "title": "Unread Count",
-            "type": "integer"
           },
           "user_avatar_url": {
             "anyOf": [
@@ -23503,6 +23493,7 @@
               "format": "email",
               "type": "string"
             },
+            "maxItems": 100,
             "title": "Emails",
             "type": "array"
           },
@@ -53865,6 +53856,22 @@
               "title": "Tenant Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "v",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "V"
+            }
           }
         ],
         "responses": {
@@ -54327,7 +54334,7 @@
         ]
       },
       "get": {
-        "description": "Get shared configuration for a tool category.\n\nReturns both global_config (company-level, from Tool.config) and\nagent_config (agent-level override, from ChannelConfig) separately.\nSensitive fields in global_config are masked for display.\nCompany-level values always take precedence at runtime.",
+        "description": "Get shared configuration for a tool category.\n\nglobal_config is the company's configuration of the first configured tool in\nthe category: tenant_settings for a built-in tool, Tool.config for any other.\nagent_config is the agent's own configuration, from ChannelConfig. config\nmerges both, and the agent's values win. Sensitive fields are masked in all three.",
         "operationId": "get_2f6170692f746f6f6c732f6167656e74732f7b6167656e745f69647d2f63617465676f72792d636f6e6669672f7b63617465676f72797d",
         "parameters": [
           {
@@ -54716,7 +54723,7 @@
     },
     "/api/tools/agents/{agent_id}/with-config": {
       "get": {
-        "description": "Get agent's enabled tools with per-agent config info and config_schema for settings UI.\n\nBoth global_config and agent_config are decrypted before returning.\nFor global_config, sensitive fields are masked (e.g. \"sk-****abcd\") so the\nfrontend can show that a company key is configured without exposing it.\n\nSpecial handling: some tools (Jina) store their API key in system_settings\nrather than Tool.config. We resolve those as part of the global config so\nthe agent-level UI can show the inherited key hint.",
+        "description": "Get agent's enabled tools with per-agent config info and config_schema for settings UI.\n\nglobal_config is the company's configuration: tenant_settings for a built-in\ntool, Tool.config for any other. Sensitive fields are masked in global_config\nand agent_config (e.g. \"****abcd\"), so the frontend can show that a key is\nconfigured without exposing it.",
         "operationId": "get_2f6170692f746f6f6c732f6167656e74732f7b6167656e745f69647d2f776974682d636f6e666967",
         "parameters": [
           {

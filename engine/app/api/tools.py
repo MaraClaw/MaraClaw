@@ -22,7 +22,6 @@ from app.core.domain.users import UserRole
 from app.core.json_types import (
     JsonObject,
     datetime_from_row,
-    json_as_str_or,
     json_object_from,
     mapping_from_row,
     object_mapping_from,
@@ -36,7 +35,6 @@ from app.core.security import get_current_user
 from app.core.stored_credentials import PreservedCredential
 from app.dao.agent_dao import agent_dao
 from app.dao.channel_config_dao import channel_config_dao
-from app.dao.system_setting_dao import system_setting_dao
 from app.dao.tool_catalog_page import ToolCatalogPosition
 from app.dao.tool_config_dao import lock_agent_config
 from app.dao.tool_dao import agent_tool_dao, tool_dao
@@ -181,21 +179,28 @@ class CategoryConfigUpdate(BaseModel):
 
 
 # ─── Global Tool CRUD ──────────────────────────────────────
+async def _company_tool_configs(
+    tools: Sequence[ToolRecord], tenant_id: uuid.UUID | None
+) -> dict[uuid.UUID, JsonObject]:
+    """Decrypted company configuration by tool id; all built-in tools share one query."""
+    builtin_configs = await get_tenant_tool_configs(tenant_id, [t for t in tools if t.source == "builtin"])
+    configs: dict[uuid.UUID, JsonObject] = {}
+    for t in tools:
+        if t.source == "builtin":
+            configs[t.id] = builtin_configs.get(t.name, {})
+        else:
+            configs[t.id] = await get_tool_company_config(t, tenant_id)
+    return configs
+
+
 async def _catalog_responses(
     current_user: UserRecord, target_tenant_id: uuid.UUID | None, tools: Sequence[ToolRecord]
 ) -> list[ToolCatalogResponse]:
     """Render ``tools`` for one company; built-in configuration is read for exactly these rows."""
-    builtin_configs = await get_tenant_tool_configs(
-        target_tenant_id,
-        [t for t in tools if t.source == "builtin"],
-    )
+    company_configs = await _company_tool_configs(tools, target_tenant_id)
     response: list[ToolCatalogResponse] = []
     for t in tools:
-        if t.source == "builtin":
-            raw_config = builtin_configs.get(t.name, {})
-        else:
-            raw_config = await get_tool_company_config(t, target_tenant_id)
-        company_config = mask_sensitive_fields(raw_config, t.config_schema)
+        company_config = mask_sensitive_fields(company_configs[t.id], t.config_schema)
         response.append(
             {
                 "id": str(t.id),
@@ -680,13 +685,10 @@ async def get_agent_tools_with_config(
 ) -> list[AgentToolWithConfigResponse]:
     """Get agent's enabled tools with per-agent config info and config_schema for settings UI.
 
-    Both global_config and agent_config are decrypted before returning.
-    For global_config, sensitive fields are masked (e.g. "sk-****abcd") so the
-    frontend can show that a company key is configured without exposing it.
-
-    Special handling: some tools (Jina) store their API key in system_settings
-    rather than Tool.config. We resolve those as part of the global config so
-    the agent-level UI can show the inherited key hint.
+    global_config is the company's configuration: tenant_settings for a built-in
+    tool, Tool.config for any other. Sensitive fields are masked in global_config
+    and agent_config (e.g. "****abcd"), so the frontend can show that a key is
+    configured without exposing it.
     """
     _ = await check_agent_access(current_user, agent_id)
     from app.services.agent_tools import _agent_has_feishu
@@ -702,10 +704,7 @@ async def get_agent_tools_with_config(
         assigned_tool_ids=[uuid.UUID(tid) for tid in assignments],
     )
 
-    system_keys_cache: dict[str, str] = {}
-    system_settings_tool_map: dict[str, tuple[str, str]] = {}
-
-    result: list[AgentToolWithConfigResponse] = []
+    visible_tools: list[ToolRecord] = []
     for t in all_tools:
         if t.category == "feishu" and not has_feishu:
             continue
@@ -717,27 +716,19 @@ async def get_agent_tools_with_config(
             continue
         if bool(json_object_from(t.config).get("oneshot_only")):
             continue
-        tid = str(t.id)
-        at = assignments.get(tid)
         if not _tool_record_visible_to_agent(t, agent_obj2.tenant_id, assignments):
             continue
+        visible_tools.append(t)
+
+    company_configs = await _company_tool_configs(visible_tools, agent_obj2.tenant_id)
+    result: list[AgentToolWithConfigResponse] = []
+    for t in visible_tools:
+        tid = str(t.id)
+        at = assignments.get(tid)
         enabled = at.enabled if at else t.is_default
 
-        raw_global = await get_tool_company_config(t, agent_obj2.tenant_id)
-
-        if t.name in system_settings_tool_map and ((api_key := raw_global.get("api_key")) is None or not api_key):
-            ss_key, ss_field = system_settings_tool_map[t.name]
-            if ss_key not in system_keys_cache:
-                try:
-                    value = json_object_from(await system_setting_dao.get_value(ss_key, {}))
-                    system_keys_cache[ss_key] = json_as_str_or(value.get(ss_field))
-                except Exception:
-                    system_keys_cache[ss_key] = ""
-            if system_keys_cache[ss_key]:
-                raw_global["api_key"] = system_keys_cache[ss_key]
-
         raw_agent = _decrypt_sensitive_fields(json_object_from(at.config if at else {}), t.config_schema)
-        masked_global = mask_sensitive_fields(raw_global, t.config_schema)
+        masked_global = mask_sensitive_fields(company_configs[t.id], t.config_schema)
 
         result.append(
             {
@@ -810,10 +801,10 @@ async def get_category_config(
 ) -> CategoryConfigResponse:
     """Get shared configuration for a tool category.
 
-    Returns both global_config (company-level, from Tool.config) and
-    agent_config (agent-level override, from ChannelConfig) separately.
-    Sensitive fields in global_config are masked for display.
-    Company-level values always take precedence at runtime.
+    global_config is the company's configuration of the first configured tool in
+    the category: tenant_settings for a built-in tool, Tool.config for any other.
+    agent_config is the agent's own configuration, from ChannelConfig. config
+    merges both, and the agent's values win. Sensitive fields are masked in all three.
     """
     from app.core.permissions import check_agent_access
 
@@ -825,10 +816,11 @@ async def get_category_config(
         agent_tenant_id=agent.tenant_id,
         assigned_tool_ids=[uuid.UUID(tid) for tid in assignments],
     )
+    company_configs = await _company_tool_configs(all_cat_tools, agent.tenant_id)
     raw_global: JsonObject = {}
     cat_schema: Mapping[str, object] | None = None
     for ct in all_cat_tools:
-        company_config = await get_tool_company_config(ct, agent.tenant_id)
+        company_config = company_configs[ct.id]
         if company_config:
             cat_schema = ct.config_schema
             raw_global = company_config

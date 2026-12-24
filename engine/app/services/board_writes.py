@@ -4,10 +4,12 @@ The order of a write is fixed. The organization, the people the write attaches o
 are locked first (``board_mentions.lock_mention_targets``), because a transfer holds a person's row and then asks for
 board rows: a writer that held the board row and then asked for that person's could deadlock with it. The board row
 follows (``boards.lock_board``), the first write of the transaction, so the writers of one board queue behind each
-other and what a writer reads next is read after the writers ahead of it committed. Last, the writer's own row on the
-board is read again under that lock: a person taken off the board while the request waited gets the 404 of someone who
-never reached it. The writer's role and active flag are the ones the request began with. A write that names nobody
-takes no organization or person lock at all, which keeps a move as short as the board row can be held.
+other and what a writer reads next is read after the writers ahead of it committed. Last, the writer's access to the
+board is settled again under that lock. For a writer who is no organization admin, their own row on the board is read
+again: a person taken off the board while the request waited gets the 404 of someone who never reached it. An
+organization admin needs no row, so none is read. The writer's role and active flag are the ones the request began
+with. A write that names nobody takes no organization or person lock at all, which keeps a move as short as the board
+row can be held.
 
 An agent's write names its own agent: it takes the organization and that agent as a mention of the agent would, then the
 board row, and reads the agent's grant again under that row (``lock_for_agent_write``).

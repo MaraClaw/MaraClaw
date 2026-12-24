@@ -244,22 +244,22 @@ async def test_invitation_batch_failure_discards_email_effects(monkeypatch, owne
     monkeypatch.setattr(
         enterprise.platform_service, "get_public_base_url", AsyncMock(return_value="https://app.invalid")
     )
-    connections = []
+    batches = []
 
-    async def issue(item):
-        connections.append(session.get_connection())
-        if len(connections) == 2:
-            raise RuntimeError("second invitation failed")
+    async def issue_many(items):
+        batches.append((session.get_connection(), len(items)))
+        raise RuntimeError("invitation batch failed")
 
-    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue", issue)
-    with pytest.raises(RuntimeError, match="second invitation"):
+    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue_many", issue_many)
+    with pytest.raises(RuntimeError, match="invitation batch"):
         await enterprise.invite_users(
             Request({"type": "http"}),
             enterprise.UserInviteRequest(emails=["one@example.com", "two@example.com"]),
             user,
         )
-    assert connections[0] is not None
-    assert connections[0] is connections[1]
+    [(connection, size)] = batches
+    assert connection is not None
+    assert size == 2
     assert owned_pool.raw.rollbacks == 1
 
 

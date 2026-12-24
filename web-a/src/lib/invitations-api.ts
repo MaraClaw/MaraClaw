@@ -5,11 +5,12 @@ import { ApiError, apiRequest } from './http.ts'
 
 export const INVITATIONS_PAGE_SIZE = 20
 export const INVITATION_TTL_HOURS = 336
+export const INVITATION_EMAILS_MAX = 100
 export const invitationEmailSchema = z.string().trim().toLowerCase().pipe(z.email('Enter a valid email address.'))
 const ttlSchema = z.number({ error: 'Enter a whole number of hours.' }).int('Enter a whole number of hours.')
   .min(1, 'Use at least 1 hour.').max(INVITATION_TTL_HOURS, 'Use 336 hours (14 days) or fewer.')
 export const inviteUsersSchema = z.object({
-  emails: z.array(invitationEmailSchema).min(1), ttl_hours: ttlSchema.default(INVITATION_TTL_HOURS),
+  emails: z.array(invitationEmailSchema).min(1).max(INVITATION_EMAILS_MAX), ttl_hours: ttlSchema.default(INVITATION_TTL_HOURS),
 }).readonly()
 export const invitationIdSchema = z.string().min(1).brand<'InvitationId'>()
 const timestampSchema = z.iso.datetime({ offset: true, local: true })

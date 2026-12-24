@@ -69,7 +69,7 @@ export function AgentsListPage() {
               <CardContent className="space-y-2 text-sm text-muted-foreground">
                 <p className="line-clamp-2">{agent.role_description || translate("No role description")}</p>
                 <AgentAccessExplanation reason={agent.access_reason} />
-              {agent.unread_count ? <p>{formatNumber(agent.unread_count)} {translate("unread")}</p> : null}
+              {agent.unread_count ? <p>{agent.unread_count > 99 ? `${formatNumber(99)}+` : formatNumber(agent.unread_count)} {translate("unread")}</p> : null}
                 {agent.is_expired ? <p className="text-destructive">{translate("Expired")}</p> : null}
               </CardContent>
             </Card>

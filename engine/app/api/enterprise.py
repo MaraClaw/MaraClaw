@@ -1625,7 +1625,7 @@ async def invite_users(
 
 
 async def _invite_users(request: Request, data: UserInviteRequest, current_user: UserRecord) -> UsersInvitedResponse:
-    """Queue one invitation email per address; each commits with its code, and the worker role sends it."""
+    """Queue one invitation email per address, all written with their codes at once; the worker role sends them."""
     tenant_id = _require_tenant_admin(current_user)
     if not data.emails:
         raise HTTPException(status_code=400, detail="No emails provided")
@@ -1639,25 +1639,23 @@ async def _invite_users(request: Request, data: UserInviteRequest, current_user:
     base_url = await platform_service.get_public_base_url(request=request)
     await _require_free_account(tenant_id)
 
-    queued = 0
     expires_at = invitation_expiry(data.ttl_hours)
-    for raw_email in data.emails:
-        email = normalize_invite_email(raw_email)
-        if email is None:
-            continue
-        await invitation_delivery_dao.issue(
-            NewInvitationDelivery(
-                code=_new_invitation_code(),
-                tenant_id=tenant_id,
-                invited_email=email,
-                expires_at=expires_at,
-                created_by=current_user.id,
-                public_base_url=base_url,
-            )
+    emails = (normalize_invite_email(raw_email) for raw_email in data.emails)
+    items = [
+        NewInvitationDelivery(
+            code=_new_invitation_code(),
+            tenant_id=tenant_id,
+            invited_email=email,
+            expires_at=expires_at,
+            created_by=current_user.id,
+            public_base_url=base_url,
         )
-        queued += 1
+        for email in emails
+        if email is not None
+    ]
+    await invitation_delivery_dao.issue_many(items)
 
-    return {"invited": queued, "message": "Invitations queued for delivery"}
+    return {"invited": len(items), "message": "Invitations queued for delivery"}
 
 
 @router.get("/invitation-codes", response_model=None)

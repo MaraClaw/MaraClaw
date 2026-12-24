@@ -1,12 +1,14 @@
-"""What an upload becomes: a small upright square without metadata, or a refusal the sender can read."""
+"""What an upload becomes: a small upright square without metadata for an avatar, the whole square picture for a
+company logo, or a refusal the sender can read."""
 
 import os
+from collections.abc import Callable
 from io import BytesIO
 
 import pytest
 from PIL import Image
 
-from app.services.avatars import AVATAR_PIXELS, AvatarImageError, render_avatar
+from app.services.avatars import AVATAR_PIXELS, AvatarImageError, render_avatar, render_logo
 
 _ORIENTATION = 0x0112
 _GPS = 0x8825
@@ -99,9 +101,10 @@ def test_a_file_that_is_no_readable_png_jpeg_or_webp_is_refused(data: bytes) -> 
         _ = render_avatar(data)
 
 
+@pytest.mark.parametrize("render", [render_avatar, render_logo])
 @pytest.mark.parametrize("size", [(2049, 10), (10, 2049), (20000, 20000)])
 def test_too_many_pixels_are_refused_before_they_are_decoded(
-    size: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+    render: Callable[[bytes], bytes], size: tuple[int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data = encoded(Image.new("1", size), "PNG")
 
@@ -110,4 +113,32 @@ def test_too_many_pixels_are_refused_before_they_are_decoded(
 
     monkeypatch.setattr("PIL.ImageFile.ImageFile.load", decoded)
     with pytest.raises(AvatarImageError, match="2048"):
-        _ = render_avatar(data)
+        _ = render(data)
+
+
+def test_a_logo_keeps_the_whole_picture_as_png() -> None:
+    result = Image.open(BytesIO(render_logo(encoded(halves((400, 400)), "JPEG"))))
+
+    assert (result.format, result.size) == ("PNG", (400, 400))
+    assert close_to(result.getpixel((0, 200)), RED)
+    assert close_to(result.getpixel((399, 200)), BLUE)
+
+
+def test_a_rotated_logo_is_stored_upright_without_its_metadata() -> None:
+    # Given a picture that is stored sideways and carries where it was taken.
+    exif = Image.Exif()
+    exif[_ORIENTATION] = 6
+    exif[_GPS] = {1: "N", 2: (10.0, 46.0, 0.0)}
+    data = encoded(halves((400, 400)), "JPEG", exif=exif, quality=95)
+
+    result = Image.open(BytesIO(render_logo(data)))
+
+    # Then the left half is on top, and the tags are gone.
+    assert close_to(result.getpixel((300, 0)), RED)
+    assert close_to(result.getpixel((100, 399)), BLUE)
+    assert not result.getexif()
+
+
+def test_a_logo_that_is_not_square_is_refused() -> None:
+    with pytest.raises(AvatarImageError, match="1:1 square"):
+        _ = render_logo(encoded(halves((400, 200)), "PNG"))

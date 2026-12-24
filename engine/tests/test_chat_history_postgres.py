@@ -8,8 +8,10 @@ from psycopg.errors import QueryCanceled
 from tests.test_chat_submission_postgres import ReceiptDatabase
 from tests.test_redis_cache import FakeRedis
 
+from app.api.agents import _build_unread_count_by_agent
 from app.config import get_settings
 from app.core import redis_cache
+from app.core.json_types import datetime_from_row
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.db.errors import DbError
 from app.db.pool import close_pool, init_pool
@@ -573,3 +575,77 @@ async def test_pruned_journal_keeps_unchanged_and_window_deltas_and_resets_prune
     assert reset["kind"] == "reset"
     assert reset["page"] == fresh
     assert [item["message_id"] for item in fresh["items"]] == [str(UUID(int=index)) for index in range(1, 8)]
+
+
+async def _marker(h: HistoryDatabase) -> tuple[str, datetime | None]:
+    """The transaction that last wrote the session row, and its read marker."""
+    async with transaction(h.db.first):
+        row = await h.db.first.fetchone(
+            "SELECT xmin::text AS written_by, last_read_at_by_user FROM chat_sessions WHERE id = %(id)s",
+            {"id": h.session.id},
+        )
+    assert row is not None
+    return str(row["written_by"]), datetime_from_row(row["last_read_at_by_user"])
+
+
+async def _badge(h: HistoryDatabase) -> dict[str, int]:
+    async with transaction(h.db.first):
+        return await _build_unread_count_by_agent([h.db.agent], h.db.user)
+
+
+async def _mark_read(h: HistoryDatabase, read_at: datetime) -> None:
+    async with transaction(h.db.first):
+        await chat_session_dao.mark_read(session_id=h.session.id, read_at=read_at)
+
+
+async def _arrive(h: HistoryDatabase, role: str, created_at: datetime) -> None:
+    async with transaction(h.db.first):
+        await h.db.first.execute(
+            "INSERT INTO chat_messages (id, agent_id, user_id, role, content, conversation_id, created_at) "
+            "VALUES (%(id)s, %(agent)s, %(user)s, %(role)s, 'new', %(session)s, %(time)s)",
+            {
+                "id": uuid4(),
+                "agent": h.db.agent.id,
+                "user": h.db.user.id,
+                "role": role,
+                "session": str(h.session.id),
+                "time": created_at,
+            },
+        )
+
+
+async def test_read_marker_is_written_only_when_an_unread_message_exists(history_db: HistoryDatabase):
+    # Given a web chat with five unread assistant messages.
+    h = history_db
+    async with transaction(h.db.first):
+        await h.db.first.execute(
+            "UPDATE chat_sessions SET source_channel = 'web' WHERE id = %(id)s", {"id": h.session.id}
+        )
+    now = datetime.now(UTC)
+    assert await _badge(h) == {str(h.db.agent.id): 5}
+    # When the owner reads it, then the marker moves and the badge goes away.
+    await _mark_read(h, now)
+    read = await _marker(h)
+    assert read[1] == now
+    assert await _badge(h) == {}
+    # When the quiet chat is read again and again, then the row is not written.
+    for seconds in (5, 10, 15):
+        await _mark_read(h, now + timedelta(seconds=seconds))
+        assert await _marker(h) == read
+    # When only the owner writes, then reading leaves the row as the message trigger wrote it.
+    await _arrive(h, "user", now + timedelta(seconds=20))
+    own = await _marker(h)
+    assert own[0] != read[0]
+    await _mark_read(h, now + timedelta(seconds=25))
+    assert await _marker(h) == own
+    # When an answer, a notice or a tool call arrives, then a page read before it keeps it unread and the next clears it.
+    for index, role in enumerate(("assistant", "system", "tool_call"), start=1):
+        arrived = now + timedelta(minutes=index)
+        await _arrive(h, role, arrived)
+        waiting = await _marker(h)
+        await _mark_read(h, arrived - timedelta(seconds=1))
+        assert await _marker(h) == waiting
+        assert await _badge(h) == {str(h.db.agent.id): 1}
+        await _mark_read(h, arrived + timedelta(seconds=1))
+        assert (await _marker(h))[1] == arrived + timedelta(seconds=1)
+        assert await _badge(h) == {}

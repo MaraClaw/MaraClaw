@@ -82,15 +82,17 @@ async def queue_invitation(scenario: AdmissionScenario, email: str, *, hours: fl
     """Issue one emailed invitation of the target company the way the invite route does; return its code."""
     code = f"Q-{uuid4().hex[:24]}"
     async with connection_ctx():
-        await invitation_delivery_dao.issue(
-            NewInvitationDelivery(
-                code=code,
-                tenant_id=scenario.target_id,
-                invited_email=email,
-                expires_at=datetime.now(UTC) + timedelta(hours=hours),
-                created_by=scenario.genesis.id,
-                public_base_url=PUBLIC_BASE,
-            )
+        await invitation_delivery_dao.issue_many(
+            [
+                NewInvitationDelivery(
+                    code=code,
+                    tenant_id=scenario.target_id,
+                    invited_email=email,
+                    expires_at=datetime.now(UTC) + timedelta(hours=hours),
+                    created_by=scenario.genesis.id,
+                    public_base_url=PUBLIC_BASE,
+                )
+            ]
         )
     return code
 

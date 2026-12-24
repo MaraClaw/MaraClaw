@@ -3,6 +3,9 @@ import test from 'node:test'
 
 import { invitationDraftSchema, invitationRequest } from '../src/lib/invitation-form-schema.ts'
 import { sendInvitations } from '../src/lib/invitations-api.ts'
+import { vietnamese } from '../src/lib/translations.ts'
+
+const recipients = (count: number) => Array.from({ length: count }, (_, number) => `person-${number}@example.test`)
 
 for (const [ttl_days, ttl_hours] of [[1, 24], [14, 336]] as const) {
   test(`${ttl_days} whole days submits ${ttl_hours} hours with the required normalized recipient`, async (t) => {
@@ -51,3 +54,22 @@ for (const [emails, expected] of [
     assert.deepEqual(JSON.parse(String(fetch.mock.calls[0]?.arguments[1]?.body)), { emails: expected, ttl_hours: 336 })
   })
 }
+
+test('100 different recipients, one of them typed twice, submit as one batch', async (t) => {
+  // Given
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json({ invited: 100, message: 'Queued' }))
+  const draft = invitationDraftSchema.parse({ emails: [...recipients(100), 'person-0@example.test'].join(';'), ttl_days: 14 })
+  // When
+  await sendInvitations(invitationRequest(draft))
+  // Then
+  assert.deepEqual(JSON.parse(String(fetch.mock.calls[0]?.arguments[1]?.body)), { emails: recipients(100), ttl_hours: 336 })
+})
+
+test('101 different recipients are refused with a translated message', () => {
+  // Given / When
+  const parsed = invitationDraftSchema.safeParse({ emails: recipients(101).join(';'), ttl_days: 14 })
+  // Then
+  const messages = parsed.error?.issues.map((issue) => issue.message)
+  assert.deepEqual(messages, ['Invite at most 100 people at a time.'])
+  assert.ok(Object.hasOwn(vietnamese, 'Invite at most 100 people at a time.'))
+})

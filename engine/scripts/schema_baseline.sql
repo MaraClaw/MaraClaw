@@ -2435,7 +2435,18 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_ses
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_created_at ON chat_sessions (created_at)$ddl$);
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_last_message ON chat_sessions (agent_id, last_message_at DESC)$ddl$);
+-- Session lists read their order from these and seek with one row comparison (chat_dao.py spells the same expression).
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_agent_page ON chat_sessions (agent_id, (COALESCE(last_message_at, '-infinity'::timestamptz)) DESC, created_at DESC, id DESC)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_agent_user_page ON chat_sessions (agent_id, user_id, (COALESCE(last_message_at, '-infinity'::timestamptz)) DESC, created_at DESC, id DESC) WHERE is_group IS FALSE AND source_channel NOT IN ('agent', 'trigger')$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_peer_page ON chat_sessions (peer_agent_id, (COALESCE(last_message_at, '-infinity'::timestamptz)) DESC, created_at DESC, id DESC) WHERE source_channel = 'agent'$ddl$);
+
+DO $$ BEGIN
+    IF to_regclass(format('%I.%I', current_schema(), 'ix_chat_sessions_last_message')) IS NOT NULL THEN
+        DROP INDEX ix_chat_sessions_last_message;
+    END IF;
+END $$;
 
 -- Durable cache fingerprints cover all writers, including raw cascade SQL,
 -- row edits/deletes and conversation reassignment, in the writer's transaction.
@@ -3218,6 +3229,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_notifica
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_notifications_user_archived ON notifications (user_id, created_at DESC, id DESC)
     WHERE archived_at IS NOT NULL$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_notifications_user_unread ON notifications (user_id, type)
+    WHERE is_read IS FALSE AND archived_at IS NULL$ddl$);
 
 CREATE TABLE IF NOT EXISTS broadcast_emails (
     id UUID PRIMARY KEY,

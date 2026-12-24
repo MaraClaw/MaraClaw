@@ -53,8 +53,6 @@ class SessionOut(BaseModel):
     title: str
     created_at: str
     last_message_at: str | None = None
-    message_count: int = 0
-    unread_count: int = 0
     is_primary: bool = False
     writable: bool = False
     # Agent-to-agent session fields
@@ -131,23 +129,8 @@ def _writable_for(session: ChatSessionRecord, current_user: UserRecord) -> bool:
     return True
 
 
-async def _all_scope_outs(
-    sessions: Sequence[ChatSessionRecord],
-    current_user: UserRecord,
-    *,
-    drop_empty: bool,
-    canonical_id: uuid.UUID | None,
-) -> list[SessionOut]:
+async def _all_scope_outs(sessions: Sequence[ChatSessionRecord], current_user: UserRecord) -> list[SessionOut]:
     out: list[SessionOut] = []
-
-    session_ids = [str(s.id) for s in sessions]
-    session_uuid_ids = [s.id for s in sessions]
-    message_counts = await chat_session_dao.message_counts(session_ids)
-    unread_counts = await chat_session_dao.unread_counts_for_user(
-        session_ids=session_uuid_ids,
-        user_id=current_user.id,
-        mine_only=False,
-    )
 
     user_ids = list({s.user_id for s in sessions if not s.is_group and s.source_channel != "agent" and s.user_id})
     user_names: dict[str, str] = {}
@@ -186,10 +169,6 @@ async def _all_scope_outs(
             agent_avatars[str(row["id"])] = str_from_row(row.get("avatar_url")) or None
 
     for session in sessions:
-        count = message_counts.get(str(session.id), 0)
-        if drop_empty and count == 0 and session.id != canonical_id:
-            continue
-
         display = None
         user_avatar_url = None
         peer_agent_id = None
@@ -222,8 +201,6 @@ async def _all_scope_outs(
                 title=session.title,
                 created_at=session.created_at.isoformat() if session.created_at else "",
                 last_message_at=session.last_message_at.isoformat() if session.last_message_at else None,
-                message_count=count,
-                unread_count=unread_counts.get(str(session.id), 0),
                 is_primary=bool(session.is_primary),
                 writable=_writable_for(session, current_user),
                 peer_agent_id=peer_agent_id,
@@ -237,59 +214,30 @@ async def _all_scope_outs(
     return out
 
 
-async def _mine_scope_outs(
-    sessions: Sequence[ChatSessionRecord],
-    current_user: UserRecord,
-    agent_id: uuid.UUID,
-    *,
-    drop_empty: bool,
-    canonical_id: uuid.UUID | None,
-) -> list[SessionOut]:
-    out: list[SessionOut] = []
-    session_ids = [str(s.id) for s in sessions]
-    session_uuid_ids = [s.id for s in sessions]
-    total_counts = await chat_session_dao.message_counts(session_ids, agent_id=agent_id)
-    unread_counts = await chat_session_dao.unread_counts_for_user(
-        session_ids=session_uuid_ids,
-        user_id=current_user.id,
-        mine_only=True,
-    )
-
-    for session in sessions:
-        count = total_counts.get(str(session.id), 0)
-        if drop_empty and count == 0 and session.id != canonical_id:
-            continue
-        out.append(
-            SessionOut(
-                id=str(session.id),
-                agent_id=str(session.agent_id),
-                user_id=str(session.user_id),
-                user_avatar_url=current_user.avatar_url or None,
-                source_channel=session.source_channel,
-                title=session.title,
-                created_at=session.created_at.isoformat() if session.created_at else "",
-                last_message_at=session.last_message_at.isoformat() if session.last_message_at else None,
-                message_count=count,
-                unread_count=unread_counts.get(str(session.id), 0),
-                is_primary=bool(session.is_primary),
-                writable=_writable_for(session, current_user),
-            )
+def _mine_scope_outs(sessions: Sequence[ChatSessionRecord], current_user: UserRecord) -> list[SessionOut]:
+    return [
+        SessionOut(
+            id=str(session.id),
+            agent_id=str(session.agent_id),
+            user_id=str(session.user_id),
+            user_avatar_url=current_user.avatar_url or None,
+            source_channel=session.source_channel,
+            title=session.title,
+            created_at=session.created_at.isoformat() if session.created_at else "",
+            last_message_at=session.last_message_at.isoformat() if session.last_message_at else None,
+            is_primary=bool(session.is_primary),
+            writable=_writable_for(session, current_user),
         )
-    return out
+        for session in sessions
+    ]
 
 
 async def _session_outs(
-    sessions: Sequence[ChatSessionRecord],
-    scope: SessionScope,
-    current_user: UserRecord,
-    agent_id: uuid.UUID,
-    *,
-    drop_empty: bool,
-    canonical_id: uuid.UUID | None = None,
+    sessions: Sequence[ChatSessionRecord], scope: SessionScope, current_user: UserRecord
 ) -> list[SessionOut]:
     if scope == "all":
-        return await _all_scope_outs(sessions, current_user, drop_empty=drop_empty, canonical_id=canonical_id)
-    return await _mine_scope_outs(sessions, current_user, agent_id, drop_empty=drop_empty, canonical_id=canonical_id)
+        return await _all_scope_outs(sessions, current_user)
+    return _mine_scope_outs(sessions, current_user)
 
 
 @router.get("/{agent_id}/sessions")
@@ -312,10 +260,10 @@ async def list_sessions(
     rows = (
         await chat_session_dao.list_all_for_agent(agent_id)
         if resolved == "all"
-        else await chat_session_dao.list_for_user(agent_id=agent_id, user_id=current_user.id)
+        else await chat_session_dao.list_for_user(agent_id=agent_id, user_id=current_user.id, with_messages=True)
     )
     sessions = [canonical, *(s for s in rows if s.id != canonical.id)]
-    return await _session_outs(sessions, resolved, current_user, agent_id, drop_empty=True, canonical_id=canonical.id)
+    return await _session_outs(sessions, resolved, current_user)
 
 
 @router.get("/{agent_id}/sessions/page")
@@ -350,7 +298,7 @@ async def list_sessions_page(
     sessions = selected if after is not None else [canonical, *selected]
     has_more = len(rows) > limit
     return SessionPageOut(
-        items=await _session_outs(sessions, scope, current_user, agent_id, drop_empty=False),
+        items=await _session_outs(sessions, scope, current_user),
         next_cursor=_session_cursor(agent_id, scope, selected[-1]) if has_more else None,
         has_more=has_more,
     )
@@ -363,7 +311,7 @@ async def get_session(
     """One session the caller may read, in the list-row shape that matches their scope."""
     agent, session = await _authorized_session(agent_id, session_id, current_user)
     scope: SessionScope = "all" if can_view_all_agent_chat_sessions(current_user, agent) else "mine"
-    (out,) = await _session_outs([session], scope, current_user, agent_id, drop_empty=False)
+    (out,) = await _session_outs([session], scope, current_user)
     return out
 
 
@@ -375,7 +323,7 @@ async def create_session(
     _ = body
     _ = await check_agent_access(current_user, agent_id)
     session = await ensure_canonical_session(agent_id, current_user.id)
-    (out,) = await _session_outs([session], "mine", current_user, agent_id, drop_empty=False)
+    (out,) = await _session_outs([session], "mine", current_user)
     return out
 
 
@@ -422,8 +370,9 @@ async def delete_session(
         if await gateway_report_delivery_dao.has_outstanding_session(session_id):
             raise HTTPException(409, {"reason": "session_delivery_pending", "session_id": str(session_id)})
 
-        await chat_message_dao.delete_for_conversation(str(session_id))
+        # The session goes first: the message triggers journal every removal from a session that still exists.
         _ = await chat_session_dao.delete(record_id=session_id)
+        await chat_message_dao.delete_for_conversation(str(session_id))
 
 
 @router.get("/{agent_id}/sessions/{session_id}/messages")
@@ -444,6 +393,7 @@ async def get_session_messages(
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid `before` timestamp format. Use ISO 8601.") from None
 
+    read_at = datetime.now(UTC)
     messages = list(
         await chat_message_dao.list_for_session(
             conversation_id=str(session_id),
@@ -457,10 +407,7 @@ async def get_session_messages(
         and not session.is_group
         and session.source_channel not in ("agent", "trigger")
     ):
-        _ = await chat_session_dao.update(
-            db_obj=session,
-            obj_in={"last_read_at_by_user": datetime.now(UTC)},
-        )
+        await chat_session_dao.mark_read(session_id=session.id, read_at=read_at)
     return await project_messages(messages, session.source_channel)
 
 
@@ -510,9 +457,6 @@ async def get_session_messages_page(
         and not session.is_group
         and session.source_channel not in ("agent", "trigger")
     ):
-        _ = await chat_session_dao.update(
-            db_obj=session,
-            obj_in={"last_read_at_by_user": read_at},
-        )
+        await chat_session_dao.mark_read(session_id=session.id, read_at=read_at)
 
     return page

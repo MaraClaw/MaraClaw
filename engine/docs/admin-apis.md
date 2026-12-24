@@ -246,7 +246,7 @@ Generate a new attempt UUID for a new receipt; retry the same upload with the sa
 | `POST` | `/api/tenants/{tenant_id}/email-domains` | platform / org | `{ domain, is_default? }` | **201**. **409** if another company already claims the domain |
 | `PATCH` | `/api/tenants/{tenant_id}/email-domains/{domain_id}` | platform / org | `{ is_default: true }` | Make this the default invite domain |
 | `DELETE` | `/api/tenants/{tenant_id}/email-domains/{domain_id}` | platform / org | - | **204**. Promotes another default when needed |
-| `POST` | `/api/tenants/{tenant_id}/logo` | platform / org | Multipart image PNG/JPEG/WebP, ≤1 MB, 1:1 square | `TenantOut` |
+| `POST` | `/api/tenants/{tenant_id}/logo` | platform / org | Multipart image PNG/JPEG/WebP, ≤1 MB, 1:1 square, at most 2048 pixels a side | `TenantOut`. The picture is stored upright as PNG, without the file's metadata. **400** for more than 2048 pixels a side (refused before the pixels are decoded), a picture that is not square or an unreadable file |
 | `DELETE` | `/api/tenants/{tenant_id}/logo` | platform / org | - | `TenantOut` |
 | `GET` | `/api/tenants/{tenant_id}/deletion-preview` | platform_admin | - | Read-only `{ users_count, agents_count, schedules_count }`. Org admins (including genesis) receive **403**. |
 | `DELETE` | `/api/tenants/{tenant_id}` | platform_admin | - | Cascade delete. `{ status: "deleted", fallback_tenant_id }`. Org admins (including genesis) receive **403**. |
@@ -276,7 +276,7 @@ is_system, is_default_end_user_org, can_disable, boards_enabled
 | `GET` | `/api/tenants/resolve-by-domain` | Public SSO domain resolve |
 | `GET` | `/api/tenants/me` | Any member; company + default model + `hidden_agent_sections` |
 | `GET` | `/api/tenants/me/token-usage` | Any member; token/cache aggregates |
-| `GET` | `/api/tenants/{tenant_id}/logo` | Public asset by UUID |
+| `GET` | `/api/tenants/{tenant_id}/logo` | Public asset by UUID. An address with `v`, as `logo_url` has, is cached for a year (`private, max-age=31536000, immutable`); one without it is asked for again (`no-cache`). A missing or oversized stored logo is **404** with `no-store` |
 
 #### Company admission approval
 
@@ -591,7 +591,7 @@ Fresh `scripts/schema_baseline.sql` initialization no longer creates `org_depart
 | Method | Path | Request | Response / notes |
 |--------|------|---------|------------------|
 | `POST` | `/api/enterprise/invitation-codes` | `{ email, count=1, ttl_hours=336 }` (`email` required; `ttl_hours` 1-336; count ≤ 100; `max_uses` may only be 1) | `{ created, codes[] }`. Codes are 22-character random tokens, bound to the normalized `email`, single-use, expiring at a server-computed time |
-| `POST` | `/api/enterprise/invite-users` | `{ emails: EmailStr[], ttl_hours=336 }` | Requires the caller's tenant SMTP, configured and enabled; no platform fallback. `{ invited, message }` reports emails queued, not delivered. Each email commits with its recipient-bound single-use code. The worker retries temporary refusals per address using the original link and expiry. It skips revoked, redeemed or expired codes and does not resend after confirmed or uncertain SMTP handoff. |
+| `POST` | `/api/enterprise/invite-users` | `{ emails: EmailStr[], ttl_hours=336 }` (at most 100 emails, else **422**) | Requires the caller's tenant SMTP, configured and enabled; no platform fallback. `{ invited, message }` reports emails queued, not delivered. Each email commits with its recipient-bound single-use code. The worker retries temporary refusals per address using the original link and expiry. It skips revoked, redeemed or expired codes and does not resend after confirmed or uncertain SMTP handoff. |
 | `GET` | `/api/enterprise/invitation-codes` | Query: `page`, `page_size`, `search` | Paginated list. Items: `id, code, max_uses, used_count, is_active, created_at` plus `expires_at, invited_email, redeemed_at` (latest redemption) and derived `status` (`revoked` > `used` > `expired` > `active`). Keeps `total`, `page` and `page_size` (OFFSET paging, `page_size` not validated); prefer `/page` for a long history |
 | `GET` | `/api/enterprise/invitation-codes/page` | Query: `search`, `cursor` (opaque, up to 1024 characters), `limit` (1-100, default 20; outside that **422**) | `{ items, next_cursor }`: the same items, newest first by `(created_at, id)`, with no `total`; `next_cursor` is `null` on the last page. The cursor binds the caller's company, the exact `search` string and the last row's position at microsecond precision, so rows with equal timestamps appear exactly once; another company's cursor, another `search` or a malformed cursor is **400** `{ detail }`. Same admin role check and case-insensitive substring `search` as the numbered list. The `(tenant_id, created_at, id)` index serves the seek, not the `ILIKE '%search%'` filter |
 | `GET` | `/api/enterprise/invitation-codes/export` | - | CSV download (`Code, Max Uses, Used Count, Active, Created At`, oldest first; `Active` is `Yes`/`No` from `is_active`). Streamed: the rows that exist when the request starts are read in seek batches of 500, each on its own short database connection released before the chunk is sent, so a slow client holds no connection and a disconnect stops further reads. Codes created during the download are not in the file |

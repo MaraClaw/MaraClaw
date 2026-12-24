@@ -113,7 +113,9 @@ async def open_boards(user: UserRecord) -> BoardCaller:
 
 
 async def access_for(actor: UserRecord, board: BoardRecord) -> BoardAccess | None:
-    return board_access(actor, board, await board_member_dao.get(board.id, actor.id))
+    """``board_access`` with the actor's row, which is read only when the actor is no organization admin."""
+    member = None if is_org_admin(actor, board.tenant_id) else await board_member_dao.get(board.id, actor.id)
+    return board_access(actor, board, member)
 
 
 async def visible_board(caller: BoardCaller, board_id: UUID) -> VisibleBoard:
@@ -136,7 +138,12 @@ async def require_access(caller: BoardCaller, board_id: UUID, allowed: frozenset
 async def visible_boards(caller: BoardCaller) -> list[VisibleBoard]:
     """Every board of the caller's organization they can reach, by name ignoring case."""
     boards = await board_dao.list_for_tenant(caller.tenant.id)
-    rows = {row.board_id: row for row in await board_member_dao.list_for_user(caller.user.id, caller.tenant.id)}
+    held: list[BoardMemberRecord] = (
+        []
+        if is_org_admin(caller.user, caller.tenant.id)
+        else await board_member_dao.list_for_user(caller.user.id, caller.tenant.id)
+    )
+    rows = {row.board_id: row for row in held}
     visible: list[VisibleBoard] = []
     for board in boards:
         access = board_access(caller.user, board, rows.get(board.id))

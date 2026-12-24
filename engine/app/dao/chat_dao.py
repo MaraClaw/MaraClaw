@@ -54,6 +54,30 @@ _MESSAGE_COLUMNS = (
     "created_at",
 )
 
+# Session lists: newest activity first, a session without activity last, ties by `created_at` and `id`. An empty time
+# counts as '-infinity', so one row comparison continues behind a dated and behind an undated session alike. The
+# expression is spelled as in the ix_chat_sessions_*_page indexes: only then do they serve both the order and the seek.
+_ACTIVITY = "COALESCE(cs.last_message_at, '-infinity'::timestamptz)"
+_NEWEST_FIRST = f"{_ACTIVITY} DESC, cs.created_at DESC, cs.id DESC"
+_AFTER = (
+    f"({_ACTIVITY}, cs.created_at, cs.id) < "
+    "(COALESCE(%(c_last_message_at)s::timestamptz, '-infinity'::timestamptz), %(c_created_at)s, %(c_id)s)"
+)
+_MERGED_NEWEST_FIRST = "page.activity DESC, page.created_at DESC, page.id DESC"
+_MINE = (
+    "cs.agent_id = %(agent_id)s AND cs.user_id = %(user_id)s AND cs.is_group IS FALSE "
+    "AND cs.source_channel NOT IN ('agent', 'trigger')"
+)
+_OWN = "cs.agent_id = %(agent_id)s"
+# An agent that is its own peer belongs to the own side only. 'agent' stays a literal: with a bound parameter
+# PostgreSQL cannot prove that the partial peer index applies.
+_PEER = "cs.peer_agent_id = %(agent_id)s AND cs.source_channel = 'agent' AND cs.agent_id <> %(agent_id)s"
+# A session between two agents holds messages of both, so only a person's own list looks at the message's agent.
+_HAS_MESSAGE = "EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id = cs.id::text)"
+_HAS_OWN_MESSAGE = (
+    "EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id = cs.id::text AND m.agent_id = %(agent_id)s)"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class SessionPosition:
@@ -71,6 +95,24 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
     table: ClassVar[str] = "chat_sessions"
     columns: ClassVar[tuple[str, ...]] = _SESSION_COLUMNS
     record_factory = staticmethod(ChatSessionRecord.from_row)
+
+    def _sides(self, conditions: Sequence[str], limit: str = "") -> str:
+        """One ordered read per condition, for a merge by ``_MERGED_NEWEST_FIRST``; ``limit`` bounds each of them."""
+        return " UNION ALL ".join(
+            f"(SELECT {self._select_list('cs')}, {_ACTIVITY} AS activity FROM chat_sessions cs "
+            f"WHERE {condition} ORDER BY {_NEWEST_FIRST}{limit})"
+            for condition in conditions
+        )
+
+    def _own_and_peer(self, filters: str = "", limit: str = "") -> str:
+        """The agent's own sessions and the ones a peer agent started with it, merged newest first.
+
+        ``activity`` never leaves the statement: psycopg cannot turn '-infinity' into a datetime.
+        """
+        return (
+            f"SELECT {self._select_list('page')} FROM ({self._sides((_OWN + filters, _PEER + filters), limit)}) AS page "
+            f"ORDER BY {_MERGED_NEWEST_FIRST}{limit}"
+        )
 
     async def lock_for_agent(self, session_id: UUID, agent_id: UUID) -> ChatSessionRecord | None:
         async with self.session() as db:
@@ -193,14 +235,15 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
         *,
         agent_id: UUID,
         user_id: UUID,
+        with_messages: bool = False,
     ) -> Sequence[ChatSessionRecord]:
+        """One person's own sessions with the agent; ``with_messages`` leaves out those without a message of it."""
+        messages_clause = f"AND {_HAS_OWN_MESSAGE} " if with_messages else ""
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE agent_id = %(agent_id)s AND user_id = %(user_id)s "
-                "AND is_group IS FALSE "
-                "AND source_channel NOT IN ('agent', 'trigger') "
-                "ORDER BY last_message_at DESC NULLS LAST, created_at DESC",
+                f"SELECT {self._select_list('cs')} FROM chat_sessions cs "
+                f"WHERE {_MINE} {messages_clause}"
+                f"ORDER BY {_NEWEST_FIRST}",
                 {"agent_id": agent_id, "user_id": user_id},
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
@@ -215,12 +258,12 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
     ) -> Sequence[ChatSessionRecord]:
         """List recent sessions for an agent on a given source_channel (DM + optional groups)."""
         async with self.session() as db:
-            group_clause = "" if include_groups else "AND is_group IS FALSE "
+            group_clause = "" if include_groups else "AND cs.is_group IS FALSE "
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE agent_id = %(agent_id)s AND source_channel = %(source_channel)s "
+                f"SELECT {self._select_list('cs')} FROM chat_sessions cs "
+                "WHERE cs.agent_id = %(agent_id)s AND cs.source_channel = %(source_channel)s "
                 f"{group_clause}"
-                "ORDER BY last_message_at DESC NULLS LAST, created_at DESC "
+                f"ORDER BY {_NEWEST_FIRST} "
                 "LIMIT %(limit)s",
                 {
                     "agent_id": agent_id,
@@ -231,14 +274,9 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
             return [ChatSessionRecord.from_row(row) for row in rows]
 
     async def list_all_for_agent(self, agent_id: UUID) -> Sequence[ChatSessionRecord]:
+        """Every session of the agent that holds a message, of either agent when two of them talk to each other."""
         async with self.session() as db:
-            rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE agent_id = %(agent_id)s "
-                "   OR (peer_agent_id = %(agent_id)s AND source_channel = 'agent') "
-                "ORDER BY last_message_at DESC NULLS LAST, created_at DESC",
-                {"agent_id": agent_id},
-            )
+            rows = await db.fetchall(self._own_and_peer(f" AND {_HAS_MESSAGE}"), {"agent_id": agent_id})
             return [ChatSessionRecord.from_row(row) for row in rows]
 
     async def list_page(
@@ -254,48 +292,25 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
         """Keyset page of non-empty sessions, newest activity first, excluding ``exclude_id`` (the caller's canonical session, listed first).
 
         ``mine`` and ``all`` mirror ``list_for_user`` and ``list_all_for_agent``. Empty sessions are dropped
-        with EXISTS so a page is never short because of them. ``last_message_at`` is nullable and sorts last,
-        so the cursor predicate needs a separate branch for a NULL boundary.
+        with EXISTS so a page is never short because of them. An undated session counts as '-infinity', so one
+        row comparison covers every cursor.
         """
         params: dict[str, object] = {"agent_id": agent_id, "exclude_id": exclude_id, "limit": limit}
-        if scope == "all":
-            scope_sql = (
-                "(cs.agent_id = %(agent_id)s OR (cs.peer_agent_id = %(agent_id)s AND cs.source_channel = 'agent'))"
-            )
-            message_agent_sql = ""
-        else:
-            scope_sql = (
-                "cs.agent_id = %(agent_id)s AND cs.user_id = %(user_id)s AND cs.is_group IS FALSE "
-                "AND cs.source_channel NOT IN ('agent', 'trigger')"
-            )
-            message_agent_sql = " AND m.agent_id = %(agent_id)s"
-            params["user_id"] = user_id
-        keyset_sql = ""
+        filters = f" AND cs.id <> %(exclude_id)s AND {_HAS_MESSAGE if scope == 'all' else _HAS_OWN_MESSAGE}"
         if after is not None:
-            params.update(c_created_at=after.created_at, c_id=after.id)
-            if after.last_message_at is None:
-                keyset_sql = (
-                    " AND (cs.last_message_at IS NULL AND (cs.created_at, cs.id) < (%(c_created_at)s, %(c_id)s))"
-                )
-            else:
-                params["c_last_message_at"] = after.last_message_at
-                keyset_sql = (
-                    " AND (cs.last_message_at < %(c_last_message_at)s"
-                    " OR (cs.last_message_at = %(c_last_message_at)s"
-                    " AND (cs.created_at, cs.id) < (%(c_created_at)s, %(c_id)s))"
-                    " OR cs.last_message_at IS NULL)"
-                )
-        async with self.session() as db:
-            rows = await db.fetchall(
+            filters += f" AND {_AFTER}"
+            params.update(c_last_message_at=after.last_message_at, c_created_at=after.created_at, c_id=after.id)
+        if scope == "all":
+            query = self._own_and_peer(filters, " LIMIT %(limit)s")
+        else:
+            params["user_id"] = user_id
+            query = (
                 f"SELECT {self._select_list('cs')} FROM chat_sessions cs "
-                f"WHERE {scope_sql} AND cs.id <> %(exclude_id)s "
-                "AND EXISTS (SELECT 1 FROM chat_messages m "
-                f"WHERE m.conversation_id = cs.id::text{message_agent_sql}){keyset_sql} "
-                "ORDER BY cs.last_message_at DESC NULLS LAST, cs.created_at DESC, cs.id DESC "
-                "LIMIT %(limit)s",
-                params,
+                f"WHERE {_MINE}{filters} "
+                f"ORDER BY {_NEWEST_FIRST} LIMIT %(limit)s"
             )
-            return [ChatSessionRecord.from_row(row) for row in rows]
+        async with self.session() as db:
+            return [ChatSessionRecord.from_row(row) for row in await db.fetchall(query, params)]
 
     async def list_agent_channel_sessions(
         self,
@@ -303,17 +318,23 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
         agent_ids: Sequence[UUID],
         limit: int = 50,
     ) -> Sequence[ChatSessionRecord]:
-        """Agent↔agent sessions involving any of the given agent ids."""
+        """Agent↔agent sessions involving any of the given agent ids, newest activity first.
+
+        Each agent adds at most ``limit`` sessions per side to the merge. A session between two of the given agents
+        comes from its own side only.
+        """
         if not agent_ids:
             return list[ChatSessionRecord]()
+        own = "cs.agent_id = mine.agent_id AND cs.source_channel = 'agent'"
+        peer = (
+            "cs.peer_agent_id = mine.agent_id AND cs.source_channel = 'agent' AND cs.agent_id <> ALL(%(ids)s::uuid[])"
+        )
+        sides = self._sides((own, peer), " LIMIT %(limit)s")
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE source_channel = 'agent' "
-                "AND (agent_id = ANY(%(ids)s) OR peer_agent_id = ANY(%(ids)s)) "
-                "ORDER BY last_message_at DESC NULLS LAST "
-                "LIMIT %(limit)s",
-                {"ids": list(agent_ids), "limit": limit},
+                f"SELECT {self._select_list('page')} FROM unnest(%(ids)s::uuid[]) AS mine(agent_id) "
+                f"CROSS JOIN LATERAL ({sides}) AS page ORDER BY {_MERGED_NEWEST_FIRST} LIMIT %(limit)s",
+                {"ids": list(dict.fromkeys(agent_ids)), "limit": limit},
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
 
@@ -327,62 +348,29 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
 
-    async def message_counts(
-        self,
-        conversation_ids: Sequence[str],
-        *,
-        agent_id: UUID | None = None,
-    ) -> dict[str, int]:
-        if not conversation_ids:
-            return {}
-        params: dict[str, object] = {"ids": list(conversation_ids)}
-        agent_clause = ""
-        if agent_id is not None:
-            agent_clause = " AND agent_id = %(agent_id)s"
-            params["agent_id"] = agent_id
-        async with self.session() as db:
-            rows = await db.fetchall(
-                "SELECT conversation_id, COUNT(*) AS cnt FROM chat_messages "
-                f"WHERE conversation_id = ANY(%(ids)s){agent_clause} "
-                "GROUP BY conversation_id",
-                params,
-            )
-            return {str(row["conversation_id"]): int_from_row(row.get("cnt")) for row in rows}
+    async def mark_read(self, *, session_id: UUID, read_at: datetime) -> None:
+        """Move the owner's read marker to ``read_at``, but only past a message they have not seen yet.
 
-    async def unread_counts_for_user(
-        self,
-        *,
-        session_ids: Sequence[UUID],
-        user_id: UUID,
-        mine_only: bool = False,
-    ) -> dict[str, int]:
-        if not session_ids:
-            return {}
-        extra = ""
-        if not mine_only:
-            extra = (
-                " AND cs.source_channel NOT IN ('agent', 'trigger') "
-                " AND cs.is_group IS FALSE "
-                " AND cs.user_id = %(user_id)s"
-            )
+        Unread means the same as in ``_build_unread_count_by_agent`` (``app/api/agents.py``), which counts the badge:
+        the same roles, and the same date for a chat never read. Change both together, or a badge outlives its chat.
+        """
         async with self.session() as db:
-            rows = await db.fetchall(
-                f"""
-                SELECT cs.id AS session_id, COUNT(cm.id) AS cnt
-                FROM chat_sessions cs
-                JOIN chat_messages cm ON cm.conversation_id = cs.id::text
-                WHERE cs.id = ANY(%(session_ids)s)
-                  AND cm.role IN ('assistant', 'system', 'tool_call')
-                  AND cm.created_at > COALESCE(
-                        cs.last_read_at_by_user,
-                        TIMESTAMPTZ '1970-01-01 00:00:00+00'
+            await db.execute(
+                """
+                UPDATE chat_sessions AS cs
+                SET last_read_at_by_user = %(read_at)s
+                WHERE cs.id = %(session_id)s
+                  AND EXISTS (
+                    SELECT 1
+                    FROM chat_messages AS cm
+                    WHERE cm.conversation_id = cs.id::text
+                      AND cm.role IN ('assistant', 'system', 'tool_call')
+                      AND cm.created_at > COALESCE(cs.last_read_at_by_user, TIMESTAMPTZ '1970-01-01 00:00:00+00')
+                      AND cm.created_at <= %(read_at)s
                   )
-                  {extra}
-                GROUP BY cs.id
                 """,
-                {"session_ids": list(session_ids), "user_id": user_id},
+                {"session_id": session_id, "read_at": read_at},
             )
-            return {str(row["session_id"]): int_from_row(row.get("cnt")) for row in rows}
 
     async def counts_by_created_day(self, start: datetime | date, end: datetime | date) -> dict[date, int]:
         async with self.session() as db:

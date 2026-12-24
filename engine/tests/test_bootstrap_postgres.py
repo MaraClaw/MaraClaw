@@ -1987,6 +1987,62 @@ async def test_heartbeat_indexes_are_partial_and_a_lost_one_is_rebuilt_without_r
     ]
 
 
+_SESSION_PAGE_INDEXES = (
+    "ix_chat_sessions_agent_page",
+    "ix_chat_sessions_agent_user_page",
+    "ix_chat_sessions_last_message",
+    "ix_chat_sessions_peer_page",
+)
+
+
+async def test_session_page_indexes_replace_the_old_one_and_keep_rows(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a populated database from before the ordered session indexes: only the old index exists.
+    await bootstrap_db.main()
+    names = {"names": list(_SESSION_PAGE_INDEXES)}
+    fresh = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    new = [name for name in _SESSION_PAGE_INDEXES if name != "ix_chat_sessions_last_message"]
+    assert [row["name"] for row in fresh] == new
+    creator_id, agent_id = uuid4(), uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": creator_id})
+    await schema_db.execute(
+        "INSERT INTO agents (id, name, role_description, creator_id, max_triggers, min_poll_interval_min, "
+        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(id)s, 'Busy', 'Populated', %(creator)s, 20, 5, 5, 'company', 'use', 240)",
+        {"id": agent_id, "creator": creator_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO chat_sessions (id, agent_id, user_id, title, last_message_at) "
+        "SELECT gen_random_uuid(), %(agent)s, %(user)s, 'Session ' || n, CASE WHEN n > 2 THEN now() END "
+        "FROM generate_series(1, 5) n",
+        {"agent": agent_id, "user": creator_id},
+    )
+    sessions = "SELECT * FROM chat_sessions ORDER BY id"
+    kept = await schema_db.fetchall(sessions)
+    for name in new:
+        await schema_db.execute(f"DROP INDEX {name}")
+    await schema_db.execute(
+        "CREATE INDEX ix_chat_sessions_last_message ON chat_sessions (agent_id, last_message_at DESC)"
+    )
+    old = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    _bounded_lock_waits(monkeypatch, 200)
+    # When the runner meets a writer of the table, Then it gives up and only the old index is there.
+    async with _peer(schema_db) as writer:
+        await writer.execute("LOCK TABLE chat_sessions IN ROW EXCLUSIVE MODE")
+        with fail_after(10), pytest.raises(LockNotAvailableError):
+            await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == old
+    # And when the writer is gone, Then the new indexes match a fresh database, the old one is gone, the rows are kept.
+    await bootstrap_db.main()
+    upgraded = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    assert [(row["name"], row["definition"]) for row in upgraded] == [(row["name"], row["definition"]) for row in fresh]
+    assert await schema_db.fetchall(sessions) == kept
+    # And one more run rebuilds nothing.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == upgraded
+
+
 _LIVE_CLAIM_INDEX_ROWS = (
     "SELECT i.relname AS name, i.oid::text AS oid, pg_relation_filenode(i.oid)::bigint AS node, "
     "x.indisvalid AS valid, pg_get_indexdef(i.oid) AS definition "

@@ -591,7 +591,7 @@ async def test_invitations_are_refused_up_front_when_the_company_has_no_free_acc
     monkeypatch.setattr(enterprise_api, "optional_connection_ctx", _admin_ctx(db))
     monkeypatch.setattr(enterprise_api, "require_account_slot", gate)
     monkeypatch.setattr(enterprise_api.invitation_code_dao, "create", create_code)
-    monkeypatch.setattr(enterprise_api.invitation_delivery_dao, "issue", queue_email)
+    monkeypatch.setattr(enterprise_api.invitation_delivery_dao, "issue_many", queue_email)
     monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(enterprise_api, "_ensure_invitation_email_enabled", AsyncMock())
     monkeypatch.setattr(

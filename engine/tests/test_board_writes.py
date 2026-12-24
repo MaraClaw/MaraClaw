@@ -194,6 +194,7 @@ async def test_an_organization_admin_who_has_no_row_on_the_board_still_settles_a
     locked = await lock_for_write(db(), caller(writes, "oa"), writes.board)
 
     assert locked.access is BoardAccess.ORG_ADMIN
+    assert writes.events == ["bump"]
 
 
 async def test_a_writer_who_lost_the_board_since_the_request_began_gets_the_404_under_the_lock(writes: Mentions):

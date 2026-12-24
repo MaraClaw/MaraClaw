@@ -3,6 +3,7 @@
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
+from typing import Literal
 from uuid import MAX, UUID
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 import test_shared_gateway_postgres as shared_fixtures
 from app.dao.agent_dao import agent_dao
 from app.dao.capacity_order_dao import capacity_order_dao
+from app.dao.chat_dao import SessionPosition, chat_session_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.openclaw_reply_dao import openclaw_reply_dao
 from app.dao.openclaw_update_dao import openclaw_update_run_dao
@@ -17,8 +19,8 @@ from app.dao.published_page_dao import PublishedPagePosition, published_page_dao
 from app.db.session import transaction
 from app.records.agent import AgentRecord
 from test_chat_submission_postgres import ReceiptDatabase
-from test_deletion_index_plans_postgres import nodes
-from test_gateway_lane_reads_postgres import AT, dao_statements, generic_plan, outline, seed_lane
+from test_deletion_index_plans_postgres import nodes, scans
+from test_gateway_lane_reads_postgres import AT, dao_statements, generic_plan, outline, rows_read, seed_lane
 
 receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
@@ -213,3 +215,67 @@ async def test_published_shelf_pages_seek_the_agent_creation_index(roster: Recei
     assert [record.created_at for record in first] == [newest] * 3
     assert [record.created_at for record in page] == [newest, newest, AT + timedelta(seconds=118)]
     assert page[0].id < anchor.id
+
+
+@pytest.mark.parametrize("last_message_at", [AT + timedelta(seconds=1200), None], ids=["dated", "undated"])
+@pytest.mark.parametrize(
+    ("scope", "indexes"),
+    [
+        ("mine", {"ix_chat_sessions_agent_user_page"}),
+        ("all", {"ix_chat_sessions_agent_page", "ix_chat_sessions_peer_page"}),
+    ],
+    ids=["mine", "all"],
+)
+async def test_session_pages_seek_the_activity_indexes_without_sorting(
+    roster: ReceiptDatabase, scope: Literal["mine", "all"], indexes: set[str], last_message_at: datetime | None
+) -> None:
+    # Given an agent with 2,400 web, trigger and peer sessions each; triggers and every other session have no activity.
+    agent_id, peer_id, limit = UUID(int=2400), UUID(int=2399), 3
+    async with transaction(roster.first):
+        for channel, owner, peer in (
+            ("web", agent_id, None),
+            ("trigger", agent_id, None),
+            ("agent", peer_id, agent_id),
+        ):
+            await roster.first.execute(
+                "INSERT INTO chat_sessions (id, agent_id, user_id, peer_agent_id, title, source_channel, created_at, "
+                "last_message_at) SELECT gen_random_uuid(), %(owner)s, %(user)s, %(peer)s, 'Paged', %(channel)s, "
+                "%(at)s + n * interval '1 second', CASE WHEN %(dated)s AND mod(n, 2) = 0 "
+                "THEN %(at)s + n * interval '1 second' END FROM generate_series(1, 2400) n",
+                {
+                    "owner": owner,
+                    "user": roster.user.id,
+                    "peer": peer,
+                    "channel": channel,
+                    "at": AT,
+                    "dated": channel != "trigger",
+                },
+            )
+        await roster.first.execute(
+            "INSERT INTO chat_messages (id, agent_id, user_id, role, content, conversation_id) "
+            "SELECT gen_random_uuid(), agent_id, user_id, 'user', 'hello', id::text FROM chat_sessions "
+            "WHERE title = 'Paged'"
+        )
+        await roster.first.execute("ANALYZE chat_sessions, chat_messages")
+    # When a later page is read behind a session in the middle of the dated or of the undated ones.
+    position = SessionPosition(last_message_at, AT + timedelta(seconds=1200), MAX)
+    page, (statement,) = await dao_statements(
+        lambda: chat_session_dao.list_page(
+            agent_id=agent_id, user_id=roster.user.id, scope=scope, exclude_id=UUID(int=1), limit=limit, after=position
+        )
+    )
+    plan = await generic_plan(roster, statement)
+    # Then each scan starts at the cursor in the list's own order and reads no more than the page shows.
+    session_scans = scans(plan, "chat_sessions")
+    assert {str(scan.get("Index Name")) for scan in session_scans} == indexes, outline(plan)
+    for scan in session_scans:
+        assert "ROW(COALESCE(last_message_at" in str(scan.get("Index Cond", "")), outline(plan)
+        assert rows_read(scan) <= limit, outline(plan)
+    assert not [node for node in nodes(plan) if "Sort" in str(node["Node Type"])], outline(plan)
+    created = {
+        ("mine", False): (1200, 1198, 1196),
+        ("all", False): (1200, 1200, 1198),
+        ("mine", True): (1199, 1197, 1195),
+        ("all", True): (1200, 1199, 1199),
+    }[scope, last_message_at is None]
+    assert [session.created_at for session in page] == [AT + timedelta(seconds=second) for second in created]

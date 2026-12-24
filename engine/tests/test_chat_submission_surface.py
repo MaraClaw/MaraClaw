@@ -303,7 +303,12 @@ async def test_failed_session_delete_retains_receipt_and_parent(receipt_db, monk
             agent=db.agent,
             session_id=db.session_id,
         )
-    monkeypatch.setattr(chat_sessions.chat_session_dao, "delete", AsyncMock(side_effect=RuntimeError("delete failed")))
+    # The session is deleted first, so failing the message delete is what proves the rollback.
+    monkeypatch.setattr(
+        chat_sessions.chat_message_dao,
+        "delete_for_conversation",
+        AsyncMock(side_effect=RuntimeError("delete failed")),
+    )
 
     with pytest.raises(RuntimeError, match="delete failed"):
         async with transaction(db.first):

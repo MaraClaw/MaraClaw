@@ -4,15 +4,13 @@ Public endpoints for joining a company.
 Platform-admin endpoint to create a tenant with its genesis org admin.
 """
 
-import io
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import ClassVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse, Response
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field
 
 from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
@@ -48,6 +46,7 @@ from app.services.admin_provisioning import (
     assert_join_may_rewrite_membership,
     is_genesis_platform_admin,
 )
+from app.services.avatars import AvatarImageError, render_logo_upload
 from app.services.org_membership import DefaultOrgUnavailableError, DomainClaimedError
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageReadLimitExceededError
@@ -178,7 +177,7 @@ def _tenant_logo_key(tenant_id: uuid.UUID) -> str:
 
 
 def _tenant_logo_url(tenant_id: uuid.UUID) -> str:
-    return f"/api/tenants/{tenant_id}/logo?v={int(datetime.now(UTC).timestamp())}"
+    return f"/api/tenants/{tenant_id}/logo?v={uuid.uuid4().hex}"
 
 
 def _system_setting_enabled(value: JsonObject | None) -> bool:
@@ -846,13 +845,15 @@ async def update_tenant(
 
 
 @logo_router.get("/{tenant_id}/logo")
-async def get_tenant_logo(tenant_id: uuid.UUID) -> Response:
+async def get_tenant_logo(tenant_id: uuid.UUID, v: str | None = None) -> Response:
     """Serve a tenant logo. Logos are public UI assets, addressed by UUID."""
     try:
         data = await get_storage_backend().read_bytes_bounded(_tenant_logo_key(tenant_id), _LOGO_MAX_BYTES)
     except (FileNotFoundError, StorageReadLimitExceededError) as exc:
-        raise HTTPException(status_code=404, detail="Logo not found") from exc
-    return Response(data, media_type="image/png")
+        raise HTTPException(status_code=404, detail="Logo not found", headers={"Cache-Control": "no-store"}) from exc
+    # The stored object keeps one key per company, so only an address with a version names one picture for good.
+    cache_control = "private, max-age=31536000, immutable" if bool(v) else "no-cache"
+    return Response(data, media_type="image/png", headers={"Cache-Control": cache_control})
 
 
 @logo_router.post(
@@ -876,16 +877,9 @@ async def upload_tenant_logo(
     if len(data) > _LOGO_MAX_BYTES:
         raise HTTPException(status_code=400, detail="Logo image must be 1 MB or smaller")
     try:
-        image = Image.open(io.BytesIO(data))
-        _ = image.load()
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Invalid image file") from exc
-    if image.width != image.height:
-        raise HTTPException(status_code=400, detail="Logo image must be a 1:1 square")
-
-    output = io.BytesIO()
-    image.convert("RGBA").save(output, format="PNG", optimize=True)
-    png_data = output.getvalue()
+        png_data = await render_logo_upload(data)
+    except AvatarImageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if len(png_data) > _LOGO_MAX_BYTES:
         raise HTTPException(status_code=400, detail="Logo image must be 1 MB or smaller after processing")
 

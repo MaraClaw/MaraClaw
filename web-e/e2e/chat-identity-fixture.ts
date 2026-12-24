@@ -39,12 +39,12 @@ export type SessionRow = {
   readonly source_channel: string; readonly is_primary: boolean; readonly writable: boolean; readonly created_at: string
   readonly username?: string; readonly is_group?: boolean; readonly user_avatar_url?: string | null
   readonly peer_agent_id?: string; readonly peer_agent_name?: string; readonly peer_agent_avatar_url?: string | null
-  readonly last_message_at?: string; readonly message_count: number; readonly unread_count: number
+  readonly last_message_at?: string
 }
 export const sessionRow = (index: number, agent_id = originalAgent.id): SessionRow => ({
   id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`, agent_id, user_id: originalUser.id,
   title: `Older thread ${index}`, source_channel: 'web', is_primary: false, writable: false, created_at: '2029-06-01T00:00:00Z',
-  last_message_at: new Date(Date.UTC(2029, 5, 1) - index * 60_000).toISOString(), message_count: 1, unread_count: 0,
+  last_message_at: new Date(Date.UTC(2029, 5, 1) - index * 60_000).toISOString(),
 })
 
 export async function prepareChat(page: Page, initial: readonly ChatMessage[] = [], { role = originalUser.role }: { readonly role?: UserOut['role'] } = {}) {
@@ -84,7 +84,7 @@ export async function prepareChat(page: Page, initial: readonly ChatMessage[] = 
     if (path.endsWith('/metrics')) return route.fulfill({ json: { status: agent.status, tasks: { total: 0, done: 0, pending: 0 } } })
     const own: SessionRow = {
       id: firstSession, agent_id: agent.id, user_id: originalUser.id, title: 'Identity thread 1', source_channel: 'web',
-      is_primary: true, writable: true, created_at: '2029-01-01T00:00:00Z', message_count: history.length, unread_count: 0,
+      is_primary: true, writable: true, created_at: '2029-01-01T00:00:00Z',
     }
     if (path.endsWith('/sessions') && route.request().method() === 'POST') {
       ensures++
@@ -92,10 +92,10 @@ export async function prepareChat(page: Page, initial: readonly ChatMessage[] = 
     }
     const defaults: readonly SessionRow[] = [{
       id: readOnlySession, agent_id: agent.id, user_id: peerMember.id, username: peerMember.username, title: 'Peer member conversation',
-      source_channel: 'web', is_primary: true, writable: false, created_at: '2031-01-01T00:00:00Z', message_count: 1, unread_count: 0,
+      source_channel: 'web', is_primary: true, writable: false, created_at: '2031-01-01T00:00:00Z',
     }, {
       id: secondSession, agent_id: agent.id, user_id: originalUser.id, title: 'Identity thread 2',
-      source_channel: 'agent', is_primary: false, writable: true, created_at: '2030-01-01T00:00:00Z', message_count: 1, unread_count: 0,
+      source_channel: 'agent', is_primary: false, writable: true, created_at: '2030-01-01T00:00:00Z',
     }]
     const rows = sessionRows ?? defaults
     if (path.endsWith('/sessions/page')) {

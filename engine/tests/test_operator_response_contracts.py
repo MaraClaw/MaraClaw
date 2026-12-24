@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, Coroutine
+from collections.abc import AsyncGenerator, Coroutine, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
@@ -166,14 +166,22 @@ async def test_agent_listings_hide_oneshot_only_tools_from_every_agent(
     async def assignments(*_args: object) -> list[AgentToolRecord]:
         return [assignment, internal_assignment]
 
+    batches: list[list[str]] = []
+
+    async def company_configs(_tenant_id: object, tools: Sequence[ToolRecord]) -> dict[str, JsonObject]:
+        batches.append([row.name for row in tools])
+        return {}
+
     monkeypatch.setattr(tools_api.tool_dao, "list_enabled_visible", catalog)
     monkeypatch.setattr(tools_api.agent_tool_dao, "list_for_agent", assignments)
+    monkeypatch.setattr(tools_api, "get_tenant_tool_configs", company_configs)
 
     listed = await tools_api.get_agent_tools(agent.id, current_user=user)
     configurable = await tools_api.get_agent_tools_with_config(agent.id, current_user=user)
 
     assert [row["name"] for row in listed] == [tool.name]
     assert [row["name"] for row in configurable] == [tool.name]
+    assert batches == [[tool.name]]
 
 
 @pytest.mark.parametrize("enabled", [True, False])

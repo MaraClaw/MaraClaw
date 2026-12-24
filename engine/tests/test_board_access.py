@@ -10,13 +10,17 @@ from fastapi import HTTPException
 
 from app.core.domain.boards import BoardAccess, BoardRole
 from app.core.domain.users import UserRole
+from app.dao.board_dao import board_member_dao
 from app.dao.tenant_dao import tenant_dao
 from app.records.board import BoardMemberRecord, BoardRecord
 from app.records.identity import IdentityRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
-from app.services.board_access import BoardCaller, board_access, board_caller, require_boards_enabled
+from app.services.board_access import BoardCaller, access_for, board_access, board_caller, require_boards_enabled
+from board_api_fixtures import World, world
+
+__all__ = ["world"]
 
 TENANT, OTHER = UUID(int=1), UUID(int=2)
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -174,3 +178,78 @@ def test_the_switch_refuses_with_a_typed_403_until_it_is_on():
     # Then only the first is refused, with the typed code.
     assert refused.value.status_code == 403
     assert refused.value.detail == {"code": "boards_disabled", "message": ANY}
+
+
+async def test_a_version_poll_reads_no_member_row_for_an_organization_admin_and_one_for_a_board_member(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    # Given the member read of the board routes, counted.
+    read = AsyncMock(side_effect=world.records.member_get)
+    monkeypatch.setattr(board_member_dao, "get", read)
+
+    # When the organization admin polls the board's version.
+    world.act_as("oa")
+    polled = await world.call("GET", f"/api/boards/{world.roadmap}/version")
+
+    # Then it is answered and no row was read.
+    assert polled.status_code == 200
+    read.assert_not_awaited()
+
+    # And a board member's poll reads their own row, once.
+    world.act_as("bm")
+    polled = await world.call("GET", f"/api/boards/{world.roadmap}/version")
+    assert polled.status_code == 200
+    read.assert_awaited_once_with(world.roadmap, world.people["bm"].id)
+
+
+async def test_the_board_list_reads_no_member_rows_for_an_organization_admin_and_reads_them_once_for_a_member(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    # Given the list of a person's member rows, counted.
+    read = AsyncMock(side_effect=world.records.member_list)
+    monkeypatch.setattr(board_member_dao, "list_for_user", read)
+
+    # When the organization admin asks for the status read.
+    world.act_as("oa")
+    listed = await world.call("GET", "/api/boards")
+
+    # Then they get every board of the company as its organization admin, and no row was read.
+    assert [(item["name"], item["role"]) for item in listed.json()["items"]] == [
+        ("Ops", "org_admin"),
+        ("Roadmap", "org_admin"),
+    ]
+    read.assert_not_awaited()
+
+    # And a board member gets only the board they are on, after one read of their rows.
+    world.act_as("bm")
+    listed = await world.call("GET", "/api/boards")
+    assert [(item["name"], item["role"]) for item in listed.json()["items"]] == [("Roadmap", "board_member")]
+    read.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "who",
+    [
+        lambda: person(UserRole.ORG_ADMIN, active=False),
+        lambda: person(UserRole.ORG_ADMIN, tenant=OTHER),
+        lambda: person(UserRole.ORG_ADMIN, platform=True),
+        lambda: person(UserRole.PLATFORM_ADMIN),
+    ],
+    ids=[
+        "an inactive org admin",
+        "an org admin of another organization",
+        "an org admin whose identity is a platform admin",
+        "a platform admin by role",
+    ],
+)
+async def test_someone_who_is_no_organization_admin_of_the_board_has_their_row_read_and_is_still_refused(
+    who: Callable[[], UserRecord], monkeypatch: pytest.MonkeyPatch
+):
+    # Given a person who only looks like an organization admin, and an admin row the read would give them.
+    actor, board = who(), a_board()
+    read = AsyncMock(return_value=row_for(actor, board, BoardRole.ADMIN))
+    monkeypatch.setattr(board_member_dao, "get", read)
+
+    # Then the row is read for them, as for anyone, and they still do not reach the board.
+    assert await access_for(actor, board) is None
+    read.assert_awaited_once_with(board.id, actor.id)
