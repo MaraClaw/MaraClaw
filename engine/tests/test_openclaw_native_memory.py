@@ -87,7 +87,7 @@ const server = createServer((req, res) => {
     requests.push({ turn, sawRemember: JSON.stringify(body.messages).includes("remember-marker"), tools: names,
       advertised: reply.tool && names.includes(reply.tool),
       codeMode: fields("exec").includes("code") && fields("wait").includes("runId"),
-      knowledge: ["knowledge_grep", "knowledge_remember"].filter(name => names.includes(name)) });
+      knowledge: ["knowledge_correct", "knowledge_grep", "knowledge_remember"].filter(name => names.includes(name)) });
     const base = { id: "chatcmpl-proof", created: 1, model: body.model };
     const call = reply.tool && { id: "call_" + requests.length, type: "function",
       function: { name: reply.tool, arguments: JSON.stringify(reply.args) } };
@@ -226,7 +226,8 @@ def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_
     ]
     assert [item["advertised"] for item in requests if "advertised" in item] == [True, True, True], requests
     if not code_mode:
-        assert all(item["knowledge"] == ["knowledge_grep", "knowledge_remember"] for item in requests), requests
+        listed = ["knowledge_correct", "knowledge_grep", "knowledge_remember"]
+        assert all(item["knowledge"] == listed for item in requests), requests
     turns = _objects(evidence["turns"])
     outcomes = [json_object_from(item["outcome"]) for item in turns]
     assert [item["code"] for item in turns] == [0, 0, 0], turns
