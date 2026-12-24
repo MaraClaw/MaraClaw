@@ -1162,6 +1162,7 @@ def test_tenant_helpers():
     tid = uuid.uuid4()
     assert tenants_api._tenant_logo_key(tid).endswith(".png")
     assert str(tid) in tenants_api._tenant_logo_url(tid)
+    assert tenants_api._tenant_logo_url(tid) != tenants_api._tenant_logo_url(tid)
     assert tenants_api._system_setting_enabled(None) is True
     assert tenants_api._system_setting_enabled({"enabled": False}) is False
     assert tenants_api._system_setting_enabled({"enabled": "x"}) is True

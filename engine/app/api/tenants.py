@@ -6,7 +6,7 @@ Platform-admin endpoint to create a tenant with its genesis org admin.
 
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import ClassVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -177,7 +177,7 @@ def _tenant_logo_key(tenant_id: uuid.UUID) -> str:
 
 
 def _tenant_logo_url(tenant_id: uuid.UUID) -> str:
-    return f"/api/tenants/{tenant_id}/logo?v={int(datetime.now(UTC).timestamp())}"
+    return f"/api/tenants/{tenant_id}/logo?v={uuid.uuid4().hex}"
 
 
 def _system_setting_enabled(value: JsonObject | None) -> bool:
