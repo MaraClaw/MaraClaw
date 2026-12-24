@@ -51,7 +51,7 @@ from app.services.openclaw_gateway_stream import EXEC_POLICY, DeltaRelay, stream
 from app.services.openclaw_native_capacity import native_capacity
 from app.services.openclaw_turns import is_task_goal_message, runtime_session_key, task_goal_session_key
 from app.services.openclaw_update_exclusion import guest_busy, guest_write_section
-from app.services.openclaw_update_gate import assert_work_allowed
+from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_work_allowed
 from app.services.response_identity import ResponseGuard, identity_prompt, response_guard
 from app.services.turn_timing import AdapterTiming, TurnTimeline
 
@@ -149,6 +149,17 @@ class GoalPauseOutcome:
 
     result: GoalPauseResult
     status: str | None
+    code: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SideAnswer:
+    """What one side question settled: the answer, or a ``code`` naming what went wrong.
+
+    With a ``code``, ``text`` is what OpenClaw said about the failure, when it said anything: for a log, never a chat.
+    """
+
+    text: str
     code: str | None
 
 
@@ -291,6 +302,19 @@ class _WireGoalControl(BaseModel):
 _goal_control_wire = TypeAdapter(_WireGoalControl)
 
 
+class _WireSideAnswer(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True, strict=True)
+    version: Literal[1]
+    kind: Literal["side_answer"]
+    message_id: str = Field(alias="messageId")
+    result: Literal["answered", "failed"]
+    text: str
+    code: str | None
+
+
+_side_answer_wire = TypeAdapter(_WireSideAnswer)
+
+
 def _adapter_timing(wire: _WireTiming | None) -> AdapterTiming | None:
     return None if wire is None else AdapterTiming(wire.hello_ok, wire.accepted, wire.terminal)
 
@@ -353,11 +377,23 @@ def _parse_goal_control(output: str, operation_id: str) -> GoalPauseOutcome:
     return GoalPauseOutcome(wire.result, wire.status, wire.code)
 
 
+def _parse_side_answer(output: str, question_id: str) -> SideAnswer:
+    try:
+        wire = _side_answer_wire.validate_json(output)
+    except ValidationError:
+        return SideAnswer("", "invalid_output")
+    if wire.message_id != question_id or (wire.result == "answered") != (wire.code is None):
+        return SideAnswer("", "invalid_output")
+    return SideAnswer(wire.text, wire.code)
+
+
 _TURN_EXEC_SECONDS = 960
 # The adapter ends a goal pause by itself after 30 s; this is the exec deadline around it, far below a turn's.
 GOAL_PAUSE_EXEC_SECONDS = 45
 # A pause has threads of its own, so it never waits for a turn's. Four are enough: it is short and a stop gives up soon.
 GOAL_PAUSE_LANE = ThreadLane(4, name="task-goal-pause-lane")
+# The adapter gives a side question 10 s to connect and 10 s to abort on top of its own time; the exec outlasts both.
+_SIDE_QUESTION_EXEC_MARGIN = 40
 # A side question holds a thread while the model answers. Threads of its own keep it from waiting for turns and turns from
 # waiting for it.
 SIDE_QUESTION_LANE = ThreadLane(8, name="side-question-lane")
@@ -421,7 +457,7 @@ async def _prepare_adapter(agent_dir: Path) -> None:
 
 
 async def _inspect[T](work: Callable[[], T], lane: ThreadLane | None) -> T:
-    """One guest inspection: a turn's on the native executor, a goal pause's on its own lane."""
+    """One guest inspection: a turn's on the native executor, a goal pause's or a side question's on its own lane."""
     if lane is None:
         return await drain_on_cancel(native_capacity().run(work))
     result = await lane.run(work)
@@ -441,12 +477,12 @@ async def _call_guest(
 ) -> str | _Refused:
     """Run one adapter request in the agent's owned guest and return the adapter's output.
 
-    Shared by a claimed turn and a background goal pause: the guest-write exclusion, the agent re-read, the owned
-    running guest, the request file staged beside the adapter and the bounded exec. ``build`` makes the request
+    Shared by a claimed turn, a side question and a background goal pause: the guest-write exclusion, the agent
+    re-read, the owned running guest, the request file staged beside the adapter and the bounded exec. ``build`` makes the request
     once the guest is known to run. A ``turn`` adds what only a claimed turn does: report a lost guest, hold the
     work gate right before the exec, mark timings and relay streamed deltas. ``exec_seconds`` replaces a turn's
     exec deadline with a shorter one. ``lane`` runs the inspections and the exec on its own threads instead of the
-    native executor, so a goal pause never waits for a turn.
+    native executor, so a goal pause or a side question never waits for a turn.
     """
     from app.services.agent_manager import agent_manager
 
@@ -705,3 +741,42 @@ async def pause_task_goal(agent: AgentRecord, task_id: UUID, token: UUID, note: 
     if isinstance(output, _Refused):
         return GoalPauseOutcome(GoalPauseResult.FAILED, None, output.code)
     return _parse_goal_control(output, operation_id)
+
+
+async def ask_side_question(
+    agent: AgentRecord, question_id: UUID, session_key: str, question: str, seconds: int
+) -> SideAnswer:
+    """Ask one side question (OpenClaw's ``/btw``) beside the turns of a guest session, once, for ``seconds`` at most.
+
+    The guest answers from the session's saved history and saves neither the question nor the answer in it. New user
+    work, so the work gate applies right before the exec. A guest that cannot be asked is an answer with a ``code``.
+    """
+    from app.services.agent_manager import agent_manager
+
+    client = agent_manager.docker_client
+    if client is None:
+        return SideAnswer("", "guest_unavailable")
+
+    async def build(_fresh: AgentRecord, agent_dir: Path) -> dict[str, object] | _Refused:
+        await _prepare_adapter(agent_dir)
+        await assert_work_allowed(agent.id)
+        return {
+            "version": 1,
+            "op": "side_question",
+            "messageId": str(question_id),
+            "sessionKey": session_key,
+            "question": question,
+            "timeoutSeconds": seconds,
+        }
+
+    try:
+        output = await _call_guest(
+            client, agent, build, exec_seconds=seconds + _SIDE_QUESTION_EXEC_MARGIN, lane=SIDE_QUESTION_LANE
+        )
+    except Exception as exc:
+        if not guest_busy(exc):
+            raise
+        return SideAnswer("", exc.code if isinstance(exc, OpenClawUpdateGateError) else "guest_busy")
+    if isinstance(output, _Refused):
+        return SideAnswer("", output.code)
+    return _parse_side_answer(output, str(question_id))
