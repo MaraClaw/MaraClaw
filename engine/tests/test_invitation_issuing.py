@@ -101,6 +101,25 @@ async def test_a_failed_issue_fails_the_request_and_sends_nothing(smtp_admin: SM
     invite_route.assert_awaited_once()
 
 
+async def test_a_request_takes_at_most_100_addresses(smtp_admin: SMTPAdmin, invite_route: AsyncMock):
+    emails = [f"person-{number}@example.com" for number in range(101)]
+
+    async with AsyncClient(transport=ASGITransport(app=smtp_admin.app), base_url="http://test") as client:
+        # When one request lists 101 addresses.
+        refused = await client.post("/api/enterprise/invite-users", json={"emails": emails})
+
+        # Then it is refused before anything is queued.
+        assert refused.status_code == 422, refused.text
+        invite_route.assert_not_awaited()
+
+        # And 100 addresses are queued by one write.
+        accepted = await client.post("/api/enterprise/invite-users", json={"emails": emails[:100]})
+
+    assert accepted.status_code == 200, accepted.text
+    [batch] = invite_route.await_args_list
+    assert len(batch.args[0]) == 100
+
+
 async def test_queued_invitation_link_keeps_the_code_in_the_transfer_fragment():
     # When the worker builds the message of a queued invitation.
     subject, body = await invitation_email_worker.invitation_message(queued_attempt())

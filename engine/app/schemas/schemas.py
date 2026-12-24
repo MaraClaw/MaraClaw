@@ -620,7 +620,7 @@ class ApprovalDecisionRequest(BaseModel):
 
 
 class UserInviteRequest(BaseModel):
-    emails: list[EmailStr] = Field(..., description="List of emails to invite")
+    emails: list[EmailStr] = Field(..., max_length=100, description="List of emails to invite")
     ttl_hours: int = Field(default=336, ge=1, le=336, description="Hours until the invitations expire")
 
 

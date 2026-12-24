@@ -23503,6 +23503,7 @@
               "format": "email",
               "type": "string"
             },
+            "maxItems": 100,
             "title": "Emails",
             "type": "array"
           },
