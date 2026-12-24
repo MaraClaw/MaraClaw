@@ -202,6 +202,31 @@ async def test_a_version_poll_reads_no_member_row_for_an_organization_admin_and_
     read.assert_awaited_once_with(world.roadmap, world.people["bm"].id)
 
 
+async def test_the_board_list_reads_no_member_rows_for_an_organization_admin_and_reads_them_once_for_a_member(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    # Given the list of a person's member rows, counted.
+    read = AsyncMock(side_effect=world.records.member_list)
+    monkeypatch.setattr(board_member_dao, "list_for_user", read)
+
+    # When the organization admin asks for the status read.
+    world.act_as("oa")
+    listed = await world.call("GET", "/api/boards")
+
+    # Then they get every board of the company as its organization admin, and no row was read.
+    assert [(item["name"], item["role"]) for item in listed.json()["items"]] == [
+        ("Ops", "org_admin"),
+        ("Roadmap", "org_admin"),
+    ]
+    read.assert_not_awaited()
+
+    # And a board member gets only the board they are on, after one read of their rows.
+    world.act_as("bm")
+    listed = await world.call("GET", "/api/boards")
+    assert [(item["name"], item["role"]) for item in listed.json()["items"]] == [("Roadmap", "board_member")]
+    read.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "who",
     [
