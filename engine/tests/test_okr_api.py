@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from app.api import okr as okr_api
-from app.core.domain.okr import KeyResultStatus, PeriodFrequency
+from app.core.domain.okr import KeyResultStatus, MemberType, PeriodFrequency
 from app.core.domain.users import UserRole
 from app.dao import org_member_dao
 from app.dao.okr_dao import DailyRosterPosition, DailyRosterRow
@@ -502,12 +502,12 @@ MOMENT = datetime(2026, 3, 10, 9, tzinfo=UTC)
 
 def _daily_roster() -> list[CompanyMember]:
     return [
-        CompanyMember("user", uuid.UUID(int=2), "Alice", None, "Engineer"),
-        CompanyMember("user", uuid.UUID(int=1), "alice", None, "Engineer"),
-        CompanyMember("agent", uuid.UUID(int=3), "Bot", None, "Digital Employees"),
-        CompanyMember("user", uuid.UUID(int=4), "BOT", None, "Digital Employees"),
-        CompanyMember("user", uuid.UUID(int=5), "zed", None, "Members"),
-        CompanyMember("agent", uuid.UUID(int=6), "Cleo", None, "Digital Employees"),
+        CompanyMember(MemberType.USER, uuid.UUID(int=2), "Alice", None, "Engineer"),
+        CompanyMember(MemberType.USER, uuid.UUID(int=1), "alice", None, "Engineer"),
+        CompanyMember(MemberType.AGENT, uuid.UUID(int=3), "Bot", None, "Digital Employees"),
+        CompanyMember(MemberType.USER, uuid.UUID(int=4), "BOT", None, "Digital Employees"),
+        CompanyMember(MemberType.USER, uuid.UUID(int=5), "zed", None, "Members"),
+        CompanyMember(MemberType.AGENT, uuid.UUID(int=6), "Cleo", None, "Digital Employees"),
     ]
 
 

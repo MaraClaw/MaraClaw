@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import TypedDict
 
+from app.core.domain.okr import MemberType
 from app.core.json_types import JsonObject
 from app.core.logging import logger
 from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
@@ -63,7 +64,7 @@ RISK_KEYWORDS = (
 class CompanyMember:
     """Resolved member metadata used by reporting and the Reports UI."""
 
-    member_type: str
+    member_type: MemberType
     member_id: uuid.UUID
     display_name: str
     avatar_url: str | None
@@ -187,7 +188,7 @@ async def list_company_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
     agents = await agent_dao.list_active_nonsystem_for_tenant(tenant_id)
     members = [
         CompanyMember(
-            member_type="user",
+            member_type=MemberType.USER,
             member_id=user.id,
             display_name=user.display_name,
             avatar_url=user.avatar_url or None,
@@ -197,7 +198,7 @@ async def list_company_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
     ]
     members.extend(
         CompanyMember(
-            member_type="agent",
+            member_type=MemberType.AGENT,
             member_id=agent.id,
             display_name=agent.name,
             avatar_url=agent.avatar_url or None,
@@ -224,7 +225,7 @@ async def list_tracked_okr_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
 
     members = [
         CompanyMember(
-            member_type="user",
+            member_type=MemberType.USER,
             member_id=org_member.user_id or org_member.id,
             display_name=org_member.name,
             avatar_url=org_member.avatar_url,
@@ -235,7 +236,7 @@ async def list_tracked_okr_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
     ]
     members.extend(
         CompanyMember(
-            member_type="agent",
+            member_type=MemberType.AGENT,
             member_id=agent.id,
             display_name=agent.name,
             avatar_url=agent.avatar_url or None,

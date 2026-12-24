@@ -12,6 +12,7 @@ from tests.llm_retry_fakes import health_model, install_provider_health, trip
 from tests.test_transaction_boundaries import pool
 from tests.transaction_pool_fakes import CountingPool
 
+from app.core.domain.okr import MemberType
 from app.core.json_types import JsonObject
 from app.dao.okr_collection_delivery_dao import DeliveryFence, DeliveryFenceError
 from app.dao.okr_dao import company_report_dao, member_daily_report_dao
@@ -145,7 +146,7 @@ def store(monkeypatch: pytest.MonkeyPatch, pool: CountingPool) -> ReportStore:
         "list_tracked_okr_members",
         AsyncMock(
             return_value=[
-                reporting.CompanyMember("user", MEMBER, "Ada", None, "People"),
+                reporting.CompanyMember(MemberType.USER, MEMBER, "Ada", None, "People"),
             ]
         ),
     )
