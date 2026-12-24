@@ -60,6 +60,17 @@ test('invalid invitation payloads fail before issuing HTTP', async (t) => {
   assert.equal(fetch.mock.callCount(), 0)
 })
 
+test('more than 100 recipients fail before issuing HTTP', async (t) => {
+  // Given
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ invited: 101, message: 'Sent' }))
+  const emails = Array.from({ length: 101 }, (_, number) => `person-${number}@example.test`)
+  // When
+  const pending = sendInvitations({ emails, ttl_hours: 336 })
+  // Then
+  await assert.rejects(pending, z.ZodError)
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
 function requestedUrl(call: { readonly arguments: readonly unknown[] } | undefined) {
   return new URL(String(call?.arguments[0]), 'http://admin.test')
 }
