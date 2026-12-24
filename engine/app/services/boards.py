@@ -101,9 +101,9 @@ async def lock_writer(
     The request read the writer and the organization earlier, so a write settles them again: the writer must still be
     an active member of the organization with no password change pending, and the organization must still have boards
     on. When only organization admins may write (``allowed`` is ``ORG_ADMINS``) the writer must still be one. A write
-    to one board names it in ``board_id``: the board and the writer's own row on it are read again too, so the writer
-    gets the 403 of someone demoted to a role that is not in ``allowed``, and the 404 of someone who no longer
-    reaches the board.
+    to one board names it in ``board_id``: the board is read again too, and for a writer who is no organization admin
+    so is their own row on it, so the writer gets the 403 of someone demoted to a role that is not in ``allowed``, and
+    the 404 of someone who no longer reaches the board.
     """
     tenant_id = caller.tenant.id
     await lock_tenants(db, (tenant_id,))
