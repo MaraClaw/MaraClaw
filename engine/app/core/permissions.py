@@ -153,16 +153,24 @@ async def compute_agent_access_level(user: _UserLike, agent: _AgentLike) -> Perm
 
 async def compute_agent_access_decision(user: _UserLike, agent: _AgentLike) -> AgentAccessDecision | None:
     """Resolve the winning access level and viewer-specific provenance together."""
+    decision, _ = await _decide_with_permissions(user, agent)
+    return decision
+
+
+async def _decide_with_permissions(
+    user: _UserLike, agent: _AgentLike
+) -> tuple[AgentAccessDecision | None, Sequence[AgentPermissionRecord] | None]:
+    """The decision and the grant rows it read; no rows (None) when the user and agent alone settle it."""
     early = _access_without_permissions(user, agent)
     if isinstance(early, _NeedPerms):
         permissions = await agent_permission_dao.list_for_agent(agent.id)
         direct = _access_from_permissions(user, agent, permissions)
         if direct is not None:
-            return direct
+            return direct, permissions
         if agent.access_mode == "custom" and await org_department_dao.has_agent_access(user.id, agent.id):
-            return AgentAccessDecision(PermissionAccessLevel.USE, AgentAccessReason.DEPARTMENT)
-        return None
-    return early
+            return AgentAccessDecision(PermissionAccessLevel.USE, AgentAccessReason.DEPARTMENT), permissions
+        return None, permissions
+    return early, None
 
 
 async def compute_agent_access_decisions(
@@ -581,6 +589,35 @@ async def check_agent_access(
                 await access_cache.set_cached_level(user, agent_id, level, observed_ver=observed)
             access_cache.memo_set(user_id, agent_id, agent, level)
         return agent, level
+
+
+@dataclass(frozen=True, slots=True)
+class AgentAccess:
+    """An agent the viewer may open, why, and the grant rows that decision read (None when it needed none)."""
+
+    agent: AgentRecord
+    decision: AgentAccessDecision
+    permissions: Sequence[AgentPermissionRecord] | None
+
+
+async def check_agent_access_with_reason(user: _UserLike, agent_id: uuid.UUID) -> AgentAccess:
+    """``check_agent_access`` for a route that also shows the reason or lists the grant rows.
+
+    Level, reason and rows come from one read. The decision cache is neither read nor filled, so a cached level is
+    never paired with a freshly read reason.
+    """
+    if not getattr(user, "is_active", True):
+        raise HTTPException(403, "User is inactive")
+
+    async with optional_connection_ctx():
+        agent = await _read_agent_past_transfer_gate(agent_id)
+        if isinstance(_access_without_permissions(user, agent), _NeedPerms):
+            user = await _read_current_user(user.id)
+        decision, permissions = await _decide_with_permissions(user, agent)
+        if decision is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to this agent")
+        _reject_expired_use(agent, decision.level)
+        return AgentAccess(agent, decision, permissions)
 
 
 async def _read_current_user(user_id: uuid.UUID) -> UserRecord:
