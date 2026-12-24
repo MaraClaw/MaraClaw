@@ -32,9 +32,16 @@ function legacyKey(row: ChatMessage): string {
   return JSON.stringify([row.message_id, row.role, row.content])
 }
 
-export function acceptSubmission(local: readonly ChatLine[], receipt: ChatTurnAcceptance): ChatLine[] {
+export function acceptSubmission(
+  local: readonly ChatLine[],
+  // The receipt frame, or the two ids of it that a side question's echo also carries.
+  receipt: Partial<ChatTurnAcceptance> & Pick<ChatTurnAcceptance, 'client_submission_id' | 'message_id'>,
+  sideQuestion = false,
+): ChatLine[] {
   return local.map((row) => row.role === 'user' && row.client_submission_id === receipt.client_submission_id
-    ? { ...row, message_id: receipt.message_id, pending: false, delivery: 'accepted' } : row)
+    ? { ...row, message_id: receipt.message_id, pending: false, delivery: 'accepted',
+        // A side question's answer and waiting line are matched by the question's own message id.
+        ...(sideQuestion ? { side_question_id: receipt.message_id } : {}) } : row)
 }
 
 export function mergeServerHistory(server: readonly ChatMessage[], local: readonly ChatLine[]): ChatLine[] {
