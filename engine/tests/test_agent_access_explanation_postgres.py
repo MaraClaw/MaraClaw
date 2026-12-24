@@ -7,13 +7,13 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from psycopg import AsyncConnection
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 
 from app.api import agents
-from app.core import access_cache, permissions, row_memo
+from app.core import access_cache, permissions, redis_cache, row_memo, tenant_cache
 from app.core.domain.agents import AgentAccessReason, AgentStatus, PermissionGrantScope
 from app.core.domain.users import UserRole
 from app.dao import agent_dao, agent_permission_dao
@@ -47,6 +47,9 @@ async def access_api(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AccessAPI
     fake = FakeRedis()
     monkeypatch.setattr(access_cache, "get_cache_redis", AsyncMock(return_value=fake))
     monkeypatch.setattr(access_cache, "_ttl_seconds", lambda: 45)
+    # The tenant snapshot would use a Redis client bound to an earlier test's event loop and open the shared breaker.
+    monkeypatch.setattr(tenant_cache, "_ttl", lambda: 0)
+    redis_cache.reset_circuit()
     async with await AsyncConnection[DictRow].connect(conninfo, autocommit=True, row_factory=dict_row) as raw:
         db = DbConnection(raw)
         await db.execute(f'CREATE SCHEMA "{schema}"')
@@ -147,11 +150,18 @@ async def test_revocation_removes_warm_cached_access_and_explanation(access_api:
     warm = await api.client.get(f"/api/agents/{api.agent.id}")
     assert warm.status_code == 200
     assert warm.json()["access_reason"] == ("direct" if revoked == "direct" else "department")
-    # When the last matching grant or memberships are revoked and the existing ACL version is bumped.
+    _, level = await permissions.check_agent_access(api.viewer, api.agent.id)
+    # When the last matching grant or memberships are revoked.
     statement = (
         "DELETE FROM local_department_memberships" if revoked == "membership" else "DELETE FROM agent_permissions"
     )
     await api.db.execute(statement)
+    access_cache.clear_request_memo()
+    row_memo.clear_row_memo()
+    # Then the detail page refuses at once, though the cache holds the old level under an unchanged version.
+    assert await access_cache.get_cached_level(api.viewer, api.agent.id) == level
+    assert (await api.client.get(f"/api/agents/{api.agent.id}")).status_code == 403
+    # When the existing ACL version is bumped as well.
     await access_cache.bump_agent_acl_version(api.agent.id)
     row_memo.clear_row_memo()
     listed = await api.client.get("/api/agents/")
@@ -352,12 +362,11 @@ async def test_decision_rows_cover_only_company_and_viewer_rows(access_api: Acce
     assert all(row.agent_id == agent_id for agent_id, group in rows.items() for row in group)
 
 
-async def _list_with_query_count(
-    api: AccessAPI, monkeypatch: pytest.MonkeyPatch
-) -> tuple[list[str], list[dict[str, object]]]:
+async def _recorded_get(api: AccessAPI, monkeypatch: pytest.MonkeyPatch, path: str) -> tuple[list[str], Response]:
+    """Every statement one successful GET runs; ``fetchval`` runs through ``fetchone``, so it is not wrapped."""
     seen: list[str] = []
     with monkeypatch.context() as spying:
-        for operation in ("execute", "fetchone", "fetchall", "fetchval"):
+        for operation in ("execute", "fetchone", "fetchall"):
             original: Callable[..., Awaitable[object]] = getattr(DbConnection, operation)
 
             async def spy(
@@ -371,9 +380,40 @@ async def _list_with_query_count(
                 return await _original(self, query, params)
 
             spying.setattr(DbConnection, operation, spy)
-        response = await api.client.get("/api/agents/?limit=500")
+        response = await api.client.get(path)
     assert response.status_code == 200
+    return seen, response
+
+
+async def _list_with_query_count(
+    api: AccessAPI, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[str], list[dict[str, object]]]:
+    seen, response = await _recorded_get(api, monkeypatch, "/api/agents/?limit=500")
     return seen, cast("list[dict[str, object]]", response.json())
+
+
+async def test_detail_and_permissions_read_grants_once(access_api: AccessAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a viewer with a direct grant, and the decision cache's read and fill replaced.
+    api = access_api
+    read_snapshot, fill = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(access_cache, "read_acl_snapshot", read_snapshot)
+    monkeypatch.setattr(access_cache, "set_cached_level", fill)
+
+    async def grant_statements() -> list[int]:
+        counts: list[int] = []
+        for suffix in ("", "/permissions"):
+            for _ in range(2):
+                seen, _response = await _recorded_get(api, monkeypatch, f"/api/agents/{api.agent.id}{suffix}")
+                counts.append(sum("agent_permissions" in query for query in seen))
+        return counts
+
+    # When each route is requested twice, then each request reads the grant rows once.
+    assert await grant_statements() == [1, 1, 1, 1]
+    # When only department grants remain, then the membership check is the second statement on that table.
+    await api.db.execute("DELETE FROM agent_permissions WHERE scope_type = 'user'")
+    assert await grant_statements() == [2, 2, 2, 2]
+    read_snapshot.assert_not_awaited()
+    fill.assert_not_awaited()
 
 
 async def test_list_query_count_does_not_grow_with_the_catalog(
