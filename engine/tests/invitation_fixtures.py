@@ -5,7 +5,7 @@ from email.parser import BytesParser
 from uuid import UUID, uuid4
 
 from app.core.json_types import datetime_from_row, int_from_row, str_from_row, str_from_row_opt
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.identity_dao import identity_dao
 from app.dao.invitation_delivery_dao import invitation_delivery_dao
 from app.dao.tenant_email_dao import tenant_email_dao
@@ -19,6 +19,7 @@ from app.schemas.tenant_email import TenantEmailUpdate
 from app.services import email_config
 from app.services.company_transfer_requests import TransferDestination, TransferSelection, submit_transfer
 from company_admission_fixtures import AdmissionScenario
+from password_fixtures import SEEDED_PASSWORD_HASH
 from smtp_capture_server import Session
 
 GENERIC_REJECTION = {"detail": "Invitation is invalid or no longer available"}
@@ -141,7 +142,7 @@ async def new_member(
         obj_in={
             "email": email or f"{name}@acme.test",
             "email_verified": True,
-            "password_hash": await hash_password_async("qa-password"),
+            "password_hash": SEEDED_PASSWORD_HASH,
         }
     )
     user = await user_dao.create(
