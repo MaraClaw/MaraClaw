@@ -25,6 +25,7 @@ from app.core.redis_cache import (
     parse_json,
     read_keys,
 )
+from app.core.work_metrics import record_cache_read
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 
@@ -145,13 +146,24 @@ def _load(data: object) -> TenantRecord | None:
 
 async def get_cached_tenant(tenant_id: UUID) -> TenantRecord | None:
     if _ttl() <= 0 or has_pending_snapshot_writes():
+        record_cache_read("tenant", "bypass")
         return None
     # The snapshot and the generation that gates it come back in one round trip.
     values = await read_keys([_row_key(tenant_id), _ver_key(tenant_id)])
-    if values is None or values[0] is None or values[1] is None:
+    if values is None:
+        record_cache_read("tenant", "bypass")
         return None
-    cached = parse_json(values[0])
-    if not is_json_object(cached) or cached.get("ver") != values[1]:
+    tenant = _current_tenant(values[0], values[1])
+    record_cache_read("tenant", "miss" if tenant is None else "hit")
+    return tenant
+
+
+def _current_tenant(row: str | None, version: str | None) -> TenantRecord | None:
+    """The cached row as a tenant when it was written under the live ``version``, else None."""
+    if row is None or version is None:
+        return None
+    cached = parse_json(row)
+    if not is_json_object(cached) or cached.get("ver") != version:
         return None
     return _load(cached)
 
