@@ -14,7 +14,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 from pydantic import BaseModel, ConfigDict
 
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.company_admission_dao import company_admission_dao
 from app.dao.identity_dao import identity_dao
 from app.dao.tenant_dao import tenant_dao
@@ -24,6 +24,7 @@ from app.db.pool import close_pool, init_pool
 from app.records.organization_plan import OrganizationPlanId
 from app.records.user import UserRecord
 from app.schemas.company_admission import RequestDetail
+from password_fixtures import SEEDED_PASSWORD_HASH
 
 
 @dataclass
@@ -136,7 +137,7 @@ async def admission_scenario(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[A
                     obj_in={
                         "email": f"{name}@acme.test",
                         "email_verified": True,
-                        "password_hash": await hash_password_async("qa-password"),
+                        "password_hash": SEEDED_PASSWORD_HASH,
                     }
                 )
                 user = await user_dao.create(
