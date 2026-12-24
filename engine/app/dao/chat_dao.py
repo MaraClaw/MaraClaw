@@ -348,63 +348,6 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
 
-    async def message_counts(
-        self,
-        conversation_ids: Sequence[str],
-        *,
-        agent_id: UUID | None = None,
-    ) -> dict[str, int]:
-        if not conversation_ids:
-            return {}
-        params: dict[str, object] = {"ids": list(conversation_ids)}
-        agent_clause = ""
-        if agent_id is not None:
-            agent_clause = " AND agent_id = %(agent_id)s"
-            params["agent_id"] = agent_id
-        async with self.session() as db:
-            rows = await db.fetchall(
-                "SELECT conversation_id, COUNT(*) AS cnt FROM chat_messages "
-                f"WHERE conversation_id = ANY(%(ids)s){agent_clause} "
-                "GROUP BY conversation_id",
-                params,
-            )
-            return {str(row["conversation_id"]): int_from_row(row.get("cnt")) for row in rows}
-
-    async def unread_counts_for_user(
-        self,
-        *,
-        session_ids: Sequence[UUID],
-        user_id: UUID,
-        mine_only: bool = False,
-    ) -> dict[str, int]:
-        if not session_ids:
-            return {}
-        extra = ""
-        if not mine_only:
-            extra = (
-                " AND cs.source_channel NOT IN ('agent', 'trigger') "
-                " AND cs.is_group IS FALSE "
-                " AND cs.user_id = %(user_id)s"
-            )
-        async with self.session() as db:
-            rows = await db.fetchall(
-                f"""
-                SELECT cs.id AS session_id, COUNT(cm.id) AS cnt
-                FROM chat_sessions cs
-                JOIN chat_messages cm ON cm.conversation_id = cs.id::text
-                WHERE cs.id = ANY(%(session_ids)s)
-                  AND cm.role IN ('assistant', 'system', 'tool_call')
-                  AND cm.created_at > COALESCE(
-                        cs.last_read_at_by_user,
-                        TIMESTAMPTZ '1970-01-01 00:00:00+00'
-                  )
-                  {extra}
-                GROUP BY cs.id
-                """,
-                {"session_ids": list(session_ids), "user_id": user_id},
-            )
-            return {str(row["session_id"]): int_from_row(row.get("cnt")) for row in rows}
-
     async def counts_by_created_day(self, start: datetime | date, end: datetime | date) -> dict[date, int]:
         async with self.session() as db:
             rows = await db.fetchall(
