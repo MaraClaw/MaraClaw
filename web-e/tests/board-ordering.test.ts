@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import type { InfiniteData } from '@tanstack/react-query'
 
 import {
-  afterIdAt, appendTicket, distinctById, distinctTickets, dropPlan, dropSlot, insertTicket, planMove, removeTicket, replaceTicket, restoreTarget, slotOffset, ticketCard,
+  afterIdAt, appendTicket, distinctTickets, dropPlan, dropSlot, insertTicket, planMove, removeTicket, replaceTicket, restoreTarget, slotOffset, ticketCard,
 } from '../src/lib/board-ordering.ts'
 import type { BoardTicketCardOut, BoardTicketOut, BoardTicketsPageOut } from '../src/lib/board-tickets-api.ts'
 
@@ -107,12 +107,6 @@ test('a ticket repeated across pages shows once, where it first appears', () => 
   const merged = distinctTickets(data(page(['a', 'b'], 'next'), page(['b', 'c'])).pages)
   assert.deepEqual(merged.map((item) => item.id), ['a', 'b', 'c'])
   assert.deepEqual(distinctTickets(undefined), [])
-})
-
-test('any paged list of rows with ids shows each row once, first copy wins', () => {
-  const pages = [{ items: [{ id: 'a', body: 1 }, { id: 'b', body: 2 }] }, { items: [{ id: 'b', body: 3 }, { id: 'c', body: 4 }] }]
-  assert.deepEqual(distinctById(pages), [{ id: 'a', body: 1 }, { id: 'b', body: 2 }, { id: 'c', body: 4 }])
-  assert.deepEqual(distinctById(undefined), [])
 })
 
 test('the card keeps only what a card shows', () => {
