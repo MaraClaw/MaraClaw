@@ -13751,8 +13751,7 @@
             "type": "string"
           },
           "member_type": {
-            "title": "Member Type",
-            "type": "string"
+            "$ref": "#/components/schemas/MemberType"
           },
           "report_date": {
             "title": "Report Date",
@@ -13836,6 +13835,7 @@
           "member_id": {
             "anyOf": [
               {
+                "format": "uuid",
                 "type": "string"
               },
               {
@@ -13847,13 +13847,12 @@
           "member_type": {
             "anyOf": [
               {
-                "type": "string"
+                "$ref": "#/components/schemas/MemberType"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Member Type"
+            ]
           },
           "report_date": {
             "title": "Report Date",
@@ -14074,6 +14073,19 @@
         ],
         "title": "MemberTokenResponse",
         "type": "object"
+      },
+      "MemberType": {
+        "description": "Whose daily report it is (``member_daily_reports.member_type``): a person or a digital employee.",
+        "enum": [
+          "user",
+          "agent"
+        ],
+        "title": "MemberType",
+        "type": "string",
+        "x-enum-varnames": [
+          "USER",
+          "AGENT"
+        ]
       },
       "MentionCandidateOut": {
         "description": "Someone or something a text may mention: a person, labelled by email, or an agent, labelled by name.",
@@ -56942,6 +56954,7 @@
       "MemberDailyReportUpsert",
       "MemberRegisterInitResponse",
       "MemberTokenResponse",
+      "MemberType",
       "MentionCandidatesOut",
       "MentionKindFilter",
       "MultiTenantResponse",
@@ -57387,6 +57400,7 @@
       "MemberIdentityOut",
       "MemberRegisterInitResponse",
       "MemberTokenResponse",
+      "MemberType",
       "MentionCandidateOut",
       "MentionCandidatesOut",
       "MentionKindFilter",

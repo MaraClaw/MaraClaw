@@ -30,7 +30,7 @@ from app.core.domain.avatars import AgentAvatar, UserAvatar
 from app.core.domain.channels import ChannelType
 from app.core.domain.focus import FocusKind, FocusStatus
 from app.core.domain.notifications import BroadcastJobStatus
-from app.core.domain.okr import KeyResultStatus
+from app.core.domain.okr import KeyResultStatus, MemberType
 from app.core.domain.tasks import TaskPriority, TaskStatus, TaskType
 from app.core.domain.triggers import TriggerExecutionStatus
 from app.core.domain.users import UserRole
@@ -149,6 +149,7 @@ ENUM_TYPES: tuple[type[StrEnum | IntEnum], ...] = (
     FocusKind,
     FocusStatus,
     KeyResultStatus,
+    MemberType,
     TaskPriority,
     TaskStatus,
     TaskType,
