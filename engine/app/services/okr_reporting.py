@@ -81,7 +81,7 @@ class ResolvedReportModels:
 
 
 class MemberDailyReportItem(TypedDict):
-    member_type: str
+    member_type: MemberType
     member_id: str
     display_name: str
     avatar_url: str | None
