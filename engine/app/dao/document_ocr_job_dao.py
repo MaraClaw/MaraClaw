@@ -8,6 +8,7 @@ from typing import ClassVar, Final
 from uuid import uuid4
 
 from app.core.domain.documents import DocumentOcrState
+from app.core.json_types import datetime_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
@@ -70,10 +71,9 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
     # A claim token changes on every reclaim, so the token alone fences a holder whose lease lapsed unclaimed.
     _FENCE: ClassVar[str] = "id = %(id)s AND claim_token = %(claim_token)s AND state = 'running'"
     # What a claim may take, on a table aliased ``job``: a pending job that came due, or a running one whose lease lapsed.
-    _DUE: ClassVar[str] = (
-        "job.attempts < %(max_attempts)s AND ((job.state = 'pending' AND job.available_at <= %(now)s) "
-        "OR (job.state = 'running' AND job.lease_expires_at <= %(now)s))"
-    )
+    _PENDING_DUE: ClassVar[str] = "job.state = 'pending' AND job.available_at <= %(now)s"
+    _LAPSED: ClassVar[str] = "job.state = 'running' AND job.lease_expires_at <= %(now)s"
+    _DUE: ClassVar[str] = f"job.attempts < %(max_attempts)s AND (({_PENDING_DUE}) OR ({_LAPSED}))"
 
     async def enqueue(self, job: NewDocumentOcrJob) -> DocumentOcrAdmission:
         """Join the caller's transaction and queue the job, unless its owner already holds its limit of active jobs.
@@ -205,6 +205,26 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                 params,
             )
         return None if row is None else self.record_factory(row)
+
+    async def oldest_due(self, *, max_attempts: int, now: datetime) -> datetime | None:
+        """Since when the longest-waiting job ``claim`` would take at ``now`` has been due.
+
+        A pending job is due from its ``available_at``, a running one from the moment its lease lapsed. Each kind is
+        read on its own so both reads follow their partial index; ``LEAST`` skips the side that has no due job.
+        """
+        async with self.read_session() as db:
+            value = await db.fetchval(
+                f"""SELECT LEAST(
+                        (SELECT job.available_at FROM document_ocr_jobs AS job
+                         WHERE job.attempts < %(max_attempts)s AND {self._PENDING_DUE}
+                         ORDER BY job.available_at, job.id LIMIT 1),
+                        (SELECT job.lease_expires_at FROM document_ocr_jobs AS job
+                         WHERE job.attempts < %(max_attempts)s AND {self._LAPSED}
+                         ORDER BY job.lease_expires_at, job.id LIMIT 1)
+                    )""",
+                {"now": now, "max_attempts": max_attempts},
+            )
+        return datetime_from_row(value)
 
     async def renew_lease(self, claim: DocumentOcrJobRecord, *, lease_seconds: int, now: datetime) -> bool:
         """Extend the lease; False once another worker reclaimed the job or its row is gone."""
