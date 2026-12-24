@@ -14,7 +14,7 @@ export async function prepareHistoryNavigation(page: Page) {
   const session = {
     id: '65dc0777-401c-4432-8e29-ecb4297f6f45', agent_id: originalAgent.id, user_id: originalUser.id,
     title: 'Scheduled agent conversation', source_channel: 'web', is_primary: true, writable: true,
-    created_at: '2030-01-01T00:00:00Z', message_count: 0, unread_count: 0,
+    created_at: '2030-01-01T00:00:00Z',
   }
   await page.route(`**/api/agents/${originalAgent.id}/sessions`, (route) => {
     expect(route.request().method()).toBe('POST')

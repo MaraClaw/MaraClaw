@@ -377,7 +377,7 @@ test('a side question queued before the conversation exists does not leave the c
     requested.resolve()
     await release.promise
     await route.fulfill({ json: { id: firstSession, agent_id: originalAgent.id, user_id: originalUser.id, title: 'Identity thread 1',
-      source_channel: 'web', is_primary: true, writable: true, created_at: '2029-01-01T00:00:00Z', message_count: 0, unread_count: 0 } })
+      source_channel: 'web', is_primary: true, writable: true, created_at: '2029-01-01T00:00:00Z' } })
   })
   await page.goto(`/app/agents/${originalAgent.id}/chat`)
   await requested.promise

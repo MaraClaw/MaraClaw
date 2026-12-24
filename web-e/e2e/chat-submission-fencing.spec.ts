@@ -4,7 +4,7 @@ import { originalAgent, originalUser, replacementAgent, replacementToken, writeF
 import { registerUploadIdentityTests } from './chat-upload-identity-cases'
 
 const ownSession = { id: firstSession, agent_id: originalAgent.id, user_id: originalUser.id, title: 'Identity thread 1', source_channel: 'web',
-  is_primary: true, writable: true, created_at: '2029-01-01T00:00:00Z', message_count: 0, unread_count: 0 }
+  is_primary: true, writable: true, created_at: '2029-01-01T00:00:00Z' }
 
 for (const boundary of ['owner', 'conversation', 'agent'] as const) {
   test(`unacknowledged submissions and late receipts cannot cross a retired ${boundary}`, async ({ page }) => {
