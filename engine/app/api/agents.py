@@ -108,6 +108,9 @@ from app.dao.agent_dao import AGENT_DELETE_CLEANUP_SQL as _DELETE_AGENT_CLEANUP_
 
 _DELETE_AGENT_CLEANUP_STATEMENTS: Final[tuple[str, ...]] = _DELETE_AGENT_CLEANUP_SQL
 
+# The directory counts a chat's unread messages up to here; the app shows any larger number as "99+".
+UNREAD_COUNT_LIMIT: Final = 100
+
 
 class AgentPermissionUserAccess(BaseModel):
     id: uuid.UUID | None = None
@@ -163,7 +166,11 @@ async def _build_unread_count_by_agent(
     agents: list[AgentRecord],
     current_user: UserRecord,
 ) -> dict[str, int]:
-    """Return unread assistant/system/tool message counts for the current user per agent."""
+    """Return unread assistant/system/tool message counts for the current user per agent.
+
+    Each chat is counted up to ``UNREAD_COUNT_LIMIT``, so a count below it is exact and one at or above it
+    only means "at least that many".
+    """
     if not agents:
         return {}
 
@@ -173,21 +180,26 @@ async def _build_unread_count_by_agent(
     async with connection_ctx() as conn:
         rows = await conn.fetchall(
             """
-            SELECT cs.agent_id AS agent_id, COUNT(cm.id) AS cnt
+            SELECT cs.agent_id AS agent_id, COUNT(*) AS cnt
             FROM chat_sessions cs
-            JOIN chat_messages cm ON cm.conversation_id = cs.id::text
+            CROSS JOIN LATERAL (
+                SELECT 1
+                FROM chat_messages cm
+                WHERE cm.conversation_id = cs.id::text
+                  AND cm.role IN ('assistant', 'system', 'tool_call')
+                  AND cm.created_at > COALESCE(
+                        cs.last_read_at_by_user,
+                        TIMESTAMPTZ '1970-01-01 00:00:00+00'
+                  )
+                LIMIT %(per_session)s
+            ) AS unread
             WHERE cs.agent_id = ANY(%(agent_ids)s)
               AND cs.user_id = %(user_id)s
               AND cs.is_group IS FALSE
               AND cs.source_channel NOT IN ('agent', 'trigger')
-              AND cm.role IN ('assistant', 'system', 'tool_call')
-              AND cm.created_at > COALESCE(
-                    cs.last_read_at_by_user,
-                    TIMESTAMPTZ '1970-01-01 00:00:00+00'
-              )
             GROUP BY cs.agent_id
             """,
-            {"agent_ids": agent_ids, "user_id": current_user.id},
+            {"agent_ids": agent_ids, "user_id": current_user.id, "per_session": UNREAD_COUNT_LIMIT},
         )
     return {str(uuid_from_row(row["agent_id"])): int_from_row(row["cnt"]) for row in rows}
 
