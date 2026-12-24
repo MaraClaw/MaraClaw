@@ -473,7 +473,7 @@ async def test_okr_routes_when_date_is_not_a_calendar_date_name_the_field(
     [
         pytest.param(
             lambda: okr_api.upsert_member_daily_report(
-                okr_api.MemberDailyReportUpsert(report_date=BAD_DATE, content="Done", member_id=str(MEMBER_ID)),
+                okr_api.MemberDailyReportUpsert(report_date=BAD_DATE, content="Done", member_id=MEMBER_ID),
                 user=_member(),
             ),
             id="daily-reports-write-other-member",

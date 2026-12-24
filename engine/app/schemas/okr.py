@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from typing import Annotated, ClassVar, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -170,7 +171,7 @@ class MemberDailyReportUpsert(BaseModel):
     report_date: str
     content: str
     member_type: MemberType | None = None
-    member_id: str | None = None
+    member_id: UUID | None = None
     source: str = "manual"
 
 

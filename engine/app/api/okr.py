@@ -840,7 +840,7 @@ async def upsert_member_daily_report(
     from app.services.okr_reporting import upsert_member_daily_report as _upsert
 
     target_member_type = body.member_type or MemberType.USER
-    target_member_id = uuid.UUID(body.member_id) if body.member_id not in (None, "") else user.id
+    target_member_id = body.member_id or user.id
 
     if getattr(user, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN) and (
         target_member_type != MemberType.USER or target_member_id != user.id

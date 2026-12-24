@@ -332,7 +332,7 @@ async def test_a_submission_is_labelled_like_the_roster(
     assert {(row["member_type"], row["member_id"]) for row in stored} == set(targets)
 
 
-@pytest.mark.parametrize("target", [{"member_type": "company"}], ids=["type"])
+@pytest.mark.parametrize("target", [{"member_type": "company"}, {"member_id": "reader"}], ids=["type", "id"])
 async def test_a_submission_for_no_known_member_is_refused_and_not_stored(
     okr_daily_postgres: OKRPostgres, target: dict[str, str]
 ) -> None:
