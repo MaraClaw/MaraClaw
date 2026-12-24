@@ -104,6 +104,9 @@ def test_hot_path_indexes_are_declared() -> None:
         "ux_users_identity_single_tenant",
         "ix_tools_tenant_source",
         "ix_chat_messages_conv_created",
+        "ix_chat_sessions_agent_page",
+        "ix_chat_sessions_agent_user_page",
+        "ix_chat_sessions_peer_page",
         "ix_chat_sessions_last_message",
         "ix_tenants_name_tsv",
     ):
