@@ -404,6 +404,34 @@ def test_flush_returns_only_after_the_pending_drops_are_reported() -> None:
     service.stop()
 
 
+@pytest.mark.parametrize("enqueue", [True, False])
+def test_records_queued_before_a_reconfiguration_are_written_to_the_old_sink(
+    enqueue: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two records queued behind a writer that goes on only once something waits for the queue.
+    old, new = GatedSink(), ListSink()
+    service = _parked_service(old, queue_size=4)
+    _emit(service)
+    _emit(service)
+    drain = LoggingService.flush
+
+    def release_and_drain(waited_on: LoggingService, timeout: float = 5) -> None:
+        old.release.set()
+        drain(waited_on, timeout)
+
+    monkeypatch.setattr(LoggingService, "flush", release_and_drain)
+
+    # When the service gets another sink and logs one more record.
+    service.configure(sink=new.write, enqueue=enqueue)
+    old.release.set()
+    _emit(service)
+    service.stop()
+
+    # Then each record is in the sink that was set when it was logged.
+    assert old.written == 3
+    assert len(new.lines) == 1
+
+
 def test_sandbox_config_import_does_not_cycle() -> None:
     from app.config import Settings
     from app.services.sandbox.config import SandboxConfig
