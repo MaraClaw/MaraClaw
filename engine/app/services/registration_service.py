@@ -12,7 +12,7 @@ from typing import NotRequired, TypedDict
 
 from app.core.acl_locks import lock_tenants
 from app.core.domain.users import UserRole
-from app.core.json_types import JsonObject
+from app.core.json_types import JsonObject, object_attr
 from app.core.security import hash_password_async
 from app.dao import (
     identity_dao,
@@ -390,7 +390,7 @@ class RegistrationService:
         linked_existing = False
         if member:
             linked_existing = member.user_id is None
-            fields: dict[str, object] = {
+            wanted: dict[str, object] = {
                 "user_id": user.id,
                 "name": user.display_name or member.name or "User",
                 "email": user.email,
@@ -398,8 +398,10 @@ class RegistrationService:
             }
             title = member.title
             if title in (None, "", "Web User"):
-                fields["title"] = "Platform User"
-            member = await org_member_dao.update_fields(member.id, fields) or member
+                wanted["title"] = "Platform User"
+            fields = {column: value for column, value in wanted.items() if object_attr(member, column) != value}
+            if fields:
+                member = await org_member_dao.update_fields(member.id, fields) or member
         else:
             member = await org_member_dao.create(
                 obj_in={
