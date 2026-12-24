@@ -17,6 +17,7 @@ from psycopg.errors import QueryCanceled
 
 from app.api import background_tasks, tenants
 from app.config import get_settings
+from app.core.json_types import int_from_row
 from app.core.redis_cache import cache_key
 from app.core.security import get_current_user
 from app.dao.agent_dao import agent_dao
@@ -334,3 +335,44 @@ async def test_bulk_delete_outlasts_statement_limit_and_restores_it_inside_the_r
     assert await deletion_pg.rows("SELECT id FROM agents") == []
     remaining = {row["id"] for row in await deletion_pg.rows("SELECT id FROM tenants")}
     assert remaining == {deletion_pg.other_tenant_id} | ({deletion_pg.tenant_id} if bulk == "agent" else set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", ["tenant", "agent"])
+async def test_bulk_delete_journals_only_sessions_that_survive(deletion_pg: DeletionPostgres, bulk: str) -> None:
+    # Given a session of the deleted agent with three messages, and a session of the other company's agent
+    # that holds one message written by the deleted agent.
+    content = await seed_deletion_content(deletion_pg)
+    deleted, survivor = uuid4(), uuid4()
+    (writer,) = await deletion_pg.rows(
+        "SELECT id FROM participants WHERE type = 'agent' AND ref_id = %s", (deletion_pg.agent_id,)
+    )
+    owned = (deleted, deletion_pg.agent_id, deletion_pg.actor.id, None)
+    foreign = (survivor, content.peer_id, deletion_pg.other_user_id, writer["id"])
+    async with connection_ctx() as db:
+        for session_id, agent_id, user_id, _ in (owned, foreign):
+            await db.execute(
+                "INSERT INTO chat_sessions (id, agent_id, user_id, title) VALUES (%s, %s, %s, 'Journaled')",
+                (session_id, agent_id, user_id),
+            )
+        for session_id, agent_id, user_id, participant_id in (owned, owned, owned, foreign):
+            await db.execute(
+                "INSERT INTO chat_messages (id, agent_id, user_id, role, content, conversation_id, participant_id) "
+                "VALUES (%s, %s, %s, 'assistant', 'Journaled', %s, %s)",
+                (uuid4(), agent_id, user_id, str(session_id), participant_id),
+            )
+    sessions = "SELECT id, history_revision FROM chat_sessions WHERE id = ANY(%s)"
+    held = {row["id"]: row["history_revision"] for row in await deletion_pg.rows(sessions, ([deleted, survivor],))}
+    journal_inserts = "SELECT pg_stat_get_xact_tuples_inserted('chat_history_changes'::regclass)"
+    # When the agent or its company is deleted.
+    async with connection_ctx() as db:
+        before = int_from_row(await db.fetchval(journal_inserts))
+        await _bulk_delete(deletion_pg, bulk)
+        after = int_from_row(await db.fetchval(journal_inserts))
+    # Then only the message that left a surviving session was journaled, and that session has a new revision.
+    assert after - before == 1
+    (left,) = await deletion_pg.rows(sessions, ([deleted, survivor],))
+    assert left["id"] == survivor
+    assert left["history_revision"] != held[survivor]
+    messages = "SELECT id FROM chat_messages WHERE conversation_id = ANY(%s)"
+    assert await deletion_pg.rows(messages, ([str(deleted), str(survivor)],)) == []
