@@ -42,6 +42,7 @@ const event = "/tmp/maraclaw-bootstrap/AgentBootstrapCompleted.json";
 const requests = [];
 const toolResults = [];
 let turn = 0;
+let save;
 
 // The current turn is everything after the last assistant message; OpenClaw may add context after the user's text.
 function currentTurnText(messages) {
@@ -67,9 +68,12 @@ const server = createServer((req, res) => {
     let reply;
     if (last.role === "tool") {
       toolResults.push({ turn, content: typeof last.content === "string" ? last.content : JSON.stringify(last.content) });
-      reply = { content: "proof-final" };
+      reply = save ?? { content: "proof-final" };
+      save = undefined;
     } else if (user.includes("remember-marker")) {
-      reply = toolCall("knowledge_remember", { requestId: randomUUID(),
+      // The image's knowledge-guard sends a save back until the turn has searched.
+      reply = toolCall("knowledge_grep", { query: "zircon" });
+      save = toolCall("knowledge_remember", { requestId: randomUUID(),
         attribution: "proof user A", excerpt: "we chose option zircon-B because it ships sooner.",
         items: [{ text: "Chose option zircon-B because it ships sooner.", kind: "decision" }] });
     } else if (user.includes("grep-marker")) {
@@ -220,7 +224,7 @@ def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_
     assert [item["codeMode"] for item in requests] == [code_mode] * len(requests), [
         (item["turn"], item["tools"]) for item in requests
     ]
-    assert [item["advertised"] for item in requests if "advertised" in item] == [True, True], requests
+    assert [item["advertised"] for item in requests if "advertised" in item] == [True, True, True], requests
     if not code_mode:
         assert all(item["knowledge"] == ["knowledge_grep", "knowledge_remember"] for item in requests), requests
     turns = _objects(evidence["turns"])
