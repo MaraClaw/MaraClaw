@@ -712,7 +712,7 @@ async def get_agent_tools_with_config(
     system_keys_cache: dict[str, str] = {}
     system_settings_tool_map: dict[str, tuple[str, str]] = {}
 
-    result: list[AgentToolWithConfigResponse] = []
+    visible_tools: list[ToolRecord] = []
     for t in all_tools:
         if t.category == "feishu" and not has_feishu:
             continue
@@ -724,13 +724,18 @@ async def get_agent_tools_with_config(
             continue
         if bool(json_object_from(t.config).get("oneshot_only")):
             continue
-        tid = str(t.id)
-        at = assignments.get(tid)
         if not _tool_record_visible_to_agent(t, agent_obj2.tenant_id, assignments):
             continue
+        visible_tools.append(t)
+
+    company_configs = await _company_tool_configs(visible_tools, agent_obj2.tenant_id)
+    result: list[AgentToolWithConfigResponse] = []
+    for t in visible_tools:
+        tid = str(t.id)
+        at = assignments.get(tid)
         enabled = at.enabled if at else t.is_default
 
-        raw_global = await get_tool_company_config(t, agent_obj2.tenant_id)
+        raw_global = company_configs[t.id]
 
         if t.name in system_settings_tool_map and ((api_key := raw_global.get("api_key")) is None or not api_key):
             ss_key, ss_field = system_settings_tool_map[t.name]
