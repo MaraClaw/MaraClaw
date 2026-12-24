@@ -212,22 +212,6 @@ class PermissionDepartmentsResponse(TypedDict):
     departments: list[PermissionScopeName]
 
 
-class PermissionCandidate(PermissionScopeName):
-    username: str
-    email: str | None
-    title: str | None
-    avatar_url: str | None
-
-
-class PermissionCandidatesResponse(TypedDict):
-    users: list[PermissionCandidate]
-    agents: list[PermissionCandidate]
-
-
-class PermissionCandidatesWithoutTenantResponse(TypedDict):
-    candidates: list[PermissionCandidate]
-
-
 class AgentApprovalResponse(TypedDict):
     id: str
     agent_id: str
