@@ -263,6 +263,39 @@ def test_delayed_media_rejects_uncontained_references(tmp_path: Path, reference:
     assert not result.pending
 
 
+@pytest.mark.parametrize("line", ["**{}**", "*{}*", "__{}__", "_{}_", "`{}`", "``{}``", "  **{}** "])
+def test_a_media_line_wrapped_in_markdown_is_the_file(tmp_path: Path, line: str) -> None:
+    """OpenClaw 2026.12.18 reads a line that is only one emphasised or code-quoted MEDIA directive as the directive."""
+    from app.services.openclaw_transcript import recover_media
+
+    (tmp_path / "workspace").mkdir()
+    (tmp_path / "workspace" / "my_first report.pdf").write_bytes(b"pdf")
+    marker = line.format("MEDIA:/home/node/custom-state/workspace/my_first report.pdf")
+
+    result = recover_media(tmp_path, f"Ready.\n{marker}\nAnything else?", strict=True)
+
+    assert [ref.path for ref in result.attachments] == ["workspace/my_first report.pdf"]
+    assert result.text.split() == ["Ready.", "Anything", "else?"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Write **MEDIA:/home/node/custom-state/workspace/a.pdf** on its own line.",
+        "**MEDIA:/home/node/custom-state/workspace/a.pdf** and **b.pdf**",
+        "**MEDIA:/home/node/custom-state/workspace/a.pdf*",
+        "**MEDIA:/home/node/custom-state/workspace/a.pdf **",
+        "```md\n**MEDIA:/home/node/custom-state/workspace/a.pdf**\n```",
+        "~~~\n`MEDIA:/home/node/custom-state/workspace/a.pdf`",
+    ],
+)
+def test_a_wrapped_media_example_stays_text(tmp_path: Path, text: str) -> None:
+    from app.services.openclaw_transcript import recover_media
+
+    result = recover_media(tmp_path, text, strict=True)
+    assert (result.text, result.attachments, result.pending) == (text, (), False)
+
+
 def test_media_refuses_symlinks_and_nonregular_files(tmp_path: Path) -> None:
     from app.services.openclaw_transcript import recover_media
 

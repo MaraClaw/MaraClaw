@@ -22,6 +22,17 @@ from app.services.openclaw_run_ids import engine_run_id
 PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 _MEDIA = re.compile(r"(?m)(?:^|(?<=\s))MEDIA:\s*([^\r\n]+)")
+# A line that is only one directive in emphasis or a code span is the directive too (OpenClaw 2026.12.18). The first
+# branch takes a whole fenced block, so an example inside one stays text.
+_WRAPPED_MEDIA = re.compile(
+    r"""^[ \t]*(?P<fence>`{3,}|~{3,})[^`\n]*\n(?s:.*?)(?:^[ \t]*(?P=fence)|\Z)
+    |^[ \t]*(?:
+        (?P<code>`+)[ \t]*(?P<quoted>MEDIA:[^`\r\n]+)(?P=code)
+        |(?P<star>\*\*?)(?P<starred>MEDIA:[^*\r\n]+)(?<!\s)(?P=star)
+        |(?P<bar>__?)(?P<barred>MEDIA:(?:[^_\r\n]|_(?=\w))+)(?<!\s)(?P=bar)
+    )[ \t]*$""",
+    re.MULTILINE | re.VERBOSE,
+)
 _rows = TypeAdapter(list[tuple[str, int, str | None, bytes | None]])
 _cells = TypeAdapter(list[tuple[str | None]])
 _DATABASE = PurePosixPath("agents/main/agent/openclaw-agent.sqlite")
@@ -391,6 +402,7 @@ def _decode(rows: list[tuple[str, int, str | None, bytes | None]]) -> tuple[Tran
 
 
 def recover_media(root: Path, text: str, strict: bool = False) -> ReplyMedia:
+    text = _WRAPPED_MEDIA.sub(lambda m: m["quoted"] or m["starred"] or m["barred"] or m[0], text)
     attachments: list[ChatAttachment] = []
     pending = False
     for match in _MEDIA.finditer(text):
