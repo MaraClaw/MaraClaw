@@ -235,10 +235,15 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
         *,
         agent_id: UUID,
         user_id: UUID,
+        with_messages: bool = False,
     ) -> Sequence[ChatSessionRecord]:
+        """One person's own sessions with the agent; ``with_messages`` leaves out those without a message of it."""
+        messages_clause = f"AND {_HAS_OWN_MESSAGE} " if with_messages else ""
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list('cs')} FROM chat_sessions cs WHERE {_MINE} ORDER BY {_NEWEST_FIRST}",
+                f"SELECT {self._select_list('cs')} FROM chat_sessions cs "
+                f"WHERE {_MINE} {messages_clause}"
+                f"ORDER BY {_NEWEST_FIRST}",
                 {"agent_id": agent_id, "user_id": user_id},
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
