@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from app.api import agents
 from app.core.domain.agents import PermissionAccessLevel, PermissionGrantScope
 from app.core.domain.users import UserRole
-from app.core.permissions import compute_agent_access_level
+from app.core.permissions import AgentAccess, compute_agent_access_decision
 from app.records.agent import AgentPermissionRecord, AgentRecord
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
@@ -32,15 +32,15 @@ def permission_directory(creation, monkeypatch):
     users = {user.id: user for user in (owner, member, admin, foreign)}
 
     async def authorize(current_user, _agent_id):
-        level = await compute_agent_access_level(current_user, agent)
-        if level is None:
+        decision = await compute_agent_access_decision(current_user, agent)
+        if decision is None:
             raise HTTPException(403, "No access to this agent")
-        return agent, level
+        return AgentAccess(agent, decision, None)
 
     async def get_users(ids):
         return {user_id: users[user_id] for user_id in ids if user_id in users}
 
-    monkeypatch.setattr(agents, "check_agent_access", authorize)
+    monkeypatch.setattr(agents, "check_agent_access_with_reason", authorize)
     monkeypatch.setattr(agents.agent_permission_dao, "list_for_agent", AsyncMock(return_value=store.grants))
     monkeypatch.setattr(agents.user_dao, "get_many_with_identity", get_users)
     monkeypatch.setattr(agents.user_dao, "list_active_admins_for_tenant", AsyncMock(return_value=[admin]))

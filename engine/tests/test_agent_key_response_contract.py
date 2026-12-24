@@ -12,8 +12,9 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 
 from app.api import agents
-from app.core.domain.agents import AgentStatus, PermissionAccessLevel
+from app.core.domain.agents import AgentAccessDecision, AgentAccessReason, AgentStatus, PermissionAccessLevel
 from app.core.json_types import JsonObject, JsonValue
+from app.core.permissions import AgentAccess
 from app.dao.agent_dao import AgentDAO
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
@@ -61,6 +62,10 @@ async def surface(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[AsyncC
     monkeypatch.setattr(agents, "persist_agent_setup", AsyncMock())
     monkeypatch.setattr(agents, "flush_request_transaction", AsyncMock())
     monkeypatch.setattr(agents, "check_agent_access", AsyncMock(return_value=(agent, PermissionAccessLevel.MANAGE)))
+    decision = AgentAccessDecision(PermissionAccessLevel.MANAGE, AgentAccessReason.CREATOR)
+    monkeypatch.setattr(
+        agents, "check_agent_access_with_reason", AsyncMock(return_value=AgentAccess(agent, decision, None))
+    )
     monkeypatch.setattr(agents, "editable_agent", AsyncMock(return_value=agent))
     monkeypatch.setattr(agents, "_lazy_reset_token_counters", AsyncMock(return_value=False))
     monkeypatch.setattr(agents, "get_runtime_loss", AsyncMock(return_value=None))

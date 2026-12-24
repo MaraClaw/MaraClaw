@@ -18,7 +18,13 @@ from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and
 from app import main
 from app.api import advanced, agents, okr, relationships
 from app.core import permissions
-from app.core.domain.agents import AgentAccessReason, AgentSharingMode, PermissionAccessLevel, PermissionGrantScope
+from app.core.domain.agents import (
+    AgentAccessDecision,
+    AgentAccessReason,
+    AgentSharingMode,
+    PermissionAccessLevel,
+    PermissionGrantScope,
+)
 from app.core.domain.approvals import ApprovalExecutionOutcome, ApprovalStatus
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
@@ -87,6 +93,10 @@ def agent(actor: UserRecord, monkeypatch: pytest.MonkeyPatch) -> AgentRecord:
     )
     for module in (agents, relationships, advanced):
         monkeypatch.setattr(module, "check_agent_access", AsyncMock(return_value=(record, "manage")))
+    access = permissions.AgentAccess(
+        record, AgentAccessDecision(PermissionAccessLevel.MANAGE, AgentAccessReason.CREATOR), None
+    )
+    monkeypatch.setattr(agents, "check_agent_access_with_reason", AsyncMock(return_value=access))
     monkeypatch.setattr(agents, "editable_agent", AsyncMock(return_value=record))
     monkeypatch.setattr(agents, "_lazy_reset_token_counters", AsyncMock(return_value=False))
     monkeypatch.setattr(agents, "get_runtime_loss", AsyncMock(return_value=None))

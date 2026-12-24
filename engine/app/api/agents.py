@@ -18,6 +18,7 @@ from app.core.json_types import int_from_row, json_as_int, object_mapping_from, 
 from app.core.logging import logger
 from app.core.permissions import (
     check_agent_access,
+    check_agent_access_with_reason,
     compute_agent_access_decision,
     compute_agent_access_decisions,
     editable_agent,
@@ -197,15 +198,15 @@ def _build_agent_out(agent: AgentRecord, decision: AgentAccessDecision | None, u
     return model
 
 
-async def _serialize_agent_out(agent: AgentRecord, viewer: UserRecord, unread_count: int = 0) -> AgentOut:
-    return _build_agent_out(agent, await compute_agent_access_decision(viewer, agent), unread_count)
-
-
-async def _agent_to_out(agent: AgentRecord, viewer: UserRecord) -> AgentOut:
+async def _agent_to_out(
+    agent: AgentRecord, viewer: UserRecord, decision: AgentAccessDecision | None = None
+) -> AgentOut:
     """Serialize one agent with ``onboarded_for_me`` for the given viewer."""
     from app.services.onboarding import is_onboarded
 
-    model = await _serialize_agent_out(agent, viewer)
+    if decision is None:
+        decision = await compute_agent_access_decision(viewer, agent)
+    model = _build_agent_out(agent, decision)
     model.onboarded_for_me = await is_onboarded(agent.id, viewer.id)
     return model
 
@@ -351,9 +352,10 @@ async def create_agent(
 @router.get("/{agent_id}", response_model=None)
 async def get_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> AgentDetailResponse:
     """Get agent details."""
-    agent, access_level = await check_agent_access(current_user, agent_id)
+    access = await check_agent_access_with_reason(current_user, agent_id)
+    agent = access.agent
     _ = await _lazy_reset_token_counters(agent)
-    out_model = await _agent_to_out(agent, current_user)
+    out_model = await _agent_to_out(agent, current_user, access.decision)
     out_model.runtime_loss = runtime_loss_out(await get_runtime_loss(agent.id))
     out = agent_model_dump(out_model)
 
@@ -366,7 +368,7 @@ async def get_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_
         tenant = await tenant_dao.get(agent.tenant_id)
         if tenant:
             effective_tz = tenant.timezone or "UTC"
-    return AgentDetailResponse(**out, access_level=access_level, effective_timezone=effective_tz or "UTC")
+    return AgentDetailResponse(**out, access_level=access.decision.level, effective_timezone=effective_tz or "UTC")
 
 
 @router.get("/{agent_id}/permissions", response_model=None)
@@ -374,8 +376,11 @@ async def get_agent_permissions(
     agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)
 ) -> AgentPermissionsResponse:
     """Get agent permission scope."""
-    agent, access_level = await check_agent_access(current_user, agent_id)
-    perms = list(await agent_permission_dao.list_for_agent(agent_id))
+    access = await check_agent_access_with_reason(current_user, agent_id)
+    agent, access_level = access.agent, access.decision.level
+    perms = access.permissions
+    if perms is None:
+        perms = await agent_permission_dao.list_for_agent(agent_id)
     can_manage = access_level == PermissionAccessLevel.MANAGE
     is_owner = is_agent_creator(current_user, agent)
     access_mode = agent.access_mode
