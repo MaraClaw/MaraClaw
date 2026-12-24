@@ -122,6 +122,8 @@ async def send_message(
     channel_hint = (body.channel or "").strip().lower()
 
     async with connection_ctx():
+        # Exclusive on purpose: queueing the message can change the company's default model later in this
+        # transaction, and a shared company lock must not be upgraded.
         active = await agent_dao.lock_openclaw(agent)
         if active is None:
             raise HTTPException(status_code=401, detail="Invalid API key")
