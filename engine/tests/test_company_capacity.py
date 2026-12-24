@@ -426,6 +426,7 @@ async def test_only_activating_an_end_user_takes_an_account(monkeypatch: pytest.
     monkeypatch.setattr(provisioning, "require_account_slot", gate)
     monkeypatch.setattr(provisioning.user_dao, "update", update)
     monkeypatch.setattr(provisioning.agent_dao, "disable_for_creator", AsyncMock(return_value=[]))
+    monkeypatch.setattr(provisioning.agent_dao, "list_for_creator", AsyncMock(return_value=[]))
     monkeypatch.setattr(provisioning.agent_trigger_dao, "disable_for_creator", AsyncMock())
     monkeypatch.setattr(provisioning.agent_schedule_dao, "disable_for_creator", AsyncMock())
     monkeypatch.setattr("app.services.agent_stops.schedule_container_stops", lambda _agents: None)
@@ -495,6 +496,7 @@ async def test_reactivating_an_org_admin_takes_an_account_but_a_platform_admin_d
     monkeypatch.setattr(provisioning.user_dao, "update", AsyncMock(side_effect=lambda **kw: kw["db_obj"]))
     monkeypatch.setattr(provisioning, "write_admin_audit", AsyncMock())
     monkeypatch.setattr(provisioning.identity_dao, "update", AsyncMock())
+    monkeypatch.setattr(provisioning.agent_dao, "list_for_creator", AsyncMock(return_value=[]))
 
     _ = await provisioning.set_peer_admin_active(actor=genesis, target=peer, is_active=True)
     gate.assert_awaited_once_with(db, tenant_id, excluded_user_id=peer.id)

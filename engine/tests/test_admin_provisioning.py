@@ -659,6 +659,7 @@ async def test_set_peer_admin_active_activates_inactive_platform_admin(monkeypat
         "update",
         AsyncMock(return_value=replace(target, is_active=True)),
     )
+    monkeypatch.setattr(provisioning.agent_dao, "list_for_creator", AsyncMock(return_value=[]))
     write_admin_audit = AsyncMock()
     monkeypatch.setattr(provisioning, "write_admin_audit", write_admin_audit)
     with patch.object(
@@ -690,6 +691,7 @@ def _membership(*, role: UserRole, tenant_id: uuid.UUID, is_active: bool, is_gen
 def quiet_side_effects(monkeypatch):
     for dao, name in (
         (provisioning.agent_dao, "disable_for_creator"),
+        (provisioning.agent_dao, "list_for_creator"),
         (provisioning.agent_trigger_dao, "disable_for_creator"),
         (provisioning.agent_schedule_dao, "disable_for_creator"),
     ):
