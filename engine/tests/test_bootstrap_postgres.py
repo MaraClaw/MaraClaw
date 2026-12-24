@@ -31,6 +31,7 @@ from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.identity_dao import identity_dao
+from app.dao.org_member_dao import org_member_dao
 from app.dao.skill_dao import skill_dao, skill_file_dao
 from app.dao.trigger_dao import trigger_execution_dao
 from app.dao.user_dao import user_dao
@@ -2560,3 +2561,65 @@ async def test_listing_one_skills_files_uses_the_skill_file_index(
     plan = plan_text(rows)
     assert "Index Scan using ix_skill_files_skill_path" in plan
     assert "Sort" not in plan
+
+
+async def test_org_member_user_index_is_partial_and_a_rerun_leaves_it_alone(schema_db: DbConnection) -> None:
+    # Given an older database: no member index by user, and one member with an account and one without.
+    await bootstrap_db.main()
+    await schema_db.execute("DROP INDEX ix_org_members_user_tenant")
+    await schema_db.execute(
+        "INSERT INTO org_members (id, name, title, status, user_id) VALUES "
+        "(gen_random_uuid(), 'Linked', '', 'active', gen_random_uuid()), "
+        "(gen_random_uuid(), 'Unlinked', '', 'active', NULL)"
+    )
+    rows_query = "SELECT * FROM org_members ORDER BY name"
+    members = await schema_db.fetchall(rows_query)
+    assert len(members) == 2
+
+    # When bootstrap runs over it.
+    await bootstrap_db.main()
+
+    # Then it builds the partial index, not unique, and keeps both members.
+    names = {"names": ["ix_org_members_user_tenant"]}
+    built = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    assert len(built) == 1
+    definition = str(built[0]["definition"])
+    assert definition.startswith("CREATE INDEX ")
+    assert definition.endswith("USING btree (user_id, tenant_id) WHERE (user_id IS NOT NULL)")
+    assert await schema_db.fetchall(rows_query) == members
+    # And a rerun leaves it alone.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == built
+
+
+async def test_org_member_lookup_by_user_and_provider_uses_the_user_index(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 4,000 members of one provider, half of them linked to an account.
+    await bootstrap_db.main()
+    _ = await bootstrap_db.init_pool()
+    provider_id, user_id = uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO org_members (id, name, title, status, provider_id, user_id) "
+        "SELECT gen_random_uuid(), 'Member ' || n, '', 'active', %(provider)s, "
+        "CASE WHEN n <= 2000 THEN gen_random_uuid() END "
+        "FROM generate_series(1, 4000) n",
+        {"provider": provider_id},
+    )
+    # And one more user with a member for that provider and one for another, neither in a company.
+    wanted = await org_member_dao.create(obj_in={"name": "Wanted", "provider_id": provider_id, "user_id": user_id})
+    _ = await org_member_dao.create(obj_in={"name": "Elsewhere", "provider_id": uuid4(), "user_id": user_id})
+    await schema_db.execute("ANALYZE org_members")
+
+    # When the DAO looks the user up for that provider.
+    with recorded_reads(monkeypatch, "fetchall") as captured:
+        found = await org_member_dao.list_by_user_and_provider(user_id, provider_id)
+
+    # Then it returns only the member of that provider, with one statement.
+    assert [row.id for row in found] == [wanted.id]
+    assert len(captured) == 1
+    query, params = captured[0]
+    # And with the default planner settings that statement reads through the index by user.
+    plan = plan_text(await schema_db.fetchall(f"EXPLAIN (COSTS OFF) {query}", params))
+    assert "ix_org_members_user_tenant" in plan
+    assert "Seq Scan" not in plan

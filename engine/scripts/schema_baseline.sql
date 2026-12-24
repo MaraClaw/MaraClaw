@@ -1011,6 +1011,8 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_org_memb
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_org_members_name_translit_initial ON org_members (name_translit_initial)$ddl$);
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_org_members_user_tenant ON org_members (user_id, tenant_id) WHERE user_id IS NOT NULL$ddl$);
+
 CREATE TABLE IF NOT EXISTS skill_files (
 	id UUID NOT NULL, 
 	skill_id UUID NOT NULL, 
