@@ -93,6 +93,7 @@ from app.services.okr_outreach_accept import accept_outreach
 from app.services.okr_owners import ObjectiveOwner, objective_owners, resolve_owner
 from app.services.okr_periods import advance_period, compute_current_period, compute_period_for_date
 from app.services.okr_relationships import sync_okr_agent_relationships as _sync_okr_agent_relationships
+from app.services.okr_report_member import find_report_member
 
 router = APIRouter(prefix="/api/okr", tags=["okr"])
 regeneration_router = APIRouter(prefix="/api/okr", tags=["okr"])
@@ -836,10 +837,7 @@ async def upsert_member_daily_report(
     Regular members can only edit their own user report.
     Org admins and platform admins may specify a tenant member explicitly.
     """
-    from app.services.okr_reporting import (
-        list_tracked_okr_members,
-        upsert_member_daily_report as _upsert,
-    )
+    from app.services.okr_reporting import upsert_member_daily_report as _upsert
 
     target_member_type = body.member_type or MemberType.USER
     target_member_id = uuid.UUID(body.member_id) if body.member_id not in (None, "") else user.id
@@ -850,19 +848,17 @@ async def upsert_member_daily_report(
         raise HTTPException(403, "You can only submit your own daily report")
 
     report_date = _parse_iso_date(body.report_date, "report_date")
+    tenant_id = _require_tenant_id(user)
+    member_meta = await find_report_member(tenant_id, target_member_type, target_member_id)
     report = await _upsert(
-        tenant_id=_require_tenant_id(user),
+        tenant_id=tenant_id,
         member_type=target_member_type,
         member_id=target_member_id,
         report_date=report_date,
         content=body.content,
         source=body.source,
     )
-    member_map = {
-        (member.member_type, str(member.member_id)): member
-        for member in await list_tracked_okr_members(_require_tenant_id(user))
-    }
-    member_meta = member_map.get((report.member_type, str(report.member_id)))
+    await flush_request_transaction()
     return MemberDailyReportOut(
         id=str(report.id),
         member_type=report.member_type,
