@@ -124,6 +124,21 @@ def test_a_logo_keeps_the_whole_picture_as_png() -> None:
     assert close_to(result.getpixel((399, 200)), BLUE)
 
 
+def test_a_rotated_logo_is_stored_upright_without_its_metadata() -> None:
+    # Given a picture that is stored sideways and carries where it was taken.
+    exif = Image.Exif()
+    exif[_ORIENTATION] = 6
+    exif[_GPS] = {1: "N", 2: (10.0, 46.0, 0.0)}
+    data = encoded(halves((400, 400)), "JPEG", exif=exif, quality=95)
+
+    result = Image.open(BytesIO(render_logo(data)))
+
+    # Then the left half is on top, and the tags are gone.
+    assert close_to(result.getpixel((300, 0)), RED)
+    assert close_to(result.getpixel((100, 399)), BLUE)
+    assert not result.getexif()
+
+
 def test_a_logo_that_is_not_square_is_refused() -> None:
     with pytest.raises(AvatarImageError, match="1:1 square"):
         _ = render_logo(encoded(halves((400, 200)), "PNG"))
