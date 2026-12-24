@@ -22,6 +22,7 @@ from app.core.json_types import (
     object_list_from_row,
 )
 from app.core.logging import logger
+from app.core.work_metrics import mark_first_output
 from app.services.llm.answer_entry import answer_entry
 from app.services.llm.attribution import openrouter_attribution_headers
 from app.services.llm.base import (
@@ -497,6 +498,10 @@ class OpenAICompatibleClient(LLMClient):
                 if chunk.is_finished:
                     completed = True
                     break
+
+                # Inline <think> text is streamed reasoning that never reaches chunk.content.
+                if chunk.content or chunk.reasoning_content or chunk.tool_call is not None or in_think:
+                    mark_first_output()
 
                 if chunk.content:
                     full_content += chunk.content
