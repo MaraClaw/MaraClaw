@@ -1,5 +1,6 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
+import { permissionsPath, prepareApprovals, toast } from './agent-approvals-fixture'
 import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { prepareChat } from './chat-identity-fixture'
 import { originalAgent, originalToken, originalUser, prepareWorkspace, replacementToken, replacementUser, writeFromOtherTab } from './session-fencing-fixture'
@@ -73,7 +74,6 @@ test('the people with access show their picture or their initials', async ({ pag
   await prepareWorkspace(page)
   await serveAvatarImages(page)
   await page.route(`**/api/agents/${originalAgent.id}`, (route) => route.fulfill({ json: { ...originalAgent, creator_id: replacementUser.id } }))
-  await page.route(`**/api/agents/${originalAgent.id}/permissions/candidates`, (route) => route.fulfill({ json: { users: [] } }))
   await page.route(`**/api/agents/${originalAgent.id}/permissions`, (route) => route.fulfill({ json: {
     can_manage: true, access_level: 'use', scope_type: 'custom', scope_ids: [], department_ids: [], department_access: [],
     user_access: [
@@ -88,4 +88,105 @@ test('the people with access show their picture or their initials', async ({ pag
   // Then
   await expectAvatarImage(page.getByRole('listitem').filter({ hasText: 'Dana Woods' }), avatarUrl(1))
   await expectAvatarInitials(page.getByRole('listitem').filter({ hasText: 'Rowan Chen' }), 'RC')
+})
+
+const candidates = [
+  { id: originalUser.id, name: 'Dana Woods', email: 'dana@example.test' },
+  { id: replacementUser.id, name: 'Rowan Chen', email: 'rowan@example.test' },
+]
+const handover = (page: Page) => page.locator('#agent-handover')
+
+/** The candidate requests of a visit, recorded from before the page opens. */
+function candidateRequests(page: Page) {
+  const requests: string[] = []
+  page.on('request', (request) => {
+    const { pathname } = new URL(request.url())
+    if (pathname.endsWith('/permissions/candidates')) requests.push(pathname)
+  })
+  return requests
+}
+
+test('a manager who did not create the agent never requests handover candidates', async ({ page }) => {
+  // Given
+  await prepareApprovals(page, [])
+  await page.route(`**/api/agents/${originalAgent.id}`, (route) => route.fulfill({ json: { ...originalAgent, creator_id: replacementUser.id, access_level: 'manage' } }))
+  await page.route(`**/api/agents/${originalAgent.id}/permissions`, (route) => route.fulfill({ json: {
+    can_manage: true, access_level: 'use', scope_type: 'company', scope_ids: [], department_ids: [], department_access: [],
+    user_access: [{ id: replacementUser.id, name: 'Rowan Chen', email: 'rowan@example.test', avatar_url: null, access_level: 'manage' }],
+  } }))
+  const requests = candidateRequests(page)
+  // When
+  await page.goto(permissionsPath())
+  await expect(page.getByRole('listitem').filter({ hasText: 'Rowan Chen' })).toBeVisible()
+  await page.locator('#agent-access-scope').selectOption('private')
+  await expect(page.getByText('You have unsaved changes.', { exact: true })).toBeVisible()
+  // Then
+  expect(requests).toEqual([])
+  await expect(handover(page)).toHaveCount(0)
+})
+
+test('the creator picks a handover candidate and transfers the agent', async ({ page }) => {
+  // Given: the first answer for the agent is held, so the page cannot know yet who created it.
+  await prepareApprovals(page, [])
+  const requested = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const transfers: unknown[] = []
+  await page.route(`**/api/agents/${originalAgent.id}`, async (route) => {
+    const creatorId = transfers.length === 0 ? originalUser.id : replacementUser.id
+    requested.resolve()
+    await release.promise
+    return route.fulfill({ json: { ...originalAgent, creator_id: creatorId, access_level: 'manage' } })
+  })
+  await page.route(`**/api/agents/${originalAgent.id}/permissions/candidates`, (route) => route.fulfill({ json: { users: candidates } }))
+  await page.route(`**/api/agents/${originalAgent.id}/handover`, (route) => {
+    transfers.push(route.request().postDataJSON())
+    return route.fulfill({ json: { status: 'transferred' } })
+  })
+  const requests = candidateRequests(page)
+  try {
+    await page.goto(permissionsPath())
+    await requested.promise
+    expect(requests).toEqual([])
+    // When
+    release.resolve()
+    await expect(handover(page).getByRole('option')).toHaveText(['Choose a teammate', 'Dana Woods', 'Rowan Chen'])
+    await handover(page).selectOption(replacementUser.id)
+    await page.getByRole('button', { name: 'Transfer', exact: true }).click()
+    // Then
+    await expect(toast(page, 'Ownership transferred')).toBeVisible()
+    await expect(handover(page)).toHaveCount(0)
+    expect(transfers).toEqual([{ new_creator_id: replacementUser.id }])
+    expect(requests).toHaveLength(1)
+  } finally { release.resolve() }
+})
+
+test('handover candidates load when the viewer becomes the creator during the visit', async ({ page }) => {
+  // Given
+  await prepareApprovals(page, [])
+  let creatorId = replacementUser.id
+  let scope = 'company'
+  await page.route(`**/api/agents/${originalAgent.id}`, (route) => route.fulfill({ json: { ...originalAgent, creator_id: creatorId, access_level: 'manage' } }))
+  await page.route(`**/api/agents/${originalAgent.id}/permissions`, (route) => {
+    if (route.request().method() === 'PUT') {
+      // A colleague has just handed the agent over when this save arrives.
+      creatorId = originalUser.id
+      scope = 'private'
+      return route.fulfill({ json: { status: 'ok' } })
+    }
+    return route.fulfill({ json: {
+      can_manage: true, access_level: 'use', scope_type: scope, scope_ids: [], user_access: [], department_ids: [], department_access: [],
+    } })
+  })
+  await page.route(`**/api/agents/${originalAgent.id}/permissions/candidates`, (route) => route.fulfill({ json: { users: candidates } }))
+  const requests = candidateRequests(page)
+  await page.goto(permissionsPath())
+  await page.locator('#agent-access-scope').selectOption('private')
+  await expect(page.getByText('You have unsaved changes.', { exact: true })).toBeVisible()
+  expect(requests).toEqual([])
+  await expect(handover(page)).toHaveCount(0)
+  // When
+  await page.getByRole('button', { name: 'Save access', exact: true }).click()
+  // Then
+  await expect(handover(page).getByRole('option')).toHaveText(['Choose a teammate', 'Dana Woods', 'Rowan Chen'])
+  expect(requests).toHaveLength(1)
 })
