@@ -312,17 +312,23 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
         agent_ids: Sequence[UUID],
         limit: int = 50,
     ) -> Sequence[ChatSessionRecord]:
-        """Agent↔agent sessions involving any of the given agent ids."""
+        """Agent↔agent sessions involving any of the given agent ids, newest activity first.
+
+        Each agent adds at most ``limit`` sessions per side to the merge. A session between two of the given agents
+        comes from its own side only.
+        """
         if not agent_ids:
             return list[ChatSessionRecord]()
+        own = "cs.agent_id = mine.agent_id AND cs.source_channel = 'agent'"
+        peer = (
+            "cs.peer_agent_id = mine.agent_id AND cs.source_channel = 'agent' AND cs.agent_id <> ALL(%(ids)s::uuid[])"
+        )
+        sides = self._sides((own, peer), " LIMIT %(limit)s")
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE source_channel = 'agent' "
-                "AND (agent_id = ANY(%(ids)s) OR peer_agent_id = ANY(%(ids)s)) "
-                "ORDER BY last_message_at DESC NULLS LAST "
-                "LIMIT %(limit)s",
-                {"ids": list(agent_ids), "limit": limit},
+                f"SELECT {self._select_list('page')} FROM unnest(%(ids)s::uuid[]) AS mine(agent_id) "
+                f"CROSS JOIN LATERAL ({sides}) AS page ORDER BY {_MERGED_NEWEST_FIRST} LIMIT %(limit)s",
+                {"ids": list(dict.fromkeys(agent_ids)), "limit": limit},
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
 

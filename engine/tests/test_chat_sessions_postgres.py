@@ -13,6 +13,7 @@ from psycopg.rows import DictRow, dict_row
 
 from app.api import chat_sessions
 from app.core.security import get_current_user, load_user_principal
+from app.dao.chat_dao import chat_session_dao
 from app.db import session as session_module
 from app.db.connection import DbConnection
 from app.db.pool import close_pool, init_pool
@@ -215,6 +216,37 @@ async def test_live_pages_concatenate_to_todays_list_rows(seeded: Seeded, scope:
     assert keys == sorted(keys, reverse=True)
     assert not [row for row in paged[1:] if row["message_count"] == 0]
     assert all(row["writable"] is False for row in paged[1:] if row["source_channel"] == "web")
+
+
+async def test_a_session_between_two_of_the_given_agents_is_listed_once(seeded: Seeded) -> None:
+    # Given two agents of one person that talk to each other, to themselves and to a stranger, and a repeated id.
+    stranger_id = uuid4()
+    async with connection_ctx() as db:
+        await db.execute(
+            "INSERT INTO agents (id, name, role_description, creator_id, max_triggers, min_poll_interval_min, "
+            "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+            "VALUES (%(id)s, 'Stranger', 'QA', %(creator)s, 10, 5, 10, 'company', 'use', 30)",
+            {"id": stranger_id, "creator": seeded.other_id},
+        )
+
+    async def between(agent_id: UUID, peer_id: UUID, *, minutes: int | None, created: int) -> UUID:
+        return await _session(
+            seeded, minutes=minutes, created=created, channel="agent", agent_id=agent_id, peer_agent_id=peer_id
+        )
+
+    pair = await between(seeded.agent_id, seeded.peer_id, minutes=5, created=1)
+    incoming = await between(stranger_id, seeded.agent_id, minutes=9, created=2)
+    outgoing = await between(seeded.peer_id, stranger_id, minutes=5, created=3)
+    alone = await between(seeded.agent_id, seeded.agent_id, minutes=1, created=4)
+    undated = await between(stranger_id, seeded.peer_id, minutes=None, created=9)
+    _ = await _session(seeded, minutes=20, created=20)
+    own = [seeded.agent_id, seeded.peer_id, seeded.agent_id]
+    # When the sessions of both are listed, Then each comes once, newest activity first, undated last.
+    listed = [row.id for row in await chat_session_dao.list_agent_channel_sessions(agent_ids=own)]
+    assert listed == [incoming, outgoing, pair, alone, undated]
+    # And the limit cuts that same order.
+    cut = await chat_session_dao.list_agent_channel_sessions(agent_ids=own, limit=3)
+    assert [row.id for row in cut] == listed[:3]
 
 
 async def test_live_cursor_survives_a_row_moving_up_mid_scroll(seeded: Seeded) -> None:
