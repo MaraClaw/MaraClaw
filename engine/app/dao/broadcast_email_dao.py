@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
 
+from app.core.json_types import datetime_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
@@ -149,6 +150,19 @@ class BroadcastEmailDAO(BaseDAO[BroadcastEmailRecord]):
                 params,
             )
         return [self.record_factory(row) for row in rows]
+
+    async def oldest_due(self, *, now: datetime) -> datetime | None:
+        """Since when the oldest row ``claim_batch`` would take at ``now`` has been due."""
+        async with self.read_session() as db:
+            value = await db.fetchval(
+                """SELECT available_at FROM broadcast_emails
+                   WHERE status = 'pending' AND attempts < 5 AND deliver_by > %(now)s
+                     AND available_at <= %(now)s
+                     AND (lease_expires_at IS NULL OR lease_expires_at <= %(now)s)
+                   ORDER BY available_at, id LIMIT 1""",
+                {"now": now},
+            )
+        return datetime_from_row(value)
 
     async def mark_sent(self, claim: BroadcastEmailRecord, *, now: datetime) -> bool:
         async with _delivery_transaction() as db:
