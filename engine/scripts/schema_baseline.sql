@@ -1020,6 +1020,8 @@ CREATE TABLE IF NOT EXISTS skill_files (
 	FOREIGN KEY(skill_id) REFERENCES skills (id)
 );
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_skill_files_skill_path ON skill_files (skill_id, path)$ddl$);
+
 CREATE TABLE IF NOT EXISTS agents (
 	id UUID NOT NULL, 
 	name VARCHAR(100) NOT NULL, 

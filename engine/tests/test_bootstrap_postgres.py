@@ -31,6 +31,7 @@ from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.identity_dao import identity_dao
+from app.dao.skill_dao import skill_dao, skill_file_dao
 from app.dao.trigger_dao import trigger_execution_dao
 from app.dao.user_dao import user_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
@@ -2476,3 +2477,86 @@ async def test_bootstrap_indexes_addresses_that_differ_only_in_case(schema_db: D
         "ix_identities_email": True,
         "ix_identities_email_lower": False,
     }
+
+
+async def test_skill_file_index_is_built_over_duplicate_paths_and_a_rerun_leaves_it_alone(
+    schema_db: DbConnection,
+) -> None:
+    # Given an older database: no skill file index, and one skill that holds the same path twice.
+    await bootstrap_db.main()
+    await schema_db.execute("DROP INDEX ix_skill_files_skill_path")
+    skill_id = uuid4()
+    await schema_db.execute(
+        "INSERT INTO skills (id, name, description, category, icon, folder_name, is_builtin, is_default) "
+        "VALUES (%(id)s, 'Notes', '', 'custom', 'x', 'notes', false, false)",
+        {"id": skill_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO skill_files (id, skill_id, path, content) VALUES "
+        "(gen_random_uuid(), %(skill)s, 'SKILL.md', 'first'), (gen_random_uuid(), %(skill)s, 'SKILL.md', 'second')",
+        {"skill": skill_id},
+    )
+    rows_query = "SELECT * FROM skill_files ORDER BY content"
+    files = await schema_db.fetchall(rows_query)
+    assert len(files) == 2
+
+    # When bootstrap runs over it.
+    await bootstrap_db.main()
+
+    # Then it builds the index, not unique and with no extra columns, and keeps both files.
+    names = {"names": ["ix_skill_files_skill_path"]}
+    built = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    assert len(built) == 1
+    definition = str(built[0]["definition"])
+    assert definition.startswith("CREATE INDEX ")
+    assert definition.endswith("USING btree (skill_id, path)")
+    assert await schema_db.fetchall(rows_query) == files
+    # And a rerun leaves it alone.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == built
+    # And the DAO still stores a repeated path and returns every file.
+    _ = await bootstrap_db.init_pool()
+    await skill_dao.replace_files(skill_id, [("SKILL.md", "third"), ("SKILL.md", "fourth")])
+    stored = await skill_file_dao.list_for_skill(skill_id)
+    assert sorted((file.path, file.content) for file in stored) == [("SKILL.md", "fourth"), ("SKILL.md", "third")]
+
+
+async def test_listing_one_skills_files_uses_the_skill_file_index(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 400 skills of ten files each, with collected statistics.
+    await bootstrap_db.main()
+    _ = await bootstrap_db.init_pool()
+    await schema_db.execute(
+        "INSERT INTO skills (id, name, description, category, icon, folder_name, is_builtin, is_default) "
+        "SELECT gen_random_uuid(), 'skill-' || n, '', 'custom', 'x', 'skill-' || n, false, false "
+        "FROM generate_series(1, 400) n"
+    )
+    await schema_db.execute(
+        "INSERT INTO skill_files (id, skill_id, path, content) "
+        "SELECT gen_random_uuid(), s.id, 'docs/' || lpad(n::text, 2, '0') || '.md', repeat('x', 500) "
+        "FROM skills s CROSS JOIN generate_series(1, 10) n"
+    )
+    await schema_db.execute("ANALYZE skill_files")
+    skill_id = await schema_db.fetchval("SELECT id FROM skills WHERE name = 'skill-1'")
+    assert isinstance(skill_id, UUID)
+
+    # When the DAO lists the files of one skill.
+    with recorded_reads(monkeypatch, "fetchall") as captured:
+        files = await skill_file_dao.list_for_skill(skill_id)
+
+    # Then it returns all ten in path order, with one statement.
+    assert [file.path for file in files] == [f"docs/{n:02d}.md" for n in range(1, 11)]
+    assert len(captured) == 1
+    query, params = captured[0]
+    # And with the default planner settings that statement reads them through the index.
+    plan = plan_text(await schema_db.fetchall(f"EXPLAIN (COSTS OFF) {query}", params))
+    assert "ix_skill_files_skill_path" in plan
+    assert "Seq Scan" not in plan
+    # And without bitmap scans the index supplies the path order, so nothing sorts.
+    async with schema_db.raw.transaction():
+        await schema_db.execute("SET LOCAL enable_bitmapscan = off")
+        rows = await schema_db.fetchall(f"EXPLAIN (COSTS OFF) {query}", params)
+    plan = plan_text(rows)
+    assert "Index Scan using ix_skill_files_skill_path" in plan
+    assert "Sort" not in plan
