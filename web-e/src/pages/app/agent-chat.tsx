@@ -34,6 +34,7 @@ import { connectAgentChat, type ChatConnectionState, type ChatInbound, type Chat
 import { acceptSubmission, appendCompletion, mergeServerHistory, type ChatLine as Line } from '@/lib/chat/transcript'
 import { createChatSubmissions, type ChatSubmissions } from '@/lib/chat/submissions'
 import { recoverRejectedTurn } from '@/lib/chat/turn-rejection'
+import { applySideQuestionFrame, isSideQuestionRow, openSideQuestions } from '@/lib/chat/side-question'
 import { isOwnConversation, isWritableSession } from '@/lib/chat/sessions'
 import { ChatEventType, readOnlySessionId } from '@/lib/chat/protocol'
 import { userFacingRequestError } from '@/lib/http'
@@ -185,6 +186,12 @@ export function AgentChatPage() {
   const resolving = Boolean(sessionId) && activeSession === undefined && !lookupQuery.isError
   // Two agents talk in an agent-to-agent conversation and its history does not say which one wrote a line.
   const agentToAgent = activeSession?.source_channel === 'agent'
+  // The engine takes `/btw` and `/side` only in a web chat; a conversation still being opened is the member's own one.
+  const webChat = (activeSession?.source_channel ?? 'web') === 'web'
+  // A side question runs beside the main turn, so its rows say nothing about that turn.
+  const isAside = useCallback((row: Parameters<typeof isSideQuestionRow>[0]) => isSideQuestionRow(row, webChat), [webChat])
+  const awaiting = useMemo(() => openSideQuestions(lines), [lines])
+  const awaitingAside = awaiting.size > 0
   const speakerKnown = !sessionId || activeSession !== undefined
   const speaker = useMemo(() => agentToAgent ? null : { name: agent.name, avatar: agent.avatar_url, known: speakerKnown },
     [agentToAgent, agent.name, agent.avatar_url, speakerKnown])
@@ -195,6 +202,10 @@ export function AgentChatPage() {
   // Connected channels can add turns to your own conversation, so it refreshes even when idle.
   const own = activeSession !== undefined && isOwnConversation(activeSession, user?.id)
   const submissions = useMemo(() => createChatSubmissions(owner, agent.id, activeId), [owner, agent.id, activeId])
+  // An unaccepted message of the main turn.
+  const turnPending = useCallback(() => submissions.pending().some((payload) =>
+    !isAside({ role: 'user', content: payload.display_content ?? payload.content, attachments: payload.attachments })),
+  [submissions, isAside])
   const submissionScopeRef = useRef(submissions)
   const activeSessionRef = useRef(activeId)
   const staged = attachment?.scope === submissions ? attachment : null
@@ -260,9 +271,10 @@ export function AgentChatPage() {
     const switched = !firstLoad && historySessionRef.current !== activeId
     historySessionRef.current = activeId
     historyCountRef.current = historyQuery.data.length
-    historyTailRoleRef.current = historyQuery.data.at(-1)?.role
+    const tail = historyQuery.data.findLast((row) => !isAside(row))
+    historyTailRoleRef.current = tail?.role
     const previousTailEntry = historyTailEntryRef.current
-    historyTailEntryRef.current = historyQuery.data.at(-1)?.entry_id
+    historyTailEntryRef.current = tail?.entry_id
     submissions.reconcile(historyQuery.data)
     const retainedEntries = new Set(historyQuery.data.map((row) => row.entry_id))
     const local = switched ? [] : linesRef.current.filter((row) => !row.fromHistory || (row.entry_id !== undefined && retainedEntries.has(row.entry_id)))
@@ -279,19 +291,21 @@ export function AgentChatPage() {
       return
     }
     const { turnId: liveTurn, gap } = liveStore.latest()
-    if (liveTurn === null && !next.some((row) => row.pending) && next.at(-1)?.role === 'assistant') {
+    const turn = next.filter((row) => !isAside(row))
+    const last = turn.at(-1)
+    if (liveTurn === null && !turn.some((row) => row.pending) && last?.role === 'assistant') {
       // A turn paused before it showed anything has no quiet timer, so a reply saved since then is what retires it.
       if (gap !== null && !firstLoad && historyTailEntryRef.current !== previousTailEntry) liveStore.clear(gap.turnId)
       setBusy(false)
       setInfo(null)
       setThinking('')
-    } else if (!rejectedTurnRef.current && next.at(-1)?.role === 'user' && next.at(-1)?.delivery !== 'rejected') {
+    } else if (!rejectedTurnRef.current && last?.role === 'user' && last.delivery !== 'rejected') {
       setBusy(true)
     }
-  }, [historyQuery.data, activeId, writable, owner, isCurrent, updateLines, submissions, liveStore])
+  }, [historyQuery.data, activeId, writable, owner, isCurrent, updateLines, submissions, liveStore, isAside])
 
   useEffect(() => {
-    if (!isCurrent(owner) || (!busy && !own) || !activeId) return
+    if (!isCurrent(owner) || (!busy && !own && !awaitingAside) || !activeId) return
     const queryKey = ['messages', agent.id, activeId]
     return startPollLoop({
       cadence: 5000,
@@ -302,13 +316,13 @@ export function AgentChatPage() {
         if (refreshed?.status === 'error') throw refreshed.error
       },
     })
-  }, [busy, own, activeId, agent.id, queryClient, owner, isCurrent, submissions])
+  }, [busy, own, awaitingAside, activeId, agent.id, queryClient, owner, isCurrent, submissions])
 
   useEffect(() => {
     if (!isCurrent(owner) || liveTurnId === null) return
     const timer = window.setInterval(() => {
       if (!isCurrent() || !submissions.active || liveStore.latest().turnId !== liveTurnId) return
-      const rows = linesRef.current
+      const rows = linesRef.current.filter((row) => !isAside(row))
       if (historyTailRoleRef.current !== 'assistant' || rows.some((row) => row.pending)) return
       if (rows.findLast((row) => row.role === 'user' || row.role === 'assistant')?.role !== 'assistant') return
       if (Date.now() - lastChunkAtRef.current < LIVE_QUIET_MS) return
@@ -319,7 +333,7 @@ export function AgentChatPage() {
       setBusy(false)
     }, LIVE_QUIET_CHECK_MS)
     return () => window.clearInterval(timer)
-  }, [liveTurnId, owner, isCurrent, submissions, liveStore])
+  }, [liveTurnId, owner, isCurrent, submissions, liveStore, isAside])
 
   useEffect(() => {
     if (!isCurrent(owner) || !busy) return
@@ -339,17 +353,20 @@ export function AgentChatPage() {
     if (!queued || queued.sessionId !== activeId || !queued.line.submission || !sendFn || !activeId || historyQuery.isLoading) return
     queuedSendRef.current = null
     updateLines((prev) => prev.includes(queued.line) ? prev : [...prev, queued.line])
-    rejectedTurnRef.current = false
-    setBusy(true)
-    setInfo(null)
+    if (!isAside(queued.line)) {
+      rejectedTurnRef.current = false
+      setBusy(true)
+      setInfo(null)
+    }
     sendFn(queued.line.submission)
-  }, [activeId, historyQuery.isLoading, socketReady, owner, isCurrent, updateLines])
+  }, [activeId, historyQuery.isLoading, socketReady, owner, isCurrent, updateLines, isAside])
 
   useEffect(() => {
     if (!isCurrent() || !token || !activeId || !writable || historyQuery.isLoading || historyQuery.isError) return
     let greeted = false
     let active = true
     const current = () => active && isCurrent() && submissions.active && activeSessionRef.current === activeId
+    const isAsideSubmission = (id: string) => linesRef.current.some((line) => line.client_submission_id === id && isAside(line))
     const conn = connectAgentChat(agent.id, activeId, {
       owner, submissions,
       onReconnect() {
@@ -380,9 +397,12 @@ export function AgentChatPage() {
         const textContent = 'content' in event && typeof event.content === 'string' ? event.content : ''
         switch (event.type) {
         case ChatEventType.TURN_ACCEPTED: {
-          updateLines((previous) => acceptSubmission(previous, event))
-          setBusy(true)
-          setInfo(null)
+          const aside = isAsideSubmission(event.client_submission_id)
+          updateLines((previous) => acceptSubmission(previous, event, aside))
+          if (!aside) {
+            setBusy(true)
+            setInfo(null)
+          }
           return
         }
         case ChatEventType.CONNECTED: {
@@ -441,11 +461,14 @@ export function AgentChatPage() {
             return
           }
           updateLines(recovery.lines)
-          rejectedTurnRef.current = true
-          liveStore.clear()
-          setThinking('')
-          setInfo(null)
-          setBusy(false)
+          // A refused side question is not a refused turn: the running reply goes on.
+          if (!('client_submission_id' in event && isAsideSubmission(event.client_submission_id))) {
+            rejectedTurnRef.current = true
+            liveStore.clear()
+            setThinking('')
+            setInfo(null)
+            setBusy(false)
+          }
           composerRef.current?.focus()
           return
         }
@@ -453,10 +476,17 @@ export function AgentChatPage() {
           setInfo(textContent || translate('Chat error'))
           setThinking('')
           setBusy(false)
-          if (submissions.pending().length) setSlow(true)
+          if (turnPending()) setSlow(true)
           return
         }
         case ChatEventType.DONE: {
+          // A side question's echo and answer change neither the preview nor the running turn.
+          const aside = applySideQuestionFrame(linesRef.current, event)
+          if (aside) {
+            updateLines(aside)
+            if (event.role === 'assistant') void queryClient.invalidateQueries({ queryKey: ['messages', agent.id, activeId] })
+            return
+          }
           const currentLive = liveStore.latest()
           const unrelated = event.turn_id != null && currentLive.turnId !== null && event.turn_id !== currentLive.turnId
           const content = textContent || (unrelated ? '' : currentLive.text)
@@ -522,14 +552,19 @@ export function AgentChatPage() {
       setConnection('connecting')
       conn.close()
     }
-  }, [agent.id, agent.onboarded_for_me, activeId, writable, token, owner, queryClient, historyQuery.isLoading, historyQuery.isError, isCurrent, updateLines, submissions, liveStore, translate])
+  }, [agent.id, agent.onboarded_for_me, activeId, writable, token, owner, queryClient, historyQuery.isLoading, historyQuery.isError, isCurrent, updateLines, submissions, liveStore, translate, isAside, turnPending])
 
-  const currentTurn = lines.findLast((line) => line.role === 'user' || line.role === 'assistant')
+  const currentTurn = lines.findLast((line) => !isAside(line) && (line.role === 'user' || line.role === 'assistant'))
   const accepted = currentTurn?.role === 'user' && (currentTurn.delivery === 'accepted'
     || (currentTurn.fromHistory && Boolean(currentTurn.message_id)))
+  // A side question may be sent while the agent works; with a file it is an ordinary turn, which waits.
+  const asksAside = !staged && isAside({ role: 'user', content: draft.trim() })
+  const blocked = busy && !asksAside
+  // Only one message can wait for the conversation to open.
+  const queueTaken = !activeId && lines.some((line) => line.pending)
 
   async function send() {
-    if (!isCurrent() || !writable || !submissions.active || busy) return
+    if (!isCurrent() || !writable || !submissions.active || blocked) return
     const text = draft.trim()
     if (!text && !staged) return
     if (!token) {
@@ -544,15 +579,19 @@ export function AgentChatPage() {
     const submission = Object.freeze({ client_submission_id: crypto.randomUUID(), ...content })
     const pendingLine: Line = { role: 'user', content: content.display_content ?? content.content, composerText: draft, pending: true,
       client_submission_id: submission.client_submission_id, submission, delivery: 'unknown', created_at: new Date().toISOString() }
-    setSlow(false)
-    setRetryStartedAt(null)
+    if (!asksAside) {
+      setSlow(false)
+      setRetryStartedAt(null)
+    }
     if (!activeId) {
       if (queuedSendRef.current || ownSessionQuery.isError) return
       queuedSendRef.current = { line: pendingLine }
-      rejectedTurnRef.current = false
       setDraft('')
-      setBusy(true)
-      setInfo(null)
+      if (!asksAside) {
+        rejectedTurnRef.current = false
+        setBusy(true)
+        setInfo(null)
+      }
       updateLines([pendingLine])
       return
     }
@@ -562,9 +601,11 @@ export function AgentChatPage() {
     }
     setDraft('')
     updateLines((prev) => [...prev, pendingLine])
-    rejectedTurnRef.current = false
-    setBusy(true)
-    setInfo(null)
+    if (!asksAside) {
+      rejectedTurnRef.current = false
+      setBusy(true)
+      setInfo(null)
+    }
     sendRef.current(submission)
   }
 
@@ -635,13 +676,15 @@ export function AgentChatPage() {
     if (!isCurrent() || !writable || !submissions.active || !line.submission || line.delivery === 'accepted'
       || line.retryable === false || !sendRef.current) return
     updateLines((previous) => previous.map((row) => row === line ? { ...row, delivery: 'unknown', pending: true } : row))
-    rejectedTurnRef.current = false
-    setBusy(true)
-    setSlow(false)
-    setRetryStartedAt(Date.now())
-    setInfo(null)
+    if (!isAside(line)) {
+      rejectedTurnRef.current = false
+      setBusy(true)
+      setSlow(false)
+      setRetryStartedAt(Date.now())
+      setInfo(null)
+    }
     sendRef.current(line.submission)
-  }, [isCurrent, writable, submissions, updateLines])
+  }, [isCurrent, writable, submissions, updateLines, isAside])
 
   const offline = !socketStopped && connection === 'offline'
   const suspended = !socketStopped && connection === 'suspended'
@@ -679,7 +722,8 @@ export function AgentChatPage() {
             <RequestErrorToast error={ownSessionQuery.error} message="Could not open your conversation." />
             <Button size="sm" variant="outline" className="h-11" onClick={() => { if (isCurrent()) void ownSessionQuery.refetch() }}>{translate("Retry your conversation")}</Button>
           </div> : null}
-          <ChatTranscript lines={lines} viewport={threadScroll} agentId={agent.id} speaker={speaker} slow={slow} socketStopped={socketStopped} onRetry={retry} />
+          <ChatTranscript lines={lines} viewport={threadScroll} agentId={agent.id} speaker={speaker} slow={slow} socketStopped={socketStopped} onRetry={retry}
+            awaiting={awaiting} isSide={isAside} />
           {thinking ? <p className="text-xs text-muted-foreground italic">{thinking}</p> : null}
           <LiveReply speaker={speaker} store={liveStore} onRender={threadScroll.updateScroll} />
           {busy && !live && !slow && !((offline || suspended) && !accepted) ? <ThinkingStatus /> : null}
@@ -687,7 +731,7 @@ export function AgentChatPage() {
             {busy && !live && slow && accepted
               ? translate("Accepted. The reply is taking longer than usual. No need to send again.")
               : busy && !live && accepted ? translate("Accepted. Waiting for a reply.")
-                : busy && !live && slow && !submissions.pending().length ? translate("The reply is taking longer than usual.") : ''}
+                : busy && !live && slow && !turnPending() ? translate("The reply is taking longer than usual.") : ''}
           </p>
           {info ? <p className="text-xs text-muted-foreground">{info}</p> : null}
         </div>
@@ -764,8 +808,8 @@ export function AgentChatPage() {
                   </Dialog.Content>
                 </Dialog.Root>
               </div>
-              <Button type="submit" disabled={busy || sending || socketStopped || (!draft.trim() && !staged)}>
-                {busy || sending ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : <Send className="size-4" aria-hidden />}
+              <Button type="submit" disabled={blocked || queueTaken || sending || socketStopped || (!draft.trim() && !staged)}>
+                {blocked || sending ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : <Send className="size-4" aria-hidden />}
                 {translate("Send")}</Button>
             </div></>}
           />
