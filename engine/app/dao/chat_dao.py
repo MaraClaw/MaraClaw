@@ -238,11 +238,7 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
     ) -> Sequence[ChatSessionRecord]:
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE agent_id = %(agent_id)s AND user_id = %(user_id)s "
-                "AND is_group IS FALSE "
-                "AND source_channel NOT IN ('agent', 'trigger') "
-                "ORDER BY last_message_at DESC NULLS LAST, created_at DESC",
+                f"SELECT {self._select_list('cs')} FROM chat_sessions cs WHERE {_MINE} ORDER BY {_NEWEST_FIRST}",
                 {"agent_id": agent_id, "user_id": user_id},
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
