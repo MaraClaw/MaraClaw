@@ -1,6 +1,6 @@
 """Invitation email queue: issued with its code in one statement, claimed in bounded leased batches, settled fenced."""
 
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import ClassVar, final
@@ -36,25 +36,33 @@ class InvitationDeliveryDAO:
     _FENCE: ClassVar[str] = """delivery.invitation_id = %(id)s AND delivery.claim_token = %(claim_token)s
         AND delivery.status = 'pending' AND delivery.lease_expires_at > %(now)s"""
 
-    async def issue(self, item: NewInvitationDelivery) -> None:
-        """Join the caller's transaction; the code and its queued email are one statement, so neither exists alone."""
+    async def issue_many(self, items: Sequence[NewInvitationDelivery]) -> None:
+        """Join the caller's transaction; every code and queued email is one statement, so all exist or none do."""
+        if not items:
+            return
         async with connection_ctx() as db:
             await db.execute(
-                """WITH code AS (
+                """WITH item AS (
+                       SELECT * FROM unnest(
+                           %(ids)s::uuid[], %(codes)s::text[], %(tenants)s::uuid[], %(creators)s::uuid[],
+                           %(expiries)s::timestamptz[], %(emails)s::text[], %(bases)s::text[]
+                       ) AS item(id, code, tenant_id, created_by, expires_at, email, base)
+                   ), code AS (
                        INSERT INTO invitation_codes
                            (id, code, tenant_id, max_uses, used_count, created_by, expires_at, invited_email)
-                       VALUES (%(id)s, %(code)s, %(tenant_id)s, 1, 0, %(created_by)s, %(expires_at)s, %(email)s)
+                       SELECT id, code, tenant_id, 1, 0, created_by, expires_at, email FROM item
                        RETURNING id
-                   ) INSERT INTO invitation_email_deliveries (invitation_id, public_base_url)
-                     SELECT id, %(base)s FROM code""",
+                   )
+                   INSERT INTO invitation_email_deliveries (invitation_id, public_base_url)
+                   SELECT code.id, item.base FROM code JOIN item ON item.id = code.id""",
                 {
-                    "id": uuid4(),
-                    "code": item.code,
-                    "tenant_id": item.tenant_id,
-                    "created_by": item.created_by,
-                    "expires_at": item.expires_at,
-                    "email": item.invited_email,
-                    "base": item.public_base_url,
+                    "ids": [uuid4() for _ in items],
+                    "codes": [item.code for item in items],
+                    "tenants": [item.tenant_id for item in items],
+                    "creators": [item.created_by for item in items],
+                    "expiries": [item.expires_at for item in items],
+                    "emails": [item.invited_email for item in items],
+                    "bases": [item.public_base_url for item in items],
                 },
             )
 

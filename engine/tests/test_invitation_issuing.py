@@ -52,14 +52,14 @@ def invite_route(smtp_admin: SMTPAdmin, monkeypatch: pytest.MonkeyPatch) -> Asyn
         {},
         public_only=True,
     )
-    issue = AsyncMock()
-    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue", issue)
+    issue_many = AsyncMock()
+    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue_many", issue_many)
     monkeypatch.setattr(enterprise, "optional_connection_ctx", lambda: nullcontext())
     monkeypatch.setattr(system_email_service, "send_smtp_email", lambda **_kwargs: pytest.fail("SMTP on the request"))
     monkeypatch.setattr(
         enterprise.platform_service, "get_public_base_url", AsyncMock(return_value="https://app.example.com")
     )
-    return issue
+    return issue_many
 
 
 async def test_emailed_invitations_are_queued_with_their_code_and_public_base_and_nothing_is_sent(
@@ -75,7 +75,8 @@ async def test_emailed_invitations_are_queued_with_their_code_and_public_base_an
     # counts queued work without claiming delivery.
     assert response.status_code == 200, response.text
     assert response.json() == {"invited": 2, "message": "Invitations queued for delivery"}
-    queued = [call.args[0] for call in invite_route.await_args_list]
+    [batch] = invite_route.await_args_list
+    queued = batch.args[0]
     assert all(isinstance(item, NewInvitationDelivery) for item in queued)
     assert [(item.invited_email, item.tenant_id, item.created_by, item.public_base_url) for item in queued] == [
         (email, smtp_admin.tenant_id, smtp_admin.actor.id, "https://app.example.com")
@@ -86,18 +87,18 @@ async def test_emailed_invitations_are_queued_with_their_code_and_public_base_an
 
 
 async def test_a_failed_issue_fails_the_request_and_sends_nothing(smtp_admin: SMTPAdmin, invite_route: AsyncMock):
-    # Given a queue write that fails for the second address.
-    invite_route.side_effect = [None, DbError("insert failed")]
+    # Given a queue write that fails.
+    invite_route.side_effect = DbError("insert failed")
 
-    # When the admin invites both.
+    # When the admin invites two people.
     async with AsyncClient(transport=ASGITransport(app=smtp_admin.app), base_url="http://test") as client:
         with pytest.raises(DbError, match="insert failed"):
             _ = await client.post(
                 "/api/enterprise/invite-users", json={"emails": ["one@example.com", "two@example.com"]}
             )
 
-    # Then the failure reached the caller instead of being skipped, so the rollback takes the first invitation too.
-    assert invite_route.await_count == 2
+    # Then the failure of the one write reached the caller instead of being skipped.
+    invite_route.assert_awaited_once()
 
 
 async def test_queued_invitation_link_keeps_the_code_in_the_transfer_fragment():

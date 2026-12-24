@@ -81,21 +81,22 @@ async def test_invitation_preflight_and_queued_delivery_use_same_organization(sm
     smtp_admin.configure_maraclaw()
     resolve = AsyncMock(wraps=email_config.resolve_email_config_async)
     send = Mock()
-    issue = AsyncMock()
+    issue_many = AsyncMock()
     ledger = Ledger()
     monkeypatch.setattr(system_email_service, "resolve_email_config_async", resolve)
     monkeypatch.setattr(system_email_service, "_send_email_with_config_sync", send)
     monkeypatch.setattr(worker, "render_email_template", AsyncMock(return_value=("Invitation", "Body")))
     monkeypatch.setattr(worker, "deliveries", ledger)
     monkeypatch.setattr(enterprise, "optional_connection_ctx", lambda: nullcontext())
-    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue", issue)
+    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue_many", issue_many)
     monkeypatch.setattr(
         enterprise.platform_service, "get_public_base_url", AsyncMock(return_value="https://app.example.com")
     )
     # When an invitation is submitted through HTTP and the worker delivers what the request queued.
     async with AsyncClient(transport=ASGITransport(app=smtp_admin.app), base_url="http://test") as client:
         result = await client.post("/api/enterprise/invite-users", json={"emails": ["invitee@example.com"]})
-    [queued] = [call.args[0] for call in issue.await_args_list]
+    [batch] = issue_many.await_args_list
+    [queued] = batch.args[0]
     await worker.deliver(attempt_for(queued))
     # Then both preflight and actual delivery select only the requesting tenant, and the send is recorded as sent.
     assert result.status_code == 200
