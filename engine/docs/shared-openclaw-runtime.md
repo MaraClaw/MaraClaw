@@ -264,15 +264,15 @@ Tavily proxy, and pass the pages they fetched to `deep_research` as documents.
 
 The generated config sets `tools.codeMode` to `{"enabled": true, "executor": "quickjs"}` for tool-capable embedded
 runs ([policy](guest-containers.md#ports-and-durable-failures)). The model sends JavaScript to `exec`, uses `wait` for
-suspended runs, and calls `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record` and
-`deep_research` as async globals; `catalog.search(...)` handles discovery, MCP tools sit under the `MCP` namespace and
+suspended runs, and calls `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record`,
+`knowledge_correct` and `deep_research` as async globals; `catalog.search(...)` handles discovery, MCP tools sit under the `MCP` namespace and
 tool denials and visibility still apply. The opt-in [guest memory test](../tests/test_openclaw_native_memory.py) runs a
 disposable guest with the generated config and a scripted model. It checks that `exec` takes `code` and `wait` takes
 `runId`, and that a second user of the same agent can recall a fact saved through `exec` without seeing the first
 user's conversation. Its second case sets `tools.codeMode` to `false` and
-finds `knowledge_remember` and `knowledge_grep` listed by name.
+finds `knowledge_remember`, `knowledge_grep` and `knowledge_correct` listed by name.
 
-`tools.toolSearch.exclude` keeps those five tools listed by name for runs that use Tool Search, which still defers
+`tools.toolSearch.exclude` keeps those six tools listed by name for runs that use Tool Search, which still defers
 other schemas; Code Mode does not use it. Observed on that surface: with every Knowledge tool deferred, a live turn
 saved "remember this" to `MEMORY.md`, which Knowledge never reads; with `deep_research` deferred, a live turn had to
 build its nested `request` inside `dispatch_action`'s open `args`. All six calls put `budget` inside `sources` (the
