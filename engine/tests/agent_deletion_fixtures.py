@@ -17,7 +17,7 @@ from psycopg.rows import DictRow, dict_row
 
 from app.api import advanced, agent_deletion_requests, agent_ownership_transfers, agents, background_tasks, users
 from app.core import row_memo
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.identity_dao import identity_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
@@ -33,6 +33,7 @@ from app.services.agent_deletion_archive import publish_deletion_archive
 from app.services.agent_deletion_history import FetchPieces
 from app.services.agent_manager import agent_manager
 from deletion_archive_fixtures import roomy_disk
+from password_fixtures import SEEDED_PASSWORD_HASH
 
 BASELINE = Path(__file__).resolve().parents[1] / "scripts" / "schema_baseline.sql"
 
@@ -149,14 +150,12 @@ async def deletion_scenario(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
                 obj_in={"name": "Other", "slug": "other", "tier": OrganizationPlanId.ULTRA}
             )
 
-            password_hash = await hash_password_async("qa-password")
-
             async def member(name: str, tenant_id: UUID, role: str, genesis: bool) -> UserRecord:
                 identity = await identity_dao.create(
                     obj_in={
                         "email": f"{name}@{tenant_id.hex[:6]}.test",
                         "email_verified": True,
-                        "password_hash": password_hash,
+                        "password_hash": SEEDED_PASSWORD_HASH,
                         "is_platform_admin": False,
                     }
                 )
