@@ -18,6 +18,7 @@ from app.dao.openclaw_reply_dao import openclaw_reply_dao
 from app.dao.openclaw_update_dao import openclaw_update_run_dao
 from app.dao.published_page_dao import PublishedPagePosition, published_page_dao
 from app.dao.task_dao import task_dao
+from app.dao.trigger_dao import trigger_execution_dao
 from app.db.session import transaction
 from app.records.agent import AgentRecord
 from test_chat_submission_postgres import ReceiptDatabase
@@ -323,3 +324,48 @@ async def test_task_pages_of_one_status_read_no_other_status(pooled_database: Re
     [scan] = scans(plan, "tasks")
     assert scan.get("Index Name") == "ix_tasks_agent_created_id", outline(plan)
     assert rows_read(scan) == 3, outline(plan)
+
+
+async def test_trigger_history_pages_seek_by_time(pooled_database: ReceiptDatabase) -> None:
+    # Given one trigger with 2,400 runs, two for each minute, so that times repeat.
+    db = pooled_database
+    trigger_id = UUID(int=42)
+    params = {"trigger": trigger_id, "agent": db.agent.id, "at": AT}
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO agent_triggers (id, agent_id, name, type, config, reason, fire_count, cooldown_seconds) "
+            "VALUES (%(trigger)s, %(agent)s, 'minutely', 'cron', '{}'::jsonb, '', 0, 0)",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO trigger_executions (id, trigger_id, agent_id, source, status, idempotency_key, payload, "
+            "payload_text, created_at) SELECT gen_random_uuid(), %(trigger)s, %(agent)s, 'cron', 'completed', "
+            "'run-' || n, '{}'::jsonb, '', %(at)s + (n / 2) * interval '1 minute' FROM generate_series(1, 2400) n",
+            params,
+        )
+        await db.first.execute("ANALYZE trigger_executions")
+        rows = await db.first.fetchall("SELECT id FROM trigger_executions ORDER BY created_at DESC, id DESC LIMIT 41")
+    expected = [row["id"] for row in rows]
+    # When reading the first history page, and then the page behind its 20th run, as the route's cursor asks.
+    first, (statement,) = await dao_statements(
+        lambda: trigger_execution_dao.list_history_for_trigger(db.agent.id, trigger_id, limit=21)
+    )
+    later, (after_cursor,) = await dao_statements(
+        lambda: trigger_execution_dao.list_history_for_trigger(
+            db.agent.id, trigger_id, limit=21, before=(first[19].created_at, first[19].id)
+        )
+    )
+    # Then each call returns 21 runs, newest first, though the cursor splits two runs of the same time.
+    assert first[19].created_at == first[20].created_at
+    assert [run.id for run in first] == expected[:21]
+    assert [run.id for run in later] == expected[20:]
+    # And each page is read in order from the trigger's index of times, starting at the cursor, without a sort.
+    for sent, keyset in ((statement, False), (after_cursor, True)):
+        plan = await generic_plan(db, sent)
+        [scan] = scans(plan, "trigger_executions")
+        assert scan.get("Index Name") == "ix_trigger_executions_trigger_created_id", outline(plan)
+        assert "(trigger_id = $2)" in str(scan.get("Index Cond")), outline(plan)
+        assert ("ROW(created_at, id) <" in str(scan.get("Index Cond"))) is keyset, outline(plan)
+        assert scan.get("Filter") == "(agent_id = $1)", outline(plan)
+        assert not [node for node in nodes(plan) if "Sort" in str(node["Node Type"])], outline(plan)
+        assert rows_read(scan) == 21, outline(plan)

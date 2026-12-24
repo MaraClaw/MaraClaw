@@ -3808,6 +3808,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_trigger_id ON trigger_executions (trigger_id)$ddl$);
 
+-- Serves a trigger's execution history (`TriggerExecutionDAO.list_history_for_trigger`), read backwards: newest first.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_trigger_created_id ON trigger_executions (trigger_id, created_at, id)$ddl$);
+
 -- Serves the hourly limit on an agent's on_message executions (trigger_execution_dao.try_enqueue): its recent ones by
 -- creation time.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_on_message_recent ON trigger_executions (agent_id, created_at) WHERE source = 'on_message'$ddl$);
