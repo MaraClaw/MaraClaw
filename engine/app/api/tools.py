@@ -181,21 +181,28 @@ class CategoryConfigUpdate(BaseModel):
 
 
 # ─── Global Tool CRUD ──────────────────────────────────────
+async def _company_tool_configs(
+    tools: Sequence[ToolRecord], tenant_id: uuid.UUID | None
+) -> dict[uuid.UUID, JsonObject]:
+    """Decrypted company configuration by tool id; all built-in tools share one query."""
+    builtin_configs = await get_tenant_tool_configs(tenant_id, [t for t in tools if t.source == "builtin"])
+    configs: dict[uuid.UUID, JsonObject] = {}
+    for t in tools:
+        if t.source == "builtin":
+            configs[t.id] = builtin_configs.get(t.name, {})
+        else:
+            configs[t.id] = await get_tool_company_config(t, tenant_id)
+    return configs
+
+
 async def _catalog_responses(
     current_user: UserRecord, target_tenant_id: uuid.UUID | None, tools: Sequence[ToolRecord]
 ) -> list[ToolCatalogResponse]:
     """Render ``tools`` for one company; built-in configuration is read for exactly these rows."""
-    builtin_configs = await get_tenant_tool_configs(
-        target_tenant_id,
-        [t for t in tools if t.source == "builtin"],
-    )
+    company_configs = await _company_tool_configs(tools, target_tenant_id)
     response: list[ToolCatalogResponse] = []
     for t in tools:
-        if t.source == "builtin":
-            raw_config = builtin_configs.get(t.name, {})
-        else:
-            raw_config = await get_tool_company_config(t, target_tenant_id)
-        company_config = mask_sensitive_fields(raw_config, t.config_schema)
+        company_config = mask_sensitive_fields(company_configs[t.id], t.config_schema)
         response.append(
             {
                 "id": str(t.id),
