@@ -370,8 +370,9 @@ async def delete_session(
         if await gateway_report_delivery_dao.has_outstanding_session(session_id):
             raise HTTPException(409, {"reason": "session_delivery_pending", "session_id": str(session_id)})
 
-        await chat_message_dao.delete_for_conversation(str(session_id))
+        # The session goes first: the message triggers journal every removal from a session that still exists.
         _ = await chat_session_dao.delete(record_id=session_id)
+        await chat_message_dao.delete_for_conversation(str(session_id))
 
 
 @router.get("/{agent_id}/sessions/{session_id}/messages")

@@ -12,6 +12,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 
 from app.api import chat_sessions
+from app.core.json_types import int_from_row
 from app.core.security import get_current_user, load_user_principal
 from app.dao.chat_dao import chat_session_dao
 from app.db import session as session_module
@@ -418,3 +419,38 @@ async def test_all_sessions_show_current_account_and_peer_agent_avatars(seeded: 
     )
     assert everything[str(left)]["user_avatar_url"] is None
     assert [row["user_avatar_url"] for row in own] == [f"/api/avatars/{seeded.admin_id}"]
+
+
+async def test_deleting_a_chat_writes_no_history_journal(seeded: Seeded):
+    # Given a chat with three messages and an OpenClaw reply binding, and a second chat with one message.
+    deleted = await _session(seeded, minutes=1, created=1, messages=3)
+    kept = await _session(seeded, minutes=2, created=2)
+    owner = await load_user_principal(seeded.creator_id, fresh=True)
+    async with connection_ctx() as db:
+        await db.execute(
+            "INSERT INTO openclaw_reply_bindings (id, session_id, agent_id, owner_id, user_id) "
+            "VALUES (%(id)s, %(session)s, %(agent)s, %(user)s, %(user)s)",
+            {"id": uuid4(), "session": deleted, "agent": seeded.agent_id, "user": owner.id},
+        )
+    journal_inserts = "SELECT pg_stat_get_xact_tuples_inserted('chat_history_changes'::regclass)"
+    revision = "SELECT history_revision FROM chat_sessions WHERE id = %(id)s"
+    async with connection_ctx() as db:
+        # When the owner deletes the first chat, then nothing is journaled.
+        before = int_from_row(await db.fetchval(journal_inserts))
+        await chat_sessions.delete_session(seeded.agent_id, deleted, owner)
+        after = int_from_row(await db.fetchval(journal_inserts))
+        assert after - before == 0
+        # When a message leaves a chat that stays, then it is journaled and open browsers see a new revision.
+        held = await db.fetchval(revision, {"id": kept})
+        await db.execute("DELETE FROM chat_messages WHERE conversation_id = %(id)s", {"id": str(kept)})
+        assert int_from_row(await db.fetchval(journal_inserts)) - after == 1
+        assert await db.fetchval(revision, {"id": kept}) != held
+    # Then the commit leaves nothing of the first chat.
+    async with connection_ctx() as db:
+        left = await db.fetchone(
+            "SELECT (SELECT count(*) FROM chat_sessions WHERE id = %(id)s) AS sessions, "
+            "(SELECT count(*) FROM chat_messages WHERE conversation_id = %(id)s::text) AS messages, "
+            "(SELECT count(*) FROM openclaw_reply_bindings WHERE session_id = %(id)s) AS bindings",
+            {"id": deleted},
+        )
+    assert left == {"sessions": 0, "messages": 0, "bindings": 0}
