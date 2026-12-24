@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -1489,6 +1490,43 @@ async def test_upload_tenant_logo_happy_path(monkeypatch):
     assert response.status_code == 200
     assert response.json()["id"] == str(tenant.id)
     write_bytes.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_logo_is_decoded_and_encoded_off_the_event_loop(monkeypatch):
+    from PIL import Image, ImageFile
+
+    tenant = _tenant(im_config={})
+    org = _user(role="org_admin", tenant_id=tenant.id)
+    buf = BytesIO()
+    Image.new("RGB", (32, 32), color="red").save(buf, format="PNG")
+    load_threads: list[int] = []
+    save_threads: list[int] = []
+    load, save = ImageFile.ImageFile.load, Image.Image.save
+
+    def recording_load(image, *args, **kwargs):
+        load_threads.append(threading.get_ident())
+        return load(image, *args, **kwargs)
+
+    def recording_save(image, *args, **kwargs):
+        save_threads.append(threading.get_ident())
+        return save(image, *args, **kwargs)
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", recording_load)
+    monkeypatch.setattr(Image.Image, "save", recording_save)
+    monkeypatch.setattr(tenants_api.tenant_dao, "get", AsyncMock(return_value=tenant))
+    monkeypatch.setattr(tenants_api, "get_storage_backend", lambda: SimpleNamespace(write_bytes=AsyncMock()))
+    monkeypatch.setattr(tenants_api.tenant_dao, "update", AsyncMock(return_value=tenant))
+    monkeypatch.setitem(http_app.dependency_overrides, tenants_api.get_current_user, lambda: org)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=http_app), base_url="http://test") as client:
+        response = await client.post(
+            f"/api/tenants/{tenant.id}/logo", files={"file": ("logo.png", buf.getvalue(), "image/png")}
+        )
+
+    assert response.status_code == 200
+    assert load_threads
+    assert save_threads
+    assert threading.get_ident() not in {*load_threads, *save_threads}
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,6 @@ Public endpoints for joining a company.
 Platform-admin endpoint to create a tenant with its genesis org admin.
 """
 
-import io
 import re
 import uuid
 from datetime import UTC, datetime
@@ -12,7 +11,6 @@ from typing import ClassVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse, Response
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field
 
 from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
@@ -48,6 +46,7 @@ from app.services.admin_provisioning import (
     assert_join_may_rewrite_membership,
     is_genesis_platform_admin,
 )
+from app.services.avatars import AvatarImageError, render_logo_upload
 from app.services.org_membership import DefaultOrgUnavailableError, DomainClaimedError
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageReadLimitExceededError
@@ -876,16 +875,9 @@ async def upload_tenant_logo(
     if len(data) > _LOGO_MAX_BYTES:
         raise HTTPException(status_code=400, detail="Logo image must be 1 MB or smaller")
     try:
-        image = Image.open(io.BytesIO(data))
-        _ = image.load()
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Invalid image file") from exc
-    if image.width != image.height:
-        raise HTTPException(status_code=400, detail="Logo image must be a 1:1 square")
-
-    output = io.BytesIO()
-    image.convert("RGBA").save(output, format="PNG", optimize=True)
-    png_data = output.getvalue()
+        png_data = await render_logo_upload(data)
+    except AvatarImageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if len(png_data) > _LOGO_MAX_BYTES:
         raise HTTPException(status_code=400, detail="Logo image must be 1 MB or smaller after processing")
 
