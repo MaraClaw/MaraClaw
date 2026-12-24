@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import assert_never
 from uuid import UUID
@@ -11,9 +12,12 @@ from app.core.notification_kinds import NotificationKind
 from app.dao.company_admission_dao import company_admission_dao as admissions
 from app.dao.company_transfer_dao import company_transfer_dao as transfers
 from app.dao.invitation_code_dao import invitation_code_dao
+from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
 from app.db.session import connection_ctx
 from app.records.company_admission import AdmissionMethod, AdmissionStatus, CompanyAdmissionRecord
+from app.records.company_transfer import CompanyTransferRecord
+from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
 from app.schemas.company_admission import AdmissionApplicant, AdmissionTenant, RequestDetail, RequestSummary
 from app.schemas.company_transfer import TransferDisposition
@@ -46,16 +50,16 @@ async def require_genesis(user_id: UUID, target_id: UUID | None = None) -> UserR
     return user
 
 
-async def summarize(request: CompanyAdmissionRecord) -> RequestSummary:
-    tenant = await admissions.tenant(request.target_tenant_id)
-    if tenant is None:
+def _summary(
+    request: CompanyAdmissionRecord, target: TenantRecord | None, transfer: CompanyTransferRecord | None
+) -> RequestSummary:
+    if target is None:
         raise HTTPException(404, "Company not found")
-    transfer = await transfers.for_admission(request.id)
     return RequestSummary(
         id=request.id,
         status=request.status,
         source_tenant_id=request.source_tenant_id,
-        target_tenant=AdmissionTenant(id=tenant.id, name=tenant.name),
+        target_tenant=AdmissionTenant(id=target.id, name=target.name),
         method=request.method,
         created_at=request.created_at,
         decided_at=request.decided_at,
@@ -72,12 +76,14 @@ async def summarize(request: CompanyAdmissionRecord) -> RequestSummary:
     )
 
 
-async def detail(request: CompanyAdmissionRecord) -> RequestDetail:
-    summary = await summarize(request)
-    applicant = await user_dao.get_with_identity(request.applicant_user_id, fresh=True)
+def _detail(
+    summary: RequestSummary,
+    request: CompanyAdmissionRecord,
+    applicant: UserRecord | None,
+    source: TenantRecord | None,
+) -> RequestDetail:
     if applicant is None:
         raise HTTPException(404, "Applicant not found")
-    source = await admissions.tenant(request.source_tenant_id) if request.source_tenant_id else None
     return RequestDetail(
         id=summary.id,
         status=summary.status,
@@ -92,6 +98,43 @@ async def detail(request: CompanyAdmissionRecord) -> RequestDetail:
         source_tenant=AdmissionTenant(id=source.id, name=source.name) if source else None,
         decided_by_user_id=request.decided_by_user_id,
     )
+
+
+async def summarize(request: CompanyAdmissionRecord) -> RequestSummary:
+    target = await admissions.tenant(request.target_tenant_id)
+    transfer = await transfers.for_admission(request.id)
+    return _summary(request, target, transfer)
+
+
+async def summarize_many(requests: Sequence[CompanyAdmissionRecord]) -> list[RequestSummary]:
+    target_ids = {request.target_tenant_id for request in requests}
+    targets = {tenant.id: tenant for tenant in await tenant_dao.get_by_ids(list(target_ids))}
+    found = await transfers.for_admissions([request.id for request in requests])
+    return [_summary(request, targets.get(request.target_tenant_id), found.get(request.id)) for request in requests]
+
+
+async def detail(request: CompanyAdmissionRecord) -> RequestDetail:
+    summary = await summarize(request)
+    applicant = await user_dao.get_with_identity(request.applicant_user_id, fresh=True)
+    source = await admissions.tenant(request.source_tenant_id) if request.source_tenant_id else None
+    return _detail(summary, request, applicant, source)
+
+
+async def detail_many(requests: Sequence[CompanyAdmissionRecord]) -> list[RequestDetail]:
+    tenant_ids = {request.target_tenant_id for request in requests}
+    tenant_ids.update(request.source_tenant_id for request in requests if request.source_tenant_id)
+    tenants = {tenant.id: tenant for tenant in await tenant_dao.get_by_ids(list(tenant_ids))}
+    found = await transfers.for_admissions([request.id for request in requests])
+    applicants = await user_dao.get_many_with_identity([request.applicant_user_id for request in requests])
+    return [
+        _detail(
+            _summary(request, tenants.get(request.target_tenant_id), found.get(request.id)),
+            request,
+            applicants.get(request.applicant_user_id),
+            tenants.get(request.source_tenant_id) if request.source_tenant_id else None,
+        )
+        for request in requests
+    ]
 
 
 async def withdraw_request(request_id: UUID, applicant_id: UUID) -> CompanyAdmissionRecord:
