@@ -45,7 +45,7 @@ from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.openclaw_dispatch import SharedDispatchRequest
 from app.records.user import UserRecord
-from app.schemas.schemas import GatewayReportRequest
+from app.schemas.schemas import GatewayReportRequest, GatewaySendMessageRequest
 from app.services import chat_submissions, openclaw_gateway_delivery as delivery
 from app.services.channels.whatsapp_personal_access import personal_owner
 from app.services.channels.zalo_personal_access import zalo_owner
@@ -585,6 +585,40 @@ async def test_heartbeat_finishes_beside_a_shared_company_lock(world: ScopeWorld
             assert not attempt.cancelled_caught, "the heartbeat blocked behind a shared company lock"
             assert answer == {"status": "ok", "agent_id": str(world.held.id)}
             release.set()
+
+
+async def test_send_message_waits_for_a_shared_company_lock(world: ScopeWorld) -> None:
+    # Given the agent's key, and another transaction holding the company's shared lock.
+    await store_key(world, world.held)
+    locked, release = anyio.Event(), anyio.Event()
+    refusals: list[HTTPException] = []
+
+    async def hold_company() -> None:
+        async with transaction(world.db.first):
+            await lock_tenants(world.db.first, (world.tenant_id,), shared=True)
+            locked.set()
+            await release.wait()
+
+    async def send() -> None:
+        with pytest.raises(HTTPException) as refused:
+            _ = await gateway.send_message(
+                GatewaySendMessageRequest(target="Nobody", content="hello"), str(world.held.id)
+            )
+        refusals.append(refused.value)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(hold_company)
+            await locked.wait()
+            # When the agent sends a message, it queues for the company's exclusive lock instead of sharing it.
+            tasks.start_soon(send)
+            waiting = await waiters_of(world, world.db.first.raw.info.backend_pid)
+            assert len(waiting) == 1
+            assert "FROM tenants" in str(waiting[0]["query"])
+            assert not refusals
+            release.set()
+    # Then it runs once the company is free; it knows nobody of that name.
+    assert [refused.status_code for refused in refusals] == [404]
 
 
 @pytest.mark.parametrize("call", ["heartbeat", "report"])
