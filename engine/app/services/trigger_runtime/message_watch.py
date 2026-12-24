@@ -17,6 +17,7 @@ from app.records.trigger import AgentTriggerRecord, MessageScan
 MATCHED_MESSAGE_CHARS = 2000
 USER_CHANNELS = ["feishu", "slack", "discord", "web"]
 
+# A side question (`/btw`) is no message of the conversation: the queries below skip its question and its answer.
 _NAMED_AGENT_SQL = """
     SELECT a.id
     FROM agents a
@@ -33,6 +34,7 @@ _AGENT_MESSAGE_SQL = """
       AND cm.created_at > %(since)s
       AND cm.role = ANY(%(roles)s)
       AND cs.source_channel <> 'trigger'
+      AND NOT EXISTS (SELECT FROM chat_side_questions sq WHERE sq.answer_id = cm.id)
     ORDER BY cm.created_at DESC
     LIMIT 1
 """
@@ -66,6 +68,7 @@ _USER_MESSAGE_SQL = """
       AND cs.source_channel = ANY(%(channels)s)
       AND cm.role = 'user'
       AND cm.created_at > %(since)s
+      AND NOT EXISTS (SELECT FROM chat_side_questions sq WHERE sq.message_id = cm.id)
     ORDER BY cm.created_at DESC
     LIMIT 1
 """
@@ -81,6 +84,7 @@ _TITLE_OR_TEXT_MESSAGE_SQL = """
         cs.title ILIKE %(pattern)s
         OR cm.content ILIKE %(pattern)s
       )
+      AND NOT EXISTS (SELECT FROM chat_side_questions sq WHERE sq.message_id = cm.id)
     ORDER BY cm.created_at DESC
     LIMIT 1
 """

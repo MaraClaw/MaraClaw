@@ -432,6 +432,7 @@ def test_a_plain_text_event_carries_a_command() -> None:
     command = submissions._goal_command(_PLAIN)
     assert command is not None
     assert command.kind == GoalCommandKind.START
+    assert submissions._side_question(replace(_PLAIN, text="/btw why?")) == "why?"
 
 
 @pytest.mark.parametrize(
@@ -448,6 +449,7 @@ def test_a_plain_text_event_carries_a_command() -> None:
 )
 def test_other_events_never_carry_a_command(event: ChannelEvent) -> None:
     assert submissions._goal_command(event) is None
+    assert submissions._side_question(replace(event, text="/btw why?")) is None
 
 
 async def test_a_command_cut_off_before_its_reply_is_answered_by_recovery_through_its_chat_without_redelivery(

@@ -11,7 +11,7 @@ Code: `app/services/agent_state_snapshot.py` (keys, digest and walk bound, locks
 Every regular file under the agent directory except:
 
 - the whole `workspace/` tree and every other path the mirror owns (`workspace_mirror_scope.in_scope`);
-- the top-level `logs/`, `tmp/` and `plugin-skills/` directories, and the managed roots OpenClaw regenerates or downloads again: `dev/`, `git/`, `git-install/`, `npm/`, `npm-runtime/`, `plugin-runtime-deps/` and `tools/`;
+- the top-level `logs/`, `tmp/` and `plugin-skills/` directories, and the managed roots OpenClaw regenerates or downloads again: `.pnpm-store/` (counted in the archive budget, because guests older than 2026.12.18 still pack it), `dev/`, `git/`, `git-install/`, `npm/`, `npm-runtime/`, `plugin-runtime-deps/` and `tools/`;
 - the engine's own `.maraclaw-mirror-generation` and `.maraclaw-rpc*` files;
 - SQLite sidecars: `-shm` files never count as a change, and no `-wal`, `-shm` or `-journal` file is ever placed by a restore.
 

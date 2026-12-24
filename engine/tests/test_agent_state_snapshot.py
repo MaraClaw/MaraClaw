@@ -139,7 +139,9 @@ def test_any_change_to_covered_state_changes_the_digest(tmp_path: Path, change: 
     assert state_digest(agent_dir, "none") != base
 
 
-@pytest.mark.parametrize("root", ["dev", "git", "git-install", "npm", "npm-runtime", "plugin-runtime-deps", "tools"])
+@pytest.mark.parametrize(
+    "root", [".pnpm-store", "dev", "git", "git-install", "npm", "npm-runtime", "plugin-runtime-deps", "tools"]
+)
 def test_files_below_a_managed_state_root_leave_the_digest_unchanged_and_files_elsewhere_change_it(
     tmp_path: Path, root: str
 ) -> None:
@@ -155,6 +157,14 @@ def test_files_below_a_managed_state_root_leave_the_digest_unchanged_and_files_e
     _ = write_file(agent_dir / "knowledge" / root / "notes.md", b"durable")
     assert state_digest(agent_dir, "none") != base
     assert placeable(f"knowledge/{root}/notes.md")
+
+
+def test_the_archive_budget_counts_a_pnpm_store_that_older_guests_still_pack(tmp_path: Path) -> None:
+    """OpenClaw leaves `.pnpm-store` out of a backup from 2026.12.18 on; a 2026.12.17 guest packs it."""
+    agent_dir = tmp_path / "agent"
+    _ = write_file(agent_dir / ".pnpm-store" / "v11" / "index.json", b"{}")
+    _ = write_file(agent_dir / "npm" / "index.js", b"managed")
+    assert [file.rel for file in snapshots.archived_files(agent_dir)] == [".pnpm-store/v11/index.json"]
 
 
 @pytest.mark.parametrize(("bound", "limit"), [("WALK_MAX_ENTRIES", 2), ("WALK_SECONDS", 0.0)])

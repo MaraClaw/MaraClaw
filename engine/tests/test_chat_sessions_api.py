@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from app.api import chat_sessions as chat_sessions_api
 from app.core.domain.users import UserRole
 from app.dao.chat_dao import SessionPosition, chat_session_dao
+from app.dao.chat_side_question_dao import chat_side_question_dao
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.user import UserRecord
@@ -232,6 +233,7 @@ async def test_org_admin_can_view_other_users_session_messages(monkeypatch):
     monkeypatch.setattr(chat_sessions_api, "check_agent_access", fake_check_agent_access)
     monkeypatch.setattr(chat_sessions_api.chat_session_dao, "get_for_agent_or_peer", fake_get_session)
     monkeypatch.setattr(chat_sessions_api.chat_message_dao, "list_for_session", fake_list_messages)
+    monkeypatch.setattr(chat_side_question_dao, "questions_of", AsyncMock(return_value={}))
 
     messages = await chat_sessions_api.get_session_messages(
         agent_id=agent_id,
@@ -356,6 +358,7 @@ async def test_history_http_preserves_content_and_deterministic_persisted_identi
     monkeypatch.setattr(chat_sessions_api, "check_agent_access", access)
     monkeypatch.setattr(chat_sessions_api.chat_session_dao, "get_for_agent_or_peer", get_session)
     monkeypatch.setattr(chat_sessions_api.chat_message_dao, "list_for_session", list_messages)
+    monkeypatch.setattr(chat_side_question_dao, "questions_of", AsyncMock(return_value={}))
     app = FastAPI()
     app.include_router(chat_sessions_api.router)
     app.dependency_overrides[chat_sessions_api.get_current_user] = lambda: viewer

@@ -2,8 +2,8 @@
 
 Guest start, stop, admission, readiness, container-status calls and the background sweeps run here instead of on
 anyio's default thread limiter, so a stalled Docker daemon parks only this lane's threads and unrelated ``to_thread``
-work keeps its tokens. The long-lived Docker events reader, native turns (``openclaw_native_capacity``) and task goal
-pauses (``openclaw_gateway_rpc.GOAL_PAUSE_LANE``) stay off this lane.
+work keeps its tokens. The long-lived Docker events reader, native turns (``openclaw_native_capacity``), task goal
+pauses and chat side questions (``openclaw_gateway_rpc.GOAL_PAUSE_LANE``, ``SIDE_QUESTION_LANE``) stay off this lane.
 
 Calls beyond the lane's threads wait in one queue per priority and are admitted interactive first, each class in
 arrival order. A class whose queue is full refuses the next call with ``DockerBusyError``: HTTP boundaries answer

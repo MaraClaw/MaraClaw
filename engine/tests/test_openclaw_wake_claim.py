@@ -3,7 +3,7 @@
 import asyncio
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from app.api import agents
 from app.config import get_settings
@@ -23,6 +24,7 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.records.user import UserRecord
 from app.schemas.schemas import AgentOut, AgentUpdate
 from app.services import (
+    admin_provisioning,
     openclaw_gateway_rpc as rpc,
     openclaw_release_backoff as backoff,
     openclaw_routing as routing,
@@ -195,6 +197,17 @@ async def test_a_gated_lane_runs_at_once_after_it_is_forgotten_and_woken(
     execute.assert_awaited_once()
 
 
+def hold_turn(monkeypatch: pytest.MonkeyPatch, agent: AgentRecord, refusal: Exception) -> tuple[UUID, AsyncMock]:
+    """One pending turn whose first claim raises ``refusal``; a later claim finds nothing to run."""
+    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id="thread")
+    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_heads_page", AsyncMock(return_value=([requested], None)))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=requested))
+    claim = AsyncMock(side_effect=[refusal, None])
+    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", claim)
+    return requested.id, claim
+
+
 @pytest.mark.parametrize(
     ("expires_in", "claims"),
     [(timedelta(days=1), 2), (None, 2), (timedelta(days=-1), 1)],
@@ -212,13 +225,8 @@ async def test_a_lane_refused_for_expiry_is_claimed_at_once_after_the_agent_is_r
     agent = AgentRecord(
         id=uuid4(), name="Guest", creator_id=uuid4(), expires_at=now - timedelta(hours=1), created_at=now
     )
-    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id="thread")
-    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
-    monkeypatch.setattr(routing.gateway_message_dao, "lane_heads_page", AsyncMock(return_value=([requested], None)))
-    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=requested))
-    claim = AsyncMock(side_effect=[AgentExpired("Guest"), None])
-    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", claim)
-    routing.wake_shared_lane(agent, requested.id)
+    held, claim = hold_turn(monkeypatch, agent, AgentExpired("Guest"))
+    routing.wake_shared_lane(agent, held)
     await join_wakes()
     claim.assert_awaited_once()
     # When an admin sets the agent's expiry while the clock stands still.
@@ -232,6 +240,36 @@ async def test_a_lane_refused_for_expiry_is_claimed_at_once_after_the_agent_is_r
     await join_wakes()
     # Then the lane is claimed again without waiting out its delay, but only once the agent may work.
     assert claim.await_count == claims
+
+
+@pytest.mark.parametrize("role", [UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN, UserRole.MEMBER])
+async def test_a_lane_refused_for_its_owner_is_claimed_at_once_after_the_owner_is_reactivated(
+    wakes: None, pacing: backoff.ReleaseBackoff, monkeypatch: pytest.MonkeyPatch, role: UserRole
+) -> None:
+    # Given a pending turn whose claim was refused because its agent's owner is deactivated.
+    tenant_id = None if role == UserRole.PLATFORM_ADMIN else uuid4()
+    owner = UserRecord(uuid4(), role=role, tenant_id=tenant_id, is_active=False)
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=owner.id, tenant_id=tenant_id)
+    refusal = HTTPException(403, {"code": "agent_work_blocked", "blocking_codes": ["owner_inactive"]})
+    held, claim = hold_turn(monkeypatch, agent, refusal)
+    routing.wake_shared_lane(agent, held)
+    await join_wakes()
+    claim.assert_awaited_once()
+    # When an admin reactivates the owner while the clock stands still.
+    owned = AsyncMock(return_value=[agent])
+    monkeypatch.setattr(admin_provisioning, "release_backoff", pacing)
+    monkeypatch.setattr(admin_provisioning, "connection_ctx", nullcontext)
+    monkeypatch.setattr(admin_provisioning, "write_admin_audit", AsyncMock())
+    monkeypatch.setattr(admin_provisioning.agent_dao, "list_for_creator", owned)
+    monkeypatch.setattr(admin_provisioning.user_dao, "update", AsyncMock(return_value=replace(owner, is_active=True)))
+    peer = role != UserRole.MEMBER
+    actor = UserRecord(uuid4(), role=role if peer else UserRole.ORG_ADMIN, tenant_id=tenant_id, is_genesis=True)
+    activate = admin_provisioning.set_peer_admin_active if peer else admin_provisioning.set_end_user_active
+    _ = await activate(actor=actor, target=owner, is_active=True)
+    await join_wakes()
+    # Then the lanes of the agents that user owns are claimed again without waiting out their delay.
+    owned.assert_awaited_once_with(owner.id)
+    assert claim.await_count == 2
 
 
 async def test_flock_held_agent_stops_costing_the_native_slot_while_a_free_agent_keeps_replying(

@@ -7022,6 +7022,10 @@
             "title": "Sender Name",
             "type": "string"
           },
+          "side_question_id": {
+            "title": "Side Question Id",
+            "type": "string"
+          },
           "thinking": {
             "title": "Thinking",
             "type": "string"

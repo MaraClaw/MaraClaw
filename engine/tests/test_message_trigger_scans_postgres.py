@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.json_types import JsonObject
 from app.dao.trigger_dao import agent_trigger_dao
 from app.db.connection import DbConnection, Params, Row
 from app.records.trigger import AgentTriggerRecord
@@ -21,6 +22,7 @@ from app.services.trigger_runtime.evaluator import evaluate_trigger
 from app.services.trigger_runtime.scan import TriggerScanner
 from message_trigger_fixtures import (
     CREATED,
+    FIRST,
     NOW,
     bystander,
     named_agent,
@@ -435,3 +437,33 @@ async def test_two_matches_racing_for_the_last_hourly_slot_queue_one(db: DbConne
     # Then one took the last slot and the other was refused: the hour holds 30
     assert sorted(type(result).__name__ for result in results) == [FireLimitExceededError.__name__, "bool"]
     assert len(await queued(db)) == 30
+
+
+@pytest.mark.parametrize("watched", ["agent", "user"])
+async def test_a_side_question_and_its_answer_match_no_trigger(
+    db: DbConnection, monkeypatch: pytest.MonkeyPatch, watched: str
+) -> None:
+    # Given an ordinary message, then a newer side question with its answer
+    watch = await watch_world(db)
+    agent_id = watch.source_id if watched == "agent" else watch.watcher_id
+    config: JsonObject | None = None if watched == "agent" else {"from_user_name": "Pat Quinn"}
+    if watched == "user":
+        await db.execute("UPDATE users SET display_name = 'Pat Quinn' WHERE id = %(id)s", {"id": watch.user_id})
+    _ = await watch_messages(watch, config=config)
+    session = await open_session(db, watch, agent_id=agent_id)
+    asker = await participant(db, watch.watcher_id, "Asker")
+    ordinary = await post(db, watch, session, role="assistant" if watched == "agent" else "user")
+    question = await post(
+        db, watch, session, role="user", content="/btw why?", at=FIRST + timedelta(minutes=1), participant_id=asker
+    )
+    answer = await post(db, watch, session, at=FIRST + timedelta(minutes=2))
+    await db.execute(
+        "INSERT INTO chat_side_questions (id, agent_id, user_id, session_id, reply_session_id, message_id, answer_id, "
+        "question, expires_at, finished_at) VALUES (%(question)s, %(agent)s, %(user)s, %(session)s, %(session)s, "
+        "%(question)s, %(answer)s, 'why?', now(), now())",
+        {"question": question, "answer": answer, "agent": agent_id, "user": watch.user_id, "session": session},
+    )
+    # When the daemon looks
+    await tick()
+    # Then the ordinary message is the newest one it sees
+    assert [str(row["idempotency_key"]).rsplit(":", 1)[-1] for row in await queued(db)] == [str(ordinary)]

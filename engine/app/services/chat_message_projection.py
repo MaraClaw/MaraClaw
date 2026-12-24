@@ -7,6 +7,7 @@ from typing import NotRequired, TypedDict
 
 from app.core.json_types import JsonValue, is_json_value, json_as_str_or, json_loads_object, json_loads_value
 from app.dao.chat_dao import chat_message_dao
+from app.dao.chat_side_question_dao import chat_side_question_dao
 from app.records.chat import ChatMessageRecord
 from app.records.chat_attachment import AttachmentRef
 
@@ -30,6 +31,8 @@ class ChatMessageEntry(_ChatMessageContent):
     entry_id: str
     client_submission_id: NotRequired[str | None]
     attachments: NotRequired[list[AttachmentRef]]
+    # On a side question and on its answer: the message id of the question.
+    side_question_id: NotRequired[str]
 
 
 async def project_messages(messages: Sequence[ChatMessageRecord], source_channel: str) -> list[ChatMessageEntry]:
@@ -37,6 +40,10 @@ async def project_messages(messages: Sequence[ChatMessageRecord], source_channel
         await chat_message_dao.sender_names(list({m.participant_id for m in messages if m.participant_id}))
         if source_channel == "agent"
         else {}
+    )
+    # Only a web chat stores side questions.
+    side_questions = (
+        await chat_side_question_dao.questions_of([m.id for m in messages]) if source_channel == "web" else {}
     )
     out: list[ChatMessageEntry] = []
     for m in messages:
@@ -96,6 +103,8 @@ async def project_messages(messages: Sequence[ChatMessageRecord], source_channel
                 message_entry["sender_name"] = sender_name
             if m.participant_id:
                 message_entry["participant_id"] = str(m.participant_id)
+            if m.id in side_questions:
+                message_entry["side_question_id"] = str(side_questions[m.id])
             out.append(message_entry)
     return out
 

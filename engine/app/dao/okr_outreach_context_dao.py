@@ -44,16 +44,19 @@ class OkrOutreachContextDAO:
         return {str(row["external_conv_id"]): uuid_from_row(row["user_id"]) for row in rows}
 
     async def recent_messages(self, agent_id: UUID, user_ids: Sequence[UUID]) -> dict[UUID, list[RecentMessage]]:
-        """Each user's latest conversational messages with the agent, oldest first and cut short."""
+        """Each user's latest conversational messages with the agent, side questions left out, oldest first, cut short."""
         async with connection_ctx() as db:
             rows = await db.fetchall(
                 """SELECT u.user_id, m.role, m.content, m.created_at
                    FROM unnest(%(user_ids)s::uuid[]) AS u(user_id)
                    CROSS JOIN LATERAL (
-                       SELECT role::text AS role, left(content, %(chars)s) AS content, created_at
-                       FROM chat_messages
-                       WHERE agent_id = %(agent_id)s AND user_id = u.user_id AND role IN ('user', 'assistant')
-                       ORDER BY created_at DESC, id DESC LIMIT %(limit)s
+                       SELECT cm.role::text AS role, left(cm.content, %(chars)s) AS content, cm.created_at
+                       FROM chat_messages cm
+                       WHERE cm.agent_id = %(agent_id)s AND cm.user_id = u.user_id AND cm.role IN ('user', 'assistant')
+                         AND NOT EXISTS (
+                             SELECT FROM chat_side_questions sq WHERE sq.message_id = cm.id OR sq.answer_id = cm.id
+                         )
+                       ORDER BY cm.created_at DESC, cm.id DESC LIMIT %(limit)s
                    ) AS m
                    ORDER BY u.user_id, m.created_at, m.content""",
                 {

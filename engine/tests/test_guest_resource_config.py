@@ -213,6 +213,7 @@ def test_guest_owned_fields_survive_while_stale_platform_fields_are_replaced(tmp
                         "model": {"primary": "stale/model", "fallbacks": ["retired/model"]},
                         "models": {"retired/model": {"alias": "fallback"}},
                         "subagents": {"maxSpawnDepth": 5, "maxChildrenPerAgent": 20, "archiveAfterMinutes": 5},
+                        "embeddedAgent": {"cyberFailover": {"mode": "auto"}},
                         "memorySearch": {"remote": {"apiKey": "stale-embedding-key"}},
                         "heartbeat": {
                             "every": "30s",

@@ -51,6 +51,8 @@ from app.services.channels.stream_source import STREAM_MODES, StreamSource, chec
 from app.services.channels.types import normalize_channel_type
 from app.services.chat_goal import GoalOrigin, record_goal_command, run_goal_operation, take_goal_command
 from app.services.chat_goal_command import parse_goal_command
+from app.services.chat_side_command import parse_side_question
+from app.services.chat_side_question import SideQuestionOrigin, record_side_question
 from app.services.openclaw_model_selection import prepare_shared_openclaw_message
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message
 from app.services.quota_guard import charge_conversation_quota
@@ -403,22 +405,30 @@ async def _ensure_owner_transcript(agent_id: UUID) -> None:
         _ = await ensure_canonical_session(agent.id, agent.creator_id)
 
 
-def _goal_command(event: ChannelEvent) -> GoalCommand | None:
-    """The ``/goal`` command a plain text event carries, read from its untouched text.
+def _may_hold_command(event: ChannelEvent) -> bool:
+    """Whether the event is plain text from a provider that takes chat commands.
 
     Personal QR sources, media, attachments and non-text kinds (a Discord slash command) stay ordinary turns, on a
     replay as well.
     """
-    if (
-        event.personal_source is not None
-        or event.zalo_source is not None
-        or event.kind != "text"
-        or event.media_ids
-        or event.media
-        or event.attachments
-    ):
-        return None
-    return parse_goal_command(event.text)
+    return (
+        event.personal_source is None
+        and event.zalo_source is None
+        and event.kind == "text"
+        and not event.media_ids
+        and not event.media
+        and not event.attachments
+    )
+
+
+def _goal_command(event: ChannelEvent) -> GoalCommand | None:
+    """The ``/goal`` command the event carries, read from its untouched text."""
+    return parse_goal_command(event.text) if _may_hold_command(event) else None
+
+
+def _side_question(event: ChannelEvent) -> str | None:
+    """The side question (``/btw``, ``/side``) the event carries, empty for a command without one."""
+    return parse_side_question(event.text) if _may_hold_command(event) else None
 
 
 def _goal_key(event: ChannelEvent) -> str:
@@ -445,11 +455,12 @@ async def _run_goal(run: _GoalRun) -> None:
 async def accept_channel_event(
     event: ChannelEvent, *, content: str | None = None, saved_content: str | None = None
 ) -> AcceptedChannelEvent:
-    """Accept a provider event as a turn, or consume it as a ``/goal`` command.
+    """Accept a provider event as a turn, or consume it as a ``/goal`` command or a side question.
 
     A command is parsed from ``event.text`` before anything changes, so the receipt fingerprint is the one every
     delivery carries. It reserves the receipt and binds the chat like a turn but charges no quota and enqueues no
-    gateway message; its handler runs after the transaction commits, on a replay too.
+    gateway message; its handler runs after the transaction commits, on a replay too. A side question enqueues none
+    either; an open one is charged like a turn and answered in the background, whether or not the event comes again.
     """
     accepted = await _accept(event, content, saved_content, _goal_command(event))
     if isinstance(accepted, _GoalRun):
@@ -512,6 +523,18 @@ async def _accept(
         if command is not None:
             origin = GoalOrigin(agent=agent, user=sender, session=conversation.reply_session, key=_goal_key(event))
             return _GoalRun(origin.key, hold=await record_goal_command(command, origin))
+        question = _side_question(event)
+        if question is not None:
+            # Only checked: a missing company model or an update window refuses it for the same reasons as a turn.
+            _ = await prepare_shared_openclaw_message(agent=agent, content=event.text)
+            side = await record_side_question(
+                question, SideQuestionOrigin(agent, sender, session, conversation.reply_session)
+            )
+            if side.finished_at is None:
+                await charge_conversation_quota(sender)
+                await ensure_workspace_within_quota(agent)
+                await charge_agent_daily_message(agent)
+            return AcceptedChannelEvent(replayed=False)
         await charge_conversation_quota(sender)
         prepared = await prepare_shared_openclaw_message(
             agent=agent, content=event.text if content is None else content

@@ -42,7 +42,7 @@ from app.services.channels.channel_media import ChannelMediaError
 from app.services.guest_identity import GuestIdentity, GuestOwnershipError, GuestResolutionCache, resolve_guest
 from app.services.openclaw_native_capacity import native_capacity, shutdown_native_capacity
 from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
-from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
+from app.services.openclaw_update_gate import OpenClawUpdateInProgressError, OpenClawUpdateRequiredError
 from app.services.storage import LocalStorageBackend
 from app.services.turn_timing import AdapterTiming, TurnTimeline
 from guest_identity_fakes import Docker, Guest, owned_guest
@@ -1429,6 +1429,16 @@ async def test_every_native_turn_rebuilds_identity_from_stored_records(monkeypat
         named = {user.display_name for user in (first, second, creator) if user.display_name in prompt}
         assert named == ({sender.display_name} if sender else set())
         assert (str(sender.id) in prompt) if sender else all(str(user.id) not in prompt for user in turn.users.values())
+        # The guest image's knowledge-guard reads this exact line and saves the customer's facts under that name.
+        speakers = [
+            line for line in prompt.splitlines() if line.startswith("- Knowledge attribution for this customer: ")
+        ]
+        expected = (
+            [f"- Knowledge attribution for this customer: {sender.display_name} (user {str(sender.id)[:8]})"]
+            if sender
+            else []
+        )
+        assert speakers == expected
 
 
 @pytest.mark.asyncio
@@ -1862,3 +1872,138 @@ async def test_a_deadline_during_the_adapter_staging_ends_the_pause_before_its_e
     assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, None, "deadline")
     assert calls == []
     assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+def side_answer(question_id: str, **fields: object) -> str:
+    return json.dumps(
+        {
+            "version": 1,
+            "kind": "side_answer",
+            "messageId": question_id,
+            "result": "answered",
+            "text": "Because.",
+            "code": None,
+            **fields,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_ask_side_question_stages_the_request_and_returns_the_answer(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    question_id = uuid4()
+    calls = answer_pause(monkeypatch, tmp_path, side_answer)
+    answer = await rpc.ask_side_question(turn.agent, question_id, "agent:main:hook:maraclaw:key", "why?", 120)
+    assert answer == rpc.SideAnswer("Because.", None)
+    [(request, seconds)] = calls
+    # No `message`: an adapter staged by an older engine refuses this request instead of running it as a turn.
+    assert request == {
+        "version": 1,
+        "op": "side_question",
+        "messageId": str(question_id),
+        "sessionKey": "agent:main:hook:maraclaw:key",
+        "question": "why?",
+        "timeoutSeconds": 120,
+    }
+    # The adapter's own limits, 10 s to connect and 10 s to abort, end before the exec's.
+    assert 120 + 20 < seconds <= 120 + 60
+    assert (turn.gate_calls, turn.executed) == (1, 0)
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            lambda question_id: side_answer(question_id, result="failed", text="No key.", code="side_failed"),
+            rpc.SideAnswer("No key.", "side_failed"),
+            id="failed",
+        ),
+        pytest.param(lambda _question_id: "not json", rpc.SideAnswer("", "invalid_output"), id="not-json"),
+        pytest.param(
+            lambda _question_id: side_answer(str(uuid4())), rpc.SideAnswer("", "invalid_output"), id="other-question"
+        ),
+        pytest.param(
+            lambda question_id: side_answer(question_id, code="side_failed"),
+            rpc.SideAnswer("", "invalid_output"),
+            id="answered-with-a-code",
+        ),
+        pytest.param(
+            lambda question_id: side_answer(question_id, result="failed"),
+            rpc.SideAnswer("", "invalid_output"),
+            id="failed-without-a-code",
+        ),
+        # What an adapter staged by an older engine prints for an operation it does not know.
+        pytest.param(
+            lambda question_id: json.dumps(
+                {
+                    "version": 1,
+                    "messageId": question_id,
+                    "kind": "not_admitted",
+                    "admission": "not_submitted",
+                    "code": "invalid_request",
+                }
+            ),
+            rpc.SideAnswer("", "invalid_output"),
+            id="older-adapter",
+        ),
+    ],
+)
+async def test_ask_side_question_reads_only_its_own_adapter_line(monkeypatch, tmp_path, answer, expected):
+    turn = _Turn(monkeypatch, tmp_path)
+    _ = answer_pause(monkeypatch, tmp_path, answer)
+    assert await rpc.ask_side_question(turn.agent, uuid4(), "key", "why?", 120) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("condition", "code"),
+    [
+        ("stopped", "guest_unavailable"),
+        ("no_client", "guest_unavailable"),
+        ("changed", "agent_changed"),
+        ("upgrading", "openclaw_update_in_progress"),
+        ("required", "openclaw_update_required"),
+        ("exec", "exec_timeout"),
+    ],
+)
+async def test_ask_side_question_that_cannot_reach_the_guest_says_why(monkeypatch, tmp_path, condition, code):
+    turn = _Turn(monkeypatch, tmp_path)
+    calls = answer_pause(monkeypatch, tmp_path, side_answer)
+    match condition:
+        case "stopped":
+            stopped = owned_guest(SimpleNamespace(running=False, status="exited", restarting=False))
+            monkeypatch.setattr(rpc, "resolve_guest", lambda *_: stopped)
+        case "no_client":
+            monkeypatch.setattr(agent_manager, "docker_client", None)
+        case "changed":
+            changed = AgentRecord(id=turn.agent.id, name="test", creator_id=uuid4(), tenant_id=turn.agent.tenant_id)
+            monkeypatch.setattr(rpc.agent_dao, "get", AsyncMock(return_value=changed))
+        case "upgrading":
+            turn.gate_error = OpenClawUpdateInProgressError()
+        case "required":
+            turn.gate_error = OpenClawUpdateRequiredError(uuid4())
+        case _:
+
+            def late(_question_id):
+                raise ObservationTimeout
+
+            _ = answer_pause(monkeypatch, tmp_path, late)
+    assert await rpc.ask_side_question(turn.agent, uuid4(), "key", "why?", 120) == rpc.SideAnswer("", code)
+    assert calls == []
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+async def test_a_side_question_runs_on_its_own_threads(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    threads: list[str] = []
+
+    def answer(question_id: str) -> str:
+        threads.append(current_thread().name)
+        return side_answer(question_id)
+
+    _ = answer_pause(monkeypatch, tmp_path, answer)
+    _ = await rpc.ask_side_question(turn.agent, uuid4(), "key", "why?", 120)
+    assert [name.rpartition("_")[0] for name in threads] == ["side-question-lane"]

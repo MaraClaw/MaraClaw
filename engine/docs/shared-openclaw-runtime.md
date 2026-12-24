@@ -161,11 +161,14 @@ unchanged). A claim refused before any RPC also paces its requested lane on
 `reconnecting`; the input stays pending. The refusals a claim raises pace the lane
 the same way: an active or required upgrade, a pending company-transfer cleanup, an
 expired agent and an agent that may not take new work. The end of an upgrade run, a
-completed transfer cleanup, a renewed expiry (`PATCH /api/agents/{id}`) and every
-published guest, so also a restart after a billing stop, forget the agent's pacing in
-their own process and wake its lanes. An empty, active, not-yet-due, lost,
-missing-lane or cancelled claim leaves pacing untouched. Any terminal or uncertain
-outcome clears it; a restart or another instance starts again at one second.
+completed transfer cleanup, a renewed expiry (`PATCH /api/agents/{id}`), the
+reactivation of the agent's owner, an ownership transfer and every published guest
+forget the agent's pacing in their own process and wake its lanes. A published guest
+covers a restart after a billing stop, and a reactivated company or ordinary member
+too: their agents were stopped with them and need a start. An empty, active,
+not-yet-due, lost, missing-lane or cancelled claim leaves pacing untouched. Any
+terminal or uncertain outcome clears it; a restart or another instance starts again
+at one second.
 An uncertain head blocks its lane until a conclusive completion or one of the exact
 restart shapes above settles it; an engine-side `agent.wait` does not (see the `bootId` paragraph below). Any operator recovery must first establish that no old guest
 execution remains; a detached Gateway run is not proven cancelled by stopping the
@@ -252,33 +255,46 @@ Skill Workshop off, see `guest-containers.md`), and drops the retired embedding-
 `memory.search` and `agents.defaults.memorySearch` from existing configs. Knowledge grants
 memory only to a session with a durable chat type: every MaraClaw session is a direct,
 owner-private session, so all users of one agent share that agent's single Knowledge vault.
-A fact one user's turn saves is visible to every other user of the same agent. Retrieval is
-keyword search (SQLite FTS5); no embedding service is involved. Native `web_search` and
+A fact one user's turn saves is visible to every other user of the same agent. To keep it clear
+whose fact it is, `build_identity_context` adds the line `- Knowledge attribution for this customer:
+<name> (user <first 8 characters of the ID>)` to every turn with a bound sender, and the guest image's
+`knowledge-guard` saves the customer's words under that name whatever the model wrote. The guard matches the
+wording exactly, so change both sides together. Task goals carry no identity context and keep the model's name, and
+a correction made with `knowledge_correct` from the user's own words is always attributed to `User` by Knowledge itself.
+Retrieval is keyword search (SQLite FTS5); no embedding service is involved. Native `web_search` and
 `web_fetch` are denied and disabled: agents use the Tavily skills, which call the engine's
 Tavily proxy, and pass the pages they fetched to `deep_research` as documents.
 
 The generated config sets `tools.codeMode` to `{"enabled": true, "executor": "quickjs"}` for tool-capable embedded
 runs ([policy](guest-containers.md#ports-and-durable-failures)). The model sends JavaScript to `exec`, uses `wait` for
-suspended runs, and calls `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record` and
-`deep_research` as async globals; `catalog.search(...)` handles discovery, MCP tools sit under the `MCP` namespace and
+suspended runs, and calls `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record`,
+`knowledge_correct` and `deep_research` as async globals; `catalog.search(...)` handles discovery, MCP tools sit under the `MCP` namespace and
 tool denials and visibility still apply. The opt-in [guest memory test](../tests/test_openclaw_native_memory.py) runs a
 disposable guest with the generated config and a scripted model. It checks that `exec` takes `code` and `wait` takes
 `runId`, and that a second user of the same agent can recall a fact saved through `exec` without seeing the first
 user's conversation. Its second case sets `tools.codeMode` to `false` and
-finds `knowledge_remember` and `knowledge_grep` listed by name.
+finds `knowledge_remember`, `knowledge_grep` and `knowledge_correct` listed by name.
 
-`tools.toolSearch.exclude` keeps those five tools listed by name for runs that use Tool Search, which still defers
+`tools.toolSearch.exclude` keeps those six tools listed by name for runs that use Tool Search, which still defers
 other schemas; Code Mode does not use it. Observed on that surface: with every Knowledge tool deferred, a live turn
 saved "remember this" to `MEMORY.md`, which Knowledge never reads; with `deep_research` deferred, a live turn had to
 build its nested `request` inside `dispatch_action`'s open `args`. All six calls put `budget` inside `sources` (the
 first also put `sources` beside `request`); the last three, sent after `tool_describe` returned the full schema, were
-`args` strings missing the `}` that closes `sources`. The guest image's `knowledge-soul.md` and `tavily-soul.md` give
-the matching Tool Search guidance. The config fingerprint prefix is `native-gateway-rpc-v4`; a different fingerprint
-rewrites the file.
+`args` strings missing the `}` that closes `sources`. The memory rules of the guest image's `knowledge-guard` and its
+`tavily-soul.md` give the matching Tool Search guidance. The config fingerprint prefix is `native-gateway-rpc-v4`; a
+different fingerprint rewrites the file.
 
 OpenClaw 2026.12.15 can expose up to eight priority Knowledge tools directly, depending on the
 space other plugins use. On the Tool Search surface keep the explicit exclusions above: a tool in the model's list
 must be called by name, not through `dispatch_action`.
+
+The guest image's `knowledge-guard` puts its memory rules into the system prompt of every user turn, so they no longer
+depend on a soul that points at `skills-soul.md`. It sends a `knowledge_remember` back until the turn has searched
+Knowledge, and when a turn that should have saved something did not, it queues a note for the session's next turn. After
+an agent's first save it creates OpenClaw's weekly Knowledge review as an automation in the guest: one model run per
+agent each Sunday, on the agent's primary model. That run is not an engine turn, so nothing about it, its model use
+included, reaches the engine's records. Setting `plugins.entries.knowledge.config.maintenance.enabled` to `false` before
+the first save prevents it, together with the nightly relink.
 
 For `knowledge_remember`, quote one continuous passage from the current user message in `excerpt`.
 Adding a speaker label that was not in the message causes the save to fail, both in Code Mode and with
@@ -855,12 +871,65 @@ gateway row with a pinned `im` intent.
 - A brand-new chat whose first message is a command is titled `/goal ...`.
 - web-e needs no change: the ack and the notice are ordinary assistant messages.
 
+## Chat side questions
+
+`/btw <question>`, or `/side`, asks the guest about a chat beside its turns (surfaces and limits:
+[channels](channels.md#side-questions-btw-and-side)). It is not a turn: there is no `gateway_messages` row for the
+question, no lane and no `chunk`, and the web socket gets no `status` `thinking` frame.
+
+`chat_side_command.py` parses the command. `chat_submissions.accept_submission` and
+`channels/submissions.accept_channel_event` call `chat_side_question.record_side_question` in the transaction that
+accepts the message. It inserts one `chat_side_questions` row and either leaves it open or, for a fixed reply, stores
+the answer at once. The partial unique index `uq_chat_side_questions_open` allows one open row per member and agent.
+After the commit the accepting process runs `answer_side_question`:
+
+- It waits for one of two slots per guest and engine process (`GUEST_SLOTS`), then for one of the eight the process has,
+  one per thread of `SIDE_QUESTION_LANE`. Both waits count against the question's 300 seconds (`ANSWER_SECONDS`).
+- `ask_side_question` runs the adapter with `op: side_question` on the threads of that lane, so it does not wait for
+  turns. The adapter sends one `chat.send` whose text is `/btw <question>` to the guest session of the
+  chat: the reply binding for a web chat and for a direct message (whose turns run in the canonical web session), the
+  session id for a group. A slash that starts a word in the question gets a leading U+200B, or OpenClaw would read
+  `/model` or `/think` there as a directive and change the chat's settings; the control characters OpenClaw deletes
+  before it looks for directives are deleted first. On the deadline the adapter aborts that
+  run by its id, which leaves the running turn alone. It does not reconnect: a lost socket fails the question.
+- The answer is redacted like any reply. The reply, `finished_at` and, for a provider chat, the gateway row and its
+  `im` intent commit together, under the lock a clear takes, so a cleared chat gets no answer. The organization is
+  locked before the agent, the order of an access change, so the two cannot deadlock. The asker must still have access,
+  and an answer from a guest conversation the chat no longer has is replaced by the "ask again" text.
+- While the runtime cleanup of a company transfer is pending (423), nobody can tell who may read the answer. The answer
+  is dropped, the question stays open, and the recovery pass tries again every 60 seconds (`RETRY_SECONDS`).
+
+A guest below OpenClaw 2026.12.18 is sent nothing (`gateway_outdated`): 2026.12.17 answers a side question without the
+agent's instructions and ignores its timeout. OpenClaw's own words for a failure go to the log, never to the chat.
+
+A process that shuts down hands its open question to the recovery pass by setting `expires_at` to now; one that dies
+leaves it to expire after 420 seconds (`EXPIRY_SECONDS`). The `chat_side_question` worker loop answers expired rows with
+"ask again" once and never asks the guest a second time.
+
+On the wire the echo of the question is a user `done` whose `turn_id` is its own `message_id`, and the answer is an
+assistant `done` whose `message_id`, `entry_id` and `turn_id` are the answer's id and whose `client_submission_id` is the
+question's. A resent submission is never asked or charged again and gets a stored answer back. History rows of both
+carry `side_question_id`, the `message_id` of the question; a question that ended without an answer, because the asker
+had lost access, carries none, so web-e does not wait for one. Readers that feed chat history to an agent leave both rows
+out: the `on_message` triggers (`trigger_runtime/message_watch.py`) and the OKR outreach context.
+
+Limits:
+
+- OpenClaw answers from the saved conversation with the session's model. It may run read-only tools; a call that would
+  change files or state is refused. A session on the Codex harness keeps that harness's own tools, writes included
+  (OpenClaw's `docs/tools/btw.md`, not run). The engine does not block that.
+- A side question uses the primary model even while the turn runs on a fallback, and it is missing from the session's
+  usage totals.
+- During a rollout an engine process that does not know the command queues it as an ordinary turn.
+
 ## Delayed terminal assistant replies
 
 The required worker loop `openclaw_delayed_replies` reads the pinned OpenClaw
 2026.11.1 `agents/main/agent/openclaw-agent.sqlite` below the agent's mounted data
 root. It opens SQLite read-only against the live WAL; it does not copy only the
 main database, use `immutable`, extend the native socket lifetime or invoke a model.
+On a Mac development host OpenClaw 2026.12.18 has a rollback journal instead of a WAL, and a
+read during a commit can fail; the next pass reads again ([OpenClaw updates](openclaw-updates.md)).
 It pages groups of 20 agents, reading up to 100 transcript rows per binding over
 one contained connection per agent. Each sweep has a two-second budget checked
 between agent groups, with a two-second scan interval and per-query read deadline.

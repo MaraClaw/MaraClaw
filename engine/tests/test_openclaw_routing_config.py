@@ -165,6 +165,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                     "maxConcurrent": 2,
                     "runTimeoutSeconds": 900,
                 },
+                "embeddedAgent": {"cyberFailover": {"mode": "off"}},
             }
         },
         "plugins": {"entries": {"skill-workshop": {"config": {"autonomous": {"mode": "off"}}}}},
@@ -197,6 +198,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                     {"source": "openclaw", "name": "knowledge_grep"},
                     {"source": "openclaw", "name": "knowledge_lookup"},
                     {"source": "openclaw", "name": "knowledge_record"},
+                    {"source": "openclaw", "name": "knowledge_correct"},
                     {"source": "openclaw", "name": "deep_research"},
                 ]
             },

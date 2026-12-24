@@ -21,6 +21,8 @@ from app.db.session import connection_ctx
 from app.records.user import UserRecord
 from app.services.admin_audit import field_change, write_admin_audit
 from app.services.company_capacity import require_account_slot
+from app.services.openclaw_release_backoff import release_backoff
+from app.services.openclaw_routing import wake_agent_lanes
 from app.services.tenant_provisioning import AdminEmailTakenError
 
 
@@ -310,6 +312,17 @@ async def apply_user_assignment(
     return updated
 
 
+async def _wake_owned_agents(owner_id: UUID) -> None:
+    """Claims refused for the inactive owner paced these lanes: their held turns run now, not after that wait.
+
+    Deactivating an admin leaves the owned agents running, also when that admin is a member by now. A company or a
+    member is deactivated with its agents stopped, and the start they need forgets their pacing itself.
+    """
+    for agent in await agent_dao.list_for_creator(owner_id):
+        release_backoff.forget_agent(agent.id)
+        wake_agent_lanes(agent)
+
+
 async def set_peer_admin_active(
     *,
     actor: UserRecord,
@@ -374,6 +387,8 @@ async def set_peer_admin_active(
         if target.role == UserRole.PLATFORM_ADMIN and target.identity is not None:
             _ = await identity_dao.update(db_obj=target.identity, obj_in={"is_active": is_active})
 
+    if is_active:
+        await _wake_owned_agents(target.id)
     await write_admin_audit(
         actor=actor,
         action="user_activate" if is_active else "user_deactivate",
@@ -432,6 +447,8 @@ async def set_end_user_active(
 
             schedule_container_stops(to_stop)
 
+    if is_active:
+        await _wake_owned_agents(target.id)
     await write_admin_audit(
         actor=actor,
         action="user_activate" if is_active else "user_deactivate",

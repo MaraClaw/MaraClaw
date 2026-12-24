@@ -774,6 +774,9 @@ class AgentManager:
             "maxConcurrent": 2,
             "runTimeoutSeconds": 900,
         }
+        # Since 2026.12.18 OpenClaw sends a turn the provider refused for safety to the fallback model, with recent
+        # history, and the session stays there. A member cannot undo that, so the refusal is the answer.
+        defaults["embeddedAgent"] = {"cyberFailover": {"mode": "off"}}
         if settings.OPENCLAW_ANTHROPIC_CACHE_RETENTION is not None:
             for ref, entry in aliases.items():
                 if ref.startswith(("anthropic/", "anthropic-vertex/")) and isinstance(entry, dict):
@@ -881,7 +884,8 @@ class AgentManager:
             # Agents shared across users keep one private conversation per user: session tools see only their own.
             "sessions": {"visibility": "self"},
             # These exclusions apply only to runs using Tool Search instead of Code Mode. With Knowledge deferred, agents
-            # wrote "remember this" requests to MEMORY.md, which Knowledge never reads, so these four stay visible.
+            # wrote "remember this" requests to MEMORY.md, which Knowledge never reads, so these five stay visible. The
+            # image's memory rules name knowledge_correct for changed facts; Code Mode lists it without help.
             # deep_research stays visible too, so the model sees its full nested schema and can call it directly instead
             # of building `request` inside dispatch_action's open `args`. In a live run all six dispatch_action calls
             # put `budget` inside `sources`, three of them after tool_describe returned the full schema; those three
@@ -894,6 +898,7 @@ class AgentManager:
                         "knowledge_grep",
                         "knowledge_lookup",
                         "knowledge_record",
+                        "knowledge_correct",
                         "deep_research",
                     )
                 ]

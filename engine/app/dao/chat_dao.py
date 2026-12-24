@@ -628,12 +628,16 @@ class ChatMessageDAO(BaseDAO[ChatMessageRecord]):
         content: str,
         participant_id: UUID | None,
     ) -> bool:
-        """Insert an assistant row under a caller-chosen id; ``False`` when that id already names a row."""
+        """Insert an assistant row under a caller-chosen id; ``False`` when that id already names a row.
+
+        Its time is the insert's, not the transaction's start, so it sorts after a message stored earlier in the same one.
+        """
         async with self.session() as db:
             row = await db.fetchone(
-                "INSERT INTO chat_messages (id, user_id, agent_id, role, content, conversation_id, participant_id) "
+                "INSERT INTO chat_messages "
+                "(id, user_id, agent_id, role, content, conversation_id, participant_id, created_at) "
                 "VALUES (%(id)s, %(user_id)s, %(agent_id)s, 'assistant', %(content)s, %(conversation_id)s, "
-                "%(participant_id)s) ON CONFLICT (id) DO NOTHING RETURNING id",
+                "%(participant_id)s, clock_timestamp()) ON CONFLICT (id) DO NOTHING RETURNING id",
                 {
                     "id": message_id,
                     "user_id": user_id,

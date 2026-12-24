@@ -24,12 +24,14 @@ from app.core.logging import logger, set_trace_id
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
+from app.records.chat_side_question import ChatSideQuestionRecord
 from app.records.user import UserRecord
 from app.runtime.tasks import cancel_tasks
 from app.schemas.chat_wire import ChatEventType, ChatRejectionReason, serialize_chat_server_event
 from app.services import chat_tickets
 from app.services.chat_goal_web import answer_goal_command
 from app.services.chat_persist import persist_chat_message
+from app.services.chat_side_question import side_answer_event
 from app.services.chat_submission_window import SubmissionWindow
 from app.services.chat_submissions import (
     AcceptedSubmission,
@@ -957,7 +959,8 @@ class WebSocketChatHandler:
                 },
             )
             if not accepted.replayed:
-                self.current_user_text = submission.content
+                if accepted.side is None:
+                    self.current_user_text = submission.content
                 if accepted.canonical:
                     # Echo the turn to the owner's other tabs; only the owner's sockets may receive it.
                     _ = await manager.send_to_session(
@@ -970,6 +973,8 @@ class WebSocketChatHandler:
                             "message_id": str(accepted.message.id),
                             "client_submission_id": str(submission.client_submission_id),
                             "session_id": self.conv_id,
+                            # Without a turn id a client reads the echo as the end of the turn it is showing.
+                            **({"turn_id": str(accepted.message.id)} if accepted.side is not None else {}),
                             **(
                                 {"attachments": [ref.as_dict() for ref in accepted.message.attachments]}
                                 if accepted.message.attachments is not None and accepted.message.attachments
@@ -978,13 +983,25 @@ class WebSocketChatHandler:
                         },
                         user_id=str(self.user.id),
                     )
-                if accepted.command is None:
+                if accepted.command is None and accepted.side is None:
                     await _send_chat_event(self.websocket, {"type": ChatEventType.STATUS, "content": "thinking"})
             if accepted.command is not None:
                 await self._answer_goal_command(accepted)
+            if accepted.side is not None and accepted.side.finished_at is not None:
+                await self._send_side_answer(accepted.side, replayed=accepted.replayed)
             return True
         await _send_chat_event(self.websocket, rejection)
         return True
+
+    async def _send_side_answer(self, side: ChatSideQuestionRecord, *, replayed: bool) -> None:
+        """Send the stored answer of a side question: a new fixed reply to all tabs of the owner, a resent one here."""
+        event = await side_answer_event(side)
+        if event is None:
+            return
+        if replayed:
+            await _send_chat_event(self.websocket, event)
+        else:
+            _ = await manager.send_to_session(str(self.agent_id), self.conv_id, event, user_id=str(self.user.id))
 
     async def _answer_goal_command(self, accepted: AcceptedSubmission) -> None:
         """Answer a consumed ``/goal`` command after its accept commit; the ack reaches this socket exactly once."""

@@ -62,13 +62,14 @@ CLEANUP_RETRY_SECONDS: Final = 0.25
 STORAGE_ERRORS: Final = (BotoCoreError, ClientError, OSError, RuntimeError, ValueError)
 
 _WORK_DIR = "_state_snapshots"
-# The mirror's tree and the volatile roots, then the managed state roots `openclaw backup create` omits (2026.12.1).
+# The mirror's tree and the volatile roots, then the managed state roots `openclaw backup create` omits (2026.12.18).
 _SKIPPED_ROOTS = frozenset(
     {
         "workspace",
         "logs",
         "tmp",
         "plugin-skills",
+        ".pnpm-store",
         "dev",
         "git",
         "git-install",
@@ -78,9 +79,9 @@ _SKIPPED_ROOTS = frozenset(
         "tools",
     }
 )
-# What `openclaw backup create` leaves out of an archive of the state directory (2026.12.1): the roots above except `logs`,
-# of which only these files are left out.
-_ARCHIVE_OMITTED_ROOTS = _SKIPPED_ROOTS - {"logs"}
+# What `openclaw backup create` leaves out of an archive of the state directory: the roots above except `logs`, of which
+# only these files are left out, and `.pnpm-store`, which guests older than 2026.12.18 still pack.
+_ARCHIVE_OMITTED_ROOTS = _SKIPPED_ROOTS - {"logs", ".pnpm-store"}
 _ARCHIVE_OMITTED_LOGS = (".log", ".jsonl")
 _SIDECARS = ("-wal", "-shm", "-journal")
 _STAMP = "%Y%m%dT%H%M%S%f"

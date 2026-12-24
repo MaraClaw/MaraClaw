@@ -107,6 +107,29 @@ async def test_recent_messages_are_three_per_person_oldest_first_and_cut_to_120_
     assert cy.id not in found
 
 
+async def test_recent_messages_leave_out_side_questions_and_their_answers(broadcast_db: PersistenceDB):
+    # Given an ordinary message before a side question and its answer.
+    world = await okr_world(broadcast_db)
+    ana = await member(broadcast_db, world.tenant_id)
+    for hour, (role, text) in enumerate([("user", "report sent"), ("user", "/btw why?"), ("assistant", "Because.")]):
+        await chat_message(broadcast_db, world, ana.id, text, NOON + timedelta(hours=hour), role=role)
+    await broadcast_db.admin.execute(
+        "WITH chat AS (INSERT INTO chat_sessions (id, agent_id, user_id, title) "
+        "VALUES (gen_random_uuid(), %(agent)s, %(user)s, 'Web') RETURNING id) "
+        "INSERT INTO chat_side_questions (id, agent_id, user_id, session_id, reply_session_id, message_id, answer_id, "
+        "question, expires_at, finished_at) SELECT q.id, %(agent)s, %(user)s, chat.id, chat.id, q.id, a.id, 'why?', "
+        "now(), now() FROM chat, chat_messages q, chat_messages a "
+        "WHERE q.content = '/btw why?' AND a.content = 'Because.'",
+        {"agent": world.agent_id, "user": ana.id},
+    )
+
+    # When her recent messages are read.
+    found = await context.recent_messages(world.agent_id, [ana.id])
+
+    # Then only the ordinary message is there.
+    assert [message.content for message in found[ana.id]] == ["report sent"]
+
+
 async def test_company_objectives_keep_five_with_four_key_results_each_in_creation_order(broadcast_db: PersistenceDB):
     # Given six company objectives of five key results each, plus archived, personal and other-period objectives.
     world = await okr_world(broadcast_db)

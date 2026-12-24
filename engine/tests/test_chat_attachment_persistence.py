@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from app.api import chat_sessions
 from app.core.security import get_current_user
 from app.dao.chat_dao import chat_message_dao
+from app.dao.chat_side_question_dao import chat_side_question_dao
 from app.db import session
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
@@ -83,8 +84,10 @@ async def test_dao_jsonb_receipt_roundtrips_through_http_history_reload(monkeypa
     )
     monkeypatch.setattr(chat_sessions, "check_agent_access", AsyncMock(return_value=(agent, "use")))
     monkeypatch.setattr(chat_sessions.chat_session_dao, "get_for_agent_or_peer", AsyncMock(return_value=chat))
-    # The owner's reload marks the conversation read; this receipt cursor only serves attachment reads.
+    # The owner's reload marks the conversation read and looks up side questions; this receipt cursor only serves
+    # attachment reads.
     monkeypatch.setattr(chat_sessions.chat_session_dao, "update", AsyncMock())
+    monkeypatch.setattr(chat_side_question_dao, "questions_of", AsyncMock(return_value={}))
     app = FastAPI()
     app.include_router(chat_sessions.router)
     app.dependency_overrides[get_current_user] = lambda: user

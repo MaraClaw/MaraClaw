@@ -72,6 +72,15 @@ class OpenClawReplyDAO(BaseDAO[OpenClawReplyBinding]):
             )
             return OpenClawReplyBinding.from_row(row) if row is not None else None
 
+    async def lock_session_binding(self, session_id: UUID) -> UUID | None:
+        """The chat session's current binding, which no clear or transfer revokes before the caller's transaction ends."""
+        async with self.session() as db:
+            value = await db.fetchval(
+                "SELECT id FROM openclaw_reply_bindings WHERE session_id = %(session_id)s FOR SHARE",
+                {"session_id": session_id},
+            )
+            return uuid_from_row(value) if value is not None else None
+
     async def is_native_run(self, agent_id: UUID, run_id: str) -> bool:
         return run_id in await self.native_runs(agent_id, (run_id,))
 

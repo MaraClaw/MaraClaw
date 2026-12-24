@@ -514,6 +514,7 @@ export const workspace = {
   "Request login QR": "Yêu cầu đăng nhập QR",
   "WeChat login QR": "QR đăng nhập WeChat",
   "Thinking": "suy nghĩ",
+  "Waiting for the side answer…": "Đang chờ trả lời câu hỏi phụ…",
   "Session expired. Sign in again.": "Phiên đã hết hạn. Đăng nhập lại.",
   "This agent is expired or you cannot use it.": "Trợ lý này đã hết hạn hoặc bạn không thể sử dụng nó.",
   "Sign in again to send.": "Đăng nhập lại để gửi.",
