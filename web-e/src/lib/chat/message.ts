@@ -4,6 +4,8 @@ export type ChatJsonValue = string | number | boolean | null | readonly ChatJson
 export type ChatMessage = {
   readonly client_submission_id?: string | null
   readonly message_id?: string
+  /** Set on a side question and on its answer: the `message_id` of the question. */
+  readonly side_question_id?: string
   readonly entry_id?: string
   readonly role: string
   readonly content: string

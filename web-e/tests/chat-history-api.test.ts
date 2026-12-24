@@ -79,6 +79,19 @@ test('chat history preserves attachment and receipt identities and strips unknow
   assert.deepEqual(page.items, [row])
 })
 
+test('chat history keeps the side question identity on the question and on its answer', async (context) => {
+  // Given
+  const question = { entry_id: 'question', message_id: 'question', role: 'user', content: '/btw why?', side_question_id: 'question' }
+  const answer = { entry_id: 'answer', message_id: 'answer', role: 'assistant', content: 'Side question: why?', side_question_id: 'question' }
+  context.mock.method(globalThis, 'fetch', async () => Response.json({
+    items: [question, answer], next_cursor: null, has_more: false, revision: null,
+  }))
+  // When
+  const page = await listChatHistoryPage(historyTarget)
+  // Then
+  assert.deepEqual(page.items, [question, answer])
+})
+
 const toolArguments: readonly ChatJsonValue[] = [
   { query: 'report', filters: { active: true, count: 3, omitted: null }, scopes: ['team', { id: 7 }] },
   [null, false, 0, ''], null, true, 42, 'query',
