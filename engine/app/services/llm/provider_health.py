@@ -21,16 +21,24 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
-from typing import final
+from typing import Final, final
 from uuid import UUID
 
 from app.config import get_settings
+from app.core import work_metrics
 from app.core.logging import logger
 from app.records.llm import LLMModelRecord
 
 from .base import LLMError
 from .failover import FailoverErrorType, classify_error
+from .registry import get_provider_spec
 from .retry_policy import LLMHTTPError
+
+_CALL_OUTCOMES: Final[dict[FailoverErrorType, work_metrics.Outcome]] = {
+    FailoverErrorType.RETRYABLE: "retryable",
+    FailoverErrorType.NON_RETRYABLE: "rejected",
+    FailoverErrorType.UNKNOWN: "error",
+}
 
 
 class Admission(StrEnum):
@@ -169,22 +177,33 @@ def ensure_available(model: LLMModelRecord) -> None:
         raise ProviderUnavailableError(tracker.retry_in(key))
 
 
+async def _timed_call[T](model: LLMModelRecord, call: Callable[[], Awaitable[T]]) -> T:
+    spec = get_provider_spec(model.provider)
+    with work_metrics.model_call(spec.provider if spec is not None else "other") as timing:
+        try:
+            return await call()
+        except Exception as error:
+            timing.outcome = _CALL_OUTCOMES[classify_error(error)]
+            raise
+
+
 async def guarded[T](model: LLMModelRecord, call: Callable[[], Awaitable[T]]) -> T:
     """Run one provider request under the model's circuit and report how it ended.
 
     Raises ``ProviderUnavailableError`` instead of calling while the circuit refuses. ``call`` does only the provider
     I/O. A retryable failure counts toward opening the circuit, an answer (success, or a 4xx other than 429) counts
-    as the provider being up, and anything else, cancellation included, only frees a probe slot.
+    as the provider being up, and anything else, cancellation included, only frees a probe slot. Every call that is
+    made is timed for ``GET /api/metrics``, one of a model without a row id too; a refused one is not.
     """
     key = model_key(model)
     if key is None:
-        return await call()
+        return await _timed_call(model, call)
     tracker = health_tracker()
     admission = tracker.admit(key)
     if admission is None:
         raise ProviderUnavailableError(tracker.retry_in(key))
     try:
-        result = await call()
+        result = await _timed_call(model, call)
     except Exception as error:
         _record_failure(model, key, admission, error)
         raise
