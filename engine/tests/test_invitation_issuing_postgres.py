@@ -28,9 +28,10 @@ from app.dao.invitation_code_dao import invitation_code_dao
 from app.dao.invitation_delivery_dao import invitation_delivery_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.tenant_email_dao import tenant_email_dao
-from app.db.errors import DbError
+from app.db.errors import DbError, UniqueViolationError
 from app.db.pool import close_pool, get_pool, init_pool
 from app.db.session import connection_ctx, get_connection
+from app.records.invitation_delivery import NewInvitationDelivery
 from app.schemas.schemas import UserInviteRequest
 from app.schemas.tenant_email import TenantEmailUpdate
 from app.services import email_config, invitation_email_worker, system_email_service
@@ -45,6 +46,7 @@ from invitation_fixtures import (
     sent_link,
     use_relay,
 )
+from okr_outreach_service_fixtures import count_statements
 from smtp_capture_server import SMTPScript, serve_smtp
 from smtp_sink_fixtures import SMTPSink, smtp_sink
 
@@ -375,6 +377,56 @@ async def test_a_failed_commit_leaves_neither_the_code_nor_its_email(
     assert await rows(scenario) == []
     assert await deliveries(scenario) == {}
     assert sends == []
+
+
+async def test_a_batch_of_invitations_is_written_by_one_statement(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    # Given working company SMTP, a public base, and a record of every statement from here on.
+    scenario = admission_scenario
+    await use_relay(scenario, 9)
+    monkeypatch.setattr(enterprise.platform_service, "get_public_base_url", AsyncMock(return_value=PUBLIC_BASE))
+    emails = [f"person-{number}@example.com" for number in range(50)]
+    statements = count_statements(monkeypatch)
+
+    # When an administrator invites all of them in one request.
+    response = await admin_client.post(INVITE, json={"emails": emails}, headers=scenario.headers(scenario.genesis))
+
+    # Then one statement wrote every code, and each address has its own code with its email pending.
+    assert response.status_code == 200, response.text
+    assert response.json() == {"invited": 50, **QUEUED}
+    assert len([statement for statement in statements if "INSERT INTO invitation_codes" in statement]) == 1
+    stored = await rows(scenario)
+    assert len({row["code"] for row in stored}) == len(stored) == 50
+    assert sorted(row["invited_email"] for row in stored) == sorted(emails)
+    assert {email: (entry.status, entry.code) for email, entry in (await deliveries(scenario)).items()} == {
+        row["invited_email"]: ("pending", row["code"]) for row in stored
+    }
+
+
+async def test_a_batch_with_a_clashing_code_stores_nothing(admission_scenario: AdmissionScenario):
+    # Given two invitations of one batch that carry the same code.
+    scenario = admission_scenario
+    items = [
+        NewInvitationDelivery(
+            code="CLASHING-CODE",
+            tenant_id=scenario.target_id,
+            invited_email=email,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            created_by=scenario.genesis.id,
+            public_base_url=PUBLIC_BASE,
+        )
+        for email in ("one@example.com", "two@example.com")
+    ]
+
+    # When the batch is issued.
+    with pytest.raises(UniqueViolationError) as refused:
+        await invitation_delivery_dao.issue_many(items)
+
+    # Then neither invitation was stored, not even the one that came first.
+    assert refused.value.constraint == "ix_invitation_codes_code"
+    assert await rows(scenario) == []
+    assert await deliveries(scenario) == {}
 
 
 async def test_competing_workers_skip_a_live_attempt_and_a_lapsed_owner_cannot_settle_its_successor(
