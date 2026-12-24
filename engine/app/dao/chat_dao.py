@@ -348,6 +348,30 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
             )
             return [ChatSessionRecord.from_row(row) for row in rows]
 
+    async def mark_read(self, *, session_id: UUID, read_at: datetime) -> None:
+        """Move the owner's read marker to ``read_at``, but only past a message they have not seen yet.
+
+        Unread means the same as in ``_build_unread_count_by_agent`` (``app/api/agents.py``), which counts the badge:
+        the same roles, and the same date for a chat never read. Change both together, or a badge outlives its chat.
+        """
+        async with self.session() as db:
+            await db.execute(
+                """
+                UPDATE chat_sessions AS cs
+                SET last_read_at_by_user = %(read_at)s
+                WHERE cs.id = %(session_id)s
+                  AND EXISTS (
+                    SELECT 1
+                    FROM chat_messages AS cm
+                    WHERE cm.conversation_id = cs.id::text
+                      AND cm.role IN ('assistant', 'system', 'tool_call')
+                      AND cm.created_at > COALESCE(cs.last_read_at_by_user, TIMESTAMPTZ '1970-01-01 00:00:00+00')
+                      AND cm.created_at <= %(read_at)s
+                  )
+                """,
+                {"session_id": session_id, "read_at": read_at},
+            )
+
     async def counts_by_created_day(self, start: datetime | date, end: datetime | date) -> dict[date, int]:
         async with self.session() as db:
             rows = await db.fetchall(

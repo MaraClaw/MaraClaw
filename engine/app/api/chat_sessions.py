@@ -406,10 +406,7 @@ async def get_session_messages(
         and not session.is_group
         and session.source_channel not in ("agent", "trigger")
     ):
-        _ = await chat_session_dao.update(
-            db_obj=session,
-            obj_in={"last_read_at_by_user": read_at},
-        )
+        await chat_session_dao.mark_read(session_id=session.id, read_at=read_at)
     return await project_messages(messages, session.source_channel)
 
 
@@ -459,9 +456,6 @@ async def get_session_messages_page(
         and not session.is_group
         and session.source_channel not in ("agent", "trigger")
     ):
-        _ = await chat_session_dao.update(
-            db_obj=session,
-            obj_in={"last_read_at_by_user": read_at},
-        )
+        await chat_session_dao.mark_read(session_id=session.id, read_at=read_at)
 
     return page

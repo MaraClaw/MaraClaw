@@ -112,9 +112,9 @@ class HistoryHarness:
         self.projections += 1
         return await project_messages(messages, source)
 
-    async def mark_read(self, *, db_obj: ChatSessionRecord, obj_in: dict[str, datetime]) -> ChatSessionRecord:
-        self.read_marks.append(obj_in["last_read_at_by_user"])
-        return db_obj
+    async def mark_read(self, *, session_id: UUID, read_at: datetime) -> None:
+        assert session_id == self.session.id
+        self.read_marks.append(read_at)
 
     async def side_questions(self, _ids: Sequence[UUID]) -> dict[UUID, UUID]:
         return {}
@@ -130,7 +130,7 @@ async def history_http(
     harness = HistoryHarness(fake_cache)
     monkeypatch.setattr(chat_sessions, "check_agent_access", harness.access)
     monkeypatch.setattr(chat_session_dao, "get_for_agent_or_peer", harness.session_for_agent)
-    monkeypatch.setattr(chat_session_dao, "update", harness.mark_read)
+    monkeypatch.setattr(chat_session_dao, "mark_read", harness.mark_read)
     monkeypatch.setattr(chat_message_dao, "history_revision", harness.current_revision)
     monkeypatch.setattr(chat_message_dao, "list_session_page", harness.page)
     monkeypatch.setattr(chat_message_dao, "list_session_after", harness.after)

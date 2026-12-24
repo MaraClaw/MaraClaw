@@ -86,7 +86,7 @@ async def test_dao_jsonb_receipt_roundtrips_through_http_history_reload(monkeypa
     monkeypatch.setattr(chat_sessions.chat_session_dao, "get_for_agent_or_peer", AsyncMock(return_value=chat))
     # The owner's reload marks the conversation read and looks up side questions; this receipt cursor only serves
     # attachment reads.
-    monkeypatch.setattr(chat_sessions.chat_session_dao, "update", AsyncMock())
+    monkeypatch.setattr(chat_sessions.chat_session_dao, "mark_read", AsyncMock())
     monkeypatch.setattr(chat_side_question_dao, "questions_of", AsyncMock(return_value={}))
     app = FastAPI()
     app.include_router(chat_sessions.router)
