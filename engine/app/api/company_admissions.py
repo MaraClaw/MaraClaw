@@ -10,7 +10,7 @@ from app.records.user import UserRecord
 from app.schemas.company_admission import AdmissionDecision, ApplicantPage, RequestDetail, RequestSummary, ReviewPage
 from app.services.company_admission_cursor import ApplicantCursor, ReviewCursor
 from app.services.company_admission_decisions import decide
-from app.services.company_admissions import detail, require_genesis, summarize, withdraw_request
+from app.services.company_admissions import detail, detail_many, require_genesis, summarize_many, withdraw_request
 
 router = APIRouter(prefix="/company-admissions", tags=["company-admissions"])
 router.include_router(transfers_router)
@@ -20,7 +20,7 @@ router.include_router(transfers_router)
 async def mine(
     limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), user: UserRecord = Depends(get_current_user)
 ):
-    return [await summarize(item) for item in await admissions.list_mine(user.id, limit=limit, offset=offset)]
+    return await summarize_many(await admissions.list_mine(user.id, limit=limit, offset=offset))
 
 
 @router.get("/mine/page", response_model=ApplicantPage)
@@ -47,7 +47,7 @@ async def mine_page(
         next_cursor = ApplicantCursor(
             version=1, kind="applicant", user_id=applicant.id, status=status, created_at=last.created_at, id=last.id
         ).encode()
-    return ApplicantPage(items=[await summarize(item) for item in items], next_cursor=next_cursor)
+    return ApplicantPage(items=await summarize_many(items), next_cursor=next_cursor)
 
 
 @router.get("/review", response_model=list[RequestDetail])
@@ -60,10 +60,7 @@ async def review(
     reviewer = await require_genesis(user.id)
     if reviewer.tenant_id is None:
         raise HTTPException(403, "Company membership required")
-    return [
-        await detail(item)
-        for item in await admissions.list_review(reviewer.tenant_id, status, limit=limit, offset=offset)
-    ]
+    return await detail_many(await admissions.list_review(reviewer.tenant_id, status, limit=limit, offset=offset))
 
 
 @router.get("/review/page", response_model=ReviewPage)
@@ -92,7 +89,7 @@ async def review_page(
         next_cursor = ReviewCursor(
             version=1, tenant_id=reviewer.tenant_id, status=status, created_at=last.created_at, id=last.id
         ).encode()
-    return ReviewPage(items=[await detail(item) for item in items], next_cursor=next_cursor)
+    return ReviewPage(items=await detail_many(items), next_cursor=next_cursor)
 
 
 @router.get("/{request_id}", response_model=RequestDetail)
