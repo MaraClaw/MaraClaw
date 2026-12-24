@@ -17185,6 +17185,98 @@
           "MANAGE"
         ]
       },
+      "PermissionCandidateOut": {
+        "description": "An account of the agent's company, under the name and the email of its member record where that has them.",
+        "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "username",
+          "email",
+          "title",
+          "avatar_url"
+        ],
+        "title": "PermissionCandidateOut",
+        "type": "object"
+      },
+      "PermissionCandidatesPageOut": {
+        "description": "A page may hold fewer people than asked for, even none, while ``next_cursor`` continues.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionCandidateOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "PermissionCandidatesPageOut",
+        "type": "object"
+      },
       "PermissionGrantScope": {
         "enum": [
           "company",
@@ -32827,7 +32919,7 @@
     },
     "/api/agents/{agent_id}/permissions/candidates": {
       "get": {
-        "description": "Return org members that can be granted custom access.",
+        "description": "The people of the agent's company it can be shared with or handed over to, by name; managers only.\n\n``search`` is a piece of a name or an email. A page may be short, even empty, while ``next_cursor`` is set.",
         "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f7065726d697373696f6e732f63616e64696461746573",
         "parameters": [
           {
@@ -32847,6 +32939,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maxLength": 100,
                   "type": "string"
                 },
                 {
@@ -32855,13 +32948,44 @@
               ],
               "title": "Search"
             }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
           }
         ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PermissionCandidatesPageOut"
+                }
               }
             },
             "description": "Successful Response"
@@ -56882,6 +57006,7 @@
       "PatchSessionIn",
       "PeriodOut",
       "PermissionAccessLevel",
+      "PermissionCandidatesPageOut",
       "PermissionGrantScope",
       "PersonalRelink",
       "PersonalStart",
@@ -57341,6 +57466,8 @@
       "PeriodFrequency",
       "PeriodOut",
       "PermissionAccessLevel",
+      "PermissionCandidateOut",
+      "PermissionCandidatesPageOut",
       "PermissionGrantScope",
       "PersonRef",
       "PersonalError",

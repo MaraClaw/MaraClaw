@@ -1245,6 +1245,12 @@ export type PatchSessionIn = z.infer<typeof PatchSessionInSchema>;
 export const PeriodOutSchema = z.looseObject({ ["end"]: z.string(), ["is_current"]: z.boolean(), ["label"]: z.string(), ["start"]: z.string() });
 export type PeriodOut = z.infer<typeof PeriodOutSchema>;
 
+export const PermissionCandidateOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]), ["email"]: z.union([z.string(), z.null()]), ["id"]: z.guid(), ["name"]: z.string(), ["title"]: z.union([z.string(), z.null()]), ["username"]: z.string() });
+export type PermissionCandidateOut = z.infer<typeof PermissionCandidateOutSchema>;
+
+export const PermissionCandidatesPageOutSchema = z.looseObject({ ["items"]: z.array(PermissionCandidateOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 1024), z.null()]) });
+export type PermissionCandidatesPageOut = z.infer<typeof PermissionCandidatesPageOutSchema>;
+
 export const PermissionGrantScopeValues = ["company","department","user"] as const;
 export const PermissionGrantScope = { COMPANY: "company", DEPARTMENT: "department", USER: "user" } as const;
 export const PermissionGrantScopeSchema = z.intersection(z.union([z.literal("company"), z.literal("department"), z.literal("user")]), z.string());
