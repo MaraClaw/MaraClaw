@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { permissionsPath, prepareApprovals, toast } from './agent-approvals-fixture'
 import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { prepareChat } from './chat-identity-fixture'
+import { person, serveCandidates } from './handover-candidates-fixture'
 import { originalAgent, originalToken, originalUser, prepareWorkspace, replacementToken, replacementUser, writeFromOtherTab } from './session-fencing-fixture'
 
 const reasons = [
@@ -91,9 +92,10 @@ test('the people with access show their picture or their initials', async ({ pag
 })
 
 const candidates = [
-  { id: originalUser.id, name: 'Dana Woods', email: 'dana@example.test' },
-  { id: replacementUser.id, name: 'Rowan Chen', email: 'rowan@example.test' },
+  person(originalUser.id, 'Dana Woods', 'dana@example.test'),
+  person(replacementUser.id, 'Rowan Chen', 'rowan@example.test'),
 ]
+const choices = ['Choose a teammate', 'Dana Woods (dana@example.test)', 'Rowan Chen (rowan@example.test)']
 const handover = (page: Page) => page.locator('#agent-handover')
 
 /** The candidate requests of a visit, recorded from before the page opens. */
@@ -137,7 +139,7 @@ test('the creator picks a handover candidate and transfers the agent', async ({ 
     await release.promise
     return route.fulfill({ json: { ...originalAgent, creator_id: creatorId, access_level: 'manage' } })
   })
-  await page.route(`**/api/agents/${originalAgent.id}/permissions/candidates`, (route) => route.fulfill({ json: { users: candidates } }))
+  await serveCandidates(page, candidates)
   await page.route(`**/api/agents/${originalAgent.id}/handover`, (route) => {
     transfers.push(route.request().postDataJSON())
     return route.fulfill({ json: { status: 'transferred' } })
@@ -149,7 +151,7 @@ test('the creator picks a handover candidate and transfers the agent', async ({ 
     expect(requests).toEqual([])
     // When
     release.resolve()
-    await expect(handover(page).getByRole('option')).toHaveText(['Choose a teammate', 'Dana Woods', 'Rowan Chen'])
+    await expect(handover(page).getByRole('option')).toHaveText(choices)
     await handover(page).selectOption(replacementUser.id)
     await page.getByRole('button', { name: 'Transfer', exact: true }).click()
     // Then
@@ -177,7 +179,7 @@ test('handover candidates load when the viewer becomes the creator during the vi
       can_manage: true, access_level: 'use', scope_type: scope, scope_ids: [], user_access: [], department_ids: [], department_access: [],
     } })
   })
-  await page.route(`**/api/agents/${originalAgent.id}/permissions/candidates`, (route) => route.fulfill({ json: { users: candidates } }))
+  await serveCandidates(page, candidates)
   const requests = candidateRequests(page)
   await page.goto(permissionsPath())
   await page.locator('#agent-access-scope').selectOption('private')
@@ -187,6 +189,6 @@ test('handover candidates load when the viewer becomes the creator during the vi
   // When
   await page.getByRole('button', { name: 'Save access', exact: true }).click()
   // Then
-  await expect(handover(page).getByRole('option')).toHaveText(['Choose a teammate', 'Dana Woods', 'Rowan Chen'])
+  await expect(handover(page).getByRole('option')).toHaveText(choices)
   expect(requests).toHaveLength(1)
 })

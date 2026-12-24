@@ -6,10 +6,9 @@ import { useOutletContext } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
-import { userFacingRequestError } from '@/lib/http'
-import { showRequestError } from '@/lib/request-error-toast'
 import { AgentApprovals } from '@/components/agent-approvals'
 import { AgentDepartmentAccess } from '@/components/agent-department-access'
+import { AgentHandover } from '@/components/agent-handover'
 import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -20,8 +19,6 @@ import { AgentSharingModeSchema, PermissionAccessLevelSchema } from '@/lib/engin
 import type { AgentSharingMode } from '@/lib/engine-contracts.generated'
 import {
   getAgentPermissions,
-  handoverAgent,
-  listPermissionCandidates,
   updateAgentPermissions,
   type AgentOut,
 } from '@/lib/workspace-api'
@@ -40,7 +37,6 @@ export function AgentPermissionsPage() {
   const queryClient = useQueryClient()
   const isCreator = user?.id === agent.creator_id
   const [draft, setDraft] = useState<AccessDraft | null>(null)
-  const [handoverId, setHandoverId] = useState('')
 
   const perms = useQuery({ queryKey: ['permissions', agent.id], queryFn: () => getAgentPermissions(agent.id) })
   const canManage = agent.access_level === 'manage' && perms.data?.can_manage !== false
@@ -54,11 +50,6 @@ export function AgentPermissionsPage() {
     departmentIds.length !== savedDepartmentIds.length
     || departmentIds.some((id) => !savedDepartmentIds.includes(id))
   ))
-  const candidates = useQuery({
-    queryKey: ['perm-candidates', agent.id],
-    queryFn: () => listPermissionCandidates(agent.id),
-    enabled: isCreator,
-  })
 
   const save = useMutation({
     mutationFn: ({ agentId, body }: { readonly agentId: string; readonly body: Parameters<typeof updateAgentPermissions>[1] }) =>
@@ -165,33 +156,7 @@ export function AgentPermissionsPage() {
         ))}
       </ul>
 
-      {isCreator ? (
-        <div className="space-y-2">
-          <Label htmlFor="agent-handover" className="text-sm font-semibold">
-            {translate("Handover ownership")}</Label>
-          {candidates.isError ? <RequestErrorToast error={candidates.error} message="Unable to load handover candidates. Try again." /> : null}
-          <Select id="agent-handover" value={handoverId} onChange={session.effect((event) => setHandoverId(event.target.value))}>
-            <option value="">{translate("Choose a teammate")}</option>
-            {(candidates.data ?? []).map((row) => (
-              <option key={row.id} value={row.id}>
-                {row.name || row.email || row.id}
-              </option>
-            ))}
-          </Select>
-          <Button
-            variant="outline"
-            disabled={!handoverId}
-            onClick={() =>
-              session.isCurrent() && void handoverAgent(agent.id, handoverId).then(() => {
-                if (!session.isCurrent()) return
-                toast.success(translate("Ownership transferred"))
-                void queryClient.invalidateQueries({ queryKey: ['agent', agent.id] })
-              }).catch(session.effect((error: unknown) => showRequestError(userFacingRequestError(error, translate("Unable to transfer ownership.")), error)))
-            }
-          >
-            {translate("Transfer")}</Button>
-        </div>
-      ) : null}
+      {isCreator ? <AgentHandover key={`handover-${agent.id}`} agentId={agent.id} /> : null}
 
       {isCreator ? <AgentApprovals key={agent.id} agentId={agent.id} /> : null}
     </div>
