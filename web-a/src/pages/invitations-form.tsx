@@ -71,7 +71,7 @@ export function InvitationsForm({ tenant }: { readonly tenant: string | null }) 
             <div className="flex min-w-0 flex-col gap-2">
               <Label htmlFor={`${id}-emails`}>{t('Recipient emails')}</Label>
               <Input id={`${id}-emails`} type="text" inputMode="email" autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="alice@example.com; bob@example.com" required disabled={sending.isPending} aria-invalid={Boolean(errors.emails)} aria-describedby={`${id}-emails-help ${errors.emails ? `${id}-emails-error` : ''}`} {...form.register('emails')} />
-              <p id={`${id}-emails-help`} className="text-sm text-muted-foreground">{t('Enter one email or separate emails with semicolons (;), with no empty entries. Duplicates are sent once. Each invitation is single use by its recipient only.')}</p>
+              <p id={`${id}-emails-help`} className="text-sm text-muted-foreground">{t('Enter one email or separate emails with semicolons (;), with no empty entries. Duplicates are sent once. Up to 100 people at a time. Each invitation is single use by its recipient only.')}</p>
               {errors.emails ? <p id={`${id}-emails-error`} role="alert" className="text-sm text-destructive">{owned(errors.emails.message)}</p> : null}
             </div>
             <div className="flex min-w-0 flex-col gap-2">
