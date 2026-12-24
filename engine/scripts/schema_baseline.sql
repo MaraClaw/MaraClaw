@@ -3621,6 +3621,49 @@ CREATE TABLE IF NOT EXISTS chat_goal_pause_targets (
 );
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_pause_targets_task_id ON chat_goal_pause_targets (task_id) WHERE task_id IS NOT NULL$ddl$);
+
+-- One row per chat side question (`/btw`, `/side`), inserted in the transaction that accepts its message. An open row
+-- (finished_at IS NULL) is asked once, by the process that accepted it; its answer and finished_at commit together, so
+-- it is answered once. A row still open at expires_at lost its process and gets a fixed reply from the recovery pass.
+-- In a web chat message_id is the stored question (and the row's own id) and answer_id the stored answer; a provider
+-- chat stores no question, and answer_id is the gateway message that carries the reply. Readers that feed chat history
+-- to an agent leave both messages out.
+CREATE TABLE IF NOT EXISTS chat_side_questions (
+	id UUID NOT NULL,
+	agent_id UUID NOT NULL,
+	user_id UUID NOT NULL,
+	session_id UUID NOT NULL,
+	reply_session_id UUID NOT NULL,
+	message_id UUID,
+	answer_id UUID NOT NULL,
+	question TEXT NOT NULL,
+	expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+	finished_at TIMESTAMP WITH TIME ZONE,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	PRIMARY KEY (id),
+	FOREIGN KEY(agent_id) REFERENCES agents (id) ON DELETE CASCADE,
+	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
+	FOREIGN KEY(session_id) REFERENCES chat_sessions (id) ON DELETE CASCADE,
+	FOREIGN KEY(reply_session_id) REFERENCES chat_sessions (id) ON DELETE CASCADE,
+	FOREIGN KEY(message_id) REFERENCES chat_messages (id) ON DELETE CASCADE
+);
+
+-- A member has one open question per agent.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_side_questions_open ON chat_side_questions (agent_id, user_id) WHERE finished_at IS NULL$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_side_questions_expiry ON chat_side_questions (expires_at) WHERE finished_at IS NULL$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_side_questions_message_id ON chat_side_questions (message_id) WHERE message_id IS NOT NULL$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_side_questions_answer_id ON chat_side_questions (answer_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_side_questions_agent_id ON chat_side_questions (agent_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_side_questions_user_id ON chat_side_questions (user_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_side_questions_session_id ON chat_side_questions (session_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_side_questions_reply_session_id ON chat_side_questions (reply_session_id)$ddl$);
 CREATE TABLE IF NOT EXISTS user_tenant_onboardings (
 	id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
