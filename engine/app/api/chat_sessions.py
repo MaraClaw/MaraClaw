@@ -392,6 +392,7 @@ async def get_session_messages(
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid `before` timestamp format. Use ISO 8601.") from None
 
+    read_at = datetime.now(UTC)
     messages = list(
         await chat_message_dao.list_for_session(
             conversation_id=str(session_id),
@@ -407,7 +408,7 @@ async def get_session_messages(
     ):
         _ = await chat_session_dao.update(
             db_obj=session,
-            obj_in={"last_read_at_by_user": datetime.now(UTC)},
+            obj_in={"last_read_at_by_user": read_at},
         )
     return await project_messages(messages, session.source_channel)
 

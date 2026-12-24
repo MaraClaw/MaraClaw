@@ -1,10 +1,11 @@
 import base64
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 
+from app.dao.chat_dao import chat_message_dao
 from app.records.chat_attachment import ChatAttachment
 from app.services.chat_history import HistoryCursor
 
@@ -199,6 +200,26 @@ async def test_matching_revision_is_unchanged_without_row_reads_and_still_marks_
     assert response.json() == {"kind": "unchanged", "revision": h.revision}
     assert h.page_reads == h.after_reads == h.projections == 0
     assert len(h.read_marks) == 1
+
+
+@pytest.mark.parametrize("route", ["messages", "messages/page"])
+async def test_read_time_is_taken_before_the_messages_are_read(history_http, monkeypatch, route):
+    # Given a history read that finishes as a new message arrives.
+    h, client = history_http
+    arrivals: list[datetime] = []
+
+    async def read(**_query):
+        arrivals.append(datetime.now(UTC))
+        return h.rows
+
+    for name in ("list_for_session", "list_session_page"):
+        monkeypatch.setattr(chat_message_dao, name, read)
+    # When the owner opens the chat through either history route.
+    response = await client.get(f"/api/agents/{h.agent.id}/sessions/{h.session.id}/{route}")
+    # Then the marker stays before that message, so it still counts as unread.
+    assert response.status_code == 200
+    (read_at,), (arrived,) = h.read_marks, arrivals
+    assert read_at <= arrived
 
 
 async def test_changed_revision_delivers_new_rows_and_a_late_commit_with_an_older_created_at(history_http):
