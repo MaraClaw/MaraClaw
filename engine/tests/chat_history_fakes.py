@@ -12,6 +12,7 @@ from app.api import chat_sessions
 from app.core.domain.users import UserRole
 from app.core.security import get_current_user
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
+from app.dao.chat_side_question_dao import chat_side_question_dao
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.user import UserRecord
@@ -115,6 +116,9 @@ class HistoryHarness:
         self.read_marks.append(obj_in["last_read_at_by_user"])
         return db_obj
 
+    async def side_questions(self, _ids: Sequence[UUID]) -> dict[UUID, UUID]:
+        return {}
+
     async def names(self, _ids: Sequence[UUID]) -> dict[str, str]:
         return {}
 
@@ -132,6 +136,7 @@ async def history_http(
     monkeypatch.setattr(chat_message_dao, "list_session_after", harness.after)
     monkeypatch.setattr(chat_message_dao, "list_session_changes", harness.changes)
     monkeypatch.setattr(chat_message_dao, "sender_names", harness.names)
+    monkeypatch.setattr(chat_side_question_dao, "questions_of", harness.side_questions)
     monkeypatch.setattr(chat_history, "project_messages", harness.project)
     app = FastAPI()
     app.include_router(chat_sessions.router)
