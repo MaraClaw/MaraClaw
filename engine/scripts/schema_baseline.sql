@@ -3567,6 +3567,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_li
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_agent_created_id ON tasks (agent_id, created_at DESC, id DESC)$ddl$);
 
+-- Serves task pages of one status (`TaskDAO.list_page_for_agent`), such as the open-task poll: its filter and order.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_agent_status_created_id ON tasks (agent_id, status, created_at DESC, id DESC)$ddl$);
+
 -- Serves the done-task retention purge; a task marked done without completed_at is aged from updated_at.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_done_finished_at ON tasks ((COALESCE(completed_at, updated_at))) WHERE status = 'done'$ddl$);
 
