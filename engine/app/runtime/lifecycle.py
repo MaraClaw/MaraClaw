@@ -179,6 +179,7 @@ class Runtime:
                 PROGRESS_BUDGET_SECONDS as CHAT_HISTORY_RETENTION_BUDGET_SECONDS,
                 start_chat_history_retention_worker,
             )
+            from app.services.chat_side_question import run_pass as recover_side_questions
             from app.services.document_ocr_worker import (
                 PROGRESS_BUDGET_SECONDS as DOCUMENT_OCR_BUDGET_SECONDS,
                 start_document_ocr_worker,
@@ -247,6 +248,7 @@ class Runtime:
                 ("discord_intake", partial(recover_discord, draining), restarts),
                 ("wecom_kf", recover_wecom_kf, restarts),
                 ("chat_goal", partial(recover_goals, draining), restarts),
+                ("chat_side_question", partial(recover_side_questions, draining), restarts),
                 ("okr_outreach", partial(recover_outreach, draining), restarts),
                 ("board_dispatch", partial(recover_board_dispatch, draining), restarts),
                 ("agent_setup_mcp", import_optional_mcp, restarts),
