@@ -480,6 +480,8 @@ for (const boundary of ['storage replacement', 'sign-out'] as const) {
         case 'sign-out':
           await page.getByRole('button', { name: 'Sign out', exact: true }).first().click()
           await expect(page).toHaveURL('/login')
+          // Its sign-in providers read must start on the real clock: the jump below would expire it into a toast.
+          await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible()
           break
         default: boundary satisfies never
       }

@@ -442,11 +442,11 @@ class AgentDAO(BaseDAO[AgentRecord]):
             )
             return value is not None
 
-    async def lock_openclaw(self, agent: AgentRecord) -> AgentRecord | None:
+    async def lock_openclaw(self, agent: AgentRecord, *, shared: bool = False) -> AgentRecord | None:
         from app.core.acl_locks import lock_agent, lock_tenants
 
         async with self.session() as db:
-            await lock_tenants(db, (agent.tenant_id,))
+            await lock_tenants(db, (agent.tenant_id,), shared=shared)
             await lock_agent(db, agent.id, agent.tenant_id)
             row = await db.fetchone(
                 f"SELECT {self._select_list()} FROM agents WHERE id = %(id)s AND " + _GATEWAY_ACTIVE_SQL,
@@ -458,7 +458,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
         from app.core.acl_locks import lock_agent, lock_tenants
 
         async with self.session() as db:
-            await lock_tenants(db, (agent.tenant_id,))
+            await lock_tenants(db, (agent.tenant_id,), shared=True)
             await lock_agent(db, agent.id, agent.tenant_id)
             row = await db.fetchone(
                 "UPDATE agents SET status = CASE WHEN EXISTS (SELECT 1 FROM agent_start_operations o "

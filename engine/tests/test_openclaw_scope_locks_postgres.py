@@ -1,3 +1,4 @@
+import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -30,9 +31,11 @@ from tests.work_admission_fixtures import (
 )
 
 import test_shared_gateway_postgres as shared_fixtures
+from app.api import gateway
 from app.core.acl_locks import lock_tenants, lock_user
 from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.users import UserRole
+from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
 from app.db.connection import DbConnection, Row
@@ -42,6 +45,7 @@ from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.openclaw_dispatch import SharedDispatchRequest
 from app.records.user import UserRecord
+from app.schemas.schemas import GatewayReportRequest, GatewaySendMessageRequest
 from app.services import chat_submissions, openclaw_gateway_delivery as delivery
 from app.services.channels.whatsapp_personal_access import personal_owner
 from app.services.channels.zalo_personal_access import zalo_owner
@@ -53,7 +57,7 @@ from test_chat_submission_postgres import ReceiptDatabase
 receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
 
-type Operation = Literal["claim", "settle"]
+type Operation = Literal["claim", "settle", "report"]
 type Table = Literal["tenants", "users", "agents", "chat_sessions"]
 type RowLock = Literal["SHARE", "NO KEY UPDATE", "UPDATE"]
 type OwnerLocks = Callable[..., Awaitable[tuple[AgentRecord, UserRecord]]]
@@ -61,6 +65,7 @@ type OwnerLocks = Callable[..., Awaitable[tuple[AgentRecord, UserRecord]]]
 FINISHED: dict[Operation, GatewayMessageStatus] = {
     "claim": GatewayMessageStatus.DELIVERED,
     "settle": GatewayMessageStatus.COMPLETED,
+    "report": GatewayMessageStatus.COMPLETED,
 }
 LOCK_SQL: dict[tuple[Table, RowLock], str] = {
     ("tenants", "SHARE"): "SELECT id FROM tenants WHERE id = %(id)s FOR SHARE NOWAIT",
@@ -164,12 +169,24 @@ def gates(monkeypatch: pytest.MonkeyPatch) -> dict[UUID, Gate]:
 
     monkeypatch.setattr(gateway_message_dao, "claim_ordinary_head", gated_claim)
     monkeypatch.setattr(delivery, "record_report", gated_report)
+    monkeypatch.setattr(gateway, "record_report", gated_report)
     return registry
 
 
+async def store_key(world: ScopeWorld, agent: AgentRecord) -> None:
+    """Give the agent the gateway API key ``str(agent.id)``."""
+    async with transaction(world.db.first):
+        await world.db.first.execute(
+            "UPDATE agents SET api_key_hash = %(hash)s WHERE id = %(id)s",
+            {"hash": hashlib.sha256(str(agent.id).encode()).hexdigest(), "id": agent.id},
+        )
+
+
 async def seed_message(world: ScopeWorld, agent: AgentRecord, operation: Operation) -> UUID:
+    if operation == "report":
+        await store_key(world, agent)
     values: dict[str, object] = {"agent_id": agent.id, "content": "hello", "status": GatewayMessageStatus.PENDING}
-    if operation == "settle":
+    if operation != "claim":
         values |= {"status": GatewayMessageStatus.DELIVERED, "delivered_at": datetime.now(UTC)}
     async with transaction(world.db.first):
         return (await gateway_message_dao.create(obj_in=values)).id
@@ -178,8 +195,11 @@ async def seed_message(world: ScopeWorld, agent: AgentRecord, operation: Operati
 async def finish(operation: Operation, agent: AgentRecord, message_id: UUID) -> None:
     if operation == "claim":
         assert await claim_ordinary_turn(agent, message_id) is not None
-    else:
+    elif operation == "settle":
         assert await delivery.settle_native_report(agent, message_id, "answer") is not None
+    else:
+        body = GatewayReportRequest(message_id=message_id, result="answer")
+        assert await gateway.report_result(body, str(agent.id)) == {"status": "ok"}
 
 
 async def status_of(world: ScopeWorld, message_id: UUID) -> object:
@@ -236,7 +256,7 @@ async def test_authorization_only_owner_locks_admit_the_quota_update_but_not_acl
         assert not await can_lock(world, "users", world.owner.id, "UPDATE")
 
 
-@pytest.mark.parametrize("operation", ["claim", "settle"])
+@pytest.mark.parametrize("operation", ["claim", "settle", "report"])
 @pytest.mark.parametrize("neighbour", ["sibling", "other_owner"])
 async def test_operations_for_different_agents_in_one_tenant_overlap(
     world: ScopeWorld, gates: dict[UUID, Gate], operation: Operation, neighbour: str
@@ -266,7 +286,7 @@ async def test_operations_for_different_agents_in_one_tenant_overlap(
     assert await status_of(world, held_message) == FINISHED[operation]
 
 
-@pytest.mark.parametrize("operation", ["claim", "settle"])
+@pytest.mark.parametrize("operation", ["claim", "settle", "report"])
 async def test_acl_mutation_waits_for_the_open_operation_then_completes(
     world: ScopeWorld, gates: dict[UUID, Gate], operation: Operation
 ) -> None:
@@ -541,6 +561,107 @@ async def test_claim_after_a_committing_billing_stop_observes_it_and_refuses(wor
     # Then its fresh billing read sees the committed stop, and nothing was claimed.
     assert results == [BILLING_REFUSAL]
     assert await status_of(world, message) == GatewayMessageStatus.PENDING
+
+
+async def test_heartbeat_finishes_beside_a_shared_company_lock(world: ScopeWorld) -> None:
+    # Given the agent's key, and another transaction holding the company's shared lock.
+    await store_key(world, world.held)
+    locked, release = anyio.Event(), anyio.Event()
+
+    async def hold_company() -> None:
+        async with transaction(world.db.first):
+            await lock_tenants(world.db.first, (world.tenant_id,), shared=True)
+            locked.set()
+            await release.wait()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(hold_company)
+            await locked.wait()
+            # When the agent sends a heartbeat on its own connection, it answers while that lock is still held.
+            answer = None
+            with anyio.move_on_after(5) as attempt:
+                answer = await gateway.heartbeat(str(world.held.id))
+            assert not attempt.cancelled_caught, "the heartbeat blocked behind a shared company lock"
+            assert answer == {"status": "ok", "agent_id": str(world.held.id)}
+            release.set()
+
+
+async def test_send_message_waits_for_a_shared_company_lock(world: ScopeWorld) -> None:
+    # Given the agent's key, and another transaction holding the company's shared lock.
+    await store_key(world, world.held)
+    locked, release = anyio.Event(), anyio.Event()
+    refusals: list[HTTPException] = []
+
+    async def hold_company() -> None:
+        async with transaction(world.db.first):
+            await lock_tenants(world.db.first, (world.tenant_id,), shared=True)
+            locked.set()
+            await release.wait()
+
+    async def send() -> None:
+        with pytest.raises(HTTPException) as refused:
+            _ = await gateway.send_message(
+                GatewaySendMessageRequest(target="Nobody", content="hello"), str(world.held.id)
+            )
+        refusals.append(refused.value)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(hold_company)
+            await locked.wait()
+            # When the agent sends a message, it queues for the company's exclusive lock instead of sharing it.
+            tasks.start_soon(send)
+            waiting = await waiters_of(world, world.db.first.raw.info.backend_pid)
+            assert len(waiting) == 1
+            assert "FROM tenants" in str(waiting[0]["query"])
+            assert not refusals
+            release.set()
+    # Then it runs once the company is free; it knows nobody of that name.
+    assert [refused.status_code for refused in refusals] == [404]
+
+
+@pytest.mark.parametrize("call", ["heartbeat", "report"])
+async def test_late_gateway_call_behind_a_committing_stop_is_refused(world: ScopeWorld, call: str) -> None:
+    # Given the agent's key (for the report also a delivered message), and a stop holding its locks, uncommitted.
+    await store_key(world, world.held)
+    message = await seed_message(world, world.held, "report") if call == "report" else None
+    mutator_pid = world.db.second.raw.info.backend_pid
+    mutated, commit = anyio.Event(), anyio.Event()
+    refusals: list[HTTPException] = []
+
+    async def stop() -> None:
+        async with transaction(world.db.second):
+            await agent_dao.update(db_obj=world.held, obj_in={"status": "stopped"})
+            mutated.set()
+            await commit.wait()
+
+    async def gateway_call() -> None:
+        if message is None:
+            _ = await gateway.heartbeat(str(world.held.id))
+        else:
+            await finish("report", world.held, message)
+
+    async def late_call() -> None:
+        with pytest.raises(HTTPException) as refused:
+            await gateway_call()
+        refusals.append(refused.value)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(stop)
+            await mutated.wait()
+            # When the call still authenticates against the old row, it queues behind the stop's company lock.
+            tasks.start_soon(late_call)
+            waiting = await waiters_of(world, mutator_pid)
+            assert len(waiting) == 1
+            assert "FROM tenants" in str(waiting[0]["query"])
+            assert not refusals
+            commit.set()
+    # Then its fresh read of the agent sees the committed stop.
+    assert [(refused.status_code, refused.detail) for refused in refusals] == [(401, "Invalid API key")]
+    if message is not None:
+        assert await status_of(world, message) == GatewayMessageStatus.DELIVERED
 
 
 async def test_ordinary_claim_refuses_in_todays_order_when_every_fact_trips(world: ScopeWorld) -> None:

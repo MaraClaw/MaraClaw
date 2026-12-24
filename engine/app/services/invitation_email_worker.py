@@ -14,6 +14,7 @@ from anyio import create_task_group, fail_after
 
 from app.dao.invitation_delivery_dao import invitation_delivery_dao as deliveries
 from app.records.invitation_delivery import InvitationDeliveryAttempt
+from app.services.queue_age import publish_queue_age
 from app.services.system_email_service import (
     OutgoingEmail,
     SendThreads,
@@ -93,14 +94,22 @@ async def _defer(attempt: InvitationDeliveryAttempt, error: str) -> None:
     _ = await deliveries.retry(owner, error=error, available_at=available_at, now=now)
 
 
+async def _publish_backlog() -> None:
+    # claim_due settles revoked, expired and exhausted rows itself and leaves them out, so its result cannot tell
+    # whether anything waits: read the queue on every pass, one with no free send slot included.
+    await publish_queue_age("invitation_email", 1, lambda: deliveries.oldest_due(now=datetime.now(UTC)))
+
+
 async def run_pass() -> None:
-    """Claim and deliver one bounded batch, then return; with nothing due or no free slot it returns at once.
+    """Claim and deliver one bounded batch, then return; with nothing due it returns at once, with no free slot it
+    claims nothing.
 
     Database errors propagate, a sibling's only after the whole batch settled. A timeout cancels the awaits but not the
     SMTP threads: those keep their slots until they return, and their rows settle ``uncertain`` once the lease lapses.
     """
     free = BATCH_SIZE - SENDS.running
     if free <= 0:
+        await _publish_backlog()
         return
     failures: list[Exception] = []
 
@@ -118,5 +127,6 @@ async def run_pass() -> None:
         async with create_task_group() as batch:
             for attempt in attempts:
                 batch.start_soon(deliver_alone, attempt)
+            batch.start_soon(_publish_backlog)
     if failures:
         raise ExceptionGroup("invitation email delivery failed", failures)

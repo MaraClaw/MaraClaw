@@ -14,6 +14,7 @@ from app.db.errors import DbError
 from app.records.organization_admission_email import CredentialEmailClaim
 from app.runtime.tasks import capped_backoff, loop_progress
 from app.services.organization_admission_credentials import SUBJECT, message_body, obsolete_reason, unseal
+from app.services.queue_age import publish_queue_age
 from app.services.system_email_service import attempt_email
 
 BATCH_SIZE: Final = 5
@@ -88,5 +89,11 @@ async def start_organization_admission_email_worker() -> None:
             async with create_task_group() as batch:
                 for claim in claims:
                     batch.start_soon(deliver, claim)
+                batch.start_soon(
+                    publish_queue_age,
+                    "organization_admission_email",
+                    len(claims),
+                    lambda: emails.oldest_due(max_attempts=MAX_ATTEMPTS, now=datetime.now(UTC)),
+                )
         progress.beat()
         await sleep(POLL_SECONDS)

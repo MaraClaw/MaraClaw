@@ -49,6 +49,7 @@ from app.services.document_parser import (
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
 from app.services.organization_plans import plan_for, tier_for_tenant
+from app.services.queue_age import publish_queue_age
 from app.services.storage import get_storage_backend
 from app.services.storage_runtime.base import StorageBackend, StorageReadLimitExceededError
 from app.services.storage_runtime.quota_errors import StorageQuotaError
@@ -408,6 +409,13 @@ async def start_document_ocr_worker() -> None:
             claim_failures += 1
             continue
         claim_failures = 0
+        await publish_queue_age(
+            "document_ocr",
+            0 if claim is None else 1,
+            lambda: document_ocr_job_dao.oldest_due(
+                max_attempts=get_settings().DOCUMENT_OCR_MAX_ATTEMPTS, now=datetime.now(UTC)
+            ),
+        )
         if claim is not None:
             with progress.exempt(restart_on_error=False):
                 await _run(claim)

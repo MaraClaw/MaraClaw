@@ -1,12 +1,14 @@
 import builtins
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
 from app.api import relationships
 from app.core import permissions
@@ -59,16 +61,43 @@ def _install_candidate_dependencies(monkeypatch: pytest.MonkeyPatch, rows: tuple
     async def check_access(_user: Any, _agent_id: uuid.UUID) -> tuple[CandidateAgent, str]:
         return agent, "manage"
 
-    async def platform_access(_user_id: uuid.UUID, _agent: CandidateAgent) -> str:
-        return "manage"
+    async def platform_access_levels(user_ids: Collection[uuid.UUID], _agent: CandidateAgent) -> dict[uuid.UUID, str]:
+        return dict.fromkeys(user_ids, "manage")
 
     async def list_candidates(**_kwargs: Any) -> list[CandidateRow]:
         return list(rows)
 
     monkeypatch.setattr(relationships, "check_agent_access", check_access)
-    monkeypatch.setattr(relationships, "get_agent_access_level_for_user_id", platform_access)
+    monkeypatch.setattr(relationships, "get_agent_access_levels_for_user_ids", platform_access_levels)
     monkeypatch.setattr(relationships.org_member_dao, "list_relationship_candidates", list_candidates)
     return current_user
+
+
+@pytest.mark.parametrize("path", ["member-candidates", "agent-candidates", "agents/candidates"])
+async def test_candidates_are_refused_to_a_caller_with_use_access_before_any_read(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    # Given a member the agent is only shared with.
+    agent = AgentRecord(id=uuid.uuid4(), name="Helper", creator_id=uuid.uuid4(), tenant_id=uuid.uuid4())
+    caller = UserRecord(id=uuid.uuid4(), tenant_id=agent.tenant_id, role=UserRole.MEMBER)
+    read = AsyncMock(return_value=[])
+    monkeypatch.setattr(relationships, "check_agent_access", AsyncMock(return_value=(agent, "use")))
+    monkeypatch.setattr(relationships.org_member_dao, "list_relationship_candidates", read)
+    monkeypatch.setattr(relationships, "list_visible_agents", read)
+    app = FastAPI()
+    app.include_router(relationships.router)
+    app.dependency_overrides[relationships.get_current_user] = lambda: caller
+
+    # When
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/agents/{agent.id}/relationships/{path}")
+
+    # Then
+    assert (response.status_code, response.json()) == (
+        403,
+        {"detail": "Only org admins or managers can modify relationships"},
+    )
+    read.assert_not_awaited()
 
 
 @pytest.mark.asyncio

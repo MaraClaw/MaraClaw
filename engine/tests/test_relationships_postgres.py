@@ -33,12 +33,15 @@ from app.core.permissions import (
     evaluate_agent_relationship_statuses,
     evaluate_human_relationship_status,
     evaluate_human_relationship_statuses,
+    get_agent_access_level_for_user_id,
+    get_agent_access_levels_for_user_ids,
 )
 from app.dao import (
     agent_agent_relationship_dao,
     agent_dao,
     agent_permission_dao,
     agent_relationship_dao,
+    identity_dao,
     org_member_dao,
     user_dao,
 )
@@ -53,6 +56,8 @@ from app.services import access_relationships, okr_agent_hook
 from app.services.agent_context import _load_relationships_from_db
 
 __all__ = ["access_cache_unavailable", "relationship_database", "statements"]
+
+_ROW_LOCK = re.compile(r"\bFOR\s+(NO\s+KEY\s+|KEY\s+)?(UPDATE|SHARE)\b", re.IGNORECASE)
 
 
 async def test_linked_members_show_their_accounts_avatar_never_the_providers_photo(
@@ -201,6 +206,79 @@ async def test_access_reconciliation_and_nested_okr_hook_do_not_duplicate_new_pl
     assert len(rows) == 1
     assert rows[0].member is not None
     assert rows[0].member.user_id == data.actor.id
+
+
+async def set_stored_access_mode(agent_id: UUID, mode: AgentSharingMode) -> None:
+    """Plain SQL: no DAO write refreshes the row memo or a record the caller holds."""
+    async with connection_ctx() as db:
+        await db.execute("UPDATE agents SET access_mode = %(mode)s WHERE id = %(id)s", {"mode": mode, "id": agent_id})
+
+
+async def related_user_ids(agent_id: UUID) -> set[UUID]:
+    rows = await agent_relationship_dao.list_for_agent_with_members(agent_id)
+    return {row.member.user_id for row in rows if row.member is not None and row.member.user_id is not None}
+
+
+async def test_complete_relationships_are_read_without_row_locks(
+    relationship_database: RelationshipDatabase, statements: list[str]
+) -> None:
+    data = relationship_database
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.CUSTOM)
+    data.agent.access_mode = AgentSharingMode.CUSTOM
+    reader = await add_user(data.tenant_id, "Reader")
+    locked_out = await add_user(data.tenant_id, "Locked out")
+    identity = await identity_dao.create_identity(email="locked-out@qa.test")
+    _ = await identity_dao.update(db_obj=identity, obj_in={"is_active": False})
+    _ = await user_dao.update(db_obj=locked_out, obj_in={"identity_id": identity.id})
+    await grant_user(data.agent.id, reader.id, "use")
+    await grant_user(data.agent.id, locked_out.id, "use")
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+    assert await related_user_ids(data.agent.id) == {data.actor.id, reader.id}
+
+    statements.clear()
+    for path in (data.path, data.path + "page"):
+        response = await data.client.get(path)
+        assert response.status_code == 200, response.text
+
+    assert statements
+    assert not [sql for sql in statements if _ROW_LOCK.search(sql)]
+    assert not [sql for sql in statements if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
+
+
+async def test_missing_relationship_is_added_under_tenant_then_agent_lock(
+    relationship_database: RelationshipDatabase, statements: list[str]
+) -> None:
+    data = relationship_database
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.CUSTOM)
+    data.agent.access_mode = AgentSharingMode.CUSTOM
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+    reader = await add_user(data.tenant_id, "Reader")
+    await grant_user(data.agent.id, reader.id, "use")
+    statements.clear()
+
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+
+    locks = [sql for sql in statements if "FOR UPDATE" in sql]
+    assert re.search(r"\bFROM tenants\b", locks[0])
+    assert re.search(r"\bFROM agents\b", locks[1])
+    assert reader.id in await related_user_ids(data.agent.id)
+
+
+async def test_reconciliation_uses_the_stored_access_mode(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.PRIVATE)
+    data.agent.access_mode = AgentSharingMode.PRIVATE
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+    held = await agent_dao.get(data.agent.id)  # The row memo now serves this copy, as in a long agent task.
+    assert held is not None
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.CUSTOM)
+    reader = await add_user(data.tenant_id, "Reader")
+    await grant_user(data.agent.id, reader.id, "use")
+
+    assert held.access_mode == AgentSharingMode.PRIVATE
+    assert await access_relationships.ensure_access_granted_platform_relationships(held) is True
+
+    assert reader.id in await related_user_ids(data.agent.id)
 
 
 @pytest.mark.parametrize("operation", ["replace", "delete"])
@@ -591,6 +669,38 @@ async def test_batched_human_statuses_match_the_per_row_evaluator_on_every_prece
     assert batched == per_row
 
 
+async def test_batched_candidate_levels_match_the_single_check(
+    relationship_database: RelationshipDatabase, access_cache_unavailable: None
+) -> None:
+    data = relationship_database
+    cast = await build_cast(data)
+    custom = await shared_agent(
+        cast, "Custom", creator=cast.manager, use=(cast.reader, cast.inactive), departmental=(cast.departmental,)
+    )
+    private = await add_agent(cast.tenant, cast.manager.id, "Private", mode="private")
+    company = await add_agent(cast.tenant, cast.admin.id, "Company", mode="company")
+    without_level = await add_agent(cast.tenant, cast.admin.id, "Company without level", mode="company", level="")
+    unknown = uuid4()
+    people = (cast.admin, cast.manager, cast.reader, cast.departmental, cast.outsider, cast.inactive, cast.foreign)
+    user_ids = [*(person.id for person in people), unknown]
+
+    for agent in (custom, private, company, without_level):
+        batched = await get_agent_access_levels_for_user_ids(user_ids, agent)
+        single = {user_id: await get_agent_access_level_for_user_id(user_id, agent) for user_id in user_ids}
+        assert batched == single, agent.name
+
+    assert await get_agent_access_levels_for_user_ids(user_ids, custom) == {
+        cast.manager.id: PermissionAccessLevel.MANAGE,
+        cast.admin.id: PermissionAccessLevel.MANAGE,
+        cast.reader.id: PermissionAccessLevel.USE,
+        cast.departmental.id: PermissionAccessLevel.USE,
+        cast.outsider.id: None,
+        cast.inactive.id: None,
+        cast.foreign.id: None,
+        unknown: None,
+    }
+
+
 @dataclass(slots=True)
 class Network:
     """A shared source agent whose contacts and peers all rest on the same three deciders."""
@@ -716,6 +826,43 @@ async def test_relationship_reads_cost_the_same_statements_for_three_and_thirty_
         assert small == large, f"{name}: {small} statements for 3 rows, {large} for 30"
     assert per_row_human[0] < per_row_human[1]
     assert per_row_agent[0] < per_row_agent[1]
+
+
+async def test_member_candidates_cost_the_same_statements_for_three_and_thirty_people(
+    relationship_database: RelationshipDatabase, access_cache_unavailable: None, statements: list[str]
+) -> None:
+    data = relationship_database
+    agent = await add_agent(data.tenant_id, data.actor.id, "Project")
+    path = f"/api/agents/{agent.id}/relationships/member-candidates"
+    people: list[UserRecord] = []
+    route_statements: list[int] = []
+    single_statements: list[int] = []
+    for size in (3, 30):
+        while len(people) < size:
+            name, slot = f"Person {len(people)}", len(people) % 3
+            user = await add_user(data.tenant_id, name, role="org_admin" if slot == 2 else "member")
+            _ = await add_member(data.tenant_id, name, user_id=user.id)
+            if slot == 0:
+                await grant_user(agent.id, user.id, "manage")
+            elif slot == 1:
+                await grant_department(data.tenant_id, agent.id, user.id)
+            people.append(user)
+
+        # The test client runs both requests in one task, where the caller's memoized access decision would persist.
+        access_cache.clear_request_memo()
+        statements.clear()
+        response = await data.client.get(path, params={"search": "Person"})
+        route_statements.append(len(statements))
+        assert response.status_code == 200, response.text
+        assert len(response.json()) == size
+
+        statements.clear()
+        single = {str(user.id): await get_agent_access_level_for_user_id(user.id, agent) for user in people}
+        single_statements.append(len(statements))
+        assert {row["user_id"]: row["platform_access_level"] for row in response.json()} == single
+
+    assert route_statements[0] == route_statements[1], f"route statements for 3 and 30 people: {route_statements}"
+    assert single_statements[0] < single_statements[1]
 
 
 @pytest.mark.parametrize("change", ["grant revoked", "user deactivated", "agent made private behind the row memo"])
@@ -861,9 +1008,7 @@ async def test_batch_reads_take_no_row_locks_and_do_not_wait_on_the_gateway_agen
             group.start_soon(evaluate_meanwhile)
 
     assert issued
-    assert not [
-        sql for sql in issued if re.search(r"\bFOR\s+(NO\s+KEY\s+|KEY\s+)?(UPDATE|SHARE)\b", sql, re.IGNORECASE)
-    ]
+    assert not [sql for sql in issued if _ROW_LOCK.search(sql)]
 
 
 _AGENT_LEADING_INDEXES = {

@@ -1,11 +1,22 @@
 from typing import Never
+from uuid import UUID
 
 import pytest
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
+from app.core.row_memo import clear_row_memo
 from app.records.company_admission import AdmissionStatus
 from app.services.company_admission_cursor import ReviewCursor
-from applicant_admission_fixtures import PAGE_PATH, STAMP, applicant_cursor, applicant_page, seed_applicant
+from applicant_admission_fixtures import (
+    PAGE_PATH,
+    STAMP,
+    ApplicantPageResult,
+    ApplicantSummaryResult,
+    applicant_cursor,
+    applicant_page,
+    seed_applicant,
+)
+from catalog_seed_fixtures import recorded_statements
 from company_admission_fixtures import AdmissionScenario, admission_scenario, seed_review
 
 __all__ = ["admission_scenario"]
@@ -201,3 +212,39 @@ async def test_applicant_authentication_precedes_cursor_decode(
 
     # Then current-user authentication rejects both calls without invoking the decoder.
     assert [response.status_code for response in responses] == [403 if revocation == "password" else 401] * 2
+
+
+async def test_applicant_lists_cost_the_same_statements_for_2_and_20_rows(admission_scenario: AdmissionScenario):
+    # Given twenty own requests, one of them (inside even the short list) for a second company.
+    scenario = admission_scenario
+    await seed_applicant(scenario, [(number, STAMP) for number in range(1, 21)])
+    await scenario.db.execute(
+        "UPDATE company_admission_requests SET target_tenant_id=%(tenant)s WHERE id=%(id)s",
+        {"tenant": scenario.source_id, "id": UUID(int=19)},
+    )
+    companies = dict.fromkeys(range(1, 21), (scenario.target_id, "Acme")) | {19: (scenario.source_id, "KABERs")}
+
+    for path in (PAGE_PATH, "/api/company-admissions/mine"):
+        totals: list[int] = []
+        for limit in (2, 20):
+            # When the same route serves a short and a long history.
+            clear_row_memo()
+            with recorded_statements() as log:
+                response = await scenario.client.get(
+                    path, params={"limit": limit}, headers=scenario.headers(scenario.applicant)
+                )
+            assert response.status_code == 200, response.text
+            totals.append(len(log.statements))
+            items = (
+                ApplicantPageResult.model_validate_json(response.content).items
+                if path == PAGE_PATH
+                else TypeAdapter(list[ApplicantSummaryResult]).validate_json(response.content)
+            )
+
+            # Then each row names its own target company.
+            assert [(item.id.int, (item.target_tenant.id, item.target_tenant.name)) for item in items] == [
+                (number, companies[number]) for number in range(20, 20 - limit, -1)
+            ]
+
+        # And the history length changes no statement count.
+        assert totals[0] == totals[1], (path, totals)

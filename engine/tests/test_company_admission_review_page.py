@@ -1,17 +1,42 @@
 from base64 import urlsafe_b64encode
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from json import dumps
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
+from app.core.json_types import uuid_from_row
+from app.core.row_memo import clear_row_memo
+from app.dao.tenant_dao import tenant_dao
+from app.dao.user_dao import user_dao
 from app.records.company_admission import AdmissionStatus
-from company_admission_fixtures import AdmissionScenario, admission_scenario, review_page, seed_review
+from app.records.tenant import TenantRecord
+from app.records.user import UserRecord
+from app.schemas.company_admission import RequestDetail
+from catalog_seed_fixtures import recorded_statements
+from company_admission_fixtures import (
+    AdmissionScenario,
+    ReviewPageResult,
+    admission_scenario,
+    review_page,
+    seed_review,
+)
 
 __all__ = ["admission_scenario"]
 
 STAMP = datetime(2026, 10, 21, 12, 0, 0, 123456, tzinfo=UTC)
+FREE_TRANSFER_SQL = """
+INSERT INTO company_transfer_requests (
+    id, admission_request_id, applicant_user_id, source_tenant_id, target_tenant_id,
+    choice, status, method, fee_amount_minor, currency, instructions, free_consent_at
+)
+SELECT %(id)s, id, applicant_user_id, source_tenant_id, target_tenant_id,
+       'free', 'admission_created', method, 0, 'USD', '', %(consent)s
+FROM company_admission_requests
+WHERE id = %(request)s
+"""
 
 
 def cursor_for(scenario: AdmissionScenario, changes: dict[str, JsonValue] | None = None) -> str:
@@ -202,3 +227,90 @@ async def test_review_page_denies_non_genesis_sessions(admission_scenario: Admis
 
     # Then the server independently requires current genesis-review authority.
     assert response.status_code == 403
+
+
+async def test_review_lists_cost_the_same_statements_for_2_and_20_rows(admission_scenario: AdmissionScenario):
+    # Given twenty requests of which only 20 carries a transfer and only 19 has no source company.
+    scenario = admission_scenario
+    await seed_review(scenario, [(number, STAMP) for number in range(1, 21)])
+    await scenario.db.execute(
+        "UPDATE company_admission_requests SET source_tenant_id=NULL WHERE id=%(id)s", {"id": UUID(int=19)}
+    )
+    await scenario.db.execute(FREE_TRANSFER_SQL, {"id": uuid4(), "request": UUID(int=20), "consent": STAMP})
+    applicants = {
+        uuid_from_row(row["id"]): uuid_from_row(row["applicant_user_id"])
+        for row in await scenario.db.fetchall("SELECT id, applicant_user_id FROM company_admission_requests")
+    }
+
+    for path in ("/api/company-admissions/review/page", "/api/company-admissions/review"):
+        totals: list[int] = []
+        transfer_reads: list[int] = []
+        for limit in (2, 20):
+            # When the same route serves a short and a long list.
+            clear_row_memo()
+            with recorded_statements() as log:
+                response = await scenario.client.get(
+                    path, params={"limit": limit}, headers=scenario.headers(scenario.genesis)
+                )
+            assert response.status_code == 200, response.text
+            totals.append(len(log.statements))
+            transfer_reads.append(sum("company_transfer_requests" in statement for statement in log.statements))
+            items = (
+                ReviewPageResult.model_validate_json(response.content).items
+                if path.endswith("/page")
+                else TypeAdapter(list[RequestDetail]).validate_json(response.content)
+            )
+
+            # Then every row shows its own transfer, source company and applicant.
+            assert [item.id.int for item in items] == list(range(20, 20 - limit, -1))
+            assert [item.id.int for item in items if item.transfer is not None] == [20]
+            assert [item.id.int for item in items if item.source_tenant is None] == [19]
+            assert {item.id: item.applicant.id for item in items} == {item.id: applicants[item.id] for item in items}
+
+        # And the list length changes no statement count.
+        assert totals[0] == totals[1], (path, totals)
+        assert transfer_reads == [1, 1], (path, transfer_reads)
+
+
+async def test_review_page_shows_a_changed_applicant_email(admission_scenario: AdmissionScenario):
+    # Given a reviewer who has already read the applicant's email.
+    scenario = admission_scenario
+    await scenario.submit()
+    first = await review_page(scenario)
+    assert [item.applicant.email for item in first.items] == ["applicant@acme.test"]
+
+    # When the applicant's email changes in the database.
+    await scenario.db.execute(
+        "UPDATE identities SET email=%(email)s WHERE id=%(id)s",
+        {"email": "moved@acme.test", "id": scenario.applicant.identity_id},
+    )
+
+    # Then the next read shows the current address, so the reviewer never decides on a stale one.
+    second = await review_page(scenario)
+    assert [item.applicant.email for item in second.items] == ["moved@acme.test"]
+
+
+async def test_review_page_answers_404_when_a_batch_misses_a_record(admission_scenario: AdmissionScenario):
+    # Given one pending request whose batched lookups can lose a record that foreign keys otherwise protect.
+    scenario = admission_scenario
+    await seed_review(scenario, [(1, STAMP)])
+
+    async def no_companies(_ids: Sequence[UUID]) -> list[TenantRecord]:
+        return []
+
+    async def no_applicants(_ids: Sequence[UUID]) -> dict[UUID, UserRecord]:
+        return {}
+
+    for owner, name, stub, detail in (
+        (tenant_dao, "get_by_ids", no_companies, "Company not found"),
+        (user_dao, "get_many_with_identity", no_applicants, "Applicant not found"),
+    ):
+        # When the review page is built from that incomplete batch.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(owner, name, stub)
+            response = await scenario.client.get(
+                "/api/company-admissions/review/page", headers=scenario.headers(scenario.genesis)
+            )
+
+        # Then the whole list fails instead of silently hiding the request.
+        assert (response.status_code, response.json()) == (404, {"detail": detail})

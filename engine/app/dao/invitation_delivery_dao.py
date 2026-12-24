@@ -6,10 +6,10 @@ from datetime import datetime, timedelta
 from typing import ClassVar, final
 from uuid import uuid4
 
-from app.core.json_types import str_from_row
+from app.core.json_types import datetime_from_row, str_from_row
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
-from app.db.session import connection_ctx, transaction
+from app.db.session import connection_ctx, single_read_ctx, transaction
 from app.records.invitation_delivery import (
     HandoffStart,
     InvitationDeliveryAttempt,
@@ -108,6 +108,18 @@ class InvitationDeliveryDAO:
                 params,
             )
         return [InvitationDeliveryAttempt.from_row(row) for row in rows if row["settle"] is None]
+
+    async def oldest_due(self, *, now: datetime) -> datetime | None:
+        """Since when the oldest row ``claim_due`` would take at ``now`` has been due, to send it or to settle it."""
+        async with single_read_ctx() as db:
+            value = await db.fetchval(
+                """SELECT available_at FROM invitation_email_deliveries
+                   WHERE status = 'pending' AND available_at <= %(now)s
+                     AND (lease_expires_at IS NULL OR lease_expires_at <= %(now)s)
+                   ORDER BY available_at, invitation_id LIMIT 1""",
+                {"now": now},
+            )
+        return datetime_from_row(value)
 
     async def begin_handoff(self, owner: InvitationDeliveryOwner, *, now: datetime) -> HandoffStart:
         """Recheck the invitation and mark the attempt as handed off, or retire it; the last write before SMTP."""

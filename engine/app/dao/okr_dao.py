@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import ClassVar, final
 from uuid import UUID
 
+from app.core.domain.okr import MemberType
 from app.core.json_types import (
     date_from_row,
     date_from_row_opt,
@@ -158,7 +159,7 @@ class DailyRosterPosition:
 
     group_label: str
     name_key: str
-    member_type: str
+    member_type: MemberType
     member_id: UUID
 
 
@@ -473,7 +474,7 @@ class MemberDailyReportDAO(BaseDAO[MemberDailyReportRecord]):
                     position=DailyRosterPosition(
                         group_label=str_from_row(row["group_label"]),
                         name_key=str_from_row(row["name_key"]),
-                        member_type=str_from_row(row["member_type"]),
+                        member_type=MemberType(str_from_row(row["member_type"])),
                         member_id=uuid_from_row(row["member_id"]),
                     ),
                     display_name=str_from_row(row["display_name"]),
@@ -489,7 +490,7 @@ class MemberDailyReportDAO(BaseDAO[MemberDailyReportRecord]):
         self,
         tenant_id: UUID,
         *,
-        member_type: str,
+        member_type: MemberType,
         member_id: UUID,
         report_date: date,
     ) -> MemberDailyReportRecord | None:

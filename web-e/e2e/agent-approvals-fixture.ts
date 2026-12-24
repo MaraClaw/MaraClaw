@@ -59,7 +59,7 @@ async function routeAgentPermissions(page: Page, agent: Agent) {
     } })
   })
   await page.route(`**/api/agents/${agent.id}/permissions/departments`, (route) => route.fulfill({ json: { departments: [] } }))
-  await page.route(`**/api/agents/${agent.id}/permissions/candidates`, (route) => route.fulfill({ json: { users: [] } }))
+  await page.route(`**/api/agents/${agent.id}/permissions/candidates?*`, (route) => route.fulfill({ json: { items: [], next_cursor: null } }))
 }
 
 /**

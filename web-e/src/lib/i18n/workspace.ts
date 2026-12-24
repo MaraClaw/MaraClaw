@@ -658,6 +658,7 @@ export const workspace = {
   "Only managers can change who has access.": "Chỉ người quản lý mới có thể thay đổi người có quyền truy cập.",
   "Handover ownership": "Quyền sở hữu bàn giao",
   "Choose a teammate": "Chọn đồng đội",
+  "No one can take over this agent yet.": "Chưa có ai có thể nhận bàn giao trợ lý này.",
   "Ownership transferred": "Đã chuyển quyền sở hữu",
   "Unable to transfer ownership.": "Không thể chuyển quyền sở hữu.",
   "Transfer": "Chuyển khoản",

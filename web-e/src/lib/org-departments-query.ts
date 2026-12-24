@@ -1,5 +1,6 @@
 import type { InfiniteData } from '@tanstack/react-query'
 
+import { distinctById } from './distinct-by-id.ts'
 import { listOrgDepartmentOptionsPage, type OrgDepartment, type OrgDepartmentOptionsPage } from './org-departments-api.ts'
 
 /** Prefix of every cached department-name read, so one invalidation reaches every search and page. */
@@ -21,12 +22,7 @@ export function orgDepartmentOptionsQuery(search: string) {
 
 /** The loaded departments in page order; one a later page repeats (a rename can move a row between reads) keeps its first place. */
 export function distinctOrgDepartments(data: OrgDepartmentPages | undefined): readonly OrgDepartment[] {
-  const seen = new Set<string>()
-  return (data?.pages ?? []).flatMap((page) => page.items.filter((department) => {
-    if (seen.has(department.id)) return false
-    seen.add(department.id)
-    return true
-  }))
+  return distinctById(data?.pages)
 }
 
 /** `data` with the renamed department's new name on every loaded page, ahead of the refetch that confirms it. */

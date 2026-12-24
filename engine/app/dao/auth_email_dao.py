@@ -7,9 +7,10 @@ from typing import Final
 
 from psycopg.pq import TransactionStatus
 
+from app.core.json_types import datetime_from_row
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
-from app.db.session import connection_ctx, transaction
+from app.db.session import connection_ctx, single_read_ctx, transaction
 from app.records.auth_email import AuthEmailClaim, NewAuthEmail
 
 MAX_ATTEMPTS: Final = 5
@@ -73,6 +74,19 @@ class AuthEmailDAO:
                 params,
             )
         return [AuthEmailClaim.from_row(row) for row in rows]
+
+    async def oldest_due(self, *, now: datetime) -> datetime | None:
+        """Since when the oldest row ``claim_batch`` would take at ``now`` has been due."""
+        async with single_read_ctx() as db:
+            value = await db.fetchval(
+                """SELECT available_at FROM auth_email_jobs
+                   WHERE status='pending' AND expires_at > %(now)s AND attempts < %(max)s
+                     AND available_at <= %(now)s
+                     AND (lease_expires_at IS NULL OR lease_expires_at <= %(now)s)
+                   ORDER BY available_at,id LIMIT 1""",
+                {"now": now, "max": MAX_ATTEMPTS},
+            )
+        return datetime_from_row(value)
 
     async def settle(self, claim: AuthEmailClaim, error: str | None, *, retry: bool = False) -> bool:
         """Fence every outcome; terminal outcomes always erase the bearer material."""

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.core.domain.okr import MemberType
 from app.core.json_types import JsonObject
 from app.services import activity_logger, agent_tools
 from app.services.agent_tool_exec.registry import ToolArguments
@@ -434,6 +435,47 @@ async def test_report_and_settings_helpers_preserve_success_and_failure_messages
 
     assert '"tenant_id": "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"' in settings
     assert '"daily_report_time": "18:00"' in settings
+
+
+@pytest.mark.parametrize(
+    ("named", "stored"), [("agent", MemberType.AGENT), ("user", MemberType.USER), ("", MemberType.USER)]
+)
+async def test_upsert_member_daily_report_files_under_the_named_member_type(monkeypatch, named, stored) -> None:
+    write = _report_storage(monkeypatch)
+
+    result = await agent_tools._upsert_member_daily_report(
+        AGENT_ID,
+        {"report_date": "2026-03-10", "content": "Shipped", "member_type": named, "member_id": str(USER_ID)},
+    )
+
+    assert result.startswith(f"Created daily report for {USER_ID} on 2026-03-10.")
+    assert [call.kwargs["member_type"] for call in write.await_args_list] == [stored]
+
+
+async def test_upsert_member_daily_report_refuses_an_unknown_member_type_without_writing(monkeypatch) -> None:
+    write = _report_storage(monkeypatch)
+
+    result = await agent_tools._upsert_member_daily_report(
+        AGENT_ID,
+        {"report_date": "2026-03-10", "content": "Shipped", "member_type": "member", "member_id": str(USER_ID)},
+    )
+
+    assert result == "Invalid member_type. Use one of: user, agent."
+    write.assert_not_awaited()
+
+
+def _report_storage(monkeypatch) -> AsyncMock:
+    """Storage of the daily report tool with nothing filed yet; answers the write."""
+    okr_reports = importlib.import_module("app.services.agent_tool_exec._agent_tool_exec_okr_reports")
+    reporting = importlib.import_module("app.services.okr_reporting")
+    agent_dao = importlib.import_module("app.dao.agent_dao")
+    write = AsyncMock(
+        return_value=SimpleNamespace(report_date=date(2026, 3, 10), content="Shipped", status="submitted")
+    )
+    monkeypatch.setattr(agent_dao.agent_dao, "get", AsyncMockish(_agent(is_system=True)))
+    monkeypatch.setattr(okr_reports.member_daily_report_dao, "get_for_member_date", AsyncMockish(None))
+    monkeypatch.setattr(reporting, "upsert_member_daily_report", write)
+    return write
 
 
 async def test_extracted_direct_routing_okr_tools_use_modules_not_legacy_facade(monkeypatch, tmp_path) -> None:

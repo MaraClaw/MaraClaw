@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import date as date_cls
 
+from app.core.domain.okr import MemberType
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.dao.okr_dao import member_daily_report_dao
@@ -102,8 +103,6 @@ async def _upsert_member_daily_report(agent_id: uuid.UUID | None, arguments: Too
         report_date_raw = report_date_value if isinstance(report_date_value, str) else ""
         content_value = arguments.get("content")
         content = content_value.strip() if isinstance(content_value, str) else ""
-        member_type_value = arguments.get("member_type")
-        member_type = member_type_value if isinstance(member_type_value, str) else "user"
         member_id_value = arguments.get("member_id")
         member_id_raw = member_id_value if isinstance(member_id_value, str) else ""
         member_name_value = arguments.get("member_name")
@@ -119,6 +118,10 @@ async def _upsert_member_daily_report(agent_id: uuid.UUID | None, arguments: Too
             report_date = date_cls.fromisoformat(report_date_raw)
         except ValueError:
             return "Invalid report_date format. Use YYYY-MM-DD."
+        try:
+            member_type = MemberType(arguments.get("member_type") or MemberType.USER)
+        except ValueError:
+            return f"Invalid member_type. Use one of: {', '.join(MemberType)}."
 
         ag = await agent_dao.get(agent_id)
         if not ag:

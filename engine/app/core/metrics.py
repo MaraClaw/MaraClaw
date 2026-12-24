@@ -11,6 +11,8 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import cache
+from itertools import accumulate
 from typing import TYPE_CHECKING, Final, Literal
 
 from app.core.logging import get_logging_service
@@ -40,10 +42,14 @@ class Family:
 
 @dataclass(slots=True)
 class _Series:
-    """Counts of one label set: one slot per bucket bound plus the overflow slot, and the sum of the observations."""
+    """Counts of one label set: one slot per bucket bound plus the overflow slot, and the sum of the observations.
+
+    ``points`` is the metric name and labels of each line in output order, built by the first ``collect``.
+    """
 
     counts: list[int]
     total: float = 0.0
+    points: tuple[tuple[str, Labels], ...] = ()
 
 
 class Histogram:
@@ -67,14 +73,23 @@ class Histogram:
         samples: list[Sample] = []
         for label_values in sorted(self._series):
             series = self._series[label_values]
-            labels: Labels = tuple(zip(self.label_names, label_values, strict=True))
-            cumulative = 0
-            for bound, count in zip((*self.buckets, math.inf), series.counts, strict=True):
-                cumulative += count
-                samples.append(Sample(f"{self.name}_bucket", (*labels, ("le", _number(bound))), cumulative))
-            samples.append(Sample(f"{self.name}_sum", labels, series.total))
-            samples.append(Sample(f"{self.name}_count", labels, cumulative))
+            if not series.points:
+                series.points = self._points(label_values)
+            cumulative = tuple(accumulate(series.counts))
+            values = (*cumulative, series.total, cumulative[-1])
+            samples.extend(
+                Sample(name, labels, value) for (name, labels), value in zip(series.points, values, strict=True)
+            )
         return Family(self.name, "histogram", self.help, tuple(samples))
+
+    def _points(self, label_values: tuple[str, ...]) -> tuple[tuple[str, Labels], ...]:
+        labels: Labels = tuple(zip(self.label_names, label_values, strict=True))
+        bounds = (*self.buckets, math.inf)
+        return (
+            *((f"{self.name}_bucket", (*labels, ("le", _number(bound)))) for bound in bounds),
+            (f"{self.name}_sum", labels),
+            (f"{self.name}_count", labels),
+        )
 
 
 # Route latency spans milliseconds to the longest handler; lag is normally sub-millisecond, so its scale starts lower.
@@ -265,7 +280,13 @@ def _escape(text: str, *, quote: bool) -> str:
     return escaped.replace('"', '\\"') if quote else escaped
 
 
+@cache
 def _labels(labels: Labels) -> str:
+    """The label text of one line, cached without a size limit.
+
+    A scrape walks every line in the same order, so a cache smaller than the line count would drop each entry just
+    before its next use.
+    """
     if not labels:
         return ""
     return "{" + ",".join(f'{name}="{_escape(value, quote=True)}"' for name, value in labels) + "}"

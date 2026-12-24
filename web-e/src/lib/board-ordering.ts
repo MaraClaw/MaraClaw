@@ -1,6 +1,7 @@
 import type { InfiniteData } from '@tanstack/react-query'
 
 import type { BoardTicketCardOut, BoardTicketOut, BoardTicketsPageOut } from './board-tickets-api.ts'
+import { distinctById } from './distinct-by-id.ts'
 
 /** The loaded pages of one column, as the infinite query holds them. */
 export type ColumnPages = InfiniteData<BoardTicketsPageOut, string | null>
@@ -100,16 +101,6 @@ export function appendTicket(data: ColumnPages, ticket: BoardTicketCardOut): Col
 function place(data: ColumnPages, pageIndex: number, itemIndex: number, ticket: BoardTicketCardOut): ColumnPages {
   const pages = data.pages.map((page, index) => (index === pageIndex ? { ...page, items: page.items.toSpliced(itemIndex, 0, ticket) } : page))
   return { ...data, pages }
-}
-
-/** Each row once, first copy wins: a page boundary can repeat a row when rows move between reads. */
-export function distinctById<Item extends { readonly id: string }>(pages: readonly { readonly items: readonly Item[] }[] | undefined): Item[] {
-  const seen = new Set<string>()
-  return (pages ?? []).flatMap((page) => page.items.filter((item) => {
-    if (seen.has(item.id)) return false
-    seen.add(item.id)
-    return true
-  }))
 }
 
 export const distinctTickets: (pages: readonly BoardTicketsPageOut[] | undefined) => BoardTicketCardOut[] = distinctById

@@ -52,7 +52,7 @@ async def test_report_result_scopes_ws_and_queues_im(monkeypatch: pytest.MonkeyP
     async def get_agent(_key: str) -> AgentRecord:
         return agent
 
-    async def lock_openclaw(_agent: AgentRecord) -> AgentRecord:
+    async def lock_openclaw(_agent: AgentRecord, *, shared: bool = False) -> AgentRecord:
         return agent
 
     async def get_for_agent(message_id: uuid.UUID, agent_id: uuid.UUID) -> GatewayMessageRecord | None:

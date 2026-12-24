@@ -1,7 +1,7 @@
 import { apiRequest } from './http.ts'
 import { z } from 'zod'
-import { AgentOutSchema, PermissionAccessLevelSchema } from './engine-contracts.generated.ts'
-import type { AgentCreate, AgentPermissionUpdate, AgentUpdate } from './engine-contracts.generated.ts'
+import { AgentOutSchema, PermissionAccessLevelSchema, PermissionCandidatesPageOutSchema } from './engine-contracts.generated.ts'
+import type { AgentCreate, AgentPermissionUpdate, AgentUpdate, PermissionCandidatesPageOut } from './engine-contracts.generated.ts'
 import { authSession, type SessionOwner } from './auth-session.ts'
 
 export type AgentTemplate = {
@@ -108,13 +108,18 @@ export async function updateAgentPermissions(
   await apiRequest(`/api/agents/${agentId}/permissions`, { method: 'PUT', body })
 }
 
-export async function listPermissionCandidates(
-  agentId: string,
-): Promise<Array<{ id: string; name?: string; email?: string }>> {
-  const data = await apiRequest<{ users?: Array<{ id: string; name?: string; email?: string }> }>(
-    `/api/agents/${agentId}/permissions/candidates`,
-  )
-  return data.users ?? []
+const CANDIDATES_PAGE_SIZE = 50
+
+/** One page of the people the agent can be shared with or handed over to, by name; `cursor` is the engine's opaque position. */
+export async function listPermissionCandidatesPage(agentId: string, { search, cursor, signal }: {
+  readonly search: string
+  readonly cursor: string | null
+  readonly signal: AbortSignal
+}): Promise<PermissionCandidatesPageOut> {
+  const params = new URLSearchParams({ limit: String(CANDIDATES_PAGE_SIZE) })
+  if (search !== '') params.set('search', search)
+  if (cursor !== null) params.set('cursor', cursor)
+  return apiRequest(`/api/agents/${agentId}/permissions/candidates?${params}`, { schema: PermissionCandidatesPageOutSchema, signal })
 }
 
 export async function handoverAgent(agentId: string, newCreatorId: string): Promise<void> {

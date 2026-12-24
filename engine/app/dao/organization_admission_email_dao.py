@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from typing import ClassVar, final
 from uuid import UUID
 
+from app.core.json_types import datetime_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
@@ -114,6 +115,18 @@ class OrganizationAdmissionEmailDAO(BaseDAO[CredentialEmailState]):
                 params,
             )
         return [CredentialEmailClaim.from_row(row) for row in rows]
+
+    async def oldest_due(self, *, max_attempts: int, now: datetime) -> datetime | None:
+        """Since when the oldest row ``claim_batch`` would take at ``now`` has been due."""
+        async with self.read_session() as db:
+            value = await db.fetchval(
+                f"""SELECT available_at FROM {self.table}
+                    WHERE status = 'pending' AND attempts < %(max_attempts)s AND deliver_by > %(now)s
+                      AND available_at <= %(now)s AND (lease_expires_at IS NULL OR lease_expires_at <= %(now)s)
+                    ORDER BY available_at, request_id LIMIT 1""",
+                {"now": now, "max_attempts": max_attempts},
+            )
+        return datetime_from_row(value)
 
     async def mark_sent(self, claim: CredentialEmailClaim, *, now: datetime) -> bool:
         """SMTP accepted: settle and delete the encrypted payload in the same statement."""

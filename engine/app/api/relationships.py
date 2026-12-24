@@ -16,6 +16,7 @@ from app.core.permissions import (
     evaluate_agent_relationship_statuses,
     evaluate_human_relationship_statuses,
     get_agent_access_level_for_user_id,
+    get_agent_access_levels_for_user_ids,
     get_agent_accessible_user_ids,
     list_visible_agents,
 )
@@ -257,6 +258,7 @@ async def search_human_relationship_candidates(
     filtered = [*deduped_filtered, *by_user_id.values()]
 
     filtered = sorted(filtered, key=lambda row: (row[0].name or "").lower())[:100]
+    levels = await get_agent_access_levels_for_user_ids({row[3] for row in filtered if row[3] is not None}, agent)
     org_member_candidates: list[HumanRelationshipCandidate] = [
         {
             "id": str(m.id),
@@ -275,9 +277,7 @@ async def search_human_relationship_candidates(
             else None,
             "user_id": str(linked_user_id) if linked_user_id else None,
             "is_platform_user": bool(linked_user_id),
-            "platform_access_level": (
-                await get_agent_access_level_for_user_id(linked_user_id, agent) if linked_user_id else None
-            ),
+            "platform_access_level": levels[linked_user_id] if linked_user_id else None,
         }
         for m, provider_name, provider_type, linked_user_id in filtered
     ]

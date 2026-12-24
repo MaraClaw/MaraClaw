@@ -10,6 +10,7 @@ import pytest
 from psycopg.sql import SQL, Identifier, Placeholder
 
 from app.dao import agent_relationship_dao, identity_provider_dao, org_member_dao
+from app.dao.org_member_page import OrgMemberPosition, PermissionCandidateWindow
 from app.records.identity import IdentityProviderRecord, IdentityRecord
 from app.records.user import UserRecord
 from app.services.channel_user_service import ChannelUserService
@@ -28,6 +29,9 @@ class IdentityStore:
     def __init__(self) -> None:
         self.connection = sqlite3.connect(":memory:")
         self.connection.row_factory = sqlite3.Row
+        self.connection.create_function(
+            "strpos", 2, lambda text, part: None if text is None or part is None else text.find(part) + 1
+        )
         self.connection.executescript(
             "PRAGMA foreign_keys = ON;"
             "CREATE TABLE identity_providers (id TEXT PRIMARY KEY, name TEXT, provider_type TEXT);"
@@ -40,7 +44,9 @@ class IdentityStore:
             "CREATE TABLE agent_relationships (id TEXT PRIMARY KEY, agent_id TEXT, "
             "member_id TEXT REFERENCES org_members(id), relation TEXT, description TEXT, "
             "created_by_user_id TEXT, updated_by_user_id TEXT);"
-            "CREATE TABLE users (id TEXT PRIMARY KEY, tenant_id TEXT, is_active BOOLEAN, avatar_url TEXT);"
+            "CREATE TABLE identities (id TEXT PRIMARY KEY, email TEXT);"
+            "CREATE TABLE users (id TEXT PRIMARY KEY, identity_id TEXT, tenant_id TEXT, is_active BOOLEAN, "
+            "avatar_url TEXT);"
         )
         self.insert("identity_providers", {"id": PROVIDER_ID, "name": "Feishu", "provider_type": "feishu"})
 
@@ -57,7 +63,7 @@ class IdentityStore:
         return {key: str(value) if isinstance(value, UUID) else value for key, value in values.items()}
 
     def query(self, sql: str, params: Mapping[str, SqlValue]) -> sqlite3.Cursor:
-        query = re.sub(r"%\((\w+)\)s", r":\1", sql).replace(" ILIKE ", " LIKE ")
+        query = re.sub(r"%\((\w+)\)s", r":\1", sql).replace(" ILIKE ", " LIKE ").replace("::text", "")
         return self.connection.execute(query, self.parameters(params))
 
     async def fetchone(self, sql: str, params: Mapping[str, SqlValue]) -> dict[str, str | int | None] | None:
@@ -217,9 +223,30 @@ async def test_permission_and_relationship_membership_remains_tenant_scoped(stor
     if purpose == "relationships":
         members = [member for member, _, _, _ in await org_member_dao.list_relationship_candidates(tenant_id=TENANT_ID)]
     else:
-        members = await org_member_dao.list_permission_candidates(tenant_id=TENANT_ID)
+        window = PermissionCandidateWindow(TENANT_ID, None, None, 50)
+        members = (await org_member_dao.list_permission_candidates(window)).items
     # Then
     assert [member.id for member in members] == [expected]
+
+
+async def test_permission_candidates_list_a_person_with_two_member_records_once(store: IdentityStore):
+    # Given one person linked through two providers, two unlinked namesakes and one more person than a page holds
+    store.insert("identity_providers", {"id": UUID(int=101)})
+    second_record = store.member(1, provider_id=UUID(int=101), user_id=USER_ID, name="Ana Work")
+    first_record = store.member(2, user_id=USER_ID, name="Ana")
+    namesakes = [store.member(3, name="Ben"), store.member(4, name="Ben")]
+    last = store.member(5, name="Cleo")
+    # When
+    first = await org_member_dao.list_permission_candidates(PermissionCandidateWindow(TENANT_ID, None, None, 3))
+    rest = await org_member_dao.list_permission_candidates(
+        PermissionCandidateWindow(TENANT_ID, None, first.next_position, 3)
+    )
+    found = await org_member_dao.list_permission_candidates(PermissionCandidateWindow(TENANT_ID, "work", None, 3))
+    # Then a page counts people, the next one continues after it, and a search finds a person by either record
+    assert [member.id for member in first.items] == [first_record, *namesakes]
+    assert first.next_position == OrgMemberPosition(name="Ben", id=namesakes[-1])
+    assert ([member.id for member in rest.items], rest.next_position) == ([last], None)
+    assert ([member.id for member in found.items], found.next_position) == ([second_record], None)
 
 
 @pytest.mark.parametrize("contact", ["email", "phone"])

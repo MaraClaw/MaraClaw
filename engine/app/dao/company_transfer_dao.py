@@ -1,8 +1,10 @@
+from collections.abc import Sequence
 from dataclasses import fields
 from datetime import datetime
 from typing import final
 from uuid import UUID
 
+from app.core.json_types import uuid_from_row
 from app.dao.base import BaseDAO
 from app.records.company_transfer import CompanyTransferRecord, TransferReviewView
 
@@ -36,6 +38,16 @@ class CompanyTransferDAO(BaseDAO[CompanyTransferRecord]):
                 "SELECT * FROM company_transfer_requests WHERE admission_request_id=%(id)s", {"id": admission_id}
             )
             return self.record_factory(row) if row is not None else None
+
+    async def for_admissions(self, admission_ids: Sequence[UUID]) -> dict[UUID, CompanyTransferRecord]:
+        if not admission_ids:
+            return {}
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT * FROM company_transfer_requests WHERE admission_request_id = ANY(%(ids)s)",
+                {"ids": list(admission_ids)},
+            )
+            return {uuid_from_row(row["admission_request_id"]): self.record_factory(row) for row in rows}
 
     async def list_requests(self, applicant_id: UUID | None, limit: int = 100) -> list[CompanyTransferRecord]:
         async with self.session() as db:

@@ -8,6 +8,7 @@ from typing import Final, Protocol, TypeIs, cast
 from app.core.domain.activity import ActivityAction
 from app.core.json_types import json_as_bool, json_as_str, json_as_str_or
 from app.core.logging import logger
+from app.core.work_metrics import tool_run
 from app.services import agent_tools
 from app.services.agent_tool_exec.registry import (
     ToolArguments,
@@ -15,6 +16,7 @@ from app.services.agent_tool_exec.registry import (
     ToolOutputCallback,
     use_execution_context,
 )
+from app.services.agent_tool_exec.tool_categories import FAILURE_PREFIXES, tool_category
 from app.services.llm.finish import FINISH_TOOL_NAME
 
 _TOOL_AUTONOMY_MAP: Final = {
@@ -57,39 +59,46 @@ async def _execute_tool_direct(
 ) -> str:
     """Execute a tool directly, bypassing autonomy checks."""
     agent_tenant_id = await agent_tools._get_agent_tenant_id(agent_id)
-    try:
-        if tool_name in {"delete_file", "write_file", "move_file", "edit_file"}:
-            return await agent_tools._execute_workspace_mutation(
-                tool_name,
-                arguments,
-                agent_id=agent_id,
-                session_id=None,
-            )
-        if tool_name in ("execute_code", "execute_code_e2b"):
-            logger.info(f"[DirectTool] Executing code ({tool_name})")
-            return await agent_tools._run_with_temp_workspace(
-                agent_id,
-                agent_tenant_id,
-                lambda temp_ws: agent_tools._execute_code(agent_id, temp_ws, arguments, tool_name=tool_name),
-                sync_back=True,
-            )
-        if tool_name == "read_webpage":
-            return await agent_tools._read_webpage(arguments)
-        if tool_name == "send_feishu_message":
-            return await agent_tools._send_feishu_message(agent_id, arguments)
-        if tool_name == "send_message_to_agent":
-            return await agent_tools._send_message_to_agent(
-                agent_id,
-                arguments,
-                user_id=None,
-                origin_session_id=None,
-            )
-        if tool_name == "send_file_to_agent":
-            return await agent_tools._send_file_to_agent(agent_id, arguments)
-        return f"Tool {tool_name} does not support post-approval execution"
-    except Exception as error:
-        logger.error(f"[DirectTool] Error executing {tool_name}: {type(error).__name__}")
-        return f"Error executing {tool_name}: {error}"
+    with tool_run(tool_category(tool_name, registered=True)) as timing:
+        try:
+            if tool_name in {"delete_file", "write_file", "move_file", "edit_file"}:
+                result = await agent_tools._execute_workspace_mutation(
+                    tool_name,
+                    arguments,
+                    agent_id=agent_id,
+                    session_id=None,
+                )
+            elif tool_name in ("execute_code", "execute_code_e2b"):
+                logger.info(f"[DirectTool] Executing code ({tool_name})")
+                result = await agent_tools._run_with_temp_workspace(
+                    agent_id,
+                    agent_tenant_id,
+                    lambda temp_ws: agent_tools._execute_code(agent_id, temp_ws, arguments, tool_name=tool_name),
+                    sync_back=True,
+                )
+            elif tool_name == "read_webpage":
+                result = await agent_tools._read_webpage(arguments)
+            elif tool_name == "send_feishu_message":
+                result = await agent_tools._send_feishu_message(agent_id, arguments)
+            elif tool_name == "send_message_to_agent":
+                result = await agent_tools._send_message_to_agent(
+                    agent_id,
+                    arguments,
+                    user_id=None,
+                    origin_session_id=None,
+                )
+            elif tool_name == "send_file_to_agent":
+                result = await agent_tools._send_file_to_agent(agent_id, arguments)
+            else:
+                timing.outcome = "failed"
+                result = f"Tool {tool_name} does not support post-approval execution"
+        except Exception as error:
+            timing.outcome = "error"
+            logger.error(f"[DirectTool] Error executing {tool_name}: {type(error).__name__}")
+            return f"Error executing {tool_name}: {error}"
+        if result.startswith(FAILURE_PREFIXES):
+            timing.outcome = "failed"
+        return result
 
 
 async def execute_tool(
@@ -148,18 +157,22 @@ async def execute_tool(
             return f"⚠️ Autonomy check failed ({error}). Operation blocked for safety. Please retry or contact admin."
     try:
         registered_handler = agent_tools.resolve_tool_handler(tool_name)
-        if registered_handler is not None:
-            with use_execution_context(ToolExecutionContext(tenant_id=agent_tenant_id, workspace_root=workspace_root)):
-                handler_result = registered_handler(
-                    arguments=arguments,
-                    agent_id=agent_id,
-                    user_id=user_id,
-                    session_id=session_id,
-                    on_output=on_output,
-                )
-                result = handler_result if isinstance(handler_result, str) else await handler_result
-        else:
-            result = await _mcp_tools_module()._execute_mcp_tool(tool_name, arguments, agent_id=agent_id)
+        with tool_run(tool_category(tool_name, registered=registered_handler is not None)) as timing:
+            if registered_handler is not None:
+                execution = ToolExecutionContext(tenant_id=agent_tenant_id, workspace_root=workspace_root)
+                with use_execution_context(execution):
+                    handler_result = registered_handler(
+                        arguments=arguments,
+                        agent_id=agent_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        on_output=on_output,
+                    )
+                    result = handler_result if isinstance(handler_result, str) else await handler_result
+            else:
+                result = await _mcp_tools_module()._execute_mcp_tool(tool_name, arguments, agent_id=agent_id)
+            if result.startswith(FAILURE_PREFIXES):
+                timing.outcome = "failed"
 
         if tool_name not in ("list_files", "read_file", "read_document"):
             from app.services.activity_logger import log_activity

@@ -194,6 +194,23 @@ class AgentRelationshipDAO(BaseDAO[AgentRelationshipRecord]):
             )
             return relationship_with_member(row) if row is not None else None
 
+    async def get_tracked_person(self, agent_id: UUID, person_id: UUID) -> AgentRelationshipRecord | None:
+        """The relationship with the active member a report names: by linked user id, or by member id when unlinked.
+
+        Of several members linked to one user it is the one that sorts last by group and name.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {MEMBER_COLUMNS} FROM agent_relationships r "
+                f"JOIN org_members m ON m.id = r.member_id {MEMBER_ACCOUNT_JOIN}"
+                "WHERE r.agent_id = %(agent_id)s AND m.status = 'active' "
+                "AND (m.user_id = %(person_id)s OR (m.user_id IS NULL AND m.id = %(person_id)s)) "
+                "ORDER BY COALESCE(NULLIF(m.title, ''), 'Members') COLLATE \"C\" DESC, "
+                'lower(m.name) COLLATE "C" DESC, r.id LIMIT 1',
+                {"agent_id": agent_id, "person_id": person_id},
+            )
+            return relationship_with_member(row) if row is not None else None
+
     async def count_tracked_namesakes(self, agent_id: UUID, name: str) -> int:
         """How many distinct active members the agent tracks under exactly this name."""
         async with self.session() as db:

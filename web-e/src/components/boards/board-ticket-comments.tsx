@@ -7,8 +7,8 @@ import { useBoardView } from '@/components/boards/board-view-context'
 import { Button } from '@/components/ui/button'
 import { useInfiniteQuery } from '@/hooks/session-workspace'
 import { useTranslation } from '@/hooks/use-translation'
-import { distinctById } from '@/lib/board-ordering'
 import { ticketCommentsOptions } from '@/lib/board-tickets-query'
+import { distinctById } from '@/lib/distinct-by-id'
 
 /** A ticket's comments, oldest first, a page at a time, and the box that adds one. */
 export function BoardTicketComments({ ticketId }: { readonly ticketId: string }) {

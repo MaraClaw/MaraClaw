@@ -1,11 +1,12 @@
 """One page of the tracked OKR roster for a day: each member's report, or a missing placeholder."""
 
 from datetime import date
-from typing import ClassVar, Literal
+from typing import ClassVar
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from app.core.domain.okr import MemberType
 from app.dao.okr_dao import DailyRosterPosition, DailyRosterRow, DailyRosterScope, member_daily_report_dao
 from app.dao.okr_settings_dao import okr_settings_dao
 from app.schemas.okr import MemberDailyReportOut, MemberDailyReportPageOut, MemberDailyReportPageQuery
@@ -17,7 +18,7 @@ class DailyPageCursor(BaseModel):
 
     group_label: str
     name_key: str
-    member_type: Literal["agent", "user"]
+    member_type: MemberType
     member_id: UUID
 
 

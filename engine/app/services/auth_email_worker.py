@@ -26,6 +26,7 @@ from app.db.errors import DbError, overload_error
 from app.records.auth_email import AuthEmailClaim, AuthEmailKind
 from app.runtime.tasks import capped_backoff, loop_progress
 from app.services.auth_email_delivery import eligible, unseal
+from app.services.queue_age import publish_queue_age
 from app.services.system_email_service import attempt_email, render_email_template
 
 POLL_SECONDS: Final = 5
@@ -154,5 +155,8 @@ async def start_auth_email_worker() -> None:
             async with create_task_group() as batch:
                 for claim in claims:
                     batch.start_soon(deliver, claim)
+                batch.start_soon(
+                    publish_queue_age, "auth_email", len(claims), lambda: emails.oldest_due(now=datetime.now(UTC))
+                )
         progress.beat()
         await sleep(POLL_SECONDS)

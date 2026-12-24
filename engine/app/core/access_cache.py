@@ -16,6 +16,7 @@ from app.core.events import get_cache_redis
 from app.core.json_types import json_loads_object
 from app.core.logging import logger
 from app.core.redis_cache import CacheUnavailableError, guarded
+from app.core.work_metrics import record_cache_read
 from app.records.agent import AgentRecord
 from app.records.cache_invalidation import CacheInvalidation, CacheInvalidationKind
 
@@ -151,16 +152,29 @@ async def get_cached_level(
     without one this reads its own snapshot.
     """
     if _ttl_seconds() <= 0 or has_pending_acl_writes():
+        record_cache_read("access", "bypass")
         return None
     if snapshot is None:
         snapshot = await read_acl_snapshot(user.id, agent_id)
-    if snapshot.version is None or snapshot.decision is None:
+    if snapshot.version is None:
+        record_cache_read("access", "bypass")
+        return None
+    level = _decision_level(user, snapshot.version, snapshot.decision)
+    record_cache_read("access", "miss" if level is None else "hit")
+    return level
+
+
+def _decision_level(
+    user: _UserLike, version: str, decision: str | bytes | bytearray | None
+) -> PermissionAccessLevel | None:
+    """The level a cached decision grants ``user`` under policy ``version``, or None when it cannot be used."""
+    if decision is None:
         return None
     try:
-        data = json_loads_object(snapshot.decision)
+        data = json_loads_object(decision)
     except TypeError, ValueError:
         return None
-    if str(data.get("ver") or "0") != snapshot.version:
+    if str(data.get("ver") or "0") != version:
         logger.debug("access_cache miss (ver)")
         return None
     if data.get("user_role") != user.role:

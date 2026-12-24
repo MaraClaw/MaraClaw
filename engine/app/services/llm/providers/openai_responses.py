@@ -21,6 +21,7 @@ from app.core.json_types import (
     object_list_from_row,
 )
 from app.core.logging import logger
+from app.core.work_metrics import mark_first_output
 from app.services.llm.base import ChunkCallback, LLMClient, LLMError, ThinkingCallback, ToolCallback, ToolDefinition
 from app.services.llm.retry_policy import (
     StreamDelivery,
@@ -555,6 +556,8 @@ class OpenAIResponsesClient(LLMClient):
                 except ValueError:
                     continue
                 event_type = json_as_str(event.get("type")) or ""
+                if event_type.endswith(".delta") or event_type == "response.output_item.done":
+                    mark_first_output()
                 if event_type == "response.output_text.delta":
                     delta = json_as_str_or(event.get("delta"))
                     if delta:

@@ -42,6 +42,10 @@ class DeliverySlots:
         """Rows each provider may still be leased for: the ceiling less what it holds now, never below zero."""
         return {key: max(ceiling - self._providers[key], 0) for key in _PROVIDERS}
 
+    def providers_at(self, ceiling: int) -> int:
+        """How many providers hold ``ceiling`` slots or more, so a claim leases none of their rows."""
+        return sum(held >= ceiling for held in self._providers.values())
+
     def start(self, claims: Iterable[GatewayReportDeliveryRecord]) -> None:
         """Charge each claim to the provider bucket its lease was issued under."""
         self._providers.update(claim.provider_key for claim in claims if claim.provider_key is not None)

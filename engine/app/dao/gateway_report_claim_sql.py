@@ -8,12 +8,27 @@ the C collation. The Kelvin sign is the only non-ASCII character Python lowercas
 ``ranked`` drops the rows past their provider's allowance
 before it ranks what is left per tenant, so a saturated provider cannot use up a tenant's rank. ``due`` re-checks the
 due predicates on the locked row itself and the ``UPDATE`` returns the provider bucket it charged.
+
+``oldest_due_sql`` reads since when the oldest report under those due predicates has waited, whatever its provider.
 """
 
 
 def _due(alias: str) -> str:
     return f"""{alias}.delivered_at IS NULL AND {alias}.terminal_at IS NULL AND {alias}.available_at <= %(now)s
         AND ({alias}.lease_expires_at IS NULL OR {alias}.lease_expires_at <= %(now)s)"""
+
+
+def _source_completed(alias: str) -> str:
+    return f"""EXISTS (SELECT 1 FROM gateway_messages AS message
+                      WHERE message.id = {alias}.message_id
+                        AND message.status = 'completed')"""
+
+
+def oldest_due_sql(table: str) -> str:
+    return f"""SELECT pending.available_at FROM {table} AS pending
+    WHERE {_due("pending")}
+      AND {_source_completed("pending")}
+    ORDER BY pending.available_at, pending.id LIMIT 1"""
 
 
 def claim_sql(table: str, returning: str) -> str:
@@ -34,9 +49,7 @@ def claim_sql(table: str, returning: str) -> str:
         LEFT JOIN allowance ON allowance.provider = route.provider
         WHERE {_due("pending")}
           AND allowance.free IS DISTINCT FROM 0
-          AND EXISTS (SELECT 1 FROM gateway_messages AS message
-                      WHERE message.id = pending.message_id
-                        AND message.status = 'completed')
+          AND {_source_completed("pending")}
     ), slotted AS (
         SELECT lanes.*, row_number() OVER (PARTITION BY lanes.provider
                                            ORDER BY lanes.lane_rank, lanes.available_at, lanes.id) AS provider_rank

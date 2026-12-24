@@ -23,6 +23,7 @@ from app.core.json_types import (
     json_object_from_response,
     object_list_from_row,
 )
+from app.core.work_metrics import mark_first_output
 from app.services.llm.answer_entry import answer_entry
 from app.services.llm.base import ChunkCallback, LLMClient, LLMError, ThinkingCallback, ToolCallback, ToolDefinition
 from app.services.llm.providers.openai_compatible import OpenAICompatibleClient
@@ -574,6 +575,7 @@ class GeminiClient(LLMClient):
                     finished = True
                 content_obj = json_object_from(candidate.get("content"))
                 for part_raw in object_list_from_row(content_obj.get("parts")):
+                    mark_first_output()
                     part = json_object_from(part_raw)
                     text = json_as_str(part.get("text"))
                     if text not in (None, ""):

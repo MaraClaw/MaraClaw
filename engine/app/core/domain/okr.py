@@ -16,6 +16,13 @@ class KeyResultStatus(StrEnum):
     COMPLETED = "completed"
 
 
+class MemberType(StrEnum):
+    """Whose daily report it is (``member_daily_reports.member_type``): a person or a digital employee."""
+
+    USER = "user"
+    AGENT = "agent"
+
+
 class CollectionTargetKind(StrEnum):
     """Who a scheduled daily collection reminds; people and digital employees are tracked and settled apart."""
 

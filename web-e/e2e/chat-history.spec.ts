@@ -93,9 +93,9 @@ test('keyboard earlier loading can retry a failure while the existing socket rem
   // When
   await activateEarlier(retry)
   // Then
+  await expect(page.getByText('Beginning of conversation', { exact: true })).toHaveCount(1)
   await expect(page.getByText('Writable after history failure', { exact: true })).toBeVisible()
   await expectVirtualTranscript(page, [...history, { ...message('pending', 'Writable after history failure'), entry_id: submitted(socket).client_submission_id }])
-  await expect(page.getByText('Beginning of conversation', { exact: true })).toHaveCount(1)
   await expect(page.getByRole('button', { name: /earlier messages/i })).toHaveCount(0)
   expect(attempts).toBe(2)
   expect(chat.sockets).toHaveLength(1)

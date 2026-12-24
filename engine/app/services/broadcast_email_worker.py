@@ -12,6 +12,7 @@ from app.dao.broadcast_email_dao import broadcast_email_dao
 from app.db.errors import DbError
 from app.records.broadcast_email import BroadcastEmailRecord
 from app.runtime.tasks import capped_backoff, loop_progress
+from app.services.queue_age import publish_queue_age
 from app.services.system_email_service import attempt_email
 
 BATCH_SIZE: Final = 5
@@ -102,5 +103,11 @@ async def start_broadcast_email_worker() -> None:
             async with create_task_group() as batch:
                 for claim in claims:
                     batch.start_soon(_deliver, claim)
+                batch.start_soon(
+                    publish_queue_age,
+                    "broadcast_email",
+                    len(claims),
+                    lambda: broadcast_email_dao.oldest_due(now=datetime.now(UTC)),
+                )
         progress.beat()
         await sleep(POLL_SECONDS)

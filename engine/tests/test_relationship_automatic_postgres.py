@@ -2,7 +2,7 @@ from tests.relationship_postgres_fixtures import RelationshipDatabase, relations
 
 from app.api import relationships
 from app.core.domain.agents import AgentSharingMode
-from app.dao import agent_dao, agent_relationship_dao, identity_dao
+from app.dao import agent_dao, agent_relationship_dao, identity_dao, user_dao
 from app.db.session import connection_ctx
 from app.records.user import UserRecord
 from app.services import access_relationships
@@ -76,3 +76,26 @@ async def test_reconciliation_reloads_access_mode_after_waiting_for_tenant(
 
     assert changes == [False]
     assert await agent_relationship_dao.list_for_agent(data.agent.id) == []
+
+
+async def test_unchanged_web_member_is_not_rewritten(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+
+    async def last_written_by() -> str:
+        async with connection_ctx() as db:
+            transaction = await db.fetchval(
+                "SELECT xmin::text FROM org_members WHERE user_id = %(user)s", {"user": data.actor.id}
+            )
+        assert isinstance(transaction, str)
+        return transaction
+
+    assert await registration_service.ensure_web_org_member(data.actor) is not None
+    written = await last_written_by()
+    assert await registration_service.ensure_web_org_member(data.actor) is not None
+    assert await last_written_by() == written
+
+    renamed = await user_dao.update(db_obj=data.actor, obj_in={"display_name": "Renamed manager"})
+    member = await registration_service.ensure_web_org_member(renamed)
+
+    assert member is not None
+    assert member.name == "Renamed manager"

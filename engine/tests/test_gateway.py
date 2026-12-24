@@ -514,7 +514,7 @@ def report_env(monkeypatch: pytest.MonkeyPatch, delivery_store: _DeliveryStore) 
     async def promote(record, *, touch_last_seen=True):
         return replace(record, status="running")
 
-    async def admit(record):
+    async def admit(record, *, shared=False):
         return record
 
     @asynccontextmanager

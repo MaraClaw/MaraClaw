@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-from app.core import events, rate_limit, redis_cache, thread_slots
+from app.core import events, rate_limit, redis_cache, thread_slots, work_metrics
 from app.core.metrics import CONTENT_TYPE, Family, Labels, counter_family, gauge_family, render_metrics
 from app.runtime.readiness import readiness_of
 from app.runtime.tasks import LoopSnapshot
@@ -86,6 +86,7 @@ def build_metrics_router(token: str) -> APIRouter:
                     *openclaw_native_capacity.metric_families(),
                     *thread_slots.metric_families(),
                     *events.metric_families(),
+                    *work_metrics.metric_families(),
                 )
             ),
             media_type=CONTENT_TYPE,

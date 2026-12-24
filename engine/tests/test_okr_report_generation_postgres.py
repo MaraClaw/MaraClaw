@@ -20,6 +20,7 @@ from tests.okr_collection_postgres_fixtures import (
 )
 from tests.test_openclaw_update_postgres import agent, db, member, tenant
 
+from app.core.domain.okr import MemberType
 from app.core.json_types import uuid_from_row
 from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.dao.trigger_dao import agent_trigger_dao
@@ -90,7 +91,7 @@ async def test_publish_waits_for_member_commit_even_without_company_row(
 
     async def write_member() -> None:
         async with connection_ctx():
-            await reporting.upsert_member_daily_report(tenant_id, "user", uuid4(), DAY, "late submission")
+            await reporting.upsert_member_daily_report(tenant_id, MemberType.USER, uuid4(), DAY, "late submission")
             member_staged.set()
             await member_commit.wait()
 
@@ -176,7 +177,9 @@ async def test_current_source_refresh_flag_survives_rollup(reporting_tenant: UUI
 async def test_member_submission_flags_month_containing_source_week_start(reporting_tenant: UUID) -> None:
     october = await generation.generate_company_report(reporting_tenant, "monthly", date(2026, 10, 1))
     assert october.needs_refresh is False
-    await reporting.upsert_member_daily_report(reporting_tenant, "user", uuid4(), date(2026, 11, 1), "Sunday report")
+    await reporting.upsert_member_daily_report(
+        reporting_tenant, MemberType.USER, uuid4(), date(2026, 11, 1), "Sunday report"
+    )
     current = await company_report_dao.get_for_period(
         reporting_tenant,
         report_type="monthly",
@@ -193,7 +196,7 @@ async def test_database_clock_watermark_detects_backdated_member_update(
 ) -> None:
     tenant_id = reporting_tenant
     member_id = uuid4()
-    original = await reporting.upsert_member_daily_report(tenant_id, "user", member_id, DAY, "before")
+    original = await reporting.upsert_member_daily_report(tenant_id, MemberType.USER, member_id, DAY, "before")
 
     async def model(*_args: object, **_kwargs: object) -> str:
         async with connection_ctx() as connection:
