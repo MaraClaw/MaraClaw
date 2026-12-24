@@ -1,4 +1,7 @@
-"""Avatars of accounts and agents: the built-in ones, what an upload becomes, and the transaction that sets one."""
+"""Avatars of accounts and agents: the built-in ones, what an upload becomes, and the transaction that sets one.
+
+What an uploaded company logo becomes is here too, so that every image decode shares one limiter.
+"""
 
 import uuid
 from collections.abc import Generator, Mapping
@@ -36,7 +39,7 @@ _DECODERS: Final = anyio.CapacityLimiter(4)
 
 
 class AvatarImageError(Exception):
-    """The upload cannot become an avatar. The message is meant for the person who sent it."""
+    """The upload cannot become an avatar or a company logo. The message is meant for the person who sent it."""
 
 
 @contextmanager
@@ -65,8 +68,23 @@ def render_avatar(data: bytes) -> bytes:
     return output.getvalue()
 
 
+def render_logo(data: bytes) -> bytes:
+    """The whole square picture, re-encoded as PNG."""
+    with _opened_upload(data) as image:
+        if image.width != image.height:
+            raise AvatarImageError("Logo image must be a 1:1 square")
+        pixels = image.convert("RGBA")
+    output = BytesIO()
+    pixels.save(output, "PNG", optimize=True)
+    return output.getvalue()
+
+
 async def render_upload(data: bytes) -> bytes:
     return await anyio.to_thread.run_sync(render_avatar, data, limiter=_DECODERS)
+
+
+async def render_logo_upload(data: bytes) -> bytes:
+    return await anyio.to_thread.run_sync(render_logo, data, limiter=_DECODERS)
 
 
 async def save_avatar(record: UserRecord | AgentRecord, avatar: bytes | AgentAvatar | UserAvatar | None) -> str:
