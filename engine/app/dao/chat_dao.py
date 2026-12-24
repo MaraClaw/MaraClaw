@@ -274,8 +274,9 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
             return [ChatSessionRecord.from_row(row) for row in rows]
 
     async def list_all_for_agent(self, agent_id: UUID) -> Sequence[ChatSessionRecord]:
+        """Every session of the agent that holds a message, of either agent when two of them talk to each other."""
         async with self.session() as db:
-            rows = await db.fetchall(self._own_and_peer(), {"agent_id": agent_id})
+            rows = await db.fetchall(self._own_and_peer(f" AND {_HAS_MESSAGE}"), {"agent_id": agent_id})
             return [ChatSessionRecord.from_row(row) for row in rows]
 
     async def list_page(
