@@ -195,6 +195,17 @@ async def test_a_gated_lane_runs_at_once_after_it_is_forgotten_and_woken(
     execute.assert_awaited_once()
 
 
+def hold_turn(monkeypatch: pytest.MonkeyPatch, agent: AgentRecord, refusal: Exception) -> tuple[UUID, AsyncMock]:
+    """One pending turn whose first claim raises ``refusal``; a later claim finds nothing to run."""
+    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id="thread")
+    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_heads_page", AsyncMock(return_value=([requested], None)))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=requested))
+    claim = AsyncMock(side_effect=[refusal, None])
+    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", claim)
+    return requested.id, claim
+
+
 @pytest.mark.parametrize(
     ("expires_in", "claims"),
     [(timedelta(days=1), 2), (None, 2), (timedelta(days=-1), 1)],
@@ -212,13 +223,8 @@ async def test_a_lane_refused_for_expiry_is_claimed_at_once_after_the_agent_is_r
     agent = AgentRecord(
         id=uuid4(), name="Guest", creator_id=uuid4(), expires_at=now - timedelta(hours=1), created_at=now
     )
-    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id="thread")
-    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
-    monkeypatch.setattr(routing.gateway_message_dao, "lane_heads_page", AsyncMock(return_value=([requested], None)))
-    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=requested))
-    claim = AsyncMock(side_effect=[AgentExpired("Guest"), None])
-    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", claim)
-    routing.wake_shared_lane(agent, requested.id)
+    held, claim = hold_turn(monkeypatch, agent, AgentExpired("Guest"))
+    routing.wake_shared_lane(agent, held)
     await join_wakes()
     claim.assert_awaited_once()
     # When an admin sets the agent's expiry while the clock stands still.
