@@ -14,6 +14,7 @@ from app.dao.company_admission_dao import company_admission_dao
 from app.records.org import OrgMemberRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
+from app.records.user import UserRecord
 from app.schemas.collaboration_response_agents import PermissionCandidatesResponse
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.sso_service import sso_service
@@ -172,3 +173,25 @@ async def test_candidates_do_not_hide_a_failed_user_lookup(monkeypatch: pytest.M
 
     with pytest.raises(RuntimeError, match="database unavailable"):
         await agents_api.get_agent_permission_candidates(agent_id=agent.id, search=None, current_user=current_user)
+
+
+async def test_candidates_list_a_person_once_when_an_unlinked_record_is_theirs(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a linked record, and an unlinked one that resolves to the same account by its email.
+    tenant_id = uuid.uuid4()
+    user = UserRecord(id=uuid.uuid4(), display_name="Ana", tenant_id=tenant_id)
+    linked = OrgMemberRecord(id=uuid.uuid4(), tenant_id=tenant_id, name="Ana", user_id=user.id)
+    unlinked = _unlinked_member(tenant_id)
+    agent = _stub_candidates_request(monkeypatch, tenant_id, unlinked)
+    monkeypatch.setattr(
+        agents_api.org_member_dao, "list_permission_candidates", AsyncMock(return_value=[linked, unlinked])
+    )
+    monkeypatch.setattr(agents_api.user_dao, "get_many_with_identity", AsyncMock(return_value={user.id: user}))
+    monkeypatch.setattr("app.services.channel_user_service.linked_platform_user", AsyncMock(return_value=user))
+    current_user: Any = SimpleNamespace(id=uuid.uuid4(), role="member", tenant_id=tenant_id)
+
+    # When a manager lists the grant candidates.
+    result = await agents_api.get_agent_permission_candidates(agent_id=agent.id, search=None, current_user=current_user)
+
+    # Then the account is offered once, under the name of the first record.
+    users = TypeAdapter(PermissionCandidatesResponse).validate_python(result)["users"]
+    assert [(entry["id"], entry["name"]) for entry in users] == [(str(user.id), "Ana")]

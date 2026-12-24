@@ -656,7 +656,8 @@ async def get_agent_permission_candidates(
         uid: u for uid, u in users_by_id.items() if current_agent_tenant_id() is None or u.tenant_id == agent.tenant_id
     }
 
-    candidates: list[PermissionCandidate] = []
+    # Keyed by account: an unlinked record can resolve to someone who is already listed.
+    candidates: dict[uuid.UUID, PermissionCandidate] = {}
     for m in members:
         if m.user_id:
             u = users_by_id.get(m.user_id)
@@ -667,22 +668,20 @@ async def get_agent_permission_candidates(
                 logger.info("Organization member {} matches a user of another company; not a candidate", m.id)
                 continue
 
-        if u is None:
+        if u is None or u.id in candidates:
             continue
 
-        candidates.append(
-            {
-                "id": str(u.id),
-                "name": m.name or u.display_name or u.email or "User",
-                "username": m.name or u.display_name or u.email or "User",
-                "email": m.email or (u.email if u else None),
-                "title": m.title or None,
-                "avatar_url": u.avatar_url or None,
-            }
-        )
+        candidates[u.id] = {
+            "id": str(u.id),
+            "name": m.name or u.display_name or u.email or "User",
+            "username": m.name or u.display_name or u.email or "User",
+            "email": m.email or u.email,
+            "title": m.title or None,
+            "avatar_url": u.avatar_url or None,
+        }
 
     return {
-        "users": candidates,
+        "users": list(candidates.values()),
         "agents": [],
     }
 
