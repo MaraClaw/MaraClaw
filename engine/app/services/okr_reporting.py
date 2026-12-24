@@ -250,7 +250,7 @@ async def list_tracked_okr_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
 
 async def upsert_member_daily_report(
     tenant_id: uuid.UUID,
-    member_type: str,
+    member_type: MemberType,
     member_id: uuid.UUID,
     report_date: date,
     content: str,
