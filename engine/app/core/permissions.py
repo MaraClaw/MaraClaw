@@ -451,6 +451,14 @@ async def _access_levels_for_pairs(
     return levels
 
 
+async def get_agent_access_levels_for_user_ids(
+    user_ids: Collection[uuid.UUID], agent: AgentRecord
+) -> dict[uuid.UUID, PermissionAccessLevel | None]:
+    """Batch form of ``get_agent_access_level_for_user_id`` for one agent the caller has just read."""
+    levels = await _access_levels_for_pairs({(user_id, agent.id) for user_id in user_ids}, {agent.id: agent})
+    return {user_id: level for (user_id, _), level in levels.items()}
+
+
 async def evaluate_agent_relationship_statuses(
     rels: Sequence[AgentAgentRelationshipRecord],
     *,
