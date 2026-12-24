@@ -11,6 +11,7 @@ from functools import partial
 from typing import TypedDict
 
 from app.config import get_settings
+from app.core.domain.okr import MemberType
 from app.core.json_types import json_as_str, json_as_str_or, json_object_from, mapping_from_row
 from app.core.logging import logger
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
@@ -225,7 +226,7 @@ async def _run_trigger_invocation(
                     "\nExecution requirements: This event stores a daily-report reply."
                     "\n1. Organize the response into a final daily report of no more than 2,000 words."
                     f'\n2. Immediately call upsert_member_daily_report(report_date="{cfg["okr_report_date"]}", '
-                    f'member_type="{cfg.get("okr_member_type", "user")}", '
+                    f'member_type="{cfg.get("okr_member_type", MemberType.USER)}", '
                     f'member_id="{cfg["okr_member_id"]}", content="<organized daily report>").'
                     "\n3. After the tool call succeeds, send a brief confirmation that clearly says the response was received and recorded."
                     "\n4. Do not only acknowledge receipt without calling the tool, and do not store the raw long conversation unchanged as the daily report."
