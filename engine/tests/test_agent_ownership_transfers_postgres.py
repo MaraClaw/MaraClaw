@@ -7,6 +7,9 @@ import pytest
 
 from agent_deletion_fixtures import DeletionScenario, deletion_scenario
 from app.records.organization_plan import OrganizationPlanId
+from app.services import agent_ownership_transfer
+from app.services.openclaw_native_capacity import LaneKey
+from app.services.openclaw_release_backoff import ReleaseBackoff
 from capacity_fixtures import grant_extras
 from tier_limit_fixtures import set_tenant_tier
 
@@ -61,6 +64,29 @@ async def test_deactivated_source_can_be_offboarded_without_starting_runtime(del
         {"status": "stopped"}
     ]
     assert scenario.runtime_calls == []
+
+
+async def test_agents_held_for_a_deactivated_owner_are_woken_for_the_new_one(
+    deletion_scenario: DeletionScenario, monkeypatch: pytest.MonkeyPatch
+):
+    # Given a running agent whose lane is paced because its owner was deactivated.
+    scenario = deletion_scenario
+    agent_id = await scenario.agent("owner")
+    await scenario.set_user("owner", is_active=False)
+    pacing, lane = ReleaseBackoff(), LaneKey(agent_id, "thread")
+    _ = pacing.released(lane)
+    woken: list[tuple[UUID, UUID, bool]] = []
+    monkeypatch.setattr(agent_ownership_transfer, "release_backoff", pacing)
+    monkeypatch.setattr(
+        agent_ownership_transfer,
+        "wake_agent_lanes",
+        lambda agent: woken.append((agent.id, agent.creator_id, pacing.waiting(lane))),
+    )
+    # When the agent moves to an active owner.
+    response = await _transfer(scenario, [agent_id])
+    # Then its lanes are woken under that owner with the wait forgotten.
+    assert response.status_code == 200, response.text
+    assert woken == [(agent_id, scenario["target"].id, False)]
 
 
 @pytest.mark.parametrize(

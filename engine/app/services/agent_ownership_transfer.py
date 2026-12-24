@@ -21,6 +21,8 @@ from app.services.agent_deletion_resolution import cancel_pending_for_agents
 from app.services.company_admissions import fresh_user
 from app.services.company_transfer_fence import fence_agents
 from app.services.notification_service import send_notification
+from app.services.openclaw_release_backoff import release_backoff
+from app.services.openclaw_routing import wake_agent_lanes
 from app.services.quota_guard import agent_capacity
 
 END_USER_ROLES = frozenset({UserRole.MEMBER, UserRole.AGENT_ADMIN})
@@ -127,6 +129,9 @@ async def apply_ownership_change(change: OwnershipChange) -> OwnershipTransferRe
         for agent in agents:
             moved = await agent_dao.update(db_obj=agent, obj_in={"creator_id": target.id})
             await _move_grants(moved, source.id, target.id)
+            # Claims refused for an inactive source paced the agent's lanes; the target may run its held turns now.
+            release_backoff.forget_agent(moved.id)
+            wake_agent_lanes(moved)
         cancelled = await cancel_pending_for_agents(ids, CancelReason.OWNER_CHANGED)
         await write_admin_audit(
             actor=actor,
