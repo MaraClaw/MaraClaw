@@ -276,7 +276,7 @@ is_system, is_default_end_user_org, can_disable, boards_enabled
 | `GET` | `/api/tenants/resolve-by-domain` | Public SSO domain resolve |
 | `GET` | `/api/tenants/me` | Any member; company + default model + `hidden_agent_sections` |
 | `GET` | `/api/tenants/me/token-usage` | Any member; token/cache aggregates |
-| `GET` | `/api/tenants/{tenant_id}/logo` | Public asset by UUID |
+| `GET` | `/api/tenants/{tenant_id}/logo` | Public asset by UUID. An address with `v`, as `logo_url` has, is cached for a year (`private, max-age=31536000, immutable`); one without it is asked for again (`no-cache`). A missing or oversized stored logo is **404** with `no-store` |
 
 #### Company admission approval
 
