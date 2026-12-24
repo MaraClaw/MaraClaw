@@ -2,6 +2,7 @@
 
 import ssl
 from collections.abc import Iterable
+from functools import cache
 from typing import override
 
 import anyio
@@ -51,9 +52,18 @@ class _PublicNetworkBackend(httpcore.AsyncNetworkBackend):
         raise httpcore.ConnectError("No public destination addresses")
 
 
+@cache
+def _tls_context() -> ssl.SSLContext:
+    """The verifying client context every guarded transport shares; it lives as long as the process.
+
+    Each connection writes its ALPN list into it, so every transport here must stay on HTTP/1.1.
+    """
+    return ssl.create_default_context()
+
+
 class _PublicHTTPTransport(httpx.AsyncHTTPTransport):
     def __init__(self, timeout: float, origin: str | None, *, public_only: bool = True) -> None:
-        context = ssl.create_default_context()
+        context = _tls_context()
         super().__init__(verify=context, trust_env=False)
         self._origin: str | None = str(_parse_url(origin)) if origin is not None else None
         self._pool: httpcore.AsyncConnectionPool = httpcore.AsyncConnectionPool(

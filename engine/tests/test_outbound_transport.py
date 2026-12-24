@@ -3,6 +3,7 @@ import ssl
 import threading
 from collections.abc import Iterable
 from typing import Never, Unpack, override
+from unittest.mock import Mock
 
 import anyio
 import httpcore
@@ -21,6 +22,7 @@ class RecordingStream(httpcore.AsyncNetworkStream):
         self.response: bytes = response
         self.written: bytes = b""
         self.tls: tuple[str | None, ssl.VerifyMode, bool] | None = None
+        self.tls_context: ssl.SSLContext | None = None
         self.closed: bool = False
 
     @override
@@ -44,6 +46,7 @@ class RecordingStream(httpcore.AsyncNetworkStream):
         timeout: float | None = None,
     ) -> httpcore.AsyncNetworkStream:
         self.tls = (server_hostname, ssl_context.verify_mode, ssl_context.check_hostname)
+        self.tls_context = ssl_context
         return self
 
 
@@ -349,3 +352,37 @@ async def test_public_client_still_rejects_private_hosts_after_operator_client_e
         with pytest.raises(OutboundPolicyError):
             await client.get("https://10.0.0.5:8443/")
     assert wire.connections == []
+
+
+async def test_guarded_clients_share_one_verifying_http11_context(
+    wire: RecordingBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offered: list[list[str]] = []
+    set_alpn = ssl.SSLContext.set_alpn_protocols
+
+    def record_alpn(context: ssl.SSLContext, protocols: list[str]) -> None:
+        offered.append(list(protocols))
+        set_alpn(context, protocols)
+
+    create = Mock(wraps=ssl.create_default_context)
+    monkeypatch.setattr(ssl, "create_default_context", create)
+    monkeypatch.setattr(ssl.SSLContext, "set_alpn_protocols", record_alpn)
+    outbound_transport._tls_context.cache_clear()
+    wire.responses = wire.responses * 3
+
+    async with (
+        public_http_client(timeout=1, origin="https://public.example") as bound,
+        public_http_client(timeout=1) as unbound,
+        operator_http_client(timeout=1, origin="https://10.0.0.5:8443") as operator,
+    ):
+        await bound.get("https://public.example/")
+        await unbound.get("https://other.example/")
+        await operator.get("https://10.0.0.5:8443/")
+
+    create.assert_called_once_with()
+    context = wire.streams[0].tls_context
+    assert context is not None
+    assert [stream.tls_context is context for stream in wire.streams] == [True, True, True]
+    assert offered == [["http/1.1"]] * 3
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
