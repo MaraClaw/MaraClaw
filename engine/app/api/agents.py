@@ -15,7 +15,6 @@ from app.core.domain.agents import AgentAccessDecision, AgentSharingMode, Permis
 from app.core.domain.approvals import ApprovalAction, ApprovalStatus
 from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row, json_as_int, object_mapping_from, uuid_from_row
-from app.core.logging import logger
 from app.core.permissions import (
     check_agent_access,
     check_agent_access_with_reason,
@@ -31,7 +30,6 @@ from app.dao import agent_dao, agent_permission_dao, agent_template_dao
 from app.dao.approval_dao import approval_request_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.org_department_dao import org_department_dao
-from app.dao.org_member_dao import org_member_dao
 from app.dao.participant_dao import participant_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
@@ -39,6 +37,11 @@ from app.db.session import connection_ctx, flush_request_transaction, optional_c
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
 from app.schemas.agent_directory import AgentDirectoryOut, AgentPageOut
+from app.schemas.agent_permission_candidates import (
+    MAX_CANDIDATE_CURSOR_LENGTH,
+    MAX_CANDIDATE_SEARCH_LENGTH,
+    PermissionCandidatesPageOut,
+)
 from app.schemas.agent_runtime_loss import runtime_loss_out
 from app.schemas.collaboration_response_agents import (
     AgentApiKeyResponse,
@@ -54,9 +57,6 @@ from app.schemas.collaboration_response_agents import (
     AgentTemplateResponse,
     AgentUpdatedResponse,
     DepartmentAccess,
-    PermissionCandidate,
-    PermissionCandidatesResponse,
-    PermissionCandidatesWithoutTenantResponse,
     PermissionDepartmentFields,
     PermissionDepartmentsResponse,
     PermissionScopeName,
@@ -76,6 +76,7 @@ from app.services.agent_lifecycle import (
     stop_agent_guest,
 )
 from app.services.agent_manager import agent_manager
+from app.services.agent_permission_candidates import list_permission_candidates
 from app.services.agent_provisioning import agent_provisioning, provision_agent
 from app.services.agent_runtime_loss import get_runtime_loss
 from app.services.agent_setup import persist_agent_setup
@@ -630,60 +631,22 @@ async def get_agent_permission_departments(
     return {"departments": [{"id": str(d.id), "name": d.name} for d in departments]}
 
 
-@router.get("/{agent_id}/permissions/candidates", response_model=None)
+@router.get("/{agent_id}/permissions/candidates", response_model=PermissionCandidatesPageOut)
 async def get_agent_permission_candidates(
-    agent_id: uuid.UUID, search: str | None = None, current_user: UserRecord = Depends(get_current_user)
-) -> PermissionCandidatesResponse | PermissionCandidatesWithoutTenantResponse:
-    """Return org members that can be granted custom access."""
-    from app.services.channel_user_service import ChannelUserResolutionError, linked_platform_user
+    agent_id: uuid.UUID,
+    search: str | None = Query(None, max_length=MAX_CANDIDATE_SEARCH_LENGTH),
+    limit: int = Query(50, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=MAX_CANDIDATE_CURSOR_LENGTH),
+    current_user: UserRecord = Depends(get_current_user),
+) -> PermissionCandidatesPageOut:
+    """The people of the agent's company it can be shared with or handed over to, by name; managers only.
 
+    ``search`` is a piece of a name or an email. A page may be short, even empty, while ``next_cursor`` is set.
+    """
     agent, access_level = await check_agent_access(current_user, agent_id)
     if access_level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can change permissions")
-
-    if agent.tenant_id is None:
-        return {"candidates": []}
-    members = list(await org_member_dao.list_permission_candidates(tenant_id=agent.tenant_id, search=search, limit=50))
-
-    linked_user_ids = [m.user_id for m in members if m.user_id]
-    users_by_id = await user_dao.get_many_with_identity(linked_user_ids)
-
-    # Restrict to same tenant
-    def current_agent_tenant_id() -> uuid.UUID | None:
-        return agent.tenant_id
-
-    users_by_id = {
-        uid: u for uid, u in users_by_id.items() if current_agent_tenant_id() is None or u.tenant_id == agent.tenant_id
-    }
-
-    # Keyed by account: an unlinked record can resolve to someone who is already listed.
-    candidates: dict[uuid.UUID, PermissionCandidate] = {}
-    for m in members:
-        if m.user_id:
-            u = users_by_id.get(m.user_id)
-        else:
-            try:
-                u = await linked_platform_user(m, agent_tenant_id=agent.tenant_id)
-            except ChannelUserResolutionError:
-                logger.info("Organization member {} matches a user of another company; not a candidate", m.id)
-                continue
-
-        if u is None or u.id in candidates:
-            continue
-
-        candidates[u.id] = {
-            "id": str(u.id),
-            "name": m.name or u.display_name or u.email or "User",
-            "username": m.name or u.display_name or u.email or "User",
-            "email": m.email or u.email,
-            "title": m.title or None,
-            "avatar_url": u.avatar_url or None,
-        }
-
-    return {
-        "users": list(candidates.values()),
-        "agents": [],
-    }
+    return await list_permission_candidates(agent, search, cursor, limit)
 
 
 @router.patch("/{agent_id}", response_model=AgentOut)

@@ -253,15 +253,13 @@ async def test_permission_scope_names_are_omitted_only_without_grants(
         assert payload["user_access"][0]["required_reason"] == "creator"
 
 
-async def test_permission_candidates_without_tenant_keep_the_distinct_wrapper(
-    client: AsyncClient, agent: AgentRecord
-) -> None:
+async def test_permission_candidates_without_tenant_are_one_empty_page(client: AsyncClient, agent: AgentRecord) -> None:
     agent.tenant_id = None
 
     response = await client.get(f"/api/agents/{agent.id}/permissions/candidates")
 
     assert response.status_code == 200
-    assert response.json() == {"candidates": []}
+    assert response.json() == {"items": [], "next_cursor": None}
 
 
 @pytest.mark.parametrize("surface", ["legacy", "page"])

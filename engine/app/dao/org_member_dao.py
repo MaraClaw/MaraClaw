@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import ClassVar, final
+from typing import ClassVar, Final, final
 from uuid import UUID
 
 from app.core.json_types import (
@@ -14,6 +14,7 @@ from app.core.json_types import (
     uuid_from_row_opt,
 )
 from app.dao.base import BaseDAO
+from app.dao.org_member_page import OrgMemberPage, OrgMemberPosition, PermissionCandidateWindow
 from app.records.org import OrgMemberRecord
 
 _COLUMNS = (
@@ -33,6 +34,18 @@ _COLUMNS = (
     "tenant_id",
     "user_id",
 )
+_CANDIDATE_SEARCH: Final = (
+    "strpos(lower(name), lower(%(search)s::text)) > 0 "
+    "OR strpos(lower(email), lower(%(search)s::text)) > 0 "
+    "OR strpos(lower(name_translit_full), lower(%(search)s::text)) > 0 "
+    "OR strpos(lower(name_translit_initial), lower(%(search)s::text)) > 0 "
+    "OR EXISTS (SELECT 1 FROM users u JOIN identities i ON i.id = u.identity_id "
+    "WHERE u.id = org_members.user_id AND strpos(lower(i.email), lower(%(search)s::text)) > 0)"
+)
+"""A literal, case-insensitive piece of what a candidate is shown by: ``%``, ``_`` and the backslash match themselves.
+
+A record linked without an address is shown with its account's email, so that one is searched too.
+"""
 
 
 @final
@@ -284,28 +297,22 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
                 for row in rows
             ]
 
-    async def list_permission_candidates(
-        self,
-        *,
-        tenant_id: UUID,
-        search: str | None = None,
-        limit: int = 50,
-    ) -> Sequence[OrgMemberRecord]:
-        """Active org members for agent permission candidate picker, one per person.
+    async def list_permission_candidates(self, window: PermissionCandidateWindow) -> OrgMemberPage:
+        """Active org members for the agent permission candidate picker by name, then id, one per person.
 
-        Someone linked through several identity providers has a member record for each: the first by name stands for
-        them, so ``limit`` counts people. Unlinked records stay separate.
+        Someone linked through several identity providers has a member record for each: the first by name among those
+        the search matches stands for them, so a page counts people. Unlinked records stay separate. The seek runs over
+        the records already chosen: inside the choice, a person's later record would list them again on a later page.
+        One row past the page decides ``next_position``.
         """
-        params: dict[str, object] = {"tenant_id": tenant_id, "limit": limit}
-        search_sql = ""
-        if search not in (None, ""):
-            params["search"] = f"%{search}%"
-            search_sql = (
-                " AND ("
-                "name ILIKE %(search)s OR email ILIKE %(search)s "
-                "OR name_translit_full ILIKE %(search)s OR name_translit_initial ILIKE %(search)s"
-                ")"
-            )
+        params: dict[str, object] = {"tenant_id": window.tenant_id, "lookahead": window.limit + 1}
+        search_sql = seek_sql = ""
+        if window.search is not None:
+            params["search"] = window.search
+            search_sql = f" AND ({_CANDIDATE_SEARCH})"
+        if window.after is not None:
+            params.update(after_name=window.after.name, after_id=window.after.id)
+            seek_sql = " AND (name, id) > (%(after_name)s::text, %(after_id)s)"
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM ("
@@ -313,10 +320,13 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
                 "row_number() OVER (PARTITION BY COALESCE(user_id, id) ORDER BY name, id) AS record_rank "
                 "FROM org_members "
                 f"WHERE tenant_id = %(tenant_id)s AND status = 'active'{search_sql}"
-                ") people WHERE record_rank = 1 ORDER BY name, id LIMIT %(limit)s",
+                f") people WHERE record_rank = 1{seek_sql} ORDER BY name, id LIMIT %(lookahead)s",
                 params,
             )
-            return [OrgMemberRecord.from_row(row) for row in rows]
+        members = [OrgMemberRecord.from_row(row) for row in rows]
+        kept = members[: window.limit]
+        last = kept[-1] if len(members) > window.limit else None
+        return OrgMemberPage(kept, None if last is None else OrgMemberPosition(name=last.name, id=last.id))
 
     async def list_relationship_candidates(
         self,
