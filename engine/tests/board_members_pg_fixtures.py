@@ -20,7 +20,7 @@ from psycopg.rows import DictRow, dict_row
 from app.api import board_members
 from app.core import access_cache, row_memo
 from app.core.json_types import int_from_row, str_from_row, uuid_from_row
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.identity_dao import identity_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
@@ -30,6 +30,7 @@ from app.db.session import bind_crud_connection
 from app.records.organization_plan import OrganizationPlanId
 from app.records.user import UserRecord
 from board_page_fixtures import add_board, add_member
+from password_fixtures import SEEDED_PASSWORD_HASH
 
 BASELINE = Path(__file__).resolve().parents[1] / "scripts" / "schema_baseline.sql"
 
@@ -157,14 +158,13 @@ async def people_scenario(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Peop
             other = await tenant_dao.create(obj_in={"name": "Other", "slug": "other", "tier": OrganizationPlanId.ULTRA})
             for tenant in (acme, other):
                 _ = await tenant_dao.set_boards_enabled(tenant, True)
-            password_hash = await hash_password_async("qa-password")
 
             async def member(name: str, tenant_id: UUID, role: str, genesis: bool) -> UserRecord:
                 identity = await identity_dao.create(
                     obj_in={
                         "email": f"{name}@{tenant_id.hex[:6]}.test",
                         "email_verified": True,
-                        "password_hash": password_hash,
+                        "password_hash": SEEDED_PASSWORD_HASH,
                         "is_platform_admin": False,
                     }
                 )
