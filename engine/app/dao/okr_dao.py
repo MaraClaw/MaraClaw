@@ -490,7 +490,7 @@ class MemberDailyReportDAO(BaseDAO[MemberDailyReportRecord]):
         self,
         tenant_id: UUID,
         *,
-        member_type: str,
+        member_type: MemberType,
         member_id: UUID,
         report_date: date,
     ) -> MemberDailyReportRecord | None:
