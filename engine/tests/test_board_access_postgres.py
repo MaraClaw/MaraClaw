@@ -21,7 +21,7 @@ from app.api import admin, boards
 from app.core import row_memo
 from app.core.domain.boards import BoardRole
 from app.core.json_types import int_from_row
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.board_dao import board_member_dao
 from app.dao.identity_dao import identity_dao
 from app.dao.tenant_dao import tenant_dao
@@ -32,6 +32,7 @@ from app.db.session import bind_crud_connection
 from app.records.organization_plan import OrganizationPlanId
 from app.records.user import UserRecord
 from app.services.boards import BoardLimitReachedError
+from password_fixtures import SEEDED_PASSWORD_HASH
 from tier_limit_fixtures import set_tenant_tier
 
 BASELINE = Path(__file__).resolve().parents[1] / "scripts" / "schema_baseline.sql"
@@ -105,14 +106,13 @@ async def board_scenario(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Board
             other = await tenant_dao.create(obj_in={"name": "Other", "slug": "other", "tier": OrganizationPlanId.PRO})
             for tenant in (acme, other):
                 _ = await tenant_dao.set_boards_enabled(tenant, True)
-            password_hash = await hash_password_async("qa-password")
 
             async def member(name: str, tenant_id: UUID, role: str, genesis: bool) -> UserRecord:
                 identity = await identity_dao.create(
                     obj_in={
                         "email": f"{name}@{tenant_id.hex[:6]}.test",
                         "email_verified": True,
-                        "password_hash": password_hash,
+                        "password_hash": SEEDED_PASSWORD_HASH,
                         "is_platform_admin": False,
                     }
                 )
