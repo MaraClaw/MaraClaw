@@ -57,7 +57,7 @@ export function AgentPermissionsPage() {
   const candidates = useQuery({
     queryKey: ['perm-candidates', agent.id],
     queryFn: () => listPermissionCandidates(agent.id),
-    enabled: canManage,
+    enabled: isCreator,
   })
 
   const save = useMutation({
