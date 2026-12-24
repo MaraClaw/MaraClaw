@@ -3230,6 +3230,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_notifica
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_notifications_user_archived ON notifications (user_id, created_at DESC, id DESC)
     WHERE archived_at IS NOT NULL$ddl$);
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_notifications_user_unread ON notifications (user_id, type)
+    WHERE is_read IS FALSE AND archived_at IS NULL$ddl$);
+
 CREATE TABLE IF NOT EXISTS broadcast_emails (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
