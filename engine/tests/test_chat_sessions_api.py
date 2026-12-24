@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api import chat_sessions as chat_sessions_api
 from app.core.domain.users import UserRole
+from app.dao import chat_dao
 from app.dao.chat_dao import SessionPosition, chat_session_dao
 from app.dao.chat_side_question_dao import chat_side_question_dao
 from app.records.agent import AgentRecord
@@ -847,11 +848,10 @@ async def test_dao_query_filters_empties_in_sql_and_orders_by_the_full_key(monke
     for sql in (all_sql, mine_sql):
         assert "EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id = cs.id::text" in sql
         assert "cs.id <> %(exclude_id)s" in sql
-        assert sql.endswith(
-            "ORDER BY cs.last_message_at DESC NULLS LAST, cs.created_at DESC, cs.id DESC LIMIT %(limit)s"
-        )
         assert "OFFSET" not in sql
         assert "COUNT" not in sql
+    assert all_sql.endswith("ORDER BY page.activity DESC, page.created_at DESC, page.id DESC LIMIT %(limit)s")
+    assert mine_sql.endswith(f"ORDER BY {chat_dao._NEWEST_FIRST} LIMIT %(limit)s")
     assert "cs.peer_agent_id = %(agent_id)s AND cs.source_channel = 'agent'" in all_sql
     assert "user_id" not in all_params
     assert "m.agent_id" not in all_sql
@@ -863,7 +863,7 @@ async def test_dao_query_filters_empties_in_sql_and_orders_by_the_full_key(monke
     assert all_params["limit"] == 51
 
 
-async def test_dao_cursor_predicate_has_an_explicit_null_branch(monkeypatch):
+async def test_dao_cursor_is_one_row_comparison_for_dated_and_undated_positions(monkeypatch):
     calls = _sql_capture(monkeypatch)
     agent_id, user_id, shared_id, last_id = (uuid.uuid4() for _ in range(4))
     created = EPOCH + timedelta(seconds=3)
@@ -874,18 +874,11 @@ async def test_dao_cursor_predicate_has_an_explicit_null_branch(monkeypatch):
         )
     (non_null_sql, non_null_params), (null_sql, null_params) = calls
 
-    assert (
-        "AND (cs.last_message_at < %(c_last_message_at)s "
-        "OR (cs.last_message_at = %(c_last_message_at)s AND (cs.created_at, cs.id) < (%(c_created_at)s, %(c_id)s)) "
-        "OR cs.last_message_at IS NULL) ORDER BY" in non_null_sql
-    )
+    for sql in (non_null_sql, null_sql):
+        assert sql.count(f"AND {chat_dao._AFTER} ORDER BY") == 2  # the agent's own sessions and the peer sessions
     assert non_null_params["c_last_message_at"] == last
     assert non_null_params["c_id"] == last_id
-    assert (
-        "AND (cs.last_message_at IS NULL AND (cs.created_at, cs.id) < (%(c_created_at)s, %(c_id)s)) ORDER BY"
-        in null_sql
-    )
-    assert "c_last_message_at" not in null_params
+    assert null_params["c_last_message_at"] is None
     assert null_params["c_created_at"] == created
 
 
