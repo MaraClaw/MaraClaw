@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import ClassVar, Final
 from uuid import uuid4
 
-from app.core.json_types import int_from_row
+from app.core.json_types import datetime_from_row, int_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.types import as_jsonb
@@ -130,6 +130,17 @@ class BoardDispatchDAO(BaseDAO[BoardDispatchRecord]):
                 },
             )
         return None if row is None else self.record_factory(row)
+
+    async def oldest_due(self, policy: DispatchPolicy, *, now: datetime) -> datetime | None:
+        """Since when the oldest row ``claim`` would take at ``now`` has been due: its availability or lapsed lease."""
+        async with self.read_session() as db:
+            value = await db.fetchval(
+                f"""SELECT COALESCE(d.lease_expires_at, d.available_at) FROM board_agent_dispatches AS d
+                    WHERE {_DUE}
+                    ORDER BY COALESCE(d.lease_expires_at, d.available_at) LIMIT 1""",
+                {"now": now, "max_attempts": policy.max_attempts},
+            )
+        return datetime_from_row(value)
 
     async def begin_effect(self, claim: BoardDispatchRecord, effects: DispatchEffects, *, now: datetime) -> bool:
         """Record a write about to start; False once the claim is stale or its lease has lapsed."""
