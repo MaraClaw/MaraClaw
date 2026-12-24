@@ -1386,6 +1386,7 @@ async def test_get_tenant_logo_missing_or_oversized_is_not_found(monkeypatch, fa
     with pytest.raises(HTTPException) as exc:
         await tenants_api.get_tenant_logo(uuid.uuid4())
     assert exc.value.status_code == 404
+    assert exc.value.headers == {"Cache-Control": "no-store"}
 
 
 @pytest.mark.asyncio
@@ -1528,6 +1529,21 @@ async def test_logo_is_decoded_and_encoded_off_the_event_loop(monkeypatch):
     assert load_threads
     assert save_threads
     assert threading.get_ident() not in {*load_threads, *save_threads}
+
+
+@pytest.mark.asyncio
+async def test_logo_is_cached_only_under_a_versioned_address(monkeypatch):
+    storage = SimpleNamespace(read_bytes_bounded=AsyncMock(return_value=b"logo-bytes"))
+    monkeypatch.setattr(tenants_api, "get_storage_backend", lambda: storage)
+    address = f"/api/tenants/{uuid.uuid4()}/logo"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=http_app), base_url="http://test") as client:
+        responses = [await client.get(address + query) for query in ("?v=1", "?v=", "")]
+
+    assert [(response.status_code, response.headers.get("cache-control")) for response in responses] == [
+        (200, "private, max-age=31536000, immutable"),
+        (200, "no-cache"),
+        (200, "no-cache"),
+    ]
 
 
 @pytest.mark.asyncio

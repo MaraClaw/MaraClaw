@@ -845,13 +845,15 @@ async def update_tenant(
 
 
 @logo_router.get("/{tenant_id}/logo")
-async def get_tenant_logo(tenant_id: uuid.UUID) -> Response:
+async def get_tenant_logo(tenant_id: uuid.UUID, v: str | None = None) -> Response:
     """Serve a tenant logo. Logos are public UI assets, addressed by UUID."""
     try:
         data = await get_storage_backend().read_bytes_bounded(_tenant_logo_key(tenant_id), _LOGO_MAX_BYTES)
     except (FileNotFoundError, StorageReadLimitExceededError) as exc:
-        raise HTTPException(status_code=404, detail="Logo not found") from exc
-    return Response(data, media_type="image/png")
+        raise HTTPException(status_code=404, detail="Logo not found", headers={"Cache-Control": "no-store"}) from exc
+    # The stored object keeps one key per company, so only an address with a version names one picture for good.
+    cache_control = "private, max-age=31536000, immutable" if bool(v) else "no-cache"
+    return Response(data, media_type="image/png", headers={"Cache-Control": cache_control})
 
 
 @logo_router.post(
