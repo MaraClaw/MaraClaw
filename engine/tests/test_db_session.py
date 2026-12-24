@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from contextvars import Context
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID, uuid4
 
 import anyio
@@ -33,7 +33,9 @@ from app.core import access_cache, redis_cache
 from app.core.security import get_current_user
 from app.dao.cache_invalidation_dao import cache_invalidation_dao
 from app.dao.chat_dao import chat_session_dao
+from app.dao.identity_dao import identity_dao
 from app.dao.org_member_dao import org_member_dao
+from app.dao.user_dao import user_dao
 from app.db import pool as pool_module, session as session_module
 from app.db.connection import DbConnection
 from app.db.session import (
@@ -42,8 +44,10 @@ from app.db.session import (
     flush_request_transaction,
     get_connection,
     long_running_statement,
+    single_read_ctx,
     transaction,
 )
+from app.db.transaction_pool import RequestConnection
 from app.records.cache_invalidation import CacheInvalidation, CacheInvalidationKind
 from app.records.user import UserRecord
 from app.services import agent_setup_lock, okr_daily_collection, openclaw_update_exclusion as exclusion
@@ -104,6 +108,7 @@ class _FakeCursor:
     async def execute(self, query: object, params: object = None) -> None:
         self._last = str(query)
         self._parent.executed.append((self._last, params))
+        self._parent.autocommit_of_statements.append(self._parent.autocommit)
         if "set_config('statement_timeout'" in self._last:
             value = cast("dict[str, str]", params)["value"]
             if value in self._parent.failing_values:
@@ -146,9 +151,23 @@ class _FakeRawConnection:
         self.timeouts: list[str] = []
         self.failing_values: set[str] = set()
         self.info = SimpleNamespace(transaction_status=TransactionStatus.INTRANS)
+        self.autocommit = False
+        self.autocommit_calls: list[bool] = []
+        self.autocommit_of_statements: list[bool] = []
+        self.restore_failure: Exception | None = None
+        self.closes = 0
 
     def cursor(self) -> _FakeCursor:
         return _FakeCursor(self)
+
+    async def set_autocommit(self, value: bool) -> None:
+        self.autocommit_calls.append(value)
+        if not value and self.restore_failure is not None:
+            raise self.restore_failure
+        self.autocommit = value
+
+    async def close(self) -> None:
+        self.closes += 1
 
     async def commit(self) -> None:
         self.commits += 1
@@ -250,6 +269,100 @@ async def test_nested_transaction_joins_existing(monkeypatch: pytest.MonkeyPatch
     # Only the outer scope commits once.
     assert raw.commits == 1
     assert raw.rollbacks == 0
+
+
+@pytest.mark.asyncio
+async def test_a_standalone_single_read_runs_in_autocommit_mode_without_binding_its_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    async with single_read_ctx() as db:
+        assert get_connection() is None
+        await db.execute("SELECT 1")
+
+    assert raw.autocommit_of_statements == [True]
+    assert raw.autocommit is False
+    assert (raw.commits, raw.rollbacks, raw.closes) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_single_read_joins_the_bound_connection_and_its_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    async with connection_ctx() as outer:
+        async with single_read_ctx() as inner:
+            assert inner is outer
+            await inner.execute("SELECT 1")
+        assert raw.commits == 0
+
+    assert raw.autocommit_calls == []
+    assert raw.autocommit_of_statements == [False]
+    assert raw.commits == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore_fails", [False, True], ids=["restored", "restore-fails"])
+async def test_a_failing_single_read_keeps_its_error_and_never_returns_an_autocommit_connection(
+    monkeypatch: pytest.MonkeyPatch, restore_fails: bool
+) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+    if restore_fails:
+        raw.restore_failure = OSError("the connection is lost")
+
+    async def failing_read() -> None:
+        async with single_read_ctx() as db:
+            await db.execute("SELECT 1")
+            raise ValueError("read failed")
+
+    with pytest.raises(ValueError, match="read failed"):
+        await failing_read()
+
+    assert raw.autocommit_calls == [True, False]
+    assert raw.autocommit is restore_fails
+    assert raw.closes == (1 if restore_fails else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(lambda: user_dao.get_generations(uuid4(), uuid4()), id="get_generations"),
+        pytest.param(lambda: user_dao.get_membership_generation(uuid4()), id="get_membership_generation"),
+        pytest.param(lambda: user_dao._identity_id_of(uuid4()), id="identity_id_of"),
+        pytest.param(lambda: user_dao.get_mint_generations(uuid4()), id="get_mint_generations"),
+        pytest.param(lambda: user_dao.get_mint_generations(uuid4(), uuid4()), id="get_mint_generations_of_identity"),
+        pytest.param(lambda: user_dao.get_fresh_principal(uuid4()), id="get_fresh_principal"),
+        pytest.param(lambda: user_dao.get_with_identity(uuid4(), fresh=True), id="get_with_identity"),
+        pytest.param(lambda: identity_dao.get_auth_generation(uuid4()), id="get_auth_generation"),
+    ],
+)
+async def test_an_unbound_identity_read_is_one_statement_without_a_transaction(
+    monkeypatch: pytest.MonkeyPatch, read: Callable[[], Awaitable[object]]
+) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    assert await read() is None
+
+    assert len(raw.executed) == 1
+    assert raw.autocommit_of_statements == [True]
+    assert raw.commits == 0
+    assert raw.autocommit is False
+
+
+@pytest.mark.asyncio
+async def test_other_dao_reads_stay_transactional(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    assert await identity_dao.get(uuid4()) is None
+
+    assert raw.autocommit_of_statements == [False]
+    assert raw.commits == 1
 
 
 @pytest.mark.asyncio
@@ -1002,34 +1115,38 @@ async def test_guest_write_exclusion_authorizes_in_one_scope_then_holds_no_check
 
 
 @pytest.mark.asyncio
-async def test_bind_crud_connection_sets_the_request_lock_timeout_at_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
-    raw = _FakeRawConnection()
+async def test_bind_crud_connection_marks_the_checkout_until_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = MagicMock(spec=RequestConnection, request_lock_ms=0)
     monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
     monkeypatch.setattr(session_module.get_settings(), "DATABASE_REQUEST_LOCK_TIMEOUT_MS", 2500)
 
     agen = bind_crud_connection()
     await agen.__anext__()
+    assert raw.request_lock_ms == 2500
     await flush_request_transaction()
+    assert raw.request_lock_ms == 2500
     with pytest.raises(StopAsyncIteration):
         await agen.__anext__()
 
-    # Session level, once, and never SET LOCAL (which the mid-request commit above would have discarded).
-    assert raw.executed == [("SELECT set_config('lock_timeout', %(ms)s, false)", {"ms": "2500"})]
-    assert raw.commits == 2
+    assert raw.request_lock_ms == 0
+    assert raw.commit.await_count == 2
+    raw.cursor.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_zero_request_lock_timeout_leaves_the_server_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    raw = _FakeRawConnection()
+    raw = MagicMock(spec=RequestConnection, request_lock_ms=0)
     monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
     monkeypatch.setattr(session_module.get_settings(), "DATABASE_REQUEST_LOCK_TIMEOUT_MS", 0)
 
     agen = bind_crud_connection()
     await agen.__anext__()
+    assert raw.request_lock_ms == 0
     with pytest.raises(StopAsyncIteration):
         await agen.__anext__()
 
-    assert raw.executed == []
+    assert raw.request_lock_ms == 0
+    raw.cursor.assert_not_called()
 
 
 @pytest.mark.asyncio

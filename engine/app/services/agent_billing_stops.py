@@ -28,6 +28,7 @@ from app.services.guest_identity import (
     AGENT_LABEL,
     GUEST_STOP_TIMEOUT_SECONDS,
     GuestOwnershipError,
+    guest_is_down,
     guest_resolutions,
     owned_guest_containers,
     require_guest_owner,
@@ -84,16 +85,6 @@ def _guest_states(client: DockerClient, agent: AgentRecord) -> dict[str, Contain
     return states
 
 
-def _nonrunning(state: ContainerState | None) -> bool:
-    return (
-        state is not None
-        and state.status in ("created", "exited", "dead")
-        and state.running is False
-        and state.restarting is False
-        and state.paused is False
-    )
-
-
 def _stop_and_observe(agent: AgentRecord, until: float) -> bool:
     with observation(_DOCKER_POLICY, deadline=until):
         client = agent_manager.reacquire_docker_client()
@@ -102,7 +93,7 @@ def _stop_and_observe(agent: AgentRecord, until: float) -> bool:
         guests = _guest_states(client, agent)
         running: list[str] = []
         for identifier, state in guests.items():
-            if _nonrunning(state):
+            if guest_is_down(state):
                 continue
             if (
                 state is None
@@ -118,7 +109,7 @@ def _stop_and_observe(agent: AgentRecord, until: float) -> bool:
         if running:
             client.container.stop(running, time=GUEST_STOP_TIMEOUT_SECONDS)
         # Never infer stopped from the stop command, and never reuse the pre-stop inspection.
-        return all(_nonrunning(state) for state in _guest_states(client, agent).values())
+        return all(guest_is_down(state) for state in _guest_states(client, agent).values())
 
 
 async def observe_stop(key: Suspension) -> bool:

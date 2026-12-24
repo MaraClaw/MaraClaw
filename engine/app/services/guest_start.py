@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -34,8 +33,8 @@ from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
+    GuestSnapshot,
     guest_resolutions,
-    inspect_guest_container,
     owned_guest_containers,
 )
 from app.services.guest_image import ensure_guest_image
@@ -50,7 +49,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from pywhales import DockerClient
-    from pywhales.components.container.models import ContainerConfig, ContainerHostConfig, ContainerState, Mount
 
     from app.services.agent_manager import AgentManager
 
@@ -58,27 +56,7 @@ start_operation_id: ContextVar[UUID | None] = ContextVar("start_operation_id", d
 settings = get_settings()
 
 
-@dataclass(frozen=True, slots=True)
-class _StartInspection:
-    mounts: list[Mount] | None
-    state: ContainerState | None
-    host_config: ContainerHostConfig | None
-    config: ContainerConfig | None
-    image: str | None
-
-
-def _inspect_for_start(client: DockerClient, reference: str) -> _StartInspection:
-    """Read what a start needs inside the Docker lane thread.
-
-    A scalar-inspect handle is unpinned: pywhales re-inspects on any property read more than 10 ms after the fetch.
-    """
-    container = inspect_guest_container(client, reference)
-    return _StartInspection(container.mounts, container.state, container.host_config, container.config, container.image)
-
-
-def _restart_image(
-    inspected: _StartInspection, agent: AgentRecord, agent_dir: Path, *, layer_blocked: bool
-) -> str | None:
+def _restart_image(inspected: GuestSnapshot, agent: AgentRecord, agent_dir: Path, *, layer_blocked: bool) -> str | None:
     if not layer_blocked:
         # Automatic env replacement must keep the exact state mount. An unverified mount is resumed as before.
         if not any(
@@ -186,7 +164,7 @@ async def _apply_limits(client: DockerClient, agent: AgentRecord, reference: str
         raise GuestStartPreflightError("Guest limits could not be updated", code="runtime_failed") from exc
 
 
-async def _doctor_image(client: DockerClient, agent: AgentRecord, inspected: _StartInspection) -> str | None:
+async def _doctor_image(client: DockerClient, agent: AgentRecord, inspected: GuestSnapshot) -> str | None:
     """The image the one-shot doctor runs from: the guest's own, or what its creation tag names once that is gone.
 
     A guest created before its image tag was rebuilt keeps an image id the daemon no longer lists, and a doctor cannot
@@ -208,7 +186,7 @@ async def _doctor_image(client: DockerClient, agent: AgentRecord, inspected: _St
 
 
 async def _import_guest_oauth(
-    manager: AgentManager, client: DockerClient, agent: AgentRecord, inspected: _StartInspection
+    manager: AgentManager, client: DockerClient, agent: AgentRecord, inspected: GuestSnapshot
 ) -> None:
     """Import the shared subscription logins a stopped guest's state lacks or holds stale, before its Gateway starts.
 
@@ -277,26 +255,23 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
         created = not guests
         if guests:
             guest = guests[0]
-            inspected = await run_docker(_inspect_for_start, client, guest.id, abandon_on_cancel=True)
-            if any(mount.destination == "/home/node/.openclaw" for mount in inspected.mounts or []):
+            if any(mount.destination == "/home/node/.openclaw" for mount in guest.mounts or []):
                 raise GuestStartPreflightError(
                     "Guest state mount masks image skills; recreate the guest through the OpenClaw update workflow",
                     code="guest_recreation_required",
                 )
-            state = inspected.state
-            host_config = inspected.host_config
+            state = guest.state
+            host_config = guest.host_config
             if state is not None and state.status == "restarting":
                 # Docker's restart policy is bringing it back: not ready yet, so the start retries on its schedule.
                 raise GuestStartPreflightError("Guest is restarting", code="readiness_failed")
             if state is None or state.status not in ("running", "exited", "created"):
                 raise GuestStartPreflightError("Guest is not in a resumable state")
             resume = state.status in ("exited", "created")
-            if resume and any(mount.destination == GUEST_STATE_PATH for mount in inspected.mounts or []):
+            if resume and any(mount.destination == GUEST_STATE_PATH for mount in guest.mounts or []):
                 layer_blocked = await layer_caused_block(agent)
                 image = await run_docker(
-                    partial(
-                        _restart_image, inspected, agent, manager._agent_dir(agent.id), layer_blocked=layer_blocked
-                    ),
+                    partial(_restart_image, guest, agent, manager._agent_dir(agent.id), layer_blocked=layer_blocked),
                     abandon_on_cancel=True,
                 )
                 if image is not None:
@@ -344,7 +319,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                 port = next(
                     (
                         int(host)
-                        for port, host in guest.port_bindings
+                        for port, host in guest.identity.port_bindings
                         if port == f"{settings.OPENCLAW_GATEWAY_PORT}/tcp"
                     ),
                     None,
@@ -355,7 +330,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     # Stop cancelled the operation, or a later start replaced it, before the resume.
                     raise GuestStartStoppedError("cancelled")
                 if resume:
-                    await _import_guest_oauth(manager, client, agent, inspected)
+                    await _import_guest_oauth(manager, client, agent, guest)
                     guest_resolutions.drop(agent.id)
                     await run_docker(client.container.start, guest.id)
         else:

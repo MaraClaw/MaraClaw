@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any, Self, cast
+from typing import Any, Self
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from tests.chat_authorization_fixtures import pin_agent_projection
 from tests.test_redis_cache import FakeRedis
 
 from app.api.metrics import build_metrics_router
@@ -20,7 +21,7 @@ from app.core.middleware import TraceIdMiddleware
 from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao
 from app.db import pool as pool_module, session as session_module
-from app.db.connection import DbConnection
+from app.db.transaction_pool import RequestConnection, RequestCursor
 from app.services import agent_context, agent_context_cache, chat_persist
 from app.services.llm import caller
 from app.services.llm.turn import TurnContext
@@ -596,7 +597,9 @@ async def test_init_pool_passes_hygiene_kwargs(monkeypatch: pytest.MonkeyPatch) 
     try:
         await pool_module.init_pool()
         assert captured["max_waiting"] == 7
-        assert captured["reset"] is pool_module._reset_request_lock_timeout
+        assert "reset" not in captured
+        assert captured["connection_class"] is RequestConnection
+        assert captured["kwargs"]["cursor_factory"] is RequestCursor
         assert captured["max_idle"] == 600.0
         assert captured["max_lifetime"] == 1800.0
         assert captured["check"] is pool_module._check_pooled_connection
@@ -630,8 +633,12 @@ async def test_both_pools_apply_session_limits_and_leave_no_open_transaction(
     # Then
     main, durable = recording_pools
     assert main.kwargs["max_waiting"] == 7
-    assert main.kwargs["reset"] is pool_module._reset_request_lock_timeout
+    assert main.kwargs["connection_class"] is RequestConnection
+    assert main.kwargs["kwargs"]["cursor_factory"] is RequestCursor
+    assert "reset" not in main.kwargs
     assert durable.kwargs["max_waiting"] == 3
+    assert "connection_class" not in durable.kwargs
+    assert "cursor_factory" not in durable.kwargs["kwargs"]
     assert "reset" not in durable.kwargs
     for pool in (main, durable):
         conn = _ConfigureConnection()
@@ -662,51 +669,6 @@ async def test_durable_pool_size_is_independent_of_main_pool(
     assert durable.max_size == 3
     assert (main.timeout, durable.timeout) == (5.0, 1.5)
     assert durable.conninfo == main.conninfo
-
-
-@pytest.mark.asyncio
-async def test_pool_reset_clears_only_connections_that_carry_a_request_lock_timeout() -> None:
-    # Given one connection a request gave a lock_timeout and one that never had it.
-    tracked, untouched = _ResetConnection(), _ResetConnection()
-    await pool_module.set_request_lock_timeout(DbConnection(cast("Any", tracked)), 1500)
-    assert tracked.executed == [("SELECT set_config('lock_timeout', %(ms)s, false)", {"ms": "1500"})]
-
-    # When the pool resets both.
-    await pool_module._reset_request_lock_timeout(cast("Any", tracked))
-    await pool_module._reset_request_lock_timeout(cast("Any", untouched))
-
-    # Then the first is cleared in autocommit mode (no transaction left open) and the second is untouched.
-    assert tracked.events == ["autocommit:True", "execute:RESET lock_timeout", "autocommit:False"]
-    assert untouched.events == []
-    await pool_module._reset_request_lock_timeout(cast("Any", tracked))
-    assert len(tracked.events) == 3
-
-
-class _ResetConnection:
-    def __init__(self) -> None:
-        self.events: list[str] = []
-        self.executed: list[tuple[str, object]] = []
-
-    def cursor(self) -> Any:
-        parent = self
-
-        class Cursor:
-            async def __aenter__(self) -> Any:
-                return self
-
-            async def __aexit__(self, *_args: object) -> bool:
-                return False
-
-            async def execute(self, query: str, params: object = None) -> None:
-                parent.executed.append((query, params))
-
-        return Cursor()
-
-    async def execute(self, query: str) -> None:
-        self.events.append(f"execute:{query}")
-
-    async def set_autocommit(self, value: bool) -> None:
-        self.events.append(f"autocommit:{value}")
 
 
 def test_database_limit_settings_defaults_and_boundaries() -> None:
@@ -808,6 +770,7 @@ def acl_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[_AclRedis, Any,
     monkeypatch.setattr(access_cache, "get_cache_redis", cache_redis)
     monkeypatch.setattr(access_cache, "_ttl_seconds", lambda: 45)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", AsyncMock(return_value=[grant]))
     yield redis, user, agent
@@ -896,18 +859,19 @@ async def test_acl_miss_reads_user_and_agent_again_after_the_version_and_hit_rea
     redis, user, agent = acl_cache
     user_get = AsyncMock(return_value=user)
     agent_get = AsyncMock(return_value=agent)
+    joined_read = pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.user_dao, "get", user_get)
     monkeypatch.setattr(permissions.agent_dao, "get", agent_get)
 
     # When the first request misses and fills, and the second hits.
     await permissions.check_agent_access(user, agent.id)
-    miss_reads = agent_get.await_count
+    miss_reads = (joined_read.await_count, agent_get.await_count)
     access_cache.clear_request_memo()
     await permissions.check_agent_access(user, agent.id)
 
     # Then the miss read the agent on both sides of the version, the hit once, and each read the user after it.
-    assert miss_reads == 2
-    assert agent_get.await_count - miss_reads == 1
+    assert miss_reads == (1, 1)
+    assert (joined_read.await_count, agent_get.await_count) == (2, 1)
     assert user_get.await_count == 2
     assert redis.round_trips == 3
 

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from tests.chat_authorization_fixtures import pin_agent_projection
 
 from app.api import agents
 from app.core import permissions
@@ -228,7 +229,7 @@ async def test_check_agent_access_blocks_expired_use_but_allows_manage(monkeypat
         is_expired=True,
         status=AgentStatus.RUNNING,
     )
-    monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=expired))
+    pin_agent_projection(monkeypatch, expired)
     member.is_active = creator.is_active = True
     monkeypatch.setattr(
         permissions.user_dao, "get", AsyncMock(side_effect=lambda uid: member if uid == member.id else creator)

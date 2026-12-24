@@ -558,16 +558,32 @@ async def test_racing_claimants_across_a_restart_spend_each_attempt_once_and_set
     head, behind = (await shared_fixtures.seed_human_lane(db))[:2]
     conversation = head.conversation_id or ""
     submitted: list[UUID] = []
+    claim_wake = routing._claim_wake
+    tried, both_tried = 0, anyio.Event()
+
+    async def claim(agent: AgentRecord, message_id: UUID) -> GatewayMessageRecord | None:
+        nonlocal tried
+        try:
+            return await claim_wake(agent, message_id)
+        finally:
+            tried += 1
+            if tried == 2:
+                both_tried.set()
 
     async def execute(_agent: AgentRecord, message: GatewayMessageRecord, **_kwargs: object) -> rpc.NativeTurnOutcome:
         submitted.append(message.id)
+        # The winner runs until the other claimant has tried too: a turn settled earlier would hand it the next head.
+        await both_tried.wait()
         if message.id == head.id:
             return rpc.NotAdmittedOutcome(str(message.id), "not_submitted", "media_unavailable")
         return rpc.TerminalOutcome(str(message.id), str(message.id), "ok", "answer", None)
 
+    monkeypatch.setattr(routing, "_claim_wake", claim)
     monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
 
     async def race(message_id: UUID) -> None:
+        nonlocal tried, both_tried
+        tried, both_tried = 0, anyio.Event()
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(routing._run_inbox_wake, db.agent, "", message_id)
             tasks.start_soon(routing._run_inbox_wake, db.agent, "", message_id)

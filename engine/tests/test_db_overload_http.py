@@ -152,7 +152,6 @@ async def one_slot_pool(
         max_waiting=1,
         timeout=30,
         open=False,
-        reset=pool_module._reset_request_lock_timeout,
         kwargs={"autocommit": False, "row_factory": dict_row},
     )
     await pool.open()

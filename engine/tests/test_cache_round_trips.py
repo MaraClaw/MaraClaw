@@ -65,6 +65,7 @@ def checkouts(cache: FakeRedis, monkeypatch: pytest.MonkeyPatch) -> Checkouts:
     user = _user()
     held = Checkouts(cache, user)
     monkeypatch.setattr(user_dao, "session", held.session)
+    monkeypatch.setattr(user_dao, "read_session", held.session)
     monkeypatch.setattr(sys.modules["app.dao.user_dao"], "_user_from_joined_row", lambda _row: user)
     return held
 

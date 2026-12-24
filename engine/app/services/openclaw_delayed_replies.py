@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import Final, final
@@ -70,6 +71,17 @@ async def _record_page(
                 inserted.append(saved)
         await openclaw_reply_dao.checkpoint(binding.id, cursor)
     return tuple(inserted)
+
+
+async def _skip_page(binding: OpenClawReplyBinding, page: tuple[TranscriptRow, ...]) -> bool:
+    """Move the cursor past a page without a publishable row; False leaves the page to ``_record_page``."""
+    runs = {row.event.run_id for row in page if row.event is not None}
+    async with connection_ctx():
+        if runs and runs - await openclaw_reply_dao.native_runs(binding.agent_id, runs):
+            return False
+        cursor = binding.cursor | {row.session_id: row.seq for row in page}
+        await openclaw_reply_dao.advance_cursor(binding, cursor)
+    return True
 
 
 async def _publish(binding: OpenClawReplyBinding, message_id: UUID) -> bool:
@@ -221,7 +233,8 @@ class DelayedReplyRecovery:
         root = agent_manager._agent_dir(agent_id)
         try:
             with ExitStack() as stack:
-                source = await anyio.to_thread.run_sync(stack.enter_context, open_transcript(root))
+                # ``partial`` keeps the return type: ty loses it for a generic method passed straight to ``run_sync``.
+                source = await anyio.to_thread.run_sync(partial(stack.enter_context, open_transcript(root)))
                 now = self._clock()
                 due = [
                     binding
@@ -238,7 +251,7 @@ class DelayedReplyRecovery:
             self._idle.pop(binding.id, None)
             try:
                 pending = publications.get(binding.id, ())
-                if page or binding.id in media:
+                if binding.id in media or (page and not await _skip_page(binding, page)):
                     messages = await _record_page(binding, page, root)
                     count += len(messages)
                     if messages:

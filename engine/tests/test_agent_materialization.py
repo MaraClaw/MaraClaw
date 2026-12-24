@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -648,3 +649,100 @@ async def test_pulling_durable_state_settles_an_interrupted_replacement_even_whe
     # Then the interrupted replacement is already settled, with one whole version in storage.
     assert tree(world.durable) == settled_version(3, "after")
     assert not unfinished_skill_folders(world.ws)
+
+
+class CountingLocalStorage(LocalStorageBackend):
+    """Local storage that records every directory listed and every file copied out of it."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__(root)
+        self.listed: list[str] = []
+        self.copied: list[str] = []
+
+    @override
+    async def list_dir(self, key: str) -> list[StorageEntry]:
+        self.listed.append(key)
+        return await super().list_dir(key)
+
+    @override
+    async def materialize(self, key: str) -> MaterializedFile:
+        self.copied.append(key)
+        return await super().materialize(key)
+
+
+def _counting_start(monkeypatch: pytest.MonkeyPatch, storage_root: Path, guest_root: Path) -> CountingLocalStorage:
+    """Point a start at counting local storage under ``storage_root``, guests under ``guest_root``, with no mirror."""
+    storage = CountingLocalStorage(str(storage_root))
+    monkeypatch.setattr(agent_materialize, "durable_store", lambda: None)
+    monkeypatch.setattr(module, "get_storage_backend", lambda: storage)
+    monkeypatch.setattr(module.settings, "STORAGE_LOCAL_ROOT", str(guest_root))
+    return storage
+
+
+@pytest.mark.parametrize("through_link", [False, True], ids=["same-root-path", "storage-root-is-a-symlink"])
+async def test_shared_storage_is_materialized_without_listing_or_copying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, through_link: bool
+) -> None:
+    # Given local storage that serves the guest's own directory, by the same root path or through a symlink to it.
+    agent_id = uuid.uuid4()
+    guest_root = tmp_path / "guests"
+    agent_dir = guest_root / str(agent_id)
+    (agent_dir / "memory").mkdir(parents=True)
+    files = [agent_dir / "soul.md", agent_dir / "memory" / "notes.md"]
+    for path in files:
+        _ = path.write_bytes(path.name.encode())
+    before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
+    storage_root = guest_root
+    if through_link:
+        storage_root = tmp_path / "storage"
+        storage_root.symlink_to(guest_root)
+    storage = _counting_start(monkeypatch, storage_root, guest_root)
+
+    # When the start materializes the agent directory.
+    _ = await AgentManager.__new__(AgentManager)._materialize_agent_dir(agent_id)
+
+    # Then nothing was listed or copied, the files are untouched and the guest's layout was still made.
+    assert storage.listed == []
+    assert storage.copied == []
+    assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in files] == before
+    assert (agent_dir / "workspace").is_dir()
+    assert (agent_dir / ".openclaw" / "workspace").is_symlink()
+
+
+async def test_distinct_local_roots_still_copy_every_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given storage beside the guest's directory, where one stored file is also hard-linked into the guest's.
+    agent_id = uuid.uuid4()
+    stored = tmp_path / "storage" / str(agent_id)
+    agent_dir = tmp_path / "guests" / str(agent_id)
+    contents = {"soul.md": b"soul", "workspace/notes.md": b"notes", "workspace/linked.txt": b"linked"}
+    (stored / "workspace").mkdir(parents=True)
+    for rel, data in contents.items():
+        _ = (stored / rel).write_bytes(data)
+    (agent_dir / "workspace").mkdir(parents=True)
+    os.link(stored / "workspace" / "linked.txt", agent_dir / "workspace" / "linked.txt")
+    storage = _counting_start(monkeypatch, stored.parent, agent_dir.parent)
+
+    # When the start materializes the agent directory.
+    _ = await AgentManager.__new__(AgentManager)._materialize_agent_dir(agent_id)
+
+    # Then the guest holds every file, and only those that are not already the stored file were copied.
+    assert {rel: (agent_dir / rel).read_bytes() for rel in contents} == contents
+    assert sorted(storage.copied) == [f"{agent_id}/soul.md", f"{agent_id}/workspace/notes.md"]
+    assert sorted(storage.listed) == [str(agent_id), f"{agent_id}/workspace"]
+
+
+async def test_storage_without_the_agent_materializes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given local storage that holds nothing for the agent, beside an empty guest directory.
+    monkeypatch.setattr(agent_materialize, "durable_store", lambda: None)
+    (tmp_path / "storage").mkdir()
+    agent_dir = tmp_path / "guest"
+    agent_dir.mkdir()
+
+    # When the directory is materialized.
+    held = await agent_materialize.materialize_agent_files(
+        LocalStorageBackend(str(tmp_path / "storage")), str(uuid.uuid4()), agent_dir
+    )
+
+    # Then the start learns that storage holds nothing, and nothing was written.
+    assert held is False
+    assert list(agent_dir.iterdir()) == []

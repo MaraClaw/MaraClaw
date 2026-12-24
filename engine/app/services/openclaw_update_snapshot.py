@@ -9,6 +9,7 @@ between the two rename steps of a restore. Every function is safe to repeat.
 from __future__ import annotations
 
 import shutil
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -104,8 +105,11 @@ def restore_snapshot(agent_dir: Path, run_id: UUID) -> bool:
     return True
 
 
-def drop_snapshot(agent_dir: Path, run_id: UUID) -> None:
-    """Remove the committed snapshot, its preflight copies and any discarded new state."""
+def drop_snapshot(agent_dir: Path, run_id: UUID, *, strict: bool = False) -> None:
+    """Remove the committed snapshot, its preflight copies and any discarded new state.
+
+    A path that cannot be looked up reads as absent. With ``strict``, for a caller that records the removal, it raises.
+    """
     final = snapshot_path(agent_dir, run_id)
     for path in (
         final,
@@ -113,5 +117,6 @@ def drop_snapshot(agent_dir: Path, run_id: UUID) -> None:
         preflight_path(agent_dir, run_id),
         _discard_path(agent_dir, run_id),
     ):
-        if path.exists():
-            shutil.rmtree(path)
+        if strict or path.exists():
+            with suppress(FileNotFoundError):
+                shutil.rmtree(path)

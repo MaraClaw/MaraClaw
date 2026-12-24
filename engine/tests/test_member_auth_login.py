@@ -1,3 +1,4 @@
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -136,6 +137,42 @@ async def test_member_login_keeps_multitenant_selection_without_minting(monkeypa
     assert response.json()["requires_tenant_selection"] is True
     assert len(response.json()["tenants"]) == 2
     setup.mint.assert_not_awaited()
+
+
+async def test_member_login_reads_the_memberships_once(monkeypatch):
+    # Given a member whose address is already verified.
+    setup = member_auth_setup(monkeypatch)
+    memberships = AsyncMock(return_value=setup.users)
+    monkeypatch.setattr(auth.user_dao, "get_by_identity_id", memberships)
+    # When they sign in.
+    response = await _post(
+        setup, "/api/member/auth/login", {"login_identifier": "member@example.com", "password": "password"}
+    )
+    # Then the audience check and the choice of company share one read.
+    assert response.status_code == 200
+    memberships.assert_awaited_once_with(setup.identity.id, include_identity=True)
+
+
+async def test_member_login_that_verifies_the_address_signs_in_with_the_activated_membership(monkeypatch):
+    # Given no mail server, and a membership that only the verification during this login activates.
+    setup = member_auth_setup(monkeypatch)
+    setup.identity.email_verified = False
+    activated = setup.users[0]
+    memberships = AsyncMock(side_effect=[[replace(activated, is_active=False)], [activated]])
+    activate = AsyncMock()
+    monkeypatch.setattr(auth.user_dao, "get_by_identity_id", memberships)
+    monkeypatch.setattr("app.services.system_email_service.resolve_email_config_async", AsyncMock(return_value=None))
+    monkeypatch.setattr(auth.identity_dao, "update", AsyncMock(return_value=setup.identity))
+    monkeypatch.setattr("app.services.org_membership.activate_verified_memberships", activate)
+    # When they sign in.
+    response = await _post(
+        setup, "/api/member/auth/login", {"login_identifier": "member@example.com", "password": "password"}
+    )
+    # Then the memberships are read again after the activation, and the second row signs in.
+    assert response.status_code == 200
+    activate.assert_awaited_once_with(setup.identity.id)
+    assert memberships.await_count == 2
+    setup.mint.assert_awaited_once_with(str(activated.id), activated.role)
 
 
 async def _post(setup, path, body, host="203.0.113.5"):

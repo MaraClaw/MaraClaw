@@ -108,11 +108,14 @@ class _RepeatLimitHandler(logging.Handler):
 def _refuse_repeat_overflow(limit: int) -> Generator[None]:
     spreadsheet_logger = logging.getLogger(_ODS_LOGGER)
     handler = _RepeatLimitHandler(limit)
+    previous_level = spreadsheet_logger.level
+    spreadsheet_logger.setLevel(min(spreadsheet_logger.getEffectiveLevel(), logging.WARNING))
     spreadsheet_logger.addHandler(handler)
     try:
         yield
     finally:
         spreadsheet_logger.removeHandler(handler)
+        spreadsheet_logger.setLevel(previous_level)
 
 
 def convert_to_markdown(data: bytes, kind: DocumentType, options: ParseOptions) -> str:

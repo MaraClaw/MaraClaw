@@ -1,6 +1,7 @@
 import asyncio
 from itertools import chain, repeat
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from psycopg import OperationalError
@@ -8,39 +9,15 @@ from psycopg_pool import PoolTimeout
 
 import test_agent_setup
 from app.db.errors import DbError
-from app.services import agent_setup
+from app.records.agent_setup_mcp import AgentSetupMCPWork
+from app.runtime.recovery import recovery_loop
+from app.services import agent_setup, agent_setup_mcp_worker
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
 
 setup_case = test_agent_setup.setup_case
 BUDGET = agent_setup.PROGRESS_BUDGET_SECONDS
-
-
-@pytest.fixture(autouse=True)
-def optional_queue(monkeypatch):
-    monkeypatch.setattr(agent_setup.agent_setup_mcp_dao, "claim", AsyncMock(return_value=None))
-
-
-async def test_worker_services_required_and_optional_queues_fairly(monkeypatch):
-    required, optional = object(), object()
-    order = []
-
-    async def run_required(_claim):
-        order.append("required")
-
-    async def run_optional(_claim):
-        order.append("optional")
-
-    monkeypatch.setattr(
-        agent_setup.agent_setup_dao, "claim", AsyncMock(side_effect=[required, required, asyncio.CancelledError()])
-    )
-    monkeypatch.setattr(agent_setup.agent_setup_mcp_dao, "claim", AsyncMock(return_value=optional))
-    monkeypatch.setattr(agent_setup, "run_agent_setup", run_required)
-    monkeypatch.setattr(agent_setup, "run_agent_setup_mcp", run_optional)
-    with pytest.raises(asyncio.CancelledError):
-        await agent_setup.start_agent_setup_worker()
-    assert order == ["required", "optional", "required", "optional"]
 
 
 @pytest.mark.parametrize("error", [DbError("offline", orig=OperationalError()), OSError(), PoolTimeout()])
@@ -123,14 +100,65 @@ async def test_cancellation_is_preserved_when_release_database_is_unavailable(se
     assert store.terminal == []
 
 
+async def test_optional_cancellation_is_preserved_when_release_database_is_unavailable(monkeypatch):
+    # Given cancellation during an optional import and an unavailable release database.
+    claim = AgentSetupMCPWork(uuid4(), "vendor/qa", uuid4(), None, uuid4(), "running", None, 1, uuid4(), None)
+    release = AsyncMock(side_effect=DbError("offline", orig=OperationalError()))
+    monkeypatch.setattr(agent_setup_mcp_worker, "_with_renewal", AsyncMock(side_effect=asyncio.CancelledError()))
+    monkeypatch.setattr(agent_setup_mcp_worker.agent_setup_mcp_dao, "release", release)
+    # When shutdown drains the import, then cancellation is not replaced by the database error.
+    with pytest.raises(asyncio.CancelledError):
+        await agent_setup_mcp_worker.run_agent_setup_mcp(claim)
+    release.assert_awaited_once_with(claim)
+
+
 def _start_worker(worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch) -> asyncio.Task[object]:
     monkeypatch.setattr(agent_setup.agent_setup_dao, "claim", AsyncMock(return_value=None))
     monkeypatch.setattr(agent_setup.anyio, "sleep", worker_http.pacing.wait)
     return worker_http.start_loop("agent_setup", agent_setup.start_agent_setup_worker(), budget_seconds=BUDGET)
 
 
+def _start_optional_worker(worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch) -> asyncio.Task[object]:
+    monkeypatch.setattr(agent_setup_mcp_worker.agent_setup_mcp_dao, "claim", AsyncMock(return_value=None))
+    loop = recovery_loop(worker_http.runtime.readiness, agent_setup_mcp_worker.run_pass, sleep=worker_http.pacing.wait)
+    return worker_http.start_loop("agent_setup_mcp", loop, budget_seconds=BUDGET)
+
+
 def _claim_once() -> AsyncMock:
     return AsyncMock(side_effect=chain([object()], repeat(None)))
+
+
+async def test_blocked_optional_import_does_not_delay_required_setups(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP
+) -> None:
+    # Given an optional import that hangs in its own loop, with more optional work waiting behind it
+    entered, release = asyncio.Event(), asyncio.Event()
+    optional = AsyncMock(return_value=object())
+    required = [object(), object()]
+    handled: list[object] = []
+
+    async def parked(_claim: object) -> None:
+        entered.set()
+        _ = await release.wait()
+
+    async def run_required(claim: object) -> None:
+        handled.append(claim)
+
+    optional_loop = _start_optional_worker(worker_http, monkeypatch)
+    monkeypatch.setattr(agent_setup_mcp_worker.agent_setup_mcp_dao, "claim", optional)
+    monkeypatch.setattr(agent_setup_mcp_worker, "run_agent_setup_mcp", parked)
+    await asyncio.wait_for(entered.wait(), 2)
+    # When the setup loop starts with two required claims
+    setup_loop = _start_worker(worker_http, monkeypatch)
+    monkeypatch.setattr(agent_setup.agent_setup_dao, "claim", AsyncMock(side_effect=chain(required, repeat(None))))
+    monkeypatch.setattr(agent_setup, "run_agent_setup", run_required)
+    await worker_http.pacing.paused()
+    # Then both setups are finished while the import still hangs, and only the optional loop took optional work
+    assert handled == required
+    assert not release.is_set()
+    assert not optional_loop.done()
+    assert not setup_loop.done()
+    optional.assert_awaited_once()
 
 
 @pytest.mark.parametrize("queue", ["required", "optional"])
@@ -144,11 +172,14 @@ async def test_setup_parked_past_the_budget_is_not_staleness(
         entered.set()
         _ = await release.wait()
 
-    loop = _start_worker(worker_http, monkeypatch)
-    dao = agent_setup.agent_setup_dao if queue == "required" else agent_setup.agent_setup_mcp_dao
-    monkeypatch.setattr(dao, "claim", _claim_once())
-    monkeypatch.setattr(agent_setup, "run_agent_setup", parked)
-    monkeypatch.setattr(agent_setup, "run_agent_setup_mcp", parked)
+    if queue == "required":
+        loop = _start_worker(worker_http, monkeypatch)
+        monkeypatch.setattr(agent_setup.agent_setup_dao, "claim", _claim_once())
+        monkeypatch.setattr(agent_setup, "run_agent_setup", parked)
+    else:
+        loop = _start_optional_worker(worker_http, monkeypatch)
+        monkeypatch.setattr(agent_setup_mcp_worker.agent_setup_mcp_dao, "claim", _claim_once())
+        monkeypatch.setattr(agent_setup_mcp_worker, "run_agent_setup_mcp", parked)
     await asyncio.wait_for(entered.wait(), 2)
     # When the setup outlives the budget
     worker_http.pacing.now += BUDGET + 1
@@ -170,9 +201,9 @@ async def test_failed_setup_exit_is_not_progress(monkeypatch: pytest.MonkeyPatch
         _ = await release.wait()
         raise OSError("workspace unavailable")
 
-    loop = _start_worker(worker_http, monkeypatch)
-    monkeypatch.setattr(agent_setup.agent_setup_mcp_dao, "claim", _claim_once())
-    monkeypatch.setattr(agent_setup, "run_agent_setup_mcp", failing)
+    loop = _start_optional_worker(worker_http, monkeypatch)
+    monkeypatch.setattr(agent_setup_mcp_worker.agent_setup_mcp_dao, "claim", _claim_once())
+    monkeypatch.setattr(agent_setup_mcp_worker, "run_agent_setup_mcp", failing)
     await asyncio.wait_for(entered.wait(), 2)
     worker_http.pacing.now += BUDGET + 1
     # When the setup fails and the worker backs off
@@ -192,9 +223,12 @@ async def test_claim_failure_never_beats_and_an_idle_pass_does(
 ) -> None:
     # Given a worker whose claim keeps failing
     claim = AsyncMock(side_effect=DbError("offline", orig=OperationalError()))
-    loop = _start_worker(worker_http, monkeypatch)
-    dao = agent_setup.agent_setup_dao if queue == "required" else agent_setup.agent_setup_mcp_dao
-    monkeypatch.setattr(dao, "claim", claim)
+    if queue == "required":
+        loop = _start_worker(worker_http, monkeypatch)
+        monkeypatch.setattr(agent_setup.agent_setup_dao, "claim", claim)
+    else:
+        loop = _start_optional_worker(worker_http, monkeypatch)
+        monkeypatch.setattr(agent_setup_mcp_worker.agent_setup_mcp_dao, "claim", claim)
     await worker_http.pacing.paused()
     # When the failures outlast the budget
     for _ in range(4):

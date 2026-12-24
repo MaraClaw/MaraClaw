@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
+from tests.chat_authorization_fixtures import pin_agent_projection
 
 from app.api.openclaw_updates import router
 from app.core import access_cache
@@ -297,7 +298,7 @@ async def test_cross_tenant_agent_is_not_readable_or_upgradable_through_real_acc
     foreign = agent(tenant_id=uuid.uuid4(), access_mode="company", company_access_level="manage")
     caller = actor["user"]
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=caller))
-    monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=foreign))
+    pin_agent_projection(monkeypatch, foreign)
     monkeypatch.setattr(access_cache, "read_acl_version", AsyncMock(return_value=0))
     monkeypatch.setattr(access_cache, "get_cached_level", AsyncMock(return_value=None))
     monkeypatch.setattr(access_cache, "set_cached_level", AsyncMock())

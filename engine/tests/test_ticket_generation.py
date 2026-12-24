@@ -561,6 +561,26 @@ async def test_the_joined_reads_agree_with_the_separate_reads_they_replace(chat_
     assert (missing.agent, missing.transfer_pending) == (None, False)
 
 
+async def test_a_mint_reads_the_stored_counters_and_answers_none_without_an_identity(chat_database: ChatDatabase):
+    # Given a member whose identity and membership counters were raised.
+    db = chat_database
+    await db.execute(
+        "UPDATE identities SET auth_generation = auth_generation + 5 WHERE id = %(identity)s",
+        "UPDATE users SET membership_generation = membership_generation + 3 WHERE id = %(user)s",
+    )
+
+    # Then both forms of the read answer the raised counters.
+    raised = {"auth_generation": 5, "membership_generation": 3}
+    assert await user_dao.get_mint_generations(db.user_id) == raised
+    assert await user_dao.get_mint_generations(db.user_id, db.identity_id) == raised
+    # A known identity without a membership counts it from 0.
+    assert await user_dao.get_mint_generations(uuid.uuid4(), db.identity_id) == raised | {"membership_generation": 0}
+    # A user without an identity, an unknown user and an unknown identity have nothing to mint from.
+    assert await user_dao.get_mint_generations(db.creator_id) is None
+    assert await user_dao.get_mint_generations(uuid.uuid4()) is None
+    assert await user_dao.get_mint_generations(db.user_id, uuid.uuid4()) is None
+
+
 async def test_the_fresh_principal_read_fills_no_snapshot_and_no_record_carries_a_generation(
     chat_database: ChatDatabase, monkeypatch
 ):

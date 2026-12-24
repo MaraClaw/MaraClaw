@@ -15,7 +15,7 @@ from uuid import UUID
 
 from pydantic import TypeAdapter, ValidationError
 
-from app.services.openclaw_recovered_inputs import READ_SECONDS, read_session
+from app.services.openclaw_recovered_inputs import READ_SECONDS, GuestSession, read_entry, read_events
 from app.services.openclaw_run_ids import message_run_ids
 from app.services.openclaw_transcript import _deadline_handler
 
@@ -50,10 +50,10 @@ def _cancelled_before_start(db: sqlite3.Connection, session_key: str, message_id
 
 
 def _killed_while_running(db: sqlite3.Connection, session_key: str, run_id: str) -> bool:
-    session = read_session(db, session_key)
-    if session is None:
+    found = read_entry(db, session_key)
+    if found is None:
         return False
-    entry = session.entry
+    session_id, entry = found
     if (
         entry.status != "killed"
         or entry.aborted_last_run is not True
@@ -61,6 +61,7 @@ def _killed_while_running(db: sqlite3.Connection, session_key: str, run_id: str)
         or not entry.at_rest
     ):
         return False
+    session = GuestSession(entry, read_events(db, session_id))
     inputs = [position for position, event in enumerate(session.events) if event is not None and event.input_of(run_id)]
     if len(inputs) != 1:
         return False

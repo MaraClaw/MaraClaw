@@ -29,6 +29,7 @@ from app.services.guest_identity import GuestIdentity, GuestOwnershipError, Gues
 from app.services.openclaw_native_capacity import LaneKey, shutdown_native_capacity
 from app.services.openclaw_release_backoff import ReleaseBackoff
 from app.services.openclaw_update_snapshot import commit_snapshot, snapshot_path
+from guest_identity_fakes import owned_guest
 from test_openclaw_gateway_rpc import no_channel_media
 
 __all__ = ["no_channel_media"]
@@ -426,7 +427,7 @@ async def test_dispatch_reports_only_proven_missing_or_resumable_stopped_guests(
             raise DockerException(["docker", "inspect"], 1)
         if observation == "foreign":
             raise GuestOwnershipError(agent.id, "foreign-container", str(uuid4()))
-        return None if observation == "absent" else owned
+        return None if observation == "absent" else owned_guest(inspect("owned").state)
 
     def inspect(_reference):
         if observation == "inspect_error":

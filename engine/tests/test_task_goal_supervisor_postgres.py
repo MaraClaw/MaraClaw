@@ -366,10 +366,15 @@ def record_statements(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, PgPara
     execute = psycopg.AsyncCursor[DictRow].execute
 
     def recording(
-        self: psycopg.AsyncCursor[DictRow], query: QueryNoTemplate, params: PgParams | None = None
+        self: psycopg.AsyncCursor[DictRow],
+        query: QueryNoTemplate,
+        params: PgParams | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool | None = None,
     ) -> Coroutine[object, object, psycopg.AsyncCursor[DictRow]]:
         statements.append((str(query), params))
-        return execute(self, query, params)
+        return execute(self, query, params, prepare=prepare, binary=binary)
 
     monkeypatch.setattr(psycopg.AsyncCursor, "execute", recording)
     return statements

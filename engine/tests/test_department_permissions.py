@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
+from tests.chat_authorization_fixtures import pin_agent_projection
 
 from app.api import agents
 from app.core import access_cache, permissions
@@ -50,6 +51,7 @@ def directory(monkeypatch):
     async def get_users(ids):
         return [owner] if owner.id in ids else []
 
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(agents.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(agents.user_dao, "get", AsyncMock(return_value=owner))
     monkeypatch.setattr(agents.agent_dao, "update", update_agent)

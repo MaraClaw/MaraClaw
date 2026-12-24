@@ -24,6 +24,8 @@ from app.services.company_transfer_connectors import can_attest_connector_shutdo
 from app.services.company_transfer_credentials import scrub_credentials
 from app.services.docker_capacity import DockerBusyError, background_docker
 from app.services.enterprise_llm import company_provider_rows
+from app.services.openclaw_release_backoff import release_backoff
+from app.services.openclaw_routing import wake_agent_lanes
 from app.services.openclaw_update_gate import (
     IN_PROGRESS_CODE,
     OpenClawUpdateGateError,
@@ -91,8 +93,10 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
             case _:
                 assert_never(item.choice)
         await delete_agent_snapshots(agent_manager._agent_dir(agent.id), agent.id)
-        _ = await agent_dao.update(db_obj=agent, obj_in={"container_id": None, "container_port": None})
+        detached = await agent_dao.update(db_obj=agent, obj_in={"container_id": None, "container_port": None})
         await cleanup.complete(item.agent_id, item.transfer_request_id)
+    release_backoff.forget_agent(detached.id)
+    wake_agent_lanes(detached)
     return None
 
 

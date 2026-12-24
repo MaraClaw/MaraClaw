@@ -17,6 +17,7 @@ RECOVERY_PASSES: Final = {
     "chat_goal": "app.services.chat_goal_worker.run_pass",
     "okr_outreach": "app.services.okr_outreach_worker.run_pass",
     "board_dispatch": "app.services.board_dispatch_worker.run_pass",
+    "agent_setup_mcp": "app.services.agent_setup_mcp_worker.run_pass",
 }
 
 # Required loops that opt into a progress budget, per role (`wechat-reconcile` joins the connector set

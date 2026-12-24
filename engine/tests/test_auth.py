@@ -32,6 +32,7 @@ from app.core.json_types import json_object_from_response, object_mapping_from
 from app.core.row_memo import clear_row_memo
 from app.core.security import create_access_token, hash_password
 from app.dao.user_dao import _IDENTITY_COLUMNS, _USER_COLUMNS, user_dao
+from app.db.session import connection_ctx
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
 from app.schemas.schemas import UserLogin
@@ -205,7 +206,7 @@ class _MembershipDb:
 
     async def fetchone(self, sql: str, params: dict[str, uuid.UUID]) -> dict[str, object]:
         row = self.rows[params["user_id"]]
-        if sql.startswith("SELECT i.auth_generation, u.membership_generation"):
+        if sql.startswith("SELECT i.auth_generation, "):
             return {"auth_generation": self.auth_generation, "membership_generation": row.generation}
         if sql.startswith("SELECT membership_generation"):
             return {"membership_generation": row.generation}
@@ -270,8 +271,7 @@ def world(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> It
     ]
     db = _MembershipDb(memberships)
     monkeypatch.setattr(user_dao, "session", db.session)
-    monkeypatch.setattr(user_dao, "get", AsyncMock(side_effect=lambda user_id: db.rows[user_id].user))
-    monkeypatch.setattr(security.identity_dao, "get_auth_generation", AsyncMock(return_value=5))
+    monkeypatch.setattr(user_dao, "read_session", db.session)
     yield _World(memberships, ttl=ttl, invalidate=invalidate)
     redis_cache.reset_circuit()
     clear_row_memo()
@@ -506,6 +506,102 @@ async def test_a_session_cache_hit_request_costs_one_redis_round_trip_and_one_sq
     assert "auth_generation" in raw.executed[0][0]
     redis_cache.reset_circuit()
     clear_row_memo()
+
+
+def _identified_user(*, must_change_password: bool = False, identity_active: bool = True) -> UserRecord:
+    identity = IdentityRecord(
+        id=uuid.uuid4(),
+        email="member@example.com",
+        email_verified=True,
+        is_active=identity_active,
+        must_change_password=must_change_password,
+    )
+    return UserRecord(id=uuid.uuid4(), identity_id=identity.id, tenant_id=uuid.uuid4(), identity=identity)
+
+
+@pytest.fixture
+def fresh_memo() -> Iterator[None]:
+    clear_row_memo()
+    yield
+    clear_row_memo()
+
+
+@pytest.mark.usefixtures("fresh_memo")
+async def test_a_bound_request_authenticates_with_one_statement_and_keeps_the_record_it_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a membership whose stored counters are 9 (identity) and 4 (membership) and a request-bound connection.
+    user = _identified_user()
+    with recording_user_writes(monkeypatch, user) as raw:
+        raw.auth_generation, raw.generation = 9, 4
+        async with connection_ctx():
+            # When its bearer is checked, then the user, the identity and both counters are one statement.
+            loaded = await security.load_user_from_access_token(_signed(sub=str(user.id), gen=9, mgen=4))
+            assert (loaded.id, loaded.identity) == (user.id, user.identity)
+            assert len(raw.executed) == 1
+
+            # And a later read in the same request costs nothing.
+            assert await user_dao.get_with_identity(user.id) is loaded
+            assert len(raw.executed) == 1
+
+
+@pytest.mark.usefixtures("fresh_memo")
+@pytest.mark.parametrize(
+    ("auth", "membership", "status"),
+    [(8, 4, 401), (9, 3, 401), (9, 4, 403)],
+    ids=["identity-revoked", "membership-revoked", "password-change-alone"],
+)
+async def test_a_bound_request_refuses_a_revoked_counter_before_a_pending_password_change(
+    monkeypatch: pytest.MonkeyPatch, auth: int, membership: int, status: int
+) -> None:
+    # Given a user who must change the password and whose stored counters are 9 and 4.
+    user = _identified_user(must_change_password=True)
+    with recording_user_writes(monkeypatch, user) as raw:
+        raw.auth_generation, raw.generation = 9, 4
+
+        # When a bearer is checked on the request's connection, then only one with current counters hears about it.
+        async with connection_ctx():
+            with pytest.raises(HTTPException) as refused:
+                await security.load_user_from_access_token(_signed(sub=str(user.id), gen=auth, mgen=membership))
+    assert refused.value.status_code == status
+
+
+@pytest.mark.usefixtures("fresh_memo")
+async def test_only_a_fresh_check_refuses_an_inactive_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given an active membership of an inactive identity.
+    user = _identified_user(identity_active=False)
+    token = _signed(sub=str(user.id), gen=0, mgen=0)
+    with recording_user_writes(monkeypatch, user) as raw:
+        async with connection_ctx():
+            assert (await security.load_user_from_access_token(token)).id == user.id
+        raw.executed.clear()
+
+        # When fresh rows are asked for without a bound connection, then one statement decides, past the request memo.
+        with pytest.raises(HTTPException) as refused:
+            await security.load_user_from_access_token(token, fresh=True)
+    assert (refused.value.status_code, refused.value.detail) == (401, "Identity is inactive")
+    assert len(raw.executed) == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["membership", "explicit-identity"])
+async def test_a_mint_reads_both_stored_counters_with_one_statement(
+    monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    user = _identified_user()
+    with recording_user_writes(monkeypatch, user) as raw:
+        raw.auth_generation, raw.generation = 9, 4
+        token = await create_access_token(str(user.id), "member", identity_id=user.identity_id if explicit else None)
+
+    claims = security.decode_access_token(token)
+    assert (claims["gen"], claims["mgen"]) == (9, 4)
+    assert len(raw.executed) == 1
+
+
+@pytest.mark.parametrize("identity_id", [None, uuid.UUID(int=1)], ids=["membership", "explicit-identity"])
+async def test_a_mint_refuses_a_malformed_subject(identity_id: uuid.UUID | None) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await create_access_token("not-a-uuid", "member", identity_id=identity_id)
+    assert (refused.value.status_code, refused.value.detail) == (401, "Invalid token subject")
 
 
 @pytest.mark.asyncio

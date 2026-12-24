@@ -20,7 +20,8 @@ scope reusing a connection does not check it out again.
   connection, including any queueing, retries and checks. Only successful acquisitions count.
 - `maraclaw_db_pool_hold_seconds`: acquisition through context exit, including work,
   commit or rollback and the return to Psycopg, even on errors or cancellation. It does
-  not wait for background reset or replacement. A still-held connection has no hold sample yet.
+  not wait for the background replacement of a broken or expired connection. A still-held
+  connection has no hold sample yet.
 
 A checkout that fails or is cancelled before yielding adds **neither** sample. Check request
 errors alongside percentiles: timed-out callers are absent from the distribution. Histograms

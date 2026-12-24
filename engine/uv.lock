@@ -277,14 +277,14 @@ wheels = [
 
 [[package]]
 name = "basedpyright"
-version = "1.40.2"
+version = "1.40.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "nodejs-wheel-binaries" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3a/36/1cf637b15704e4c1f09f8bcc48ab3bfaff089e7466565bd34d8d1dcc03e9/basedpyright-1.40.2.tar.gz", hash = "sha256:d4db36d095230379acc66c7e5fba7e4b50ca902f6e803d696782dd031cb8d7d7", size = 25559682, upload-time = "2026-10-04T11:28:30.415Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/81/be5191b13172345ccc2051a15c850a646c827c19bd52bbeba027ff14610d/basedpyright-1.40.3.tar.gz", hash = "sha256:f8edcf70d7b0b22c2d15a0adf93fc5638b321b56fce9edb4514132c20cccc07b", size = 25613696, upload-time = "2026-12-23T11:52:53.767Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/53/0031b22e118264a57a3b64dfc0c8f0659b81af5bccd419ac62933013c601/basedpyright-1.40.2-py3-none-any.whl", hash = "sha256:3a53aeb93a86675ded0e12bc27bd8476c1742356de07ad8cab67bff18110c690", size = 13694487, upload-time = "2026-10-04T11:28:26.271Z" },
+    { url = "https://files.pythonhosted.org/packages/95/53/2dcb03b2e94448588a1df2c37538426b543478c195d9a6e5814bd03375da/basedpyright-1.40.3-py3-none-any.whl", hash = "sha256:ead5357f9b30f372479ef0f281d2cd386275a109d14f3ed1bfafff37dd5ed718", size = 13749137, upload-time = "2026-12-23T11:52:50.993Z" },
 ]
 
 [[package]]
@@ -345,30 +345,30 @@ wheels = [
 
 [[package]]
 name = "boto3"
-version = "1.45.6"
+version = "1.45.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
     { name = "jmespath" },
     { name = "s3transfer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/2a/c0633e084602c3aac45a452f70f07bdc86b2db877925c4a4896c93034886/boto3-1.45.6.tar.gz", hash = "sha256:273fbfef97ca968fbe2accbaab1ca59ae5a367083ef3ac6d5bd5721e01e4ca14", size = 114003, upload-time = "2026-12-21T20:15:58.331Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/47/33/f4db50e78eb65a02d97b5188d8931b5eb48cb4ce9db37f78810a8e34fb70/boto3-1.45.7.tar.gz", hash = "sha256:dca529420c690925ab33b4ff2e1e73902800ffd2dc97a2306f9c00685d14b2cd", size = 113986, upload-time = "2026-12-22T20:25:37.606Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d4/57/038ac933cbcfef4d9bd52c952f2eb1fd6d00cae7caa55ec7f768155a2327/boto3-1.45.6-py3-none-any.whl", hash = "sha256:c74d218881508c21cd38632e5dad9e916b5c6a85527d210fdf8450cc9e399faf", size = 140983, upload-time = "2026-12-21T20:15:57.052Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/cf/71348e66741182d212bf98565e16b1dfdbeb131d37b827a5080ef5dbf087/boto3-1.45.7-py3-none-any.whl", hash = "sha256:b9d0a13ee218f57a56d29d179af3d1f32b44ee60780cab62594648bb99a881eb", size = 140983, upload-time = "2026-12-22T20:25:36.412Z" },
 ]
 
 [[package]]
 name = "botocore"
-version = "1.45.6"
+version = "1.45.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jmespath" },
     { name = "python-dateutil" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9d/b5/8f02e65d91364f1383e31a19641c7a005c26eaa5ea8d964603109b7dbdb6/botocore-1.45.6.tar.gz", hash = "sha256:9f5d6e7e005b4823eecaf7473332bcf6807c7894f76a69d5c022719c21d7718d", size = 18029391, upload-time = "2026-12-21T20:15:51.748Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/92/6e/2829f26cecc60d84ccf83b3d2709187792734eeebe1e47ed02794adef93f/botocore-1.45.7.tar.gz", hash = "sha256:792a8b1e0bb8b8468be4f75520410ab484f39d17a735eff4ea3a1c84388da3e6", size = 18048847, upload-time = "2026-12-22T20:25:33.448Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0d/67/b9d2c539eb207be40f02c85bfbf95e4ce1191d4cf1c7b0a8211575c3cfee/botocore-1.45.6-py3-none-any.whl", hash = "sha256:60cb9947081ac55aff1c9a8de6adfb5e54a3684d927719c76ced6a3112d9c846", size = 17720932, upload-time = "2026-12-21T20:15:49.038Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/0f/368162ef0a7d09b22901f0b3b2a4038bbf3cc1db3080c5319915be72bf38/botocore-1.45.7-py3-none-any.whl", hash = "sha256:dd1e5b2b43fa5025d6e6ad326cec4abe18b5513e34716a41ae540597afaf6d75", size = 17738660, upload-time = "2026-12-22T20:25:30.712Z" },
 ]
 
 [[package]]
@@ -1783,14 +1783,14 @@ wheels = [
 
 [[package]]
 name = "lxml-html-clean"
-version = "0.4.8"
+version = "0.4.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "lxml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1d/e9/dfbde11a3a203c7be9a1855352c40a92a6c461a93d70d889655d1bd11515/lxml_html_clean-0.4.8.tar.gz", hash = "sha256:41beec884c09cf87f7c9efbe9ab96e6a5d2155fab02d48ddc5f10624350209a1", size = 41007, upload-time = "2026-12-17T12:28:10.876Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a1/ca/c5c1048aa04588c7beb237868aa66ad9aa16c7ea184f6ff68128175d6b22/lxml_html_clean-0.4.9.tar.gz", hash = "sha256:772de9c3cc2e6d4ae0e32268626f3021fa76851574bfcdd177cea652db5e780c", size = 44369, upload-time = "2026-12-23T11:18:21.143Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/e6/640d5286c7b76a9d6113d7c2238f853ae61ecbaf854541efdbeb83bece97/lxml_html_clean-0.4.8-py3-none-any.whl", hash = "sha256:1da9b4143b43ea3a9265137ab407693c31acef40091d815882d3a73504a83e7d", size = 20548, upload-time = "2026-12-17T12:28:09.74Z" },
+    { url = "https://files.pythonhosted.org/packages/11/a5/e710cc7713549ae4c83514dd018822f108011deee33c1c5b5d5d38792998/lxml_html_clean-0.4.9-py3-none-any.whl", hash = "sha256:e219e34ca97faa7e5e8d4931b3512912ae81a0f01d454e6252f6b27b98f250ed", size = 21658, upload-time = "2026-12-23T11:18:18.251Z" },
 ]
 
 [[package]]
@@ -1900,9 +1900,9 @@ requires-dist = [
     { name = "anyascii", specifier = ">=0.3.3" },
     { name = "asyncpg", specifier = ">=0.32.0" },
     { name = "azure-identity", marker = "extra == 'teams'", specifier = ">=1.27.1" },
-    { name = "basedpyright", marker = "extra == 'dev'", specifier = ">=1.40.2" },
+    { name = "basedpyright", marker = "extra == 'dev'", specifier = ">=1.40.3" },
     { name = "beautifulsoup4", specifier = ">=4.15.0" },
-    { name = "boto3", specifier = ">=1.45.6" },
+    { name = "boto3", specifier = ">=1.45.7" },
     { name = "celery-fastapi", extras = ["all"], specifier = ">=0.2.0" },
     { name = "croniter", specifier = ">=8.0.1" },
     { name = "dingtalk-stream", specifier = ">=0.24.3" },
@@ -1925,7 +1925,7 @@ requires-dist = [
     { name = "lark-oapi", specifier = ">=1.10.0" },
     { name = "loguru", specifier = ">=0.8.0" },
     { name = "lxml", specifier = ">=6.2.1" },
-    { name = "lxml-html-clean", specifier = ">=0.4.8" },
+    { name = "lxml-html-clean", specifier = ">=0.4.9" },
     { name = "markdown", specifier = ">=3.11.4" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "orjson", specifier = ">=3.13.0" },
@@ -1949,7 +1949,7 @@ requires-dist = [
     { name = "python-jose", extras = ["cryptography"], specifier = ">=3.5.0" },
     { name = "python-multipart", specifier = ">=0.0.37" },
     { name = "python-pptx", specifier = ">=1.0.2" },
-    { name = "pywhales", specifier = ">=1.4.5" },
+    { name = "pywhales", specifier = ">=1.4.6" },
     { name = "pyyaml", specifier = ">=6.0.5" },
     { name = "redis", extras = ["hiredis"], specifier = ">=8.2.1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.17.8" },
@@ -3088,16 +3088,16 @@ wheels = [
 
 [[package]]
 name = "pywhales"
-version = "1.4.5"
+version = "1.4.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "orjson" },
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fc/01/9adda2eacf9de7bdf4eed310351208a1ba03e61c7089b97cdf456a1944b7/pywhales-1.4.5.tar.gz", hash = "sha256:4ad3e17c6194faa9c4d4b424c6de4453b9292c8205f21c324c2eb868b05cc1a0", size = 364309, upload-time = "2026-12-19T08:01:28.894Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/bf/3074d4d377cbee6d5f1def5b17788ce32371d16e67cca77d1d4febff1712/pywhales-1.4.6.tar.gz", hash = "sha256:3e323b79a4c80efb41799f9ec356a3e6f04407c5f97848e0deb29c2c42c368a3", size = 364143, upload-time = "2026-12-22T16:36:35.971Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/c4/9da246cb29a1db9ab13c08b833181a41ce72efc1333c9129622e99d10289/pywhales-1.4.5-py3-none-any.whl", hash = "sha256:5a3da2eeb6533b73c18b9684bdc5efab301031cbd862bbb0d14c8f32b74e48da", size = 434668, upload-time = "2026-12-19T08:01:27.678Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/07/d9fc5d6fba286dfb18c06016bf2960863d6e7bc1bb9b49e9274239b40128/pywhales-1.4.6-py3-none-any.whl", hash = "sha256:436bb5d899d78973da4899bdd758ea8f6fb2159138136defce241aa8cc46f17d", size = 434692, upload-time = "2026-12-22T16:36:34.882Z" },
 ]
 
 [[package]]

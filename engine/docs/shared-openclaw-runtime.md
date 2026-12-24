@@ -100,6 +100,9 @@ its `parentId` chain, the restart-resume input whose `provenance` is
 event reads. Entry and events come from one contained, read-only live-WAL SQLite
 snapshot bounded in time, entry size and the newest 1000 events of the session's
 current window; event lookup ignores the advanced reply cursor and never rewinds it.
+The events are read only when the entry already meets every entry condition of the
+killed run or of the resumed run above; a cancelled queued turn is settled from its
+`session_pending_inputs` row without them.
 Each delivered page opens one snapshot per agent for both kinds of evidence. A
 transcript or settlement failure is logged with that turn's IDs; the scan still
 checks later turns and advances the delivered cursor. A database error withholds
@@ -155,7 +158,12 @@ consecutive release doubles its wait from 1 to at most 30 seconds, during which
 scans and wakes skip that lane (other lanes are unaffected and the scan interval is
 unchanged). A claim refused before any RPC also paces its requested lane on
 `lock_timeout`, `config_unwritable`, `model_unavailable`, `agent_unavailable` or
-`reconnecting`; the input stays pending. An empty, active, not-yet-due, lost,
+`reconnecting`; the input stays pending. The refusals a claim raises pace the lane
+the same way: an active or required upgrade, a pending company-transfer cleanup, an
+expired agent and an agent that may not take new work. The end of an upgrade run, a
+completed transfer cleanup, a renewed expiry (`PATCH /api/agents/{id}`) and every
+published guest, so also a restart after a billing stop, forget the agent's pacing in
+their own process and wake its lanes. An empty, active, not-yet-due, lost,
 missing-lane or cancelled claim leaves pacing untouched. Any terminal or uncertain
 outcome clears it; a restart or another instance starts again at one second.
 An uncertain head blocks its lane until a conclusive completion or one of the exact
@@ -664,11 +672,12 @@ Three settings bound a goal. The supervisor measures all of them; the adapter me
   names the likely reasons.
 
 A pause is one adapter exec, `op: goal_pause` (`pause_task_goal`): the adapter describes the session and pauses the
-goal, with a note, only when it is `active`. `GoalPauseResult.PAUSED` and `NO_GOAL` return the task to `pending` with a
-log row. `NOT_ACTIVE` settles nothing, because the goal may have just completed and the next pass reads its real
-status. `FAILED` keeps the task `doing`, warns once per task and cause every 10 minutes, and tries again on the next
-pass. A pause that keeps failing leaves the task `doing` until its lease expires; `recover_expired_leases` then
-returns it to `pending` with a log row and does not rerun it.
+goal, with a note, only when it is `active`. A pause runs on its own threads (`GOAL_PAUSE_LANE`), so it does not wait
+for turns. `GoalPauseResult.PAUSED` and `NO_GOAL` return the task to `pending` with a log row. `NOT_ACTIVE` settles
+nothing, because the goal may have just completed and the next pass reads its real status. `FAILED` keeps the task
+`doing`, warns once per task and cause every 10 minutes, and tries again on the next pass. A pause that keeps failing
+leaves the task `doing` until its lease expires; `recover_expired_leases` then returns it to `pending` with a log row
+and does not rerun it.
 
 ### Cancelling
 
@@ -677,8 +686,9 @@ returns it to `pending` with a log row and does not rerun it.
 under a claim. Otherwise it cancels the claim's start message if that is still `pending`, so no goal can appear. If it
 is not, it pauses the goal; while the pause finds no goal but the start message has been delivered to the guest, it
 asks again every 2 seconds. A failed lookup of the start message does not skip the pause. The whole stop gets 20
-seconds and never blocks or fails the mutation. When it could not stop the goal it writes one task log row saying so (a
-delete writes none, because it deletes the log with the task). A status write revokes the claim in the statement that
+seconds and never blocks or fails the mutation; a pause not yet sent to the guest by then is not sent. When it could not
+stop the goal it writes one task log row saying so (a delete writes none, because it deletes the log with the task).
+A status write revokes the claim in the statement that
 writes it, and a delete removes the row, so the supervisor no longer reads that goal. The pause stops the goal from
 continuing, not the agent turn already running, which can still finish its tool and model calls (see Limits under
 Chat goals).
@@ -855,9 +865,12 @@ It pages groups of 20 agents, reading up to 100 transcript rows per binding over
 one contained connection per agent. Each sweep has a two-second budget checked
 between agent groups, with a two-second scan interval and per-query read deadline.
 Unchanged empty bindings skip authorization locks and cursor writes unless receipts
-are pending or the sixty-second backstop is due. Change hints cover both open
-database and WAL descriptors. A durable cursor for each physical session avoids
-replaying history and still sees later rows appended to an older physical session.
+are pending or the sixty-second backstop is due. A page without pending media and
+without a publishable row moves the cursor by compare-and-set, with no
+authorization and no lock on the agent; every other page takes the authorized
+path. Change hints cover both open database and WAL descriptors. A durable cursor
+for each physical session avoids replaying history and still sees later rows
+appended to an older physical session.
 
 Only independent assistant `stop`/`end_turn` messages are recovered. Any run UUID
 already present in that agent's gateway queue is excluded in every queue status.

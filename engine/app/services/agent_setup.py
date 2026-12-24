@@ -29,7 +29,6 @@ from app.runtime.tasks import loop_progress
 from app.schemas.schemas import AgentCreate
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import drain_on_cancel, setup_workspace_lock
-from app.services.agent_setup_mcp_worker import run_agent_setup_mcp
 from app.services.agent_setup_skills import resolve_setup_skills
 from app.services.agent_workspace import render_agent_files, write_missing_agent_files
 from app.services.okr_agent_hook import hook_new_agent
@@ -185,11 +184,12 @@ async def run_agent_setup(claim: AgentSetupRecord) -> None:
 
 
 async def start_agent_setup_worker() -> None:
-    """Claim and replay setups; beat after each completed pass, never after a failed claim.
+    """Claim and replay required setups; beat after each completed pass, never after a failed claim.
 
     Setup runs exempt, including its unbounded workspace-lock wait (the holder, such as an upgrade
     cutover, owns that duration). A setup that raises does not beat: the error either ends the loop
-    or is an expected IO error retried in place like a failed claim.
+    or is an expected IO error retried in place like a failed claim. Optional MCP imports have their
+    own loop, so a slow registry never delays a setup.
     """
     progress = loop_progress()
     while True:
@@ -200,10 +200,6 @@ async def start_agent_setup_worker() -> None:
             if claim is not None:
                 with progress.exempt(restart_on_error=False):
                     await run_agent_setup(claim)
-            optional = await agent_setup_mcp_dao.claim()
-            if optional is not None:
-                with progress.exempt(restart_on_error=False):
-                    await run_agent_setup_mcp(optional)
         except _WORKER_IO_ERRORS as exc:
             if not _expected_worker_io(exc):
                 raise
@@ -211,5 +207,5 @@ async def start_agent_setup_worker() -> None:
             await anyio.sleep(1)
             continue
         progress.beat()
-        if claim is None and optional is None:
+        if claim is None:
             await anyio.sleep(1)

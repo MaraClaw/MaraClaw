@@ -11,6 +11,7 @@ import anyio
 import pytest
 
 from app.config import get_settings
+from app.core import metrics, thread_slots
 from app.core.thread_lanes import ThreadLane
 from app.core.thread_slots import SlotsBusyError, SlotsClosedError
 from app.runtime import thread_workers
@@ -148,6 +149,12 @@ async def test_parser_never_reaches_the_default_executor(monkeypatch: pytest.Mon
     use_fake_parser(monkeypatch)
     with forbid_shared_threads(monkeypatch):
         assert await asyncio.wait_for(convert(), 10) == "parsed"
+
+
+def test_every_lane_the_lifespan_owns_is_scraped() -> None:
+    scraped = metrics.render(thread_slots.metric_families())
+    names = [lane._name for lane in thread_workers._thread_lanes()]
+    assert [name for name in names if f'maraclaw_thread_slots_running{{lane="{name}"}} ' not in scraped] == []
 
 
 async def test_thread_slot_metrics_count_waiters_and_refusals_until_the_lane_drains(

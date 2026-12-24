@@ -5,18 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import asdict
 from types import SimpleNamespace
 from typing import Any, Never, Self, override
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from tests.chat_authorization_fixtures import agent_projection, pin_agent_projection
 
-from app.core import access_cache, permissions, redis_cache
+from app.core import access_cache, permissions, redis_cache, row_memo
 from app.core.access_cache import bump_agent_acl_version
 from app.core.domain.agents import AgentSharingMode, PermissionAccessLevel, PermissionGrantScope
 from app.core.domain.users import UserRole
+from app.dao.company_transfer_cleanup_dao import transfer_pending_sql
 from app.records.agent import AgentPermissionRecord, AgentRecord
 from app.records.cache_invalidation import CacheInvalidationKind
 from app.records.user import UserRecord
@@ -167,20 +170,14 @@ async def test_request_memo_loads_agent_once(monkeypatch: pytest.MonkeyPatch) ->
     tenant = uuid.uuid4()
     user = _user(tenant_id=tenant)
     agent = _agent(tenant_id=tenant, creator_id=user.id)
-    gets = {"n": 0}
-
-    async def fake_get(_id):
-        gets["n"] += 1
-        return agent
-
-    monkeypatch.setattr(permissions.agent_dao, "get", fake_get)
+    joined_read = pin_agent_projection(monkeypatch, agent)
 
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     first = await permissions.check_agent_access(user, agent.id)
     second = await permissions.check_agent_access(user, agent.id)
     assert first == second
     assert first[1] == "manage"
-    assert gets["n"] == 1
+    joined_read.assert_awaited_once_with(agent.id)
 
 
 @pytest.mark.asyncio
@@ -201,6 +198,7 @@ async def test_redis_hit_skips_permission_list(monkeypatch: pytest.MonkeyPatch) 
     async def get_redis():
         return fake
 
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", fake_get)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", list_for_agent)
@@ -222,13 +220,10 @@ async def test_role_change_misses_cache(monkeypatch: pytest.MonkeyPatch) -> None
     agent = _agent(tenant_id=tenant, access_mode="company", company_access_level="use")
     fake = FakeRedis()
 
-    async def fake_get(_id):
-        return agent
-
     async def get_redis():
         return fake
 
-    monkeypatch.setattr(permissions.agent_dao, "get", fake_get)
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(access_cache, "get_cache_redis", get_redis)
 
@@ -256,6 +251,7 @@ async def test_version_bump_invalidates_decision(monkeypatch: pytest.MonkeyPatch
     async def get_redis():
         return fake
 
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", fake_get)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", list_for_agent)
@@ -275,13 +271,10 @@ async def test_redis_failure_falls_open(monkeypatch: pytest.MonkeyPatch) -> None
     fake = FakeRedis()
     fake.fail = True
 
-    async def fake_get(_id):
-        return agent
-
     async def get_redis():
         return fake
 
-    monkeypatch.setattr(permissions.agent_dao, "get", fake_get)
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(access_cache, "get_cache_redis", get_redis)
 
@@ -319,6 +312,7 @@ async def test_denied_access_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> N
         return False
 
     monkeypatch.setattr(permissions.org_department_dao, "has_agent_access", has_department_access)
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", fake_get)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", list_for_agent)
@@ -391,15 +385,16 @@ class _SessionCursor:
     async def executemany(self, query: str, params_seq: object = None) -> None:
         self._parent.executed.append(query)
 
-    async def fetchone(self) -> None:
-        return None
+    async def fetchone(self) -> Mapping[str, object] | None:
+        return self._parent.row
 
     async def fetchall(self) -> list[object]:
         return []
 
 
 class _SessionRaw:
-    def __init__(self) -> None:
+    def __init__(self, row: Mapping[str, object] | None = None) -> None:
+        self.row = row
         self.executed: list[str] = []
         self.commits = 0
 
@@ -505,7 +500,11 @@ async def test_access_helpers_observe_version_before_decision_inputs(monkeypatch
             fake.store[f"aclver:{agent.id}"] = "1"
         return user
 
+    async def joined_input(agent_id):
+        return agent_projection(await agent_input(agent_id))
+
     monkeypatch.setattr(access_cache, "get_cache_redis", redis)
+    monkeypatch.setattr(permissions.agent_dao, "get_with_pending_transfer", joined_input)
     monkeypatch.setattr(permissions.agent_dao, "get", agent_input)
     monkeypatch.setattr(permissions.user_dao, "get", user_input)
     if helper == "request":
@@ -534,7 +533,11 @@ async def test_agent_needing_rows_is_read_again_after_the_version_is_observed(mo
             fake.store[f"aclver:{agent.id}"] = "1"
         return agent
 
+    async def joined_input(agent_id):
+        return agent_projection(await agent_input(agent_id))
+
     monkeypatch.setattr(access_cache, "get_cache_redis", redis)
+    monkeypatch.setattr(permissions.agent_dao, "get_with_pending_transfer", joined_input)
     monkeypatch.setattr(permissions.agent_dao, "get", agent_input)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(
@@ -593,39 +596,62 @@ class _CountingPool(_SessionPool):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("memoized", [False, True])
-async def test_transfer_gate_and_agent_load_share_one_connection(monkeypatch, memoized):
+async def test_a_check_reads_the_agent_and_its_gate_in_one_statement(monkeypatch):
     from app.db import session as session_module
-    from app.services import company_transfer_runtime_gate
 
     user = _user()
     agent = _agent(tenant_id=user.tenant_id, creator_id=user.id)
-    pool = _CountingPool(_SessionRaw())
-    seen: dict[str, object] = {}
-
-    async def is_pending(_agent_id):
-        seen["gate"] = session_module.get_connection()
-        return False
-
-    async def load_agent(_agent_id):
-        seen["agent"] = session_module.get_connection()
-        return agent
-
+    raw = _SessionRaw(asdict(agent) | {"transfer_pending": False})
+    pool = _CountingPool(raw)
     monkeypatch.setattr(session_module, "get_pool", lambda: pool)
-    monkeypatch.setattr(company_transfer_runtime_gate.company_transfer_cleanup_dao, "is_pending", is_pending)
-    monkeypatch.setattr(permissions.agent_dao, "get", load_agent)
-    if memoized:
-        access_cache.memo_set(user.id, agent.id, agent, PermissionAccessLevel.MANAGE)
     token = session_module._conn_ctx.set(None)
     try:
-        await permissions.check_agent_access(user, agent.id)
+        async with session_module.connection_ctx():
+            _, level = await permissions.check_agent_access(user, agent.id)
     finally:
         session_module._conn_ctx.reset(token)
 
+    assert len(raw.executed) == 1
     assert pool.checkouts == 1
-    assert seen["gate"] is not None
-    if not memoized:
-        assert seen["agent"] is seen["gate"]
+    assert level == "manage"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_a_memo_hit_reads_only_the_transfer_gate(monkeypatch, pending):
+    from app.db import session as session_module
+
+    user = _user()
+    agent = _agent(tenant_id=user.tenant_id, creator_id=user.id)
+    raw = _SessionRaw({"exists": pending})
+    monkeypatch.setattr(session_module, "get_pool", lambda: _SessionPool(raw))
+    access_cache.memo_set(user.id, agent.id, agent, PermissionAccessLevel.MANAGE)
+    token = session_module._conn_ctx.set(None)
+    try:
+        if pending:
+            with pytest.raises(HTTPException) as refused:
+                await permissions.check_agent_access(user, agent.id)
+            assert refused.value.status_code == 423
+        else:
+            assert await permissions.check_agent_access(user, agent.id) == (agent, "manage")
+    finally:
+        session_module._conn_ctx.reset(token)
+
+    assert raw.executed == [f"SELECT {transfer_pending_sql('%(id)s')}"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_agent_leaves_no_row_in_the_request_memo(monkeypatch):
+    user = _user()
+    agent = _agent(tenant_id=user.tenant_id, creator_id=user.id)
+    pin_agent_projection(monkeypatch, None)
+    row_memo.memo_set("agent", agent.id, agent)
+
+    with pytest.raises(HTTPException) as refused:
+        await permissions.check_agent_access(user, agent.id)
+
+    assert refused.value.status_code == 404
+    assert row_memo.memo_get("agent", agent.id) is None
 
 
 @pytest.mark.asyncio
@@ -731,6 +757,7 @@ async def test_stalled_redis_costs_one_wait_then_calls_return_at_once_and_is_nev
     monkeypatch.setattr(access_cache, "get_cache_redis", cache_redis)
     monkeypatch.setattr(asyncio, "wait_for", forbidden_wait_for)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(
         permissions.agent_permission_dao,

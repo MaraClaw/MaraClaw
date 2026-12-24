@@ -7,8 +7,12 @@ import pytest
 
 import test_openclaw_update_postgres as postgres_fixtures
 from app.api import background_tasks
+from app.core import acl_locks
+from app.core.acl_locks import lock_tenants
 from app.dao.agent_dao import agent_dao
 from app.dao.agent_start_dao import START_OPERATIONS_DDL, agent_start_dao
+from app.db.connection import DbConnection
+from app.db.pool import get_pool
 from app.db.session import connection_ctx
 from app.services import agent_start_reconciler as reconciler, guest_readiness
 from app.services.agent_lifecycle import LifecycleSuccess, start_agent_guest
@@ -16,6 +20,7 @@ from app.services.agent_start_store import PostgresStartStore, committed_start_c
 from app.services.docker_capacity import DockerPriority
 from app.services.guest_admission import GuestStartStoppedError
 from app.services.guest_identity import guest_container_name
+from catalog_seed_fixtures import wait_for_lock_waiters
 from test_guest_start_safety import Docker
 from test_openclaw_update_postgres import agent, member, tenant
 from worker_progress_fixtures import WorkerHTTP, worker_http
@@ -155,6 +160,76 @@ async def test_checkpoint_probe_does_not_wait_for_row_locks(start_db):
         halted = await asyncio.wait_for(PostgresStartStore().halted(operation.operation_id), 5)
     # Then it reads committed state without waiting for those locks.
     assert halted is None
+
+
+async def test_stop_pass_does_not_wait_for_a_settled_company(start_db):
+    # Given a company whose only agent expired and was settled long ago, and a company whose agent is due now.
+    company, due_company = await tenant(start_db), await tenant(start_db)
+    settled = await agent(start_db, company, await member(start_db, company), status="stopped", container="settled")
+    due = await agent(start_db, due_company, await member(start_db, due_company), container="due")
+    await start_db.execute(
+        "UPDATE agents SET is_expired=(id=%(settled)s), heartbeat_enabled=false, "
+        "expires_at=now()-interval '1 second' WHERE id=ANY(%(ids)s)",
+        {"settled": settled, "ids": [settled, due]},
+    )
+    async with get_pool().connection() as raw:
+        await lock_tenants(DbConnection(raw), (company,), shared=True)
+        # When a stop pass runs while another session holds the settled company.
+        stopped = await asyncio.wait_for(agent_dao.prepare_container_stops(datetime.now(UTC)), 5)
+    # Then it did not wait, both containers are due for a stop, and the due agent is expired.
+    assert {(row.id, row.container_id) for row in stopped} == {(settled, "settled"), (due, "due")}
+    row = await start_db.fetchone("SELECT status,is_expired FROM agents WHERE id=%(id)s", {"id": due})
+    assert row == {"status": "stopped", "is_expired": True}
+
+
+async def test_stop_pass_locks_a_settled_company_with_a_pending_start(start_db):
+    # Given a settled expired agent whose start is still pending, in a company that another session holds.
+    _operation, original = await pending_start(start_db)
+    await start_db.execute(
+        "UPDATE agents SET is_expired=true, heartbeat_enabled=false, expires_at=now()-interval '1 second' "
+        "WHERE id=%(id)s",
+        {"id": original.id},
+    )
+    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks, get_pool().connection() as raw:
+        await lock_tenants(DbConnection(raw), (original.tenant_id,), shared=True)
+        # When a stop pass runs.
+        stop_pass = tasks.create_task(agent_dao.prepare_container_stops(datetime.now(UTC)))
+        # Then it waits for the company, because it has a start to cancel there.
+        await wait_for_lock_waiters(start_db, 1)
+        assert not stop_pass.done()
+    # And once the company is released, the pass finishes and the start is cancelled.
+    current = await agent_start_dao.get(start_db, original.id)
+    assert current is not None
+    assert current.state == "cancelled"
+
+
+async def test_stop_pass_leaves_an_agent_that_comes_due_after_the_locks(start_db, monkeypatch):
+    # Given a due agent, and an agent with a pending start whose company the pass does not lock: it expires too late.
+    company = await tenant(start_db)
+    due = await agent(start_db, company, await member(start_db, company), container="due")
+    _operation, late = await pending_start(start_db)
+    expire = "UPDATE agents SET expires_at=now()-interval '1 second' WHERE id=%(id)s"
+    await start_db.execute(expire, {"id": due})
+
+    async def lock_and_expire(db, ids):
+        await lock_tenants(db, ids)
+        await start_db.execute(expire, {"id": late.id})
+
+    async def late_state():
+        return await start_db.fetchone(
+            "SELECT a.is_expired,o.state FROM agents a JOIN agent_start_operations o ON o.agent_id=a.id "
+            "WHERE a.id=%(id)s",
+            {"id": late.id},
+        )
+
+    # When that pass runs.
+    with monkeypatch.context() as patched:
+        patched.setattr(acl_locks, "lock_tenants", lock_and_expire)
+        assert [row.id for row in await agent_dao.prepare_container_stops(datetime.now(UTC))] == [due]
+    # Then neither the late agent nor its start is touched, and the next pass settles both.
+    assert await late_state() == {"is_expired": False, "state": "pending"}
+    await agent_dao.prepare_container_stops(datetime.now(UTC))
+    assert await late_state() == {"is_expired": True, "state": "cancelled"}
 
 
 @pytest.mark.parametrize(("intent", "reason"), [("stop", "cancelled"), ("expiry", "ineligible")])

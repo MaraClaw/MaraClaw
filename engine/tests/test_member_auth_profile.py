@@ -1,3 +1,4 @@
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -104,3 +105,25 @@ async def test_shared_me_preserves_operator_fields(monkeypatch):
     # Then the original operator-sensitive JSON remains unchanged.
     assert response.status_code == 200
     assert response.json()["is_platform_admin"] is True
+
+
+async def test_member_me_reads_its_user_once_past_a_stale_session_snapshot(monkeypatch):
+    # Given a member promoted a moment ago whose session snapshot still holds the old role.
+    setup = member_auth_setup(monkeypatch)
+    promoted = replace(setup.users[0], role=UserRole.ORG_ADMIN)
+
+    async def lookup(_user_id, *, fresh=False):
+        return promoted if fresh else setup.users[0]
+
+    read = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(auth.user_dao, "get_with_identity", read)
+    token = await security.create_access_token(
+        str(setup.users[0].id), setup.users[0].role, identity_id=setup.identity.id
+    )
+    # When the member profile is requested.
+    async with AsyncClient(transport=ASGITransport(app=setup.app), base_url="http://test") as client:
+        response = await client.get("/api/member/auth/me", headers={"Authorization": f"Bearer {token}"})
+    # Then the route answers with the current membership, the one that authentication loaded.
+    assert response.status_code == 200
+    assert (response.json()["id"], response.json()["role"]) == (str(promoted.id), UserRole.ORG_ADMIN)
+    read.assert_awaited_once()

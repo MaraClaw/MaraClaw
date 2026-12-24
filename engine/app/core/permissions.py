@@ -533,9 +533,10 @@ async def check_agent_access(
     connection. An agent decided by the caller's ``user`` and the agent alone (creator, administrator, company level,
     another tenant) never touches the decision cache or reloads the user. Otherwise the ACL version is observed first,
     then the user and the agent are read again, so a cached or filled decision never rests on older inputs. A ``fresh``
-    check re-reads the user from SQL up front unless ``user_is_current`` says the caller just loaded it there; that
-    caller (the chat authorization) also reads the agent and its transfer gate in one statement, never from the memo,
-    so a pending transfer (423) still refuses ahead of a missing agent (404).
+    check re-reads the user from SQL up front unless ``user_is_current`` says the caller just loaded it there. That
+    caller (the chat authorization) and every check that is not fresh read the agent and its transfer gate in one
+    statement, never from the memo, so a pending transfer (423) still refuses ahead of a missing agent (404). A memo hit
+    reads the gate alone, and a fresh check that reloads the user keeps the gate, user and agent reads separate.
     """
     if not getattr(user, "is_active", True):
         raise HTTPException(403, "User is inactive")
@@ -545,24 +546,20 @@ async def check_agent_access(
 
         clear_entity_memo()
     user_id = user.id
-    from app.services.company_transfer_runtime_gate import assert_transfer_ready, transfer_cleanup_refusal
+    from app.services.company_transfer_runtime_gate import assert_transfer_ready
 
     async with optional_connection_ctx():
-        if fresh and user_is_current:
-            current = await agent_dao.get_with_pending_transfer(agent_id)
-            if current.transfer_pending:
-                raise transfer_cleanup_refusal()
-            agent = _require_agent(current.agent)
-        else:
+        memo = None if fresh else access_cache.memo_get(user_id, agent_id)
+        if memo is not None:
             await assert_transfer_ready(agent_id)
-            memo = access_cache.memo_get(user_id, agent_id)
-            if memo is not None:
-                _reject_expired_use(memo[0], memo[1])
-                return memo
-
-            if fresh:
-                user = await _read_current_user(user_id)
+            _reject_expired_use(memo[0], memo[1])
+            return memo
+        if fresh and not user_is_current:
+            await assert_transfer_ready(agent_id)
+            user = await _read_current_user(user_id)
             agent = await _read_current_agent(agent_id)
+        else:
+            agent = await _read_agent_past_transfer_gate(agent_id)
         observed: str | None = None
         cached: PermissionAccessLevel | None = None
         cacheable = not fresh and isinstance(_access_without_permissions(user, agent), _NeedPerms)
@@ -604,6 +601,18 @@ async def _read_current_agent(agent_id: uuid.UUID) -> AgentRecord:
 
     memo_drop("agent", agent_id)
     return _require_agent(await agent_dao.get(agent_id))
+
+
+async def _read_agent_past_transfer_gate(agent_id: uuid.UUID) -> AgentRecord:
+    """The agent and its transfer gate from one statement: a pending transfer (423) refuses ahead of a missing agent."""
+    from app.core.row_memo import memo_drop
+    from app.services.company_transfer_runtime_gate import transfer_cleanup_refusal
+
+    memo_drop("agent", agent_id)
+    current = await agent_dao.get_with_pending_transfer(agent_id)
+    if current.transfer_pending:
+        raise transfer_cleanup_refusal()
+    return _require_agent(current.agent)
 
 
 def is_agent_creator(user: _UserLike, agent: _AgentLike) -> bool:

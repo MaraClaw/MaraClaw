@@ -1,6 +1,7 @@
 """Worker-role base-plan issuer. Independent issuance, delinquency and stop cursors; no external reminders."""
 
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Final
 from uuid import UUID
 
@@ -17,7 +18,8 @@ from app.services.organization_billing import issue_due_invoice
 from app.services.organization_billing_settlement import apply_billing_block
 
 PAGE_SIZE: Final = 50
-# A worst-case tick includes the poll interval, three page reads, issuance, and a full Docker stop.
+# The longest time without a beat is one sleep, the page reads, issuance and one full Docker stop; each further stop
+# beats for itself.
 OVERDUE_PAGE_SIZE: Final = 5
 PAGE_TIMEOUT_SECONDS: Final = 3
 POLL_SECONDS: Final = 60
@@ -59,22 +61,36 @@ async def run_overdue_pass(after: UUID | None = None, *, now: datetime | None = 
 
 async def start_organization_billing_worker() -> None:
     progress = loop_progress()
-    cursors: dict[str, UUID | None] = {"issue": None, "overdue": None, "stop": None}
-    scans = (("issue", run_billing_pass), ("overdue", run_overdue_pass), ("stop", run_stop_page))
+    cursors: dict[str, UUID | None] = {"issue": None, "overdue": None}
+    scans = (("issue", run_billing_pass), ("overdue", run_overdue_pass))
+    stop_after: UUID | None = None
     failures = 0
     while True:
         new_trace_id()
         failed = False
+        pages_due = monotonic() + POLL_SECONDS
         for name, scan in scans:
             try:
                 cursors[name] = await scan(cursors[name])
             except (DbError, PsycopgError, TimeoutError) as exc:
                 failed = True
                 logger.warning("[organization-billing] {} page failed; will retry: {}", name, type(exc).__name__)
+        # The cursor only moves forward: a refused guest is passed over and tried again after the next sleep.
+        try:
+            while (stop_after := await run_stop_page(stop_after)) is not None:
+                # After a failed read, a long queue must not hide from readiness that the scan is down.
+                if not failed:
+                    progress.beat()
+                if monotonic() >= pages_due:
+                    break
+        except (DbError, PsycopgError, TimeoutError) as exc:
+            failed = True
+            logger.warning("[organization-billing] stop page failed; will retry: {}", type(exc).__name__)
         if failed:
             await sleep(capped_backoff(failures, base_seconds=DB_RETRY_BASE_SECONDS, cap_seconds=DB_RETRY_CAP_SECONDS))
             failures += 1
             continue
         failures = 0
         progress.beat()
-        await sleep(POLL_SECONDS)
+        if stop_after is None:
+            await sleep(POLL_SECONDS)

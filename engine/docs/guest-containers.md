@@ -15,10 +15,10 @@ below. Deployment admission is not documented here.
 [Identity checks](../app/services/guest_identity.py) use the canonical name
 `maraclaw-agent-<full-agent-UUID>` and require the exact full UUID in the
 `maraclaw.agent_id` Docker label. Names alone do not prove ownership. Before
-stop/remove, the engine inspects both the recorded container reference and the
-canonical name. If either resolves to a container without the matching label,
-the operation fails before destructive work. Mutations use inspected container
-IDs, not a name-prefix match.
+stop/remove, the engine inspects the recorded container reference, then the
+canonical name unless the recorded container already carries it. If either
+resolves to a container without the matching label, the operation fails before
+destructive work. Mutations use inspected container IDs, not a name-prefix match.
 
 A legacy `maraclaw-agent-<first-eight-UUID-characters>` guest is also eligible for
 cleanup/replacement only when its label proves ownership. An unrelated legacy
@@ -537,8 +537,9 @@ reads report `error`.
 An expired launch has an **unknown** daemon-side outcome: the daemon may still
 complete a run, stop or remove. The engine does not retry blindly. Recovery is the
 next start's [owned-guest check](../app/services/guest_identity.py), which inspects
-the recorded container, the canonical name and the legacy short name, and accepts
-only a container labelled with this agent's `maraclaw.agent_id`.
+the recorded container, the canonical name (unless the recorded container already
+carries it) and the legacy short name, and accepts only a container labelled with
+this agent's `maraclaw.agent_id`.
 
 Calls that carry their own deadline keep it: native gateway turns
 ([RPC](../app/services/openclaw_gateway_rpc.py),
@@ -1347,7 +1348,14 @@ does not erase committed intent or prove that publication failed.
 
 The required worker-owned [start reconciler](../app/services/agent_start_reconciler.py)
 selects at most eight due starts and a separate batch of at most eight cancelled
-operations needing cleanup per pass, then waits ten seconds between passes. It
+operations needing cleanup per scan. Its loop has at most four operations in
+flight, starts and cleanups together, and a slow start does not hold up later
+scans. A scan waits at most ten seconds for its work before the pause of ten
+seconds. The next one fills the free lanes (a lane is one place for an operation
+of this loop, not a thread of the guest Docker lane): it skips agents that are
+still in flight and reads the rows that got no lane again. A slow start is never
+cancelled to free its lane. Requested starts and restarts for a login import take
+no lane and are not counted. The reconciler
 rechecks due state under the per-agent flock and reuses the same ensure-running
 path after a crash or failed attempt. Stop, expiry, disable, ownership transfer
 and deletion supersede start intent; recovery must not revive an ineligible agent.
@@ -1538,13 +1546,24 @@ and lock ordering. Status never exposes replay files, credentials or raw errors.
 ## Optional MCP Warnings And Exact-Server Retry
 
 Creation also seeds `agent_setup_mcp_work` for captured template server IDs,
-keyed by `(agent_id, server_id)`. The existing setup worker services this durable
-queue separately, alternating
-required and optional work. Optional imports become eligible only after required
+keyed by `(agent_id, server_id)`. A worker loop of its own (`agent_setup_mcp`)
+services this durable queue, one import at a time, so a slow registry delays only
+optional tools while the `agent_setup` loop goes on with required setups. Optional
+imports become eligible only after required
 setup succeeds, with captured ownership/tenant, current owner/identity/tenant
 activity, expiry, transfer and active-upgrade checks. Claims are leased; pending
 work and expired running claims can be recovered after worker restart. Old claims
-cannot publish after losing ownership or eligibility. See the
+cannot publish after losing ownership or eligibility.
+
+An import holds the per-agent workspace lock in two short sections, one around the
+check of its claim and one around publishing. The registry requests between them
+run without the lock and without a database transaction, so the agent can take file
+writes, starts and stops meanwhile. The second section checks claim, lease, owner,
+tenant, transfer and upgrade again before it publishes; if an upgrade is active
+then, the claim is released and the import runs again after the upgrade. The
+registry requests of one import have 120 seconds in total
+(`IMPORT_DEADLINE_SECONDS`). A timeout is recorded as `import_failed`, which can be
+retried. See the
 [queue DAO](../app/dao/agent_setup_mcp_dao.py) and
 [worker](../app/services/agent_setup_mcp_worker.py).
 
@@ -1560,7 +1579,7 @@ Each recorded result exposes only `server_id`, `state`
 | `unsupported_remote_transport` | The server is not available through the supported remote import path; not retryable |
 | `connection_failed` | Provider connection failed |
 | `tools_unverified` | Live tool discovery did not yield verified tools |
-| `import_failed` | Import could not be completed |
+| `import_failed` | Import could not be completed, or its registry requests ran past 120 seconds |
 
 The durable record contains no raw exceptions, authorization URLs or secrets.
 Saved connection/configuration is reused when available. Managers retry exactly
@@ -1783,7 +1802,22 @@ archive path without this agent's identity marker is left in place with a warnin
 
 ## Reconciliation And Safe Observations
 
-The existing [stopped-container worker](../app/services/agent_stops.py) acquires
+When agents are due for a stop, each pass of the existing
+[stopped-container worker](../app/services/agent_stops.py) lists the guests once
+before its stops, by the agent owner label alone, and skips the agents whose guests
+are all down. An agent is skipped only if its recorded container is in the listing
+under its own label and every guest listed for it is `created`, `exited` or `dead`
+and reported as neither running, paused nor restarting. The listing is one
+`docker container list` plus one batch `docker container inspect` per 100
+containers, however many agents are stopped. A recorded container that is not in
+the listing can be gone or carry another owner's label, so its agent gets the
+per-agent check below. So does every agent when the listing fails, because a failed
+listing is not an empty one. Nothing is remembered between passes: a guest that
+someone starts by hand is stopped by the next pass. A full guest Docker lane skips
+the stops until the next pass, but orphan cleanup still runs, with a listing of its
+own. Immediate stops (company lifecycle, admin provisioning) skip the listing.
+
+For each agent that is left, the worker acquires
 the per-agent lock, discards cached row state and freshly reads a still-`stopped`
 record before stopping its guest. A missing reference is cleared with a database
 compare-and-set on agent ID, expected container ID and `stopped` status, so a

@@ -28,7 +28,7 @@ from app.services.openclaw_transcript import (
 from app.services.quota_guard import AgentExpired
 from app.services.realtime_runtime.contracts import RoutingOutcome
 from app.services.response_identity import ResponseGuard
-from test_openclaw_delayed_replies import append, transcript
+from test_openclaw_delayed_replies import NATIVE, append, transcript
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
@@ -56,6 +56,7 @@ class FakeReplies:
         self.bindings = {binding.id: binding for binding in bindings}
         self.media: dict[UUID, tuple[TranscriptReply, ...]] = {}
         self.publications: dict[UUID, tuple[ChatMessageRecord, ...]] = {}
+        self.native: set[str] = set()
 
     async def page(self, after: UUID | None) -> tuple[OpenClawReplyBinding, ...]:
         self.counters.pages += 1
@@ -106,11 +107,19 @@ class FakeReplies:
         self.counters.checkpoints.append(dict(cursor))
         self.bindings[binding_id] = replace(self.bindings[binding_id], cursor=dict(cursor))
 
+    async def advance_cursor(self, binding: OpenClawReplyBinding, cursor: dict[str, int]) -> None:
+        stored = self.bindings.get(binding.id)
+        if stored is not None and stored.cursor == binding.cursor:
+            await self.checkpoint(binding.id, cursor)
+
     async def model_refs(self, _binding_id: UUID) -> list[str]:
         return []
 
-    async def is_native_run(self, _agent_id: UUID, _run_id: str) -> bool:
-        return False
+    async def is_native_run(self, _agent_id: UUID, run_id: str) -> bool:
+        return run_id in self.native
+
+    async def native_runs(self, _agent_id: UUID, run_ids: Collection[str]) -> frozenset[str]:
+        return frozenset(self.native.intersection(run_ids))
 
     async def persist(self, _binding: OpenClawReplyBinding, reply: TranscriptReply, _media: object) -> None:
         self.counters.persisted.append(reply.id)
@@ -206,6 +215,12 @@ def sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Sweep]:
         db.close()
 
 
+def silent_row(db: Connection, session: str, seq: int, *, role: str = "user") -> None:
+    """One transcript row that holds no reply."""
+    db.execute("INSERT INTO transcript_events VALUES (?, ?, '{}', NULL, ?, ?)", (session, seq, role, seq))
+    db.commit()
+
+
 def reset(counters: Counters) -> None:
     counters.locks = counters.access = counters.opens = counters.pages = 0
     counters.checkpoints.clear()
@@ -257,13 +272,83 @@ async def test_commit_touching_only_the_wal_is_recovered_after_idle_ticks(sweep:
 
 async def test_rows_without_replies_advance_the_cursor(sweep: Sweep) -> None:
     binding = sweep.add_binding()
-    sweep.db.execute("INSERT INTO transcript_events VALUES (?, 5, '{}', NULL, 'user', 5)", (f"s-{binding.id}",))
-    sweep.db.commit()
+    silent_row(sweep.db, f"s-{binding.id}", 5)
 
     await recovery.DelayedReplyRecovery().scan_once()
 
     assert sweep.counters.persisted == []
     assert sweep.counters.checkpoints == [{f"s-{binding.id}": 5}]
+    assert (sweep.counters.locks, sweep.counters.access) == (0, 0)
+
+
+async def test_user_rows_and_native_replies_advance_the_cursor_without_locks(sweep: Sweep) -> None:
+    binding = sweep.add_binding()
+    sweep.replies.native.add(NATIVE)
+    silent_row(sweep.db, f"s-{binding.id}", 1)
+    append(sweep.db, f"s-{binding.id}", 2, run=NATIVE)
+
+    await recovery.DelayedReplyRecovery().scan_once()
+
+    assert (sweep.counters.locks, sweep.counters.access) == (0, 0)
+    assert sweep.counters.persisted == []
+    assert sweep.counters.checkpoints == [{f"s-{binding.id}": 2}]
+
+
+async def test_pending_media_takes_the_authorized_path_beside_a_user_row(sweep: Sweep) -> None:
+    binding = sweep.add_binding()
+    silent_row(sweep.db, f"s-{binding.id}", 1)
+    sweep.replies.media[binding.id] = (TranscriptReply("event-pending", "", "Waiting"),)
+
+    await recovery.DelayedReplyRecovery().scan_once()
+
+    assert sweep.counters.access == 1
+    assert sweep.counters.persisted == ["event-pending"]
+    assert sweep.counters.checkpoints == [{f"s-{binding.id}": 1}]
+
+
+async def test_a_binding_without_access_passes_silent_rows_and_stops_at_a_reply(sweep: Sweep) -> None:
+    binding = sweep.add_binding()
+    session = f"s-{binding.id}"
+    silent_row(sweep.db, session, 1)
+    sweep.counters.active = False
+    scanner = recovery.DelayedReplyRecovery()
+
+    await scanner.scan_once()
+    assert sweep.replies.bindings[binding.id].cursor == {session: 1}
+
+    append(sweep.db, session, 2, text="held")
+    for _ in range(2):
+        await scanner.scan_once()
+    assert sweep.replies.bindings[binding.id].cursor == {session: 1}
+    assert sweep.counters.persisted == []
+
+    sweep.counters.active = True
+    await scanner.scan_once()
+    assert sweep.counters.persisted == [f"event-{session}-2"]
+    assert sweep.replies.bindings[binding.id].cursor == {session: 2}
+
+
+async def test_a_database_error_on_a_silent_page_stays_with_its_binding(
+    sweep: Sweep, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = sorted([sweep.add_binding(), sweep.add_binding()], key=lambda binding: binding.id)
+    for binding in (first, second):
+        silent_row(sweep.db, f"s-{binding.id}", 1)
+    advance = sweep.replies.advance_cursor
+
+    async def broken(binding: OpenClawReplyBinding, cursor: dict[str, int]) -> None:
+        if binding.id == first.id:
+            raise DbError("database unavailable")
+        await advance(binding, cursor)
+
+    monkeypatch.setattr(sweep.replies, "advance_cursor", broken)
+    scanner = recovery.DelayedReplyRecovery()
+
+    await scanner.scan_once()
+
+    assert scanner.database_failed
+    assert sweep.replies.bindings[first.id].cursor == {}
+    assert sweep.replies.bindings[second.id].cursor == {f"s-{second.id}": 1}
 
 
 async def test_unauthorized_binding_keeps_its_cursor_until_reactivated(sweep: Sweep) -> None:
@@ -728,6 +813,16 @@ async def test_enrichment_of_an_exhausted_receipt_is_sent_with_a_fresh_budget(
     await scanner.scan_once()
 
     assert len(receipt.wire.events) == recovery.MAX_PUBLISH_ATTEMPTS + 1
+
+
+async def test_a_tool_only_page_still_sends_the_pending_publication(sweep: Sweep, receipt: Receipt) -> None:
+    silent_row(sweep.db, f"s-{receipt.binding.id}", 1, role="toolResult")
+
+    await recovery.DelayedReplyRecovery().scan_once()
+
+    assert len(receipt.wire.events) == 1
+    assert not receipt.pending()
+    assert sweep.counters.checkpoints == [{f"s-{receipt.binding.id}": 1}]
 
 
 @pytest.mark.parametrize(("channel", "authorized"), [("web", True), ("shared", False), ("agent", False)])

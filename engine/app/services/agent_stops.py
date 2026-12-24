@@ -3,6 +3,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
+from pywhales import ClientNotFoundError, DockerClient
+from pywhales.client_config import ParsingError
+from pywhales.exceptions import DockerException
+
 from app.api.background_tasks import schedule_background_task
 from app.core.logging import logger
 from app.core.row_memo import memo_drop
@@ -19,7 +23,8 @@ from app.services.agent_setup_lock import (
     drain_on_cancel,
     setup_workspace_lock,
 )
-from app.services.docker_capacity import DockerBusyError, background_docker
+from app.services.docker_capacity import DockerBusyError, background_docker, run_docker
+from app.services.guest_identity import AGENT_LABEL, guest_is_down
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +98,38 @@ def schedule_container_stops(agents: Sequence[AgentRecord]) -> None:
         schedule_background_task(_stop_in_background(agents), description="stop disabled agent containers")
 
 
+def _already_down(client: DockerClient, agents: Sequence[AgentRecord]) -> frozenset[UUID]:
+    """Agents whose recorded guest is listed and whose labelled guests are all down."""
+    owned: dict[str, dict[str, bool]] = {}
+    # Label only: the orphan sweep's network filter would hide a guest that runs on another network.
+    for guest in client.container.list(all=True, filters=[("label", AGENT_LABEL)], hydrate=True):
+        config = guest.config
+        owner = (config.labels or {}).get(AGENT_LABEL) if config is not None else None
+        if owner is not None:
+            owned.setdefault(owner, {})[guest.id] = guest_is_down(guest.state)
+    down: set[UUID] = set()
+    for agent in agents:
+        guests = owned.get(str(agent.id), {})
+        if agent.container_id in guests and all(guests.values()):
+            down.add(agent.id)
+    return frozenset(down)
+
+
+async def _without_stopped_guests(agents: Sequence[AgentRecord]) -> Sequence[AgentRecord]:
+    client = agent_manager.docker_client
+    if client is None or not agents:
+        return agents
+    try:
+        down = await run_docker(_already_down, client, agents, abandon_on_cancel=True)
+    except DockerBusyError:
+        logger.info("Skipping the container stops this pass: the Docker lane is busy")
+        return ()
+    except (ClientNotFoundError, DockerException, ParsingError, OSError) as exc:
+        logger.warning("Guest listing failed, checking each stopped guest: {}", type(exc).__name__)
+        return agents
+    return [agent for agent in agents if agent.id not in down]
+
+
 async def reconcile_stopped_containers(now: datetime) -> None:
     from app.services.company_transfer_cleanup import reconcile_transfer_cleanup
 
@@ -100,5 +137,5 @@ async def reconcile_stopped_containers(now: datetime) -> None:
         await reconcile_transfer_cleanup()
         await reconcile_deletion_cleanup()
         agents = await agent_dao.prepare_container_stops(now)
-        await stop_containers(agents)
+        await stop_containers(await _without_stopped_guests(agents))
         await sweep_orphan_containers(now)

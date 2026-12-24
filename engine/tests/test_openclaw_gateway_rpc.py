@@ -4,7 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
-from threading import Event, current_thread
+from threading import Event, current_thread, get_ident
 from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock, Mock
@@ -18,11 +18,14 @@ from pywhales.client_config import ParsingError
 from pywhales.exceptions import DockerException, ObservationCancelled, ObservationLimitError, ObservationTimeout
 
 from app.config import get_settings
+from app.core.domain.tasks import TaskStatus
+from app.core.thread_lanes import ThreadLane
 from app.dao.openclaw_turn_input_dao import TurnInput, openclaw_turn_input_dao
 from app.dao.user_dao import user_dao
 from app.records.agent import AgentRecord
 from app.records.channel_media import StoredFile
 from app.records.gateway_message import GatewayMessageRecord
+from app.records.task import TaskRecord
 from app.records.user import UserRecord
 from app.services import (
     onboarding_greeting,
@@ -30,17 +33,21 @@ from app.services import (
     openclaw_gateway_delivery as delivery,
     openclaw_gateway_rpc as rpc,
     openclaw_routing as routing,
+    task_goal_supervisor as supervisor,
 )
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.channels import channel_media
 from app.services.channels.channel_media import ChannelMediaError
-from app.services.guest_identity import GuestIdentity, GuestOwnershipError, GuestResolutionCache
+from app.services.guest_identity import GuestIdentity, GuestOwnershipError, GuestResolutionCache, resolve_guest
 from app.services.openclaw_native_capacity import native_capacity, shutdown_native_capacity
 from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage import LocalStorageBackend
 from app.services.turn_timing import AdapterTiming, TurnTimeline
+from guest_identity_fakes import Docker, Guest, owned_guest
+from loop_clock_fixtures import freeze_loop_clock
+from thread_lane_fixtures import ParkedThread, turns
 
 
 @pytest.fixture(autouse=True)
@@ -397,7 +404,7 @@ async def test_exec_started_is_marked_just_before_the_exec_thread_and_adapter_ti
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _agent_id: tmp_path)
@@ -547,7 +554,7 @@ async def test_only_exact_bootstrap_refusal_is_not_admitted(monkeypatch, tmp_pat
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _agent_id: tmp_path)
@@ -634,7 +641,7 @@ async def test_filesystem_failure_is_not_submitted_only_before_execute(monkeypat
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "uuid4", lambda: payload_id)
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
@@ -665,7 +672,8 @@ async def test_filesystem_failure_is_not_submitted_only_before_execute(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_repeated_cancellation_keeps_payload_and_exclusion_until_execute_ends(monkeypatch, tmp_path):
+@pytest.mark.parametrize("caller", ["turn", "pause"])
+async def test_repeated_cancellation_keeps_payload_and_exclusion_until_execute_ends(monkeypatch, tmp_path, caller):
     agent = AgentRecord(id=uuid4(), name="test", creator_id=uuid4(), tenant_id=uuid4())
     message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="hello")
     loop = asyncio.get_running_loop()
@@ -690,7 +698,7 @@ async def test_repeated_cancellation_keeps_payload_and_exclusion_until_execute_e
     async def fresh(_agent_id):
         return agent
 
-    def execute(_container_id, payload_name, cancel):
+    def execute(_container_id, payload_name, cancel, seconds=None):
         nonlocal payload
         payload = tmp_path / payload_name
         loop.call_soon_threadsafe(started.set)
@@ -702,12 +710,17 @@ async def test_repeated_cancellation_keeps_payload_and_exclusion_until_execute_e
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _agent_id: tmp_path)
     monkeypatch.setattr(openclaw_gateway_config, "prepare_native_gateway_files", lambda _directory: None)
-    task = asyncio.create_task(rpc.execute_gateway_turn(agent, message))
+    call = (
+        rpc.execute_gateway_turn(agent, message)
+        if caller == "turn"
+        else rpc.pause_task_goal(agent, uuid4(), uuid4(), "note")
+    )
+    task = asyncio.create_task(call)
     try:
         await asyncio.wait_for(started.wait(), 5)
         task.cancel()
@@ -755,7 +768,7 @@ class _Turn:
 
         def resolve(*_args):
             self.resolutions += 1
-            return SimpleNamespace(id="owned")
+            return owned_guest()
 
         def execute(_container_id, _payload_name, _cancel):
             self.executed += 1
@@ -798,7 +811,7 @@ async def test_native_inspects_and_exec_use_dedicated_capacity(monkeypatch, tmp_
 
     def resolve(*_args):
         threads.append(current_thread().name)
-        return SimpleNamespace(id="owned")
+        return owned_guest()
 
     def inspect(_reference):
         threads.append(current_thread().name)
@@ -828,7 +841,7 @@ async def test_native_inspects_and_exec_use_dedicated_capacity(monkeypatch, tmp_
         tasks.append(asyncio.create_task(turn.run()))
         default_thread = await asyncio.wait_for(asyncio.to_thread(lambda: current_thread().name), 1)
         assert not default_thread.startswith("openclaw-native")
-        assert len(threads) == 3
+        assert len(threads) == 2
         assert all(name.startswith("openclaw-native") for name in threads)
     finally:
         release.set()
@@ -880,10 +893,14 @@ async def test_fresh_guest_state_gates_execution(monkeypatch, tmp_path, streamin
         executed.append(True)
         raise DockerException(["docker", "exec"], 1, stderr=b"execution failed")
 
+    def resolve(*_args):
+        return owned_guest(inspect("owned").state)
+
     if cached:
         turn.cache.put(turn.agent, GuestIdentity("owned", "owned", str(turn.agent.id), ()))
     monkeypatch.setattr(rpc, "streams_to_web", streams)
     monkeypatch.setattr(rpc, "response_guard", guard)
+    monkeypatch.setattr(rpc, "resolve_guest", resolve)
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(rpc.DeltaRelay, "execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", SimpleNamespace(container=SimpleNamespace(inspect=inspect)))
@@ -898,6 +915,31 @@ async def test_fresh_guest_state_gates_execution(monkeypatch, tmp_path, streamin
         assert executed == []
         assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
     assert stopped_clear.await_count == (1 if condition == "exec_error" else 0)
+
+
+async def test_a_cold_turn_inspects_twice_and_a_warm_turn_reads_fresh_state(monkeypatch, tmp_path):
+    # Given the real resolution over one canonical guest recorded as `recorded`.
+    turn = _Turn(monkeypatch, tmp_path)
+    turn.agent.container_id = "recorded"
+    docker = Docker(Guest("recorded", f"maraclaw-agent-{turn.agent.id}", str(turn.agent.id)))
+    stopped = AsyncMock()
+    monkeypatch.setattr(rpc, "resolve_guest", resolve_guest)
+    monkeypatch.setattr(rpc, "report_stopped_guest", stopped)
+    monkeypatch.setattr(agent_manager, "docker_client", docker)
+    legacy = f"maraclaw-agent-{str(turn.agent.id)[:8]}"
+    # When a cold turn resolves the guest and a warm turn finds it remembered.
+    assert isinstance(await turn.run(), rpc.TerminalOutcome)
+    assert docker.container.inspected == ["recorded", legacy]
+    assert isinstance(await turn.run(), rpc.TerminalOutcome)
+    assert docker.container.inspected == ["recorded", legacy, "recorded"]
+    # Then a guest that stopped since is refused on what the next inspect says, never on a remembered state.
+    docker.container.guests["recorded"].status = "exited"
+    assert await turn.run() == rpc.NotAdmittedOutcome(turn.message_id, "not_submitted", "guest_unavailable")
+    assert docker.container.inspected == ["recorded", legacy, "recorded", "recorded"]
+    assert turn.executed == 2
+    stopped.assert_awaited_once_with(turn.agent)
+    # And no inspect ran on the event loop.
+    assert get_ident() not in docker.container.threads
 
 
 @pytest.mark.asyncio
@@ -1559,14 +1601,12 @@ async def test_pause_task_goal_needs_an_owned_running_guest_and_reports_no_platf
     def foreign(*_args):
         raise GuestOwnershipError(turn.agent.id, "foreign guest", str(uuid4()))
 
-    def exited(_reference):
-        return SimpleNamespace(state=SimpleNamespace(running=False, status="exited", restarting=False))
+    def exited(*_args):
+        return owned_guest(SimpleNamespace(running=False, status="exited", restarting=False))
 
     match condition:
         case "stopped":
-            monkeypatch.setattr(
-                agent_manager, "docker_client", SimpleNamespace(container=SimpleNamespace(inspect=exited))
-            )
+            monkeypatch.setattr(rpc, "resolve_guest", exited)
         case "missing":
             monkeypatch.setattr(rpc, "resolve_guest", lambda *_: None)
         case "unresolvable":
@@ -1632,3 +1672,193 @@ async def test_pause_task_goal_waits_out_a_busy_guest_but_not_an_unexpected_erro
     with pytest.raises(RuntimeError, match="exclusion broke"):
         await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note")
     assert calls == []
+
+
+class _Exclusion:
+    """A guest-write exclusion that records whether it was entered and whether it is still held."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.entered = False
+        self.held = False
+
+        @asynccontextmanager
+        async def section(_agent_id):
+            self.entered = self.held = True
+            try:
+                yield
+            finally:
+                self.held = False
+
+        monkeypatch.setattr(rpc, "guest_write_section", section)
+
+
+def doing_task(agent: AgentRecord) -> TaskRecord:
+    """A running task of ``agent`` under a claim, so stopping it pauses its goal."""
+    return TaskRecord(
+        id=uuid4(), agent_id=agent.id, title="Report", created_by=uuid4(), status=TaskStatus.DOING, claim_token=uuid4()
+    )
+
+
+@pytest.fixture
+def no_queued_start(monkeypatch):
+    """No start message is queued for the attempt, so a stop goes straight to the pause."""
+    monkeypatch.setattr(supervisor.gateway_message_dao, "latest_for_conversation", AsyncMock(return_value=None))
+
+
+async def parked_before_the_pause_ends(held: ParkedThread, stop: asyncio.Task[object]) -> None:
+    """Wait for ``held``'s thread to be parked. A frozen clock bounds no wait, so a pause that ends first fails."""
+    entered = asyncio.create_task(held.entered.wait())
+    _ = await asyncio.wait({entered, stop}, return_when=asyncio.FIRST_COMPLETED)
+    if not entered.done():
+        _ = entered.cancel()
+        pytest.fail(f"the pause ended first: {stop.result()}")
+
+
+@pytest.mark.asyncio
+async def test_a_goal_pause_does_not_wait_for_turns_that_hold_every_native_thread(
+    monkeypatch, tmp_path, no_queued_start
+):
+    monkeypatch.setattr(get_settings(), "OPENCLAW_PROCESS_MAX_PARALLEL_TURNS", 1)
+    monkeypatch.setattr(supervisor, "STOP_DEADLINE_SECONDS", 1.0)
+    turn = _Turn(monkeypatch, tmp_path)
+    threads: list[str] = []
+
+    def resolve(*_args):
+        threads.append(current_thread().name)
+        return owned_guest()
+
+    def inspect(_reference):
+        threads.append(current_thread().name)
+        return SimpleNamespace(state=SimpleNamespace(running=True))
+
+    def answer(operation_id):
+        threads.append(current_thread().name)
+        return goal_control(operation_id)
+
+    client = running_client()
+    monkeypatch.setattr(client.container, "inspect", inspect)
+    monkeypatch.setattr(agent_manager, "docker_client", client)
+    monkeypatch.setattr(rpc, "resolve_guest", resolve)
+    _ = answer_pause(monkeypatch, tmp_path, answer)
+    held = ParkedThread()
+    busy = asyncio.create_task(native_capacity().run(held.run))
+    stops = []
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        # The first pause resolves the guest, the second reads the state of the remembered one.
+        for _attempt in range(2):
+            stop = supervisor.stop_task_goal(doing_task(turn.agent), "note", log_failure=False)
+            stops.append(asyncio.create_task(stop))
+            done, _ = await asyncio.wait({stops[-1]}, timeout=5)
+            assert done, "the pause waited for the turn's thread"
+            assert stops[-1].result() == rpc.GoalPauseOutcome(rpc.GoalPauseResult.PAUSED, "paused", None)
+        assert not held.finished.is_set()
+    finally:
+        held.release.set()
+        await asyncio.wait_for(asyncio.gather(busy, *stops), 5)
+    assert len(threads) == 4
+    assert all(name.startswith("task-goal-pause-lane") for name in threads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", ["inspection", "exec"])
+async def test_a_pause_still_queued_at_its_deadline_leaves_the_queue_and_never_reaches_the_guest(
+    monkeypatch, tmp_path, no_queued_start, queued
+):
+    monkeypatch.setattr(supervisor, "STOP_DEADLINE_SECONDS", 0.05)
+    lane = ThreadLane(1, name="test-goal-pause-lane")
+    monkeypatch.setattr(rpc, "GOAL_PAUSE_LANE", lane)
+    turn = _Turn(monkeypatch, tmp_path)
+    exclusion = _Exclusion(monkeypatch)
+    calls = answer_pause(monkeypatch, tmp_path, goal_control)
+    held = ParkedThread()
+    parked = []
+
+    async def park(*_args):
+        parked.append(asyncio.create_task(lane.run(held.run)))
+        await asyncio.wait_for(held.entered.wait(), 5)
+
+    if queued == "exec":
+        monkeypatch.setattr(rpc, "_prepare_adapter", park)
+    else:
+        await park()
+    # The deadline passes only when the test moves the clock, so it cannot pass before the pause has queued.
+    clock = freeze_loop_clock(monkeypatch)
+    stop = asyncio.create_task(supervisor.stop_task_goal(doing_task(turn.agent), "note", log_failure=False))
+    try:
+        await parked_before_the_pause_ends(held, stop)
+        await turns()
+        assert lane._slots.snapshot() == (1, 1)  # the pause waits for the lane's only slot
+        assert bool(list(tmp_path.glob(".maraclaw-rpc-*.json"))) is (queued == "exec")
+        await clock.advance(supervisor.STOP_DEADLINE_SECONDS)
+        assert stop.done()
+        assert stop.result() == rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, None, "deadline")
+        assert (exclusion.entered, exclusion.held, held.finished.is_set()) == (True, False, False)
+        assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+    finally:
+        held.release.set()
+        await asyncio.wait_for(asyncio.gather(stop, *parked), 5)
+    await asyncio.wait_for(lane.run(lambda: None), 5)  # an exec left in the queue would run before this job
+    assert calls == []
+    lane.close()
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_during_an_inspection_ends_the_pause_when_that_inspection_returns(
+    monkeypatch, tmp_path, no_queued_start
+):
+    monkeypatch.setattr(supervisor, "STOP_DEADLINE_SECONDS", 0.05)
+    turn = _Turn(monkeypatch, tmp_path)
+    held = ParkedThread()
+    inspections: list[str] = []
+
+    def resolve(*_args):
+        inspections.append("resolve")
+        held.run()
+        return owned_guest()
+
+    def inspect(_reference):
+        inspections.append("state")
+        return SimpleNamespace(state=SimpleNamespace(running=True))
+
+    client = running_client()
+    monkeypatch.setattr(client.container, "inspect", inspect)
+    monkeypatch.setattr(agent_manager, "docker_client", client)
+    monkeypatch.setattr(rpc, "resolve_guest", resolve)
+    calls = answer_pause(monkeypatch, tmp_path, goal_control)
+    clock = freeze_loop_clock(monkeypatch)
+    stop = asyncio.create_task(supervisor.stop_task_goal(doing_task(turn.agent), "note", log_failure=False))
+    try:
+        await parked_before_the_pause_ends(held, stop)
+        await clock.advance(supervisor.STOP_DEADLINE_SECONDS)
+        assert not stop.done()  # the running inspection is waited for
+    finally:
+        held.release.set()
+        outcome = await asyncio.wait_for(stop, 5)
+    assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, None, "deadline")
+    assert inspections == ["resolve"]
+    assert calls == []
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_during_the_adapter_staging_ends_the_pause_before_its_exec(
+    monkeypatch, tmp_path, no_queued_start
+):
+    monkeypatch.setattr(supervisor, "STOP_DEADLINE_SECONDS", 0.05)
+    turn = _Turn(monkeypatch, tmp_path)
+    held = ParkedThread()
+    monkeypatch.setattr(openclaw_gateway_config, "prepare_native_gateway_files", lambda _directory: held.run())
+    calls = answer_pause(monkeypatch, tmp_path, goal_control)
+    clock = freeze_loop_clock(monkeypatch)
+    stop = asyncio.create_task(supervisor.stop_task_goal(doing_task(turn.agent), "note", log_failure=False))
+    try:
+        await parked_before_the_pause_ends(held, stop)
+        await clock.advance(supervisor.STOP_DEADLINE_SECONDS)
+        assert not stop.done()  # the running staging is waited for
+    finally:
+        held.release.set()
+        outcome = await asyncio.wait_for(stop, 5)
+    assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, None, "deadline")
+    assert calls == []
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))

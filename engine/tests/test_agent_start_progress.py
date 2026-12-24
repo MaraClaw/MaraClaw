@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from pywhales import ClientNotFoundError
@@ -389,3 +389,235 @@ async def test_start_guest_contract_is_exempt_and_shutdown_drains_publication(
         release.set()
     assert published == [start_operation]
     assert runtime.tasks.required["start"][0].cancelled()
+
+
+async def test_slow_start_does_not_hold_back_another_agent(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, start_operation: AgentStartOperation
+) -> None:
+    # Given a page with a start that does not come up and a healthy one behind it.
+    healthy = AgentStartOperation(uuid4(), uuid4(), "pending")
+    parked, release, online = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    published: list[AgentStartOperation] = []
+
+    async def recover(operation: AgentStartOperation) -> AgentRecord:
+        return AgentRecord(id=operation.agent_id, name="Guest", creator_id=uuid4(), status=AgentStatus.IDLE)
+
+    async def start(agent: AgentRecord) -> None:
+        if agent.id == start_operation.agent_id:
+            parked.set()
+            await release.wait()
+
+    async def publish(operation: AgentStartOperation, _agent: AgentRecord) -> bool:
+        published.append(operation)
+        online.set()
+        return True
+
+    monkeypatch.setattr(module.start_store, "outstanding", AsyncMock(return_value=[start_operation, healthy]))
+    monkeypatch.setattr(module.start_store, "recover", recover)
+    monkeypatch.setattr(module.start_store, "publish", publish)
+    monkeypatch.setattr(module.agent_manager, "start_container", start)
+    monkeypatch.setattr(module, "sleep", worker_http.pacing.wait)
+    # When the loop works on the page.
+    worker_http.start_loop("start", module.agent_start_reconciler_loop(), budget_seconds=300)
+    try:
+        await asyncio.wait_for(parked.wait(), 2)
+        await asyncio.wait_for(online.wait(), 2)
+        # Then the healthy agent is online while the first start is still parked, ...
+        assert published == [healthy]
+    finally:
+        release.set()
+    # ... and the slow one follows in the same scan.
+    await worker_http.pacing.paused()
+    assert published == [healthy, start_operation]
+
+
+async def test_later_scan_starts_new_work_beside_a_parked_start(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, start_operation: AgentStartOperation
+) -> None:
+    # Given a start still parked when the next scan selects it again, together with a new one.
+    later = AgentStartOperation(uuid4(), uuid4(), "pending")
+    parked, release, online = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started: list[UUID] = []
+    published: list[AgentStartOperation] = []
+
+    async def recover(operation: AgentStartOperation) -> AgentRecord:
+        return AgentRecord(id=operation.agent_id, name="Guest", creator_id=uuid4(), status=AgentStatus.IDLE)
+
+    async def start(agent: AgentRecord) -> None:
+        started.append(agent.id)
+        if agent.id == start_operation.agent_id:
+            parked.set()
+            await release.wait()
+
+    async def publish(operation: AgentStartOperation, _agent: AgentRecord) -> bool:
+        published.append(operation)
+        online.set()
+        return True
+
+    passes = Mock(wraps=module.run_start_operation)
+    outstanding = AsyncMock(side_effect=[[start_operation], [start_operation, later]])
+    monkeypatch.setattr(module.start_store, "outstanding", outstanding)
+    monkeypatch.setattr(module.start_store, "recover", recover)
+    monkeypatch.setattr(module.start_store, "publish", publish)
+    monkeypatch.setattr(module.agent_manager, "start_container", start)
+    monkeypatch.setattr(module, "run_start_operation", passes)
+    monkeypatch.setattr(module, "SCAN_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(module, "sleep", worker_http.pacing.wait)
+    worker_http.start_loop("start", module.agent_start_reconciler_loop(), budget_seconds=300)
+    try:
+        await asyncio.wait_for(parked.wait(), 2)
+        await worker_http.pacing.paused()
+        # When the loop scans again.
+        await worker_http.pacing.step()
+        await asyncio.wait_for(online.wait(), 2)
+        # Then the new agent is online, and the one in flight got no second start.
+        assert published == [later]
+        assert started == [start_operation.agent_id, later.agent_id]
+        assert [call.args[0] for call in passes.call_args_list] == [start_operation, later]
+    finally:
+        release.set()
+
+
+async def test_start_lanes_bound_the_operations_in_flight(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, start_operation: AgentStartOperation
+) -> None:
+    # Given a full page of eight due starts that stay in Docker until they are released.
+    operations = [start_operation, *(AgentStartOperation(uuid4(), uuid4(), "pending") for _ in range(7))]
+    full, release = asyncio.Event(), asyncio.Event()
+    inside = highest = 0
+    published: list[AgentStartOperation] = []
+
+    async def recover(operation: AgentStartOperation) -> AgentRecord:
+        return AgentRecord(id=operation.agent_id, name="Guest", creator_id=uuid4(), status=AgentStatus.IDLE)
+
+    async def start(_agent: AgentRecord) -> None:
+        nonlocal inside, highest
+        inside += 1
+        highest = max(highest, inside)
+        if inside == 4:
+            full.set()
+        await release.wait()
+        inside -= 1
+
+    async def publish(operation: AgentStartOperation, _agent: AgentRecord) -> bool:
+        published.append(operation)
+        return True
+
+    monkeypatch.setattr(module.start_store, "outstanding", AsyncMock(return_value=operations))
+    monkeypatch.setattr(module.start_store, "recover", recover)
+    monkeypatch.setattr(module.start_store, "publish", publish)
+    monkeypatch.setattr(module.agent_manager, "start_container", start)
+    monkeypatch.setattr(module, "sleep", worker_http.pacing.wait)
+    # When the loop works on the page.
+    worker_http.start_loop("start", module.agent_start_reconciler_loop(), budget_seconds=300)
+    try:
+        await asyncio.wait_for(full.wait(), 2)
+    finally:
+        release.set()
+    await worker_http.pacing.paused()
+    # Then four were in Docker at once, and the others followed in the same scan.
+    assert highest == 4
+    assert len(published) == 8
+    assert {operation.agent_id for operation in published} == {operation.agent_id for operation in operations}
+
+
+async def test_cancelled_start_leaves_its_siblings_and_the_loop_alone(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, start_operation: AgentStartOperation
+) -> None:
+    # Given a start that ends in a cancellation nobody asked the loop for, and a healthy one behind it.
+    healthy = AgentStartOperation(uuid4(), uuid4(), "pending")
+    published = AsyncMock(return_value=True)
+
+    async def recover(operation: AgentStartOperation) -> AgentRecord:
+        return AgentRecord(id=operation.agent_id, name="Guest", creator_id=uuid4(), status=AgentStatus.IDLE)
+
+    async def start(agent: AgentRecord) -> None:
+        if agent.id == start_operation.agent_id:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(module.start_store, "outstanding", AsyncMock(return_value=[start_operation, healthy]))
+    monkeypatch.setattr(module.start_store, "recover", recover)
+    monkeypatch.setattr(module.start_store, "publish", published)
+    monkeypatch.setattr(module.agent_manager, "start_container", start)
+    monkeypatch.setattr(module, "sleep", worker_http.pacing.wait)
+    # When the loop works on the page.
+    task = worker_http.start_loop("start", module.agent_start_reconciler_loop(), budget_seconds=300)
+    await worker_http.pacing.paused()
+    # Then the healthy agent is online and the loop waits for its next scan.
+    assert [call.args[0] for call in published.await_args_list] == [healthy]
+    assert not task.done()
+
+
+async def test_empty_scan_does_not_hide_a_stuck_start(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, start_operation: AgentStartOperation
+) -> None:
+    # Given the only start hangs in a database step, and later scans select nothing.
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def recover(operation: AgentStartOperation) -> AgentRecord:
+        entered.set()
+        await release.wait()
+        return AgentRecord(id=operation.agent_id, name="Guest", creator_id=uuid4(), status=AgentStatus.IDLE)
+
+    monkeypatch.setattr(module.start_store, "outstanding", AsyncMock(side_effect=[[start_operation], [], [], [], []]))
+    monkeypatch.setattr(module.start_store, "recover", recover)
+    monkeypatch.setattr(module, "SCAN_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(module, "sleep", worker_http.pacing.wait)
+    task = worker_http.start_loop("start", module.agent_start_reconciler_loop(), budget_seconds=300)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await worker_http.pacing.paused()
+        # When 400 seconds pass over four empty scans.
+        for _ in range(4):
+            await worker_http.pacing.step()
+        # Then none of them counted as progress.
+        await worker_http.ready(expected=False)
+        assert not task.done()
+    finally:
+        release.set()
+
+
+async def test_shutdown_drains_every_start_in_flight(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, start_operation: AgentStartOperation
+) -> None:
+    # Given six due starts, of which four are in Docker and two wait for a lane.
+    operations = [start_operation, *(AgentStartOperation(uuid4(), uuid4(), "pending") for _ in range(5))]
+    full, release = asyncio.Event(), asyncio.Event()
+    started: list[UUID] = []
+    published: list[UUID] = []
+
+    async def recover(operation: AgentStartOperation) -> AgentRecord:
+        return AgentRecord(id=operation.agent_id, name="Guest", creator_id=uuid4(), status=AgentStatus.IDLE)
+
+    async def start(agent: AgentRecord) -> None:
+        started.append(agent.id)
+        if len(started) == 4:
+            full.set()
+        await release.wait()
+
+    async def publish(operation: AgentStartOperation, _agent: AgentRecord) -> bool:
+        published.append(operation.agent_id)
+        return True
+
+    monkeypatch.setattr(module.start_store, "outstanding", AsyncMock(return_value=operations))
+    monkeypatch.setattr(module.start_store, "recover", recover)
+    monkeypatch.setattr(module.start_store, "publish", publish)
+    monkeypatch.setattr(module.agent_manager, "start_container", start)
+    monkeypatch.setattr(module, "sleep", worker_http.pacing.wait)
+    unrelated = asyncio.all_tasks()
+    worker_http.start_loop("start", module.agent_start_reconciler_loop(), budget_seconds=300)
+    try:
+        await asyncio.wait_for(full.wait(), 2)
+        parked = list(started)
+        # When the runtime stops: one yield cancels the loop before a release can free a lane.
+        stop = asyncio.create_task(worker_http.runtime.tasks.stop())
+        await asyncio.sleep(0)
+        assert published == []
+    finally:
+        release.set()
+    await asyncio.wait_for(stop, 2)
+    # Then no operation outlives the stop: the four in Docker are published, and the other two never began.
+    assert asyncio.all_tasks() <= unrelated
+    assert len(published) == 4
+    assert set(published) == set(parked)
+    assert started == parked

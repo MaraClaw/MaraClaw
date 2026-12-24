@@ -263,7 +263,7 @@ class UserDAO(BaseDAO[UserRecord]):
 
     async def _fetch_with_identity(self, user_id: UUID, extra_columns: str = "") -> Mapping[str, object] | None:
         """The membership joined to its identity row (all of its columns), and ``extra_columns`` when given."""
-        async with self.session() as db:
+        async with self.read_session() as db:
             return await db.fetchone(
                 f"SELECT {self._select_list('u')}, {self._identity_select()}{extra_columns} "
                 "FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
@@ -291,8 +291,15 @@ class UserDAO(BaseDAO[UserRecord]):
             }
         return FreshPrincipal(_user_from_joined_row(row), generations)
 
+    async def get_bearer_principal(self, user_id: UUID, *, fresh: bool) -> FreshPrincipal | None:
+        """The fresh principal of a bearer check; without ``fresh`` its user also serves later reads of the request."""
+        principal = await self.get_fresh_principal(user_id)
+        if principal is not None and not fresh:
+            await set_cached_user(principal.user)
+        return principal
+
     async def _identity_id_of(self, user_id: UUID) -> UUID | None:
-        async with self.session() as db:
+        async with self.read_session() as db:
             return uuid_from_row_opt(
                 await db.fetchval("SELECT identity_id FROM users WHERE id = %(id)s", {"id": user_id})
             )
@@ -326,7 +333,7 @@ class UserDAO(BaseDAO[UserRecord]):
 
     async def get_membership_generation(self, user_id: UUID) -> int | None:
         """Read the revocation counter from SQL; never from the session snapshot, which does not carry it."""
-        async with self.session() as db:
+        async with self.read_session() as db:
             row = await db.fetchone(
                 "SELECT membership_generation FROM users WHERE id = %(user_id)s", {"user_id": user_id}
             )
@@ -334,13 +341,42 @@ class UserDAO(BaseDAO[UserRecord]):
 
     async def get_generations(self, user_id: UUID, identity_id: UUID) -> UserGenerationsProjection | None:
         """Both revocation counters from SQL in one statement; None unless the membership still has this identity."""
-        async with self.session() as db:
+        async with self.read_session() as db:
             row = await db.fetchone(
                 "SELECT i.auth_generation, u.membership_generation FROM users u "
                 "JOIN identities i ON i.id = u.identity_id "
                 "WHERE u.id = %(user_id)s AND i.id = %(identity_id)s",
                 {"user_id": user_id, "identity_id": identity_id},
             )
+            if row is None:
+                return None
+            return {
+                "auth_generation": int_from_row(row["auth_generation"]),
+                "membership_generation": int_from_row(row["membership_generation"]),
+            }
+
+    async def get_mint_generations(
+        self, user_id: UUID, identity_id: UUID | None = None
+    ) -> UserGenerationsProjection | None:
+        """Both revocation counters for a new token, in one statement; None without an identity to count.
+
+        With ``identity_id`` the subject may have no membership yet, which counts from 0.
+        """
+        async with self.read_session() as db:
+            if identity_id is None:
+                row = await db.fetchone(
+                    "SELECT i.auth_generation, u.membership_generation "
+                    "FROM users u JOIN identities i ON i.id = u.identity_id "
+                    "WHERE u.id = %(user_id)s",
+                    {"user_id": user_id},
+                )
+            else:
+                row = await db.fetchone(
+                    "SELECT i.auth_generation, COALESCE(u.membership_generation, 0) AS membership_generation "
+                    "FROM identities i LEFT JOIN users u ON u.id = %(user_id)s "
+                    "WHERE i.id = %(identity_id)s",
+                    {"user_id": user_id, "identity_id": identity_id},
+                )
             if row is None:
                 return None
             return {

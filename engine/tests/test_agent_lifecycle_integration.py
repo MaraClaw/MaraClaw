@@ -7,15 +7,18 @@ from fastapi.routing import APIRoute, iter_route_contexts
 from httpx import ASGITransport, AsyncClient
 from scripts.api_contract_document import mapping
 from scripts.export_api_contracts import export_contract
+from tests.work_admission_fixtures import trace_statements
 
 import test_openclaw_update_postgres as postgres
 from app.core.security import create_access_token
 from app.db.connection import DbConnection
 from app.db.errors import CheckViolationError, ForeignKeyViolationError
-from app.db.session import bind_crud_connection
+from app.db.pool import get_pool
+from app.db.session import bind_crud_connection, connection_ctx
 from app.main import app
 from app.schemas.agent_lifecycle import AgentLifecycleOut
 from app.schemas.agent_setup_mcp import AgentSetupMCPStatus
+from app.services.agent_lifecycle_projection import get_agent_lifecycle
 from app.services.agent_manager import agent_manager
 
 db = postgres.db
@@ -94,6 +97,27 @@ async def test_lifecycle_when_called_on_bootstrapped_application_reads_safe_reco
     assert result.availability.can_retry_mcp
     assert "private-replay-input" not in response.text
     assert "api_key_hash" not in response.text
+
+
+async def test_a_creator_poll_runs_ten_statements(
+    lifecycle_surface: tuple[AsyncClient, UUID], db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a stopped agent with no upgrade notice, polled by its creator.
+    _client, agent_id = lifecycle_surface
+    creator_id = await db.fetchval("SELECT creator_id FROM agents WHERE id = %(id)s", {"id": agent_id})
+    assert isinstance(creator_id, UUID)
+    # A connection the pool opens during the read would add its session setup to the count, so it opens them all first.
+    pool = get_pool()
+    held = [await pool.getconn() for _ in range(pool.max_size)]
+    for connection in held:
+        await pool.putconn(connection)
+    async with connection_ctx():
+        statements = trace_statements(monkeypatch)
+        # When the lifecycle status is read once.
+        result = await get_agent_lifecycle(agent_id, creator_id)
+    # Then the read costs ten statements and reports the stopped runtime.
+    assert len(statements) == 10, "\n".join(statements)
+    assert result.availability.blocking_codes == ("runtime_stopped",)
 
 
 async def test_mcp_retry_when_called_on_bootstrapped_application_commits_selected_work(

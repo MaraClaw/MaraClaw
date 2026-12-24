@@ -1,7 +1,6 @@
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,6 +11,7 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.services import openclaw_gateway_config, openclaw_gateway_rpc as rpc
 from app.services.agent_manager import agent_manager
 from guest_bootstrap_fakes import BOOTSTRAP_PENDING_EXIT, PENDING_STDERR
+from guest_identity_fakes import owned_guest
 from test_openclaw_gateway_rpc import no_channel_media, running_client
 
 __all__ = ["no_channel_media"]
@@ -47,7 +47,7 @@ async def test_only_exact_guard_refusal_is_proven_not_submitted(monkeypatch, tmp
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_args: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_args: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _id: tmp_path)
@@ -85,7 +85,7 @@ async def test_each_native_turn_has_private_isolated_payload_and_cleans_up(monke
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_args: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_args: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _id: tmp_path)

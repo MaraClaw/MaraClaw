@@ -40,6 +40,10 @@ class InterceptHandler(logging.Handler):
 
     @override
     def emit(self, record: logging.LogRecord) -> None:
+        service = get_logging_service()
+        level = coerce_level(record.levelname)
+        if not service.is_enabled_for(level):
+            return
         try:
             message = record.getMessage()
         except TypeError, ValueError:
@@ -49,8 +53,8 @@ class InterceptHandler(logging.Handler):
 
         exc = _logged_exception(record.exc_info)
 
-        get_logging_service().emit(
-            coerce_level(record.levelname),
+        service.emit(
+            level,
             message,
             (),
             {},
@@ -72,7 +76,7 @@ def quiet_noisy_connection_loggers() -> None:
 def intercept_standard_logging() -> None:
     """Redirect standard library logging into the process logger."""
     handler = InterceptHandler()
-    logging.basicConfig(handlers=[handler], level=0, force=True)
+    logging.basicConfig(handlers=[handler], level=get_logging_service().min_level, force=True)
     for name in logging.root.manager.loggerDict:
         std_logger = logging.getLogger(name)
         std_logger.handlers = [handler]

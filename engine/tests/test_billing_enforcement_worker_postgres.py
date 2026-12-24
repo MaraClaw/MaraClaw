@@ -3,16 +3,20 @@
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from anyio import Event, create_task_group, fail_after
+from anyio.lowlevel import checkpoint
 from pywhales import DockerClient
 
 from app.config import Settings, get_settings
 from app.core.acl_locks import lock_tenants
 from app.core.domain.approvals import ApprovalAction
+from app.db.errors import DbError
 from app.records.agent import AgentRecord
+from app.runtime.tasks import OwnedTasks
 from app.services import (
     agent_billing_stops as stops,
     organization_billing_settlement as billing,
@@ -216,3 +220,140 @@ async def test_stop_cursor_rotates_past_flock_and_dead_daemon_is_not_absence(
         {"agent_id": first, "stopped_at": None},
         {"agent_id": second, "stopped_at": None},
     ]
+
+
+async def test_blocked_company_stops_every_agent_before_the_first_sleep(
+    organization_scenario: OrganizationScenario, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    s = organization_scenario
+    payer = await enrolled(s, monkeypatch)
+    agents = sorted([await add_agent(s.db, payer.key.tenant_id, payer.actor) for _ in range(3)])
+    monkeypatch.setattr(get_settings(), "ORGANIZATION_BILLING_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "STORAGE_LOCAL_ROOT", str(tmp_path))
+    monkeypatch.setattr(stops, "run_docker", AsyncMock(return_value=True))
+    assert await worker.run_overdue_pass(now=payer.due + 7 * DAY) is None
+    pending = "SELECT agent_id FROM agent_billing_suspensions WHERE stopped_at IS NULL ORDER BY agent_id"
+    assert await s.db.fetchall(pending) == [{"agent_id": agent} for agent in agents]
+
+    pacing = Pacing()
+    monkeypatch.setattr(worker, "sleep", pacing.wait)
+    async with create_task_group() as tasks:
+        tasks.start_soon(worker.start_organization_billing_worker)
+        assert await pacing.next_wait() == worker.POLL_SECONDS
+        assert await s.db.fetchall(pending) == []
+        tasks.cancel_scope.cancel()
+
+
+async def test_drain_passes_a_locked_guest_and_retries_it_after_the_sleep(
+    organization_scenario: OrganizationScenario, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    s = organization_scenario
+    payer = await enrolled(s, monkeypatch)
+    first, second = sorted([await add_agent(s.db, payer.key.tenant_id, payer.actor) for _ in range(2)])
+    monkeypatch.setattr(get_settings(), "ORGANIZATION_BILLING_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "STORAGE_LOCAL_ROOT", str(tmp_path))
+    monkeypatch.setattr(stops, "LIFECYCLE_LOCK_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(stops, "run_docker", AsyncMock(return_value=True))
+    assert await worker.run_overdue_pass(now=payer.due + 7 * DAY) is None
+    attempts: list[UUID] = []
+    observe_stop = stops.observe_stop
+
+    async def recorded(key: stops.Suspension) -> bool:
+        attempts.append(key.agent)
+        return await observe_stop(key)
+
+    monkeypatch.setattr(stops, "observe_stop", recorded)
+    stamped = "SELECT agent_id FROM agent_billing_suspensions WHERE stopped_at IS NOT NULL ORDER BY agent_id"
+
+    pacing = Pacing()
+    monkeypatch.setattr(worker, "sleep", pacing.wait)
+    async with create_task_group() as tasks:
+        async with setup_workspace_lock(tmp_path / str(first)):
+            tasks.start_soon(worker.start_organization_billing_worker)
+            assert await pacing.next_wait() == worker.POLL_SECONDS
+            assert attempts == [first, second]
+            assert await s.db.fetchall(stamped) == [{"agent_id": second}]
+        pacing.release()
+        assert await pacing.next_wait() == worker.POLL_SECONDS
+        assert attempts == [first, second, first]
+        assert await s.db.fetchall(stamped) == [{"agent_id": first}, {"agent_id": second}]
+        tasks.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize("issuance_fails", [False, True])
+async def test_long_drain_keeps_the_other_scans_and_progress_running(
+    monkeypatch: pytest.MonkeyPatch, issuance_fails: bool
+) -> None:
+    guests = sorted(uuid4() for _ in range(5))
+    calls: list[str | UUID] = []
+    cursors: list[UUID | None] = []
+    beat_ages: list[float] = []
+    pacing = Pacing()
+    tasks = OwnedTasks(pacing.clock)
+    name = "organization_billing"
+
+    async def issue(_after: UUID | None) -> UUID | None:
+        calls.append("issue")
+        if issuance_fails:
+            raise DbError("issuance read failed")
+        return None
+
+    async def overdue(_after: UUID | None) -> UUID | None:
+        calls.append("overdue")
+        return None
+
+    async def stop(after: UUID | None) -> UUID | None:
+        # Yield like a real stop, so a drain that never ends fails the bounded wait instead of blocking the loop.
+        await checkpoint()
+        cursors.append(after)
+        beat_ages.append(tasks.progress[name].seconds_since_beat())
+        guest = next((g for g in guests if after is None or g > after), None)
+        if guest is not None:
+            calls.append(guest)
+            pacing.now += 25
+        return guest
+
+    monkeypatch.setattr(worker, "run_billing_pass", issue)
+    monkeypatch.setattr(worker, "run_overdue_pass", overdue)
+    monkeypatch.setattr(worker, "run_stop_page", stop)
+    monkeypatch.setattr(worker, "monotonic", pacing.clock)
+    monkeypatch.setattr(worker, "sleep", pacing.wait)
+    first_turn = ["issue", "overdue", *guests[:3]]
+    second_turn = ["issue", "overdue", *guests[3:]]
+    tasks.start(
+        name,
+        worker.start_organization_billing_worker(),
+        requirement="loop",
+        progress_budget_seconds=worker.PROGRESS_BUDGET_SECONDS,
+    )
+    try:
+        if issuance_fails:
+            assert await pacing.next_wait() == worker.DB_RETRY_BASE_SECONDS
+            assert calls == first_turn
+            pacing.release()
+            assert await pacing.next_wait() == 2 * worker.DB_RETRY_BASE_SECONDS
+        else:
+            assert await pacing.next_wait() == worker.POLL_SECONDS
+        assert calls == first_turn + second_turn
+        assert cursors == [None, *guests]
+        assert beat_ages == ([0, 25, 50, 75, 100, 125] if issuance_fails else [0] * 6)
+        assert tasks.progress[name].seconds_since_beat() == (125 if issuance_fails else 0)
+    finally:
+        await tasks.stop()
+
+
+async def test_failed_stop_read_resumes_the_drain_from_its_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = uuid4(), uuid4()
+    stop = AsyncMock(side_effect=[first, DbError("stop read failed"), second, None])
+    pacing = Pacing()
+    monkeypatch.setattr(worker, "run_billing_pass", AsyncMock(return_value=None))
+    monkeypatch.setattr(worker, "run_overdue_pass", AsyncMock(return_value=None))
+    monkeypatch.setattr(worker, "run_stop_page", stop)
+    monkeypatch.setattr(worker, "sleep", pacing.wait)
+    async with create_task_group() as tasks:
+        tasks.start_soon(worker.start_organization_billing_worker)
+        assert await pacing.next_wait() == worker.DB_RETRY_BASE_SECONDS
+        pacing.release()
+        assert await pacing.next_wait() == worker.POLL_SECONDS
+        tasks.cancel_scope.cancel()
+    assert [call.args for call in stop.await_args_list] == [(None,), (first,), (first,), (second,)]

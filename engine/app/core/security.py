@@ -21,6 +21,7 @@ from app.core.domain.users import UserRole
 from app.core.internal_contracts import AccessTokenClaims, AccessTokenPayload, RoleChecker
 from app.dao import identity_dao, user_dao
 from app.dao.projection_contracts import UserGenerationsProjection
+from app.db.session import get_connection
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
 
@@ -158,32 +159,21 @@ def decrypt_data(ciphertext: str, key: str) -> str:
 async def create_access_token(
     user_id: str, role: str, expires_delta: timedelta | None = None, *, identity_id: uuid.UUID | None = None
 ) -> str:
-    """Create a JWT access token."""
-    if identity_id is None:
-        try:
-            uid = uuid.UUID(user_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject") from exc
-        user = await user_dao.get(uid)
-        if user is None or user.identity_id is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity not found")
-        identity_id = user.identity_id
-        membership_generation = await user_dao.get_membership_generation(uid)
-        if membership_generation is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity not found")
-    else:
-        # An identity-only subject (no users row yet) has no membership to revoke.
-        membership_generation = await user_dao.get_membership_generation(uuid.UUID(user_id)) or 0
-    generation = await identity_dao.get_auth_generation(identity_id)
-    if generation is None:
+    """Create a JWT access token with the revocation counters as the caller's connection reads them at this moment."""
+    try:
+        uid = uuid.UUID(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject") from exc
+    generations = await user_dao.get_mint_generations(uid, identity_id)
+    if generations is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity not found")
     expire = datetime.now(UTC) + (expires_delta or timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode: AccessTokenClaims = {
         "sub": user_id,
         "role": role,
         "exp": expire,
-        "gen": generation,
-        "mgen": membership_generation,
+        "gen": generations["auth_generation"],
+        "mgen": generations["membership_generation"],
     }
     return str(jwt.encode(dict(to_encode), settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM))
 
@@ -281,10 +271,22 @@ async def load_user_from_access_token(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
 
-    user = await load_user_principal(uid, require_active=require_active, enforce_password_change=False, fresh=fresh)
+    if fresh or get_connection() is not None:
+        principal = await user_dao.get_bearer_principal(uid, fresh=fresh)
+        user = _require_principal(
+            None if principal is None else principal.user,
+            require_active=require_active,
+            enforce_password_change=False,
+            fresh=fresh,
+        )
+        generations = None if principal is None else principal.generations
+    else:
+        # A shared snapshot load may have started before a revocation, so the counters are read on their own.
+        user = await load_user_principal(uid, require_active=require_active, enforce_password_change=False)
+        generations = None if user.identity_id is None else await user_dao.get_generations(user.id, user.identity_id)
     if user.identity_id is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity not found")
-    await check_generations(user.id, user.identity_id, auth=payload["gen"], membership=payload["mgen"])
+    _require_generations(generations, auth=payload["gen"], membership=payload["mgen"])
     if enforce_password_change:
         raise_if_password_change_required(user)
     return user

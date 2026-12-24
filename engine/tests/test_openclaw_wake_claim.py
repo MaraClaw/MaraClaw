@@ -4,15 +4,24 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
 
+from app.api import agents
 from app.config import get_settings
+from app.core.domain.users import UserRole
+from app.dao.agent_billing_gate import billing_refusal
+from app.dao.chat_dao import chat_session_dao
 from app.records.agent import AgentRecord
+from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
+from app.records.user import UserRecord
+from app.schemas.schemas import AgentOut, AgentUpdate
 from app.services import (
     openclaw_gateway_rpc as rpc,
     openclaw_release_backoff as backoff,
@@ -22,9 +31,12 @@ from app.services import (
 )
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
+from app.services.company_transfer_runtime_gate import transfer_cleanup_refusal
 from app.services.openclaw_guest_config import GuestConfigWriteError
 from app.services.openclaw_native_capacity import LaneKey, native_capacity, turn_release
 from app.services.openclaw_update_exclusion import guest_write_section
+from app.services.openclaw_update_gate import OpenClawUpdateInProgressError, OpenClawUpdateRequiredError
+from app.services.quota_guard import AgentExpired
 from test_openclaw_release_backoff import Clock, clock, pacing
 
 __all__ = ["clock", "pacing"]
@@ -78,6 +90,45 @@ async def test_ordinary_claim_without_a_refusal_leaves_the_lane_unpaced(
     assert len(pacing) == 0
 
 
+@pytest.mark.parametrize(
+    ("human", "refusal"),
+    [
+        (False, OpenClawUpdateInProgressError()),
+        (False, OpenClawUpdateRequiredError(uuid4())),
+        (False, AgentExpired("Guest")),
+        (False, transfer_cleanup_refusal()),
+        (False, billing_refusal()),
+        (True, OpenClawUpdateInProgressError()),
+        (True, OpenClawUpdateRequiredError(uuid4())),
+        (True, transfer_cleanup_refusal()),
+    ],
+)
+async def test_a_raised_refusal_paces_the_lane_and_reaches_the_caller(
+    clock: Clock, pacing: backoff.ReleaseBackoff, monkeypatch: pytest.MonkeyPatch, human: bool, refusal: Exception
+) -> None:
+    # Given a claim on an ordinary lane or a canonical human lane that raises its refusal.
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    session = ChatSessionRecord(uuid4(), agent.id, uuid4(), is_primary=True)
+    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id=str(session.id) if human else "thread")
+    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
+    monkeypatch.setattr(chat_session_dao, "get_for_agent", AsyncMock(return_value=session))
+    claim = AsyncMock(side_effect=refusal)
+    monkeypatch.setattr(wake_claim, "claim_shared_turn" if human else "claim_ordinary_turn", claim)
+    lane = LaneKey.of(requested)
+
+    # When the lane is claimed, and claimed again once its first wait is over.
+    for wait in (1.0, 2.0):
+        with pytest.raises(type(refusal)) as raised:
+            _ = await wake_claim.claim_wake(agent, requested.id)
+        # Then the caller gets that very refusal and the lane waits, twice as long the second time.
+        assert raised.value is refusal
+        clock.now += wait - 0.125
+        assert pacing.waiting(lane)
+        clock.now += 0.125
+        assert not pacing.waiting(lane)
+    assert claim.await_count == 2
+
+
 async def test_refused_claim_sends_no_rpc_leaves_the_row_pending_and_frees_its_slot(
     pacing: backoff.ReleaseBackoff, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -113,6 +164,74 @@ async def wakes() -> AsyncIterator[None]:
 async def join_wakes() -> None:
     while routing._wake_tasks:
         await asyncio.wait_for(asyncio.wait(routing._wake_tasks), 1)
+
+
+async def test_a_gated_lane_runs_at_once_after_it_is_forgotten_and_woken(
+    wakes: None, pacing: backoff.ReleaseBackoff, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a pending turn whose first claim is refused because an upgrade run is active.
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id="thread")
+    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_heads_page", AsyncMock(return_value=([requested], None)))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=requested))
+    claim = AsyncMock(side_effect=[OpenClawUpdateInProgressError(), requested])
+    execute = AsyncMock(return_value=rpc.UncertainOutcome(str(requested.id), "unknown", None, "disconnect"))
+    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", claim)
+    monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
+    # When the lane is woken four times while the clock stands still.
+    for _ in range(4):
+        routing.wake_shared_lane(agent, requested.id)
+        await join_wakes()
+    # Then only the first wake claimed, and nothing ran.
+    claim.assert_awaited_once()
+    execute.assert_not_awaited()
+    # When the refusal's cause ends: the agent's pacing is forgotten and its lanes are woken.
+    pacing.forget_agent(agent.id)
+    routing.wake_agent_lanes(agent)
+    await join_wakes()
+    # Then the turn runs without waiting out its delay.
+    assert claim.await_count == 2
+    execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("expires_in", "claims"),
+    [(timedelta(days=1), 2), (None, 2), (timedelta(days=-1), 1)],
+    ids=["later", "removed", "still-past"],
+)
+async def test_a_lane_refused_for_expiry_is_claimed_at_once_after_the_agent_is_renewed(
+    wakes: None,
+    pacing: backoff.ReleaseBackoff,
+    monkeypatch: pytest.MonkeyPatch,
+    expires_in: timedelta | None,
+    claims: int,
+) -> None:
+    # Given a pending turn whose claim was refused because its agent has expired.
+    now = datetime.now(UTC)
+    agent = AgentRecord(
+        id=uuid4(), name="Guest", creator_id=uuid4(), expires_at=now - timedelta(hours=1), created_at=now
+    )
+    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id="thread")
+    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_heads_page", AsyncMock(return_value=([requested], None)))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=requested))
+    claim = AsyncMock(side_effect=[AgentExpired("Guest"), None])
+    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", claim)
+    routing.wake_shared_lane(agent, requested.id)
+    await join_wakes()
+    claim.assert_awaited_once()
+    # When an admin sets the agent's expiry while the clock stands still.
+    expires_at = None if expires_in is None else now + expires_in
+    monkeypatch.setattr(agents, "release_backoff", pacing)
+    monkeypatch.setattr(agents, "editable_agent", AsyncMock(return_value=agent))
+    monkeypatch.setattr(agents.agent_dao, "update", AsyncMock(return_value=replace(agent, expires_at=expires_at)))
+    monkeypatch.setattr(agents, "_agent_to_out", AsyncMock(return_value=AgentOut.model_validate(agent)))
+    admin = UserRecord(uuid4(), role=UserRole.ORG_ADMIN)
+    _ = await agents.update_agent(agent.id, AgentUpdate(expires_at=expires_at), admin)
+    await join_wakes()
+    # Then the lane is claimed again without waiting out its delay, but only once the agent may work.
+    assert claim.await_count == claims
 
 
 async def test_flock_held_agent_stops_costing_the_native_slot_while_a_free_agent_keeps_replying(

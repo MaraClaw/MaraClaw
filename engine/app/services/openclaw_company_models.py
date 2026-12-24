@@ -26,16 +26,24 @@ one once, one at a time, so its start imports the login; busy guests are retried
 the renewal loop (``wait_for_busy=False``), whose next pass pushes the company again. A guest the push could not write
 to, busy or not, is handed over too when it needs a login or when that cannot be told: the wave re-checks it under the
 guest's lock.
+
+A process runs one pass over a company's guests at a time, and the pushes that arrive during a pass share one following
+pass (``_covering_pass``): none joins the running one, which may have written a guest before their edit was committed.
+Each push then starts its own wave outside the pass lock, so a wave that retries busy guests delays no later pass.
+Engine processes do not coordinate their passes.
 """
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from anyio import to_thread
 from fastapi import HTTPException
 
 from app.core.logging import logger
+from app.core.row_memo import memo_drop
 from app.dao.agent_dao import agent_dao
 from app.db.errors import DbError
 from app.db.session import optional_connection_ctx
@@ -78,15 +86,41 @@ async def _awaits_login(agent: AgentRecord) -> bool:
         return True
 
 
-async def push_company_models_to_guests(tenant_id: UUID, *, wait_for_busy: bool = True) -> LoginImportWave | None:
-    """Rewrite ``openclaw.json`` for every agent of ``tenant_id`` from its current model slots.
+@dataclass(slots=True)
+class _CompanyPasses:
+    """The guest passes of one company that this process has callers for."""
 
-    Answers how the login-import wave of the guests that still needed one ended, or None when none did. A guest the
-    push had to defer because a start, stop, upgrade or transfer holds it counts when it needs a login: the wave waits
-    for it. So does a guest whose write failed for any other reason, and one whose need for a login cannot be checked.
-    The wave retries busy guests for 15 minutes; the renewal loop passes ``wait_for_busy=False`` so that a busy guest is
-    counted unsettled at once and its next pass pushes again.
-    """
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    callers: int = 0
+    started: int = 0
+    finished: int = 0
+    importing: list[UUID] = field(default_factory=list)
+
+
+_company_passes: dict[UUID, _CompanyPasses] = {}
+
+
+async def _covering_pass(tenant_id: UUID) -> list[UUID]:
+    """The guests that need a login after a pass that began after this call."""
+    passes = _company_passes.setdefault(tenant_id, _CompanyPasses())
+    passes.callers += 1
+    already_started = passes.started
+    try:
+        async with passes.lock:
+            if passes.finished > already_started:
+                return passes.importing
+            passes.started += 1
+            passes.importing = await _rewrite_guests(tenant_id)
+            passes.finished = passes.started
+            return passes.importing
+    finally:
+        passes.callers -= 1
+        if passes.callers == 0:
+            del _company_passes[tenant_id]
+
+
+async def _rewrite_guests(tenant_id: UUID) -> list[UUID]:
+    """Rewrite ``openclaw.json`` for every agent of ``tenant_id``; answer the guests that need a login."""
     async with optional_connection_ctx():
         agents = await agent_dao.list_for_tenant(tenant_id)
     pushed = 0
@@ -102,6 +136,8 @@ async def push_company_models_to_guests(tenant_id: UUID, *, wait_for_busy: bool 
         try:
             async with guest_write_section(listed.id):
                 async with optional_connection_ctx():
+                    # The row memo lasts as long as the task, and the renewal loop does not clear it between its rounds.
+                    memo_drop("agent", listed.id)
                     agent = await agent_dao.get(listed.id)
                     if agent is None or agent.tenant_id != tenant_id or agent.setup_pending:
                         continue
@@ -137,6 +173,19 @@ async def push_company_models_to_guests(tenant_id: UUID, *, wait_for_busy: bool 
             unwritten.append(listed)
     logger.info("Company model push finished tenant_id={} guests={} agents={}", tenant_id, pushed, len(agents))
     importing.extend([listed.id for listed in (*deferred, *unwritten) if await _awaits_login(listed)])
+    return importing
+
+
+async def push_company_models_to_guests(tenant_id: UUID, *, wait_for_busy: bool = True) -> LoginImportWave | None:
+    """Rewrite ``openclaw.json`` for every agent of ``tenant_id`` from its current model slots.
+
+    Answers how the login-import wave of the guests that still needed one ended, or None when none did. A guest the
+    push had to defer because a start, stop, upgrade or transfer holds it counts when it needs a login: the wave waits
+    for it. So does a guest whose write failed for any other reason, and one whose need for a login cannot be checked.
+    The wave retries busy guests for 15 minutes; the renewal loop passes ``wait_for_busy=False`` so that a busy guest is
+    counted unsettled at once and its next pass pushes again.
+    """
+    importing = await _covering_pass(tenant_id)
     if importing:
         return await restart_guests_for_login_import(tenant_id, importing, wait_for_busy=wait_for_busy)
     return None

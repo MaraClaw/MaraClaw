@@ -127,6 +127,8 @@ def local_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / str(_id) / "keyring_password"
     )
     monkeypatch.setattr(guards, "get_transfer_policy", requests.get_transfer_policy)
+    # The real wake would start the native dispatcher, which would still read this schema while the test drops it.
+    monkeypatch.setattr(service, "wake_agent_lanes", lambda _agent: None)
     return tmp_path
 
 

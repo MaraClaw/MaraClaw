@@ -14,7 +14,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from anyio import CancelScope
+from psycopg import AsyncConnection
 from psycopg.pq import TransactionStatus
+from psycopg.rows import DictRow
 
 from app.config import get_settings
 from app.core.logging import logger
@@ -159,6 +161,7 @@ async def _own_pooled_transaction(pool: EnginePool) -> AsyncGenerator[DbConnecti
                                 yield db
                             await _commit_batch(db, pending)
                         finally:
+                            set_request_lock_timeout(db, 0)
                             if not pending.committed:
                                 _dispatch_completion(batch)
             finally:
@@ -188,6 +191,30 @@ async def connection_ctx() -> AsyncGenerator[DbConnection]:
 
     async with _own_pooled_transaction(get_pool()) as db:
         yield db
+
+
+async def _restore_transactions(raw: AsyncConnection[DictRow]) -> None:
+    try:
+        await raw.set_autocommit(False)
+    except Exception as exc:
+        logger.opt(exception=exc).warning("Could not turn autocommit off; closing the connection")
+        await raw.close()
+
+
+@asynccontextmanager
+async def single_read_ctx() -> AsyncGenerator[DbConnection]:
+    """Join the bound connection, or borrow one in autocommit mode for exactly one plain SELECT."""
+    existing = _conn_ctx.get()
+    if existing is not None:
+        yield existing
+        return
+    async with get_pool().connection() as raw:
+        try:
+            await raw.set_autocommit(True)
+            yield DbConnection(raw)
+        finally:
+            with CancelScope(shield=True):
+                await _restore_transactions(raw)
 
 
 async def _set_statement_timeout(db: DbConnection, value: str) -> None:
@@ -262,8 +289,8 @@ async def bind_crud_connection() -> AsyncIterator[None]:
     When the process pool is unset (unit tests without ``init_pool``), this is
     a no-op so ASGI tests keep working.
 
-    Direct pooling applies ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` as a session-level ``lock_timeout`` and resets it
-    on return. Transaction pooling applies it locally on first use of each transaction. Zero leaves the server default.
+    ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` marks the checkout, and the connection applies it as a transaction-local
+    ``lock_timeout`` on first use of each transaction. Zero leaves the server default.
     """
     try:
         _ = get_pool()
@@ -273,7 +300,7 @@ async def bind_crud_connection() -> AsyncIterator[None]:
     async with connection_ctx() as db:
         timeout_ms = get_settings().DATABASE_REQUEST_LOCK_TIMEOUT_MS
         if timeout_ms:
-            await set_request_lock_timeout(db, timeout_ms)
+            set_request_lock_timeout(db, timeout_ms)
         yield
 
 

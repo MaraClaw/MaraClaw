@@ -1,12 +1,18 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from time import monotonic
 from typing import Final, final, override
 from uuid import UUID
 
 from pywhales import Container, DockerClient
-from pywhales.components.container.models import ContainerConfig, NetworkSettings
+from pywhales.components.container.models import (
+    ContainerConfig,
+    ContainerHostConfig,
+    ContainerState,
+    Mount,
+    NetworkSettings,
+)
 from pywhales.exceptions import NoSuchContainer
 
 from app.records.agent import AgentRecord
@@ -41,6 +47,22 @@ class GuestIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class GuestSnapshot:
+    """What one inspect said about a container, read in the calling thread."""
+
+    identity: GuestIdentity
+    state: ContainerState | None
+    mounts: list[Mount] | None
+    host_config: ContainerHostConfig | None
+    config: ContainerConfig | None = field(repr=False)
+    image: str | None
+
+    @property
+    def id(self) -> str:
+        return self.identity.id
+
+
+@dataclass(frozen=True, slots=True)
 class InspectedGuest:
     id: str
     config: ContainerConfig | None
@@ -61,6 +83,17 @@ def require_guest_owner(agent_id: UUID, reference: str, actual_agent_id: str | N
         raise GuestOwnershipError(agent_id, reference, actual_agent_id)
 
 
+def guest_is_down(state: ContainerState | None) -> bool:
+    """A missing or unclear state counts as up."""
+    return (
+        state is not None
+        and state.status in ("created", "exited", "dead")
+        and state.running is False
+        and state.restarting is False
+        and state.paused is False
+    )
+
+
 def inspect_guest_container(client: DockerClient, reference: str) -> Container:
     return client.container.inspect(reference)
 
@@ -75,13 +108,15 @@ def read_inspected_guest(client: DockerClient, reference: str) -> InspectedGuest
     return InspectedGuest(container.id, container.config, container.network_settings, container.created)
 
 
-def _inspect(client: DockerClient, reference: str) -> GuestIdentity | None:
+def _inspect(client: DockerClient, reference: str) -> GuestSnapshot | None:
     try:
         container = inspect_guest_container(client, reference)
     except NoSuchContainer:
         return None
-    host_config = container.host_config
-    config = container.config
+    # A scalar-inspect handle is unpinned (see `read_inspected_guest`), so every field is read before any is used.
+    container_id, name = container.id, container.name or reference
+    state, mounts, image = container.state, container.mounts, container.image
+    host_config, config = container.host_config, container.config
     bindings = (host_config.port_bindings or {}) if host_config is not None else {}
     published = tuple(
         (port, binding.host_port)
@@ -90,29 +125,34 @@ def _inspect(client: DockerClient, reference: str) -> GuestIdentity | None:
         if binding.host_port is not None
     )
     owner = (config.labels or {}).get(AGENT_LABEL) if config is not None else None
-    return GuestIdentity(container.id, container.name or reference, owner, published)
+    identity = GuestIdentity(container_id, name, owner, published)
+    return GuestSnapshot(identity, state, mounts, host_config, config, image)
 
 
-def owned_guest_containers(client: DockerClient, agent: AgentRecord) -> tuple[GuestIdentity, ...]:
+def owned_guest_containers(client: DockerClient, agent: AgentRecord) -> tuple[GuestSnapshot, ...]:
     """Preflight mandatory refs before mutation; a foreign obsolete alias is not this agent's guest."""
     recorded: object = getattr(agent, "container_id", None)
     refs = [recorded.strip()] if isinstance(recorded, str) and recorded.strip() else []
-    refs.append(guest_container_name(agent.id))
-    owned: dict[str, GuestIdentity] = {}
+    canonical = guest_container_name(agent.id)
+    refs.append(canonical)
+    owned: dict[str, GuestSnapshot] = {}
     for reference in dict.fromkeys(refs):
+        # Docker names are unique: a proven guest that carries the canonical name rules out another holder of it.
+        if reference == canonical and any(guest.identity.name == canonical for guest in owned.values()):
+            continue
         container = _inspect(client, reference)
         if container is not None:
-            require_guest_owner(agent.id, reference, container.agent_id)
+            require_guest_owner(agent.id, reference, container.identity.agent_id)
             owned[container.id] = container
     legacy = f"maraclaw-agent-{str(agent.id)[:8]}"
     if legacy not in refs:
         container = _inspect(client, legacy)
-        if container is not None and container.agent_id == str(agent.id):
+        if container is not None and container.identity.agent_id == str(agent.id):
             owned[container.id] = container
     return tuple(owned.values())
 
 
-def resolve_guest(client: DockerClient, agent: AgentRecord) -> GuestIdentity | None:
+def resolve_guest(client: DockerClient, agent: AgentRecord) -> GuestSnapshot | None:
     guests = owned_guest_containers(client, agent)
     return guests[0] if guests else None
 

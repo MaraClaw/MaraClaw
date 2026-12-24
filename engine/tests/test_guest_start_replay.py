@@ -102,6 +102,33 @@ async def test_stopped_guest_resumes_same_id(env):
     assert docker.runs == docker.removed == []
 
 
+async def test_resuming_a_stopped_guest_inspects_twice_before_docker_start(env, monkeypatch):
+    # Given an owned stopped guest, recording every reference inspected.
+    manager, docker, agent = env
+    docker.guests["old"].state.status = "exited"
+    agent.status = "stopped"
+    inspected: list[str] = []
+    before_start: list[str] = []
+    inspect, start = docker.inspect, docker.start
+
+    def recording_inspect(reference):
+        inspected.append(reference)
+        return inspect(reference)
+
+    def recording_start(reference):
+        before_start.extend(inspected)
+        start(reference)
+
+    monkeypatch.setattr(docker, "inspect", recording_inspect)
+    monkeypatch.setattr(docker, "start", recording_start)
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then the ownership check is all that was asked about the guest before Docker starts it.
+    assert result == "old"
+    assert before_start == ["old", f"maraclaw-agent-{str(agent.id)[:8]}"]
+    assert docker.runs == docker.removed == []
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 async def test_resume_never_starts_a_stopped_guest_on_a_half_replaced_skill(env, tmp_path, monkeypatch, conflict):
     # Given a stopped guest whose mounted directory was being updated when the installer died.
@@ -671,12 +698,18 @@ async def test_the_doctor_runs_under_the_agents_own_name_and_a_label_no_ownershi
     assert AGENT_LABEL not in labels
     # And the engine's reader of the guest label sees no owner on it, so no guest scan counts it as the agent's guest.
     stranger = SimpleNamespace(
-        id="doctor-1", name=kwargs["name"], config=SimpleNamespace(labels=labels), host_config=None
+        id="doctor-1",
+        name=kwargs["name"],
+        config=SimpleNamespace(labels=labels),
+        host_config=None,
+        state=None,
+        mounts=None,
+        image=None,
     )
     client: Any = SimpleNamespace(container=SimpleNamespace(inspect=lambda _reference: stranger))
     identity = guest_identity._inspect(client, kwargs["name"])
     assert identity is not None
-    assert identity.agent_id is None
+    assert identity.identity.agent_id is None
 
 
 async def test_a_leftover_doctor_of_that_name_is_force_removed_before_the_next_run(env, login, monkeypatch):

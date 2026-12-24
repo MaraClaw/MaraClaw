@@ -1,6 +1,8 @@
 """OpenClaw worker scheduling with controlled clock and blocked artifact reconciliation."""
 
 import asyncio
+import fcntl
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -9,13 +11,19 @@ import pytest
 
 from app.core.domain.agents import AgentStatus
 from app.core.thread_slots import SlotsBusyError
+from app.db.errors import DbError
 from app.records.agent import AgentRecord
-from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
+from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal, RunState
 from app.runtime.tasks import LoopProgress, OwnedTasks
-from app.services import openclaw_update_executor as executor_module, openclaw_update_worker as worker
+from app.services import (
+    openclaw_release_backoff as backoff,
+    openclaw_update_executor as executor_module,
+    openclaw_update_worker as worker,
+)
 from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import setup_workspace_lock
 from app.services.docker_capacity import DockerBusyError, DockerPriority
+from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_executor import UpgradeExecutor
 from docker_lane_fakes import BusyLane
 from openclaw_update_fakes import (
@@ -29,11 +37,20 @@ from openclaw_update_fakes import (
     use_target_image,
 )
 from progress_fakes import FakeClock, Pacer
+from test_openclaw_release_backoff import Clock
 from thread_lane_fixtures import forbid_shared_threads
 
 
+@pytest.fixture(autouse=True)
+def woken(monkeypatch: pytest.MonkeyPatch) -> list[AgentRecord]:
+    """The agents a pass wakes; the real wake would start the native dispatcher."""
+    agents: list[AgentRecord] = []
+    monkeypatch.setattr(worker, "wake_agent_lanes", agents.append)
+    return agents
+
+
 async def test_busy_run_does_not_block_the_next_run_in_the_same_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, woken: list[AgentRecord]
 ) -> None:
     busy = OpenClawUpdateRunRecord(
         id=uuid4(),
@@ -67,6 +84,14 @@ async def test_busy_run_does_not_block_the_next_run_in_the_same_pass(
     executor = UpgradeExecutor(store, docker, manager, ready_interval=0)
     held, release, finished = anyio.Event(), anyio.Event(), anyio.Event()
 
+    def wake(woke: AgentRecord) -> None:
+        # flock conflicts between two opens of one file, so this succeeds only once the run released the workspace.
+        with (tmp_path / "_setup_locks" / f"{woke.id}.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        woken.append(woke)
+
+    monkeypatch.setattr(worker, "wake_agent_lanes", wake)
+
     async def hold_lock() -> None:
         async with setup_workspace_lock(manager._agent_dir(busy.agent_id)):
             held.set()
@@ -93,6 +118,7 @@ async def test_busy_run_does_not_block_the_next_run_in_the_same_pass(
             assert manager.starts == [(NEW_IMAGE, False)]
             assert skips == [(busy.id, busy.agent_id)]
             assert crashes == []
+            assert [woke.id for woke in woken] == [agent.id]
         finally:
             release.set()
 
@@ -361,6 +387,86 @@ async def test_a_run_a_lane_refuses_resumes_next_pass_without_a_crash_log(
     assert processed == [second.id]
     assert deferred == [(first.id, first.agent_id)]
     assert crashes == []
+
+
+@pytest.mark.parametrize(
+    ("state", "raised", "ended"),
+    [
+        ("succeeded", None, True),
+        ("failed", None, True),
+        ("succeeded", RuntimeError("after publication"), True),
+        ("pending", None, False),
+        ("cutover", SlotsBusyError(), False),
+    ],
+)
+async def test_only_an_ended_run_forgets_and_wakes_its_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: RunState, raised: Exception | None, ended: bool
+) -> None:
+    # Given a run its pass leaves in one state, while a lane of its agent and one of another wait out a release backoff.
+    agent = AgentRecord(id=uuid4(), name="Upgraded", creator_id=uuid4())
+    run = OpenClawUpdateRunRecord(id=uuid4(), notice_id=uuid4(), agent_id=agent.id, state="pending")
+    store = FakeStore({agent.id: agent}, {run.id: run})
+    docker = FakeDocker()
+    executor = UpgradeExecutor(store, docker, FakeManager(docker, tmp_path))
+    pacing = backoff.ReleaseBackoff(Clock())
+    monkeypatch.setattr(worker, "release_backoff", pacing)
+    lane, other = LaneKey(agent.id, "thread"), LaneKey(uuid4(), "thread")
+    _ = pacing.released(lane)
+    _ = pacing.released(other)
+    wakes: list[tuple[UUID, bool]] = []
+    monkeypatch.setattr(worker, "wake_agent_lanes", lambda woke: wakes.append((woke.id, pacing.waiting(lane))))
+
+    async def process(run_id: UUID) -> None:
+        store.runs[run_id] = replace(store.runs[run_id], state=state)
+        if raised is not None:
+            raise raised
+
+    monkeypatch.setattr(executor, "process", process)
+    progress = LoopProgress(worker.PROGRESS_BUDGET_SECONDS, anyio.current_time)
+    # When one pass drives it.
+    assert await worker.drive_active_runs(store, executor, progress) == 1
+    # Then only an ended run forgot its agent's lanes, before waking them; the other agent still waits.
+    assert wakes == ([(agent.id, False)] if ended else [])
+    assert pacing.waiting(lane) is not ended
+    assert pacing.waiting(other)
+
+
+async def test_a_failed_wake_does_not_stop_the_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, woken: list[AgentRecord]
+) -> None:
+    # Given two runs that end in this pass, and a store that cannot read the first one's agent.
+    agents = [AgentRecord(id=uuid4(), name=name, creator_id=uuid4()) for name in ("First", "Second")]
+    runs = [
+        OpenClawUpdateRunRecord(id=uuid4(), notice_id=uuid4(), agent_id=agent.id, state="pending") for agent in agents
+    ]
+    store = FakeStore({agent.id: agent for agent in agents}, {run.id: run for run in runs})
+    docker = FakeDocker()
+    executor = UpgradeExecutor(store, docker, FakeManager(docker, tmp_path))
+    processed: list[UUID] = []
+    failures: list[tuple[UUID, UUID]] = []
+    read_agent = FakeStore.get_agent
+
+    async def process(run_id: UUID) -> None:
+        processed.append(run_id)
+        store.runs[run_id] = replace(store.runs[run_id], state="succeeded")
+
+    async def get_agent(self: FakeStore, agent_id: UUID) -> AgentRecord | None:
+        if agent_id == agents[0].id:
+            raise DbError("agent read failed")
+        return await read_agent(self, agent_id)
+
+    monkeypatch.setattr(executor, "process", process)
+    monkeypatch.setattr(FakeStore, "get_agent", get_agent)
+    monkeypatch.setattr(
+        worker.logger, "exception", lambda _message, run_id, agent_id: failures.append((run_id, agent_id))
+    )
+    progress = LoopProgress(worker.PROGRESS_BUDGET_SECONDS, anyio.current_time)
+    # When one pass drives both.
+    assert await worker.drive_active_runs(store, executor, progress) == 2
+    # Then the failed read is logged, the second run still runs and only its agent is woken.
+    assert processed == [run.id for run in runs]
+    assert failures == [(runs[0].id, agents[0].id)]
+    assert [woke.id for woke in woken] == [agents[1].id]
 
 
 async def test_docker_is_reacquired_through_one_background_lane_slot_per_attempt(

@@ -373,11 +373,19 @@ class FakeStore:
                 run
                 for run in self.runs.values()
                 if run.state == "succeeded"
+                and "artifacts_removed_at" not in run.journal
                 and self.updated_at.get(run.id, run.created_at or since) >= since
                 and (after is None or run.id > after)
             ),
             key=lambda run: run.id,
         )[:SUCCEEDED_SWEEP_LIMIT]
+
+    async def mark_artifacts_removed(self, run_id: uuid.UUID) -> None:
+        self.writes.append(run_id)
+        run = self.runs[run_id]
+        if run.state == "succeeded":
+            journal: RunJournal = {**run.journal, "artifacts_removed_at": datetime.now(UTC).isoformat()}
+            self.runs[run_id] = replace(run, journal=journal)
 
     async def active_for_agent(self, agent_id: uuid.UUID) -> OpenClawUpdateRunRecord | None:
         return next((run for run in self.runs.values() if run.agent_id == agent_id and run.active), None)
