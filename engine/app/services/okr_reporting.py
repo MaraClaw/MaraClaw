@@ -503,7 +503,7 @@ async def _generate_llm_report_content(
         "- Do not copy raw entries line by line if they can be merged.\n"
         "- If the source data is sparse, state that clearly and keep the structure complete.\n\n"
         "Source data (JSON):\n"
-        f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
+        f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
     )
 
     async def _try_model(model: LLMModelRecord) -> str:
