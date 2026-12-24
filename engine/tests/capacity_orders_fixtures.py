@@ -16,7 +16,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 
 from app.api import admin_capacity, capacity, capacity_evidence, enterprise
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.identity_dao import identity_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
@@ -31,6 +31,7 @@ from app.services import capacity_ledger, capacity_orders, company_capacity
 from app.services.capacity_ledger import CapacityExtras
 from app.services.capacity_pricing import days_in_month
 from app.services.storage_runtime.local import LocalStorageBackend
+from password_fixtures import SEEDED_PASSWORD_HASH
 
 BASELINE = Path(__file__).resolve().parents[1] / "scripts" / "schema_baseline.sql"
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
@@ -279,14 +280,12 @@ async def capacity_scenario(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
             await db.execute("UPDATE tenants SET is_system = true WHERE id = %(id)s", {"id": system.id})
             tenants = {"acme": acme.id, "other": other.id, "system": system.id}
 
-            password_hash = await hash_password_async("qa-password")
-
             async def member(name: str, tenant_key: str | None, role: str, genesis: bool) -> UserRecord:
                 identity = await identity_dao.create(
                     obj_in={
                         "email": f"{name}@capacity.test",
                         "email_verified": True,
-                        "password_hash": password_hash,
+                        "password_hash": SEEDED_PASSWORD_HASH,
                         "is_platform_admin": role == "platform_admin",
                     }
                 )
