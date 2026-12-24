@@ -590,6 +590,22 @@ The independently authenticated `POST /api/gateway/report`, `/heartbeat` and
 `/send-message` APIs remain. Native terminal settlement does not require a
 model-generated HTTP report.
 
+Their lock modes, in the order tenant, owner, agent:
+
+- `/report` takes the tenant `FOR SHARE`, the owner `FOR KEY SHARE` and the agent
+  `FOR UPDATE`, as `settle_native_report` does.
+- `/heartbeat` takes the tenant `FOR SHARE` and the agent `FOR UPDATE`, and no
+  owner lock.
+- `/send-message` takes the tenant and the agent `FOR UPDATE`, and no owner lock.
+  Queueing the message can change the company's default model later in the same
+  transaction (`ensure_agent_company_models`), which locks the tenant
+  `FOR UPDATE`. Starting from a shared lock, two senders could deadlock.
+
+`/report` and `/heartbeat` of different agents therefore run beside each other and
+beside the company's chat claims. All three read the agent after the locks, so a
+stop, a company disable or a billing block that commits first gets the late call
+401.
+
 ## Task goals
 
 An agent task (`todo` or `supervision`) runs as an OpenClaw goal inside the agent's guest. The engine runs no model
