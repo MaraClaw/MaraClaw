@@ -2442,7 +2442,11 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_ses
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_peer_page ON chat_sessions (peer_agent_id, (COALESCE(last_message_at, '-infinity'::timestamptz)) DESC, created_at DESC, id DESC) WHERE source_channel = 'agent'$ddl$);
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_last_message ON chat_sessions (agent_id, last_message_at DESC)$ddl$);
+DO $$ BEGIN
+    IF to_regclass(format('%I.%I', current_schema(), 'ix_chat_sessions_last_message')) IS NOT NULL THEN
+        DROP INDEX ix_chat_sessions_last_message;
+    END IF;
+END $$;
 
 -- Durable cache fingerprints cover all writers, including raw cascade SQL,
 -- row edits/deletes and conversation reassignment, in the writer's transaction.

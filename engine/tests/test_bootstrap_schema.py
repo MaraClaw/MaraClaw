@@ -107,7 +107,6 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_chat_sessions_agent_page",
         "ix_chat_sessions_agent_user_page",
         "ix_chat_sessions_peer_page",
-        "ix_chat_sessions_last_message",
         "ix_tenants_name_tsv",
     ):
         assert name in sql, name
