@@ -7,8 +7,9 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from app.core.json_types import datetime_from_row
 from app.dao.base import BaseDAO
-from app.dao.gateway_report_claim_sql import claim_sql
+from app.dao.gateway_report_claim_sql import claim_sql, oldest_due_sql
 from app.records.gateway_report_delivery import (
     DestinationKind,
     GatewayReportDeliveryRecord,
@@ -114,6 +115,15 @@ class GatewayReportDeliveryDAO(BaseDAO[GatewayReportDeliveryRecord]):
                 },
             )
         return [self.record_factory(row) for row in rows]
+
+    async def oldest_due(self, *, now: datetime) -> datetime | None:
+        """Since when the oldest report ``claim_batch`` could take at ``now`` has been due.
+
+        Provider allowances are this process's throttle, not a due condition: a report held back by one still counts.
+        """
+        async with self.read_session() as db:
+            value = await db.fetchval(oldest_due_sql(self.table), {"now": now})
+        return datetime_from_row(value)
 
     async def lock_claim(self, claim: GatewayReportDeliveryRecord, *, now: datetime) -> bool:
         """Lock a live claim; caller must retain an outer connection_ctx transaction."""

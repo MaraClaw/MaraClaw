@@ -54,6 +54,7 @@ from app.services.gateway_report_relay_identity import PresendIdentityContention
 from app.services.gateway_report_slots import DeliverySlots
 from app.services.gateway_report_wake import listen, subscribe_wakes
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message, prepare_openclaw_message
+from app.services.queue_age import publish_queue_age
 from app.services.turn_timing import RelayTimeline
 
 
@@ -446,6 +447,14 @@ async def start_gateway_report_relay(*, idle_timeout: float = 1.0, clock: Callab
                 except Exception as exc:
                     logger.warning("[GatewayReportRelay] batch failed: {}", exc)
                     count = 0
+                else:
+                    # An empty claim can also mean that every due report belongs to a provider already at its share.
+                    limit = get_settings().GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT
+                    await publish_queue_age(
+                        "gateway_report",
+                        count + slots.providers_at(limit),
+                        lambda: gateway_report_delivery_dao.oldest_due(now=clock()),
+                    )
                 if count == 0:
                     with anyio.move_on_after(idle_timeout):
                         _ = await wake.wait()
