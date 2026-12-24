@@ -74,10 +74,23 @@ async def post_reply(session: ChatSessionRecord, agent: AgentRecord, user: UserR
     same key creates nothing new on either path. A session that is no usable provider chat raises ``ValueError``.
     """
     reply_id = reply_message_id(key)
+    if await store_reply(session, agent, user, text, reply_id):
+        await publish_done(agent, session, user, reply_done_event(text, reply_id))
+    return reply_id
+
+
+async def store_reply(
+    session: ChatSessionRecord, agent: AgentRecord, user: UserRecord, text: str, reply_id: UUID
+) -> bool:
+    """Store a reply once under ``reply_id``, joining an ambient transaction, and tell nobody.
+
+    ``True`` when this call inserted it into a web chat, whose sockets the caller tells after its commit; a provider
+    chat is told by the report relay.
+    """
     if is_web_session(session):
         participant = await participant_dao.get_by_type_ref("agent", agent.id)
         async with connection_ctx():
-            posted = await chat_message_dao.create_assistant_once(
+            return await chat_message_dao.create_assistant_once(
                 message_id=reply_id,
                 agent_id=agent.id,
                 user_id=user.id,
@@ -85,12 +98,9 @@ async def post_reply(session: ChatSessionRecord, agent: AgentRecord, user: UserR
                 content=text,
                 participant_id=participant.id if participant else None,
             )
-        if posted:
-            await _publish_done(agent, session, user, text, reply_id)
-        return reply_id
     async with connection_ctx():
         _ = await create_chat_reply_source(agent, user, session.id, text, reply_id)
-    return reply_id
+    return False
 
 
 def reply_done_event(text: str, reply_id: UUID) -> dict[str, object]:
@@ -105,17 +115,16 @@ def reply_done_event(text: str, reply_id: UUID) -> dict[str, object]:
     }
 
 
-async def _publish_done(
-    agent: AgentRecord, session: ChatSessionRecord, user: UserRecord, text: str, reply_id: UUID
+async def publish_done(
+    agent: AgentRecord, session: ChatSessionRecord, user: UserRecord, event: dict[str, object]
 ) -> None:
     """Best-effort ``done`` to the sender's sockets."""
     try:
         from app.api.websocket import manager
 
-        event = reply_done_event(text, reply_id)
         _ = await manager.send_to_session(str(agent.id), str(session.id), event, user_id=str(user.id))
     except Exception as error:
-        logger.warning("[ChatGoal] Skipped done notification: {}", type(error).__name__)
+        logger.warning("[ChatReply] Skipped done notification: {}", type(error).__name__)
 
 
 async def post_end_notice(task_id: UUID, claim_token: UUID, end: GoalEnd, note: str | None = None) -> None:
