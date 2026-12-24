@@ -31,6 +31,7 @@ node --test tests/contract_codegen.test.mjs tests/contract_public_names.test.mjs
 - Clear `app.dependency_overrides` after use. Storage tests use `tmp_path`.
 - Telegram configuration requests accept only `bot_token`; `secret_token` is server-managed, not a field on `TelegramChannelConfigUpdate`.
 - Telegram PostgreSQL route tests supply a public HTTPS URL and use `httpx.MockTransport` for webhook registration; database opt-in does not enable live Telegram calls.
+- A fixture whose seeded users need a password that can be checked stores `SEEDED_PASSWORD_HASH` from `password_fixtures.py`, whose password is `qa-password`. Tests of hashing, registration or a password change call the real function.
 
 ## Test Navigation And Coverage
 
