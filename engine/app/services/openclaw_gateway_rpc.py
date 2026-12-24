@@ -358,6 +358,9 @@ _TURN_EXEC_SECONDS = 960
 GOAL_PAUSE_EXEC_SECONDS = 45
 # A pause has threads of its own, so it never waits for a turn's. Four are enough: it is short and a stop gives up soon.
 GOAL_PAUSE_LANE = ThreadLane(4, name="task-goal-pause-lane")
+# A side question holds a thread while the model answers. Threads of its own keep it from waiting for turns and turns from
+# waiting for it.
+SIDE_QUESTION_LANE = ThreadLane(8, name="side-question-lane")
 
 
 def _execute(container_id: str, payload_name: str, cancel: Event, seconds: int = _TURN_EXEC_SECONDS) -> str:
