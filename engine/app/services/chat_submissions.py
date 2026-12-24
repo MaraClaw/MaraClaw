@@ -11,11 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.config import get_settings
 from app.core.acl_locks import lock_tenants
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
+from app.dao.chat_side_question_dao import chat_side_question_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.chat_attachment import ChatAttachment
 from app.records.chat_goal_operation import GoalHold
+from app.records.chat_side_question import ChatSideQuestionRecord
 from app.records.user import UserRecord
 from app.schemas.chat_wire import ChatRejectionReason
 from app.services.agent_message_quota import charge_agent_daily_message
@@ -23,6 +25,8 @@ from app.services.agent_workspace_quota import ensure_workspace_within_quota
 from app.services.chat_goal import GoalOrigin, record_goal_command
 from app.services.chat_goal_command import GoalCommand, GoalCommandKind, parse_goal_command
 from app.services.chat_session_access import can_access_chat_session
+from app.services.chat_side_command import parse_side_question
+from app.services.chat_side_question import SideQuestionOrigin, record_side_question
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message, prepare_openclaw_message
 from app.services.quota_guard import charge_conversation_quota, check_agent_expired
 from app.services.shared_chat import (
@@ -100,6 +104,9 @@ class AcceptedSubmission:
     # The hold on the command this acceptance recorded with the message, for the caller to answer it; ``None`` on a
     # replay, which takes the recorded command over only when no live attempt holds it.
     goal: GoalHold | None = None
+    # The side question the message holds (`/btw`, `/side`). No turn is queued; one still open is charged like a turn and
+    # asked in the background after the commit, a finished one has its answer in the chat.
+    side: ChatSideQuestionRecord | None = None
 
     @property
     def goal_key(self) -> str:
@@ -111,23 +118,36 @@ def _goal_key(message: ChatMessageRecord) -> str:
     return f"web:{message.id}"
 
 
-def _goal_command(message: ChatMessageRecord, session: ChatSessionRecord) -> GoalCommand | None:
-    """The `/goal` command a stored message of a web session holds.
+def _may_hold_command(message: ChatMessageRecord, session: ChatSessionRecord) -> bool:
+    """Whether a stored message is plain text of a web session.
 
     A message in a provider or agent session, or with attachments or an inline image, is a plain turn: an ack could
     not reach the web socket.
     """
-    if not is_web_session(session) or bool(message.attachments) or "[image_data:" in message.content:
-        return None
-    return parse_goal_command(message.content)
+    return is_web_session(session) and not bool(message.attachments) and "[image_data:" not in message.content
 
 
-def _replay(
+def _goal_command(message: ChatMessageRecord, session: ChatSessionRecord) -> GoalCommand | None:
+    """The `/goal` command a stored message holds."""
+    return parse_goal_command(message.content) if _may_hold_command(message, session) else None
+
+
+def _side_question(message: ChatMessageRecord, session: ChatSessionRecord) -> str | None:
+    """The side question a stored message holds, empty for a command without one."""
+    return parse_side_question(message.content) if _may_hold_command(message, session) else None
+
+
+async def _replay(
     existing: ChatMessageRecord, candidate: ChatMessageRecord, session: ChatSessionRecord, *, canonical: bool
 ) -> AcceptedSubmission:
     if existing.submission_fingerprint != candidate.submission_fingerprint:
         raise SubmissionConflictError
-    return AcceptedSubmission(existing, replayed=True, canonical=canonical, command=_goal_command(existing, session))
+    side = None
+    if _side_question(existing, session) is not None:
+        side = await chat_side_question_dao.get(existing.id)
+    return AcceptedSubmission(
+        existing, replayed=True, canonical=canonical, command=_goal_command(existing, session), side=side
+    )
 
 
 async def accept_submission(
@@ -169,19 +189,20 @@ async def accept_submission(
             canonical = is_canonical(session)
             existing = await chat_message_dao.find_submission(candidate)
             if existing is not None:
-                return _replay(existing, candidate, session, canonical=canonical)
+                return await _replay(existing, candidate, session, canonical=canonical)
 
             require_writable_session(session, user.id)
             if not attachments_available:
                 raise InvalidChatAttachmentsError
             await check_agent_expired(agent.id, mark=False)
             command = _goal_command(candidate, session)
+            question = _side_question(candidate, session)
             turn = None
             if command is None or command.kind is GoalCommandKind.START:
-                # A start is only checked here, so a missing company model or an update window refuses it for the same
-                # reasons as a turn; status and pause need no model.
+                # A start and a side question are only checked here, so a missing company model or an update window
+                # refuses them for the same reasons as a turn; status and pause need no model.
                 prepared = await prepare_openclaw_message(agent=agent, content=submission.content)
-                turn = prepared if command is None else None
+                turn = prepared if command is None and question is None else None
             # Probe before the reservation below, which would itself make the conversation non-empty.
             first_message = session.title.startswith(
                 "Session "
@@ -193,13 +214,18 @@ async def accept_submission(
                 existing = await chat_message_dao.find_submission(candidate)
                 if existing is None:
                     raise SubmissionConflictError
-                return _replay(existing, candidate, session, canonical=canonical)
+                return await _replay(existing, candidate, session, canonical=canonical)
+            side = None
+            if question is not None:
+                side = await record_side_question(
+                    question, SideQuestionOrigin(agent, user, session, session, reserved.id)
+                )
             goal = None
-            if command is None:
+            if command is None and (side is None or side.finished_at is None):
                 await charge_conversation_quota(user)
                 await ensure_workspace_within_quota(agent)
                 await charge_agent_daily_message(agent)
-            else:
+            elif command is not None:
                 # Recorded with the message, so the command is finished even when this process stops before answering.
                 origin = GoalOrigin(agent=agent, user=user, session=session, key=_goal_key(reserved))
                 goal = await record_goal_command(command, origin)
@@ -217,4 +243,4 @@ async def accept_submission(
                 )
     except SessionNotWritableError as refused:
         raise await read_only_refusal(refused) from None
-    return AcceptedSubmission(reserved, replayed=False, canonical=canonical, command=command, goal=goal)
+    return AcceptedSubmission(reserved, replayed=False, canonical=canonical, command=command, goal=goal, side=side)
