@@ -1,10 +1,11 @@
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -29,10 +30,11 @@ from app.dao.agent_dao import agent_dao
 from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.gateway_message_dao import gateway_message_dao
+from app.dao.identity_dao import identity_dao
 from app.dao.trigger_dao import trigger_execution_dao
 from app.dao.user_dao import user_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
-from app.db.connection import DbConnection
+from app.db.connection import DbConnection, Params, Row
 from app.db.errors import (
     CheckViolationError,
     DbError,
@@ -2399,3 +2401,78 @@ async def test_workspace_revisions_keep_the_omitted_content_marker_through_the_d
     _ = await bootstrap_db.init_pool()
     assert await workspace_file_revision_dao.get_for_agent(ordinary, agent_id) is not None
     assert await schema_db.fetchval("SELECT count(*) FROM workspace_file_revisions WHERE content_omitted") == 2
+
+
+def plan_text(rows: list[Row]) -> str:
+    return "\n".join(str(row["QUERY PLAN"]) for row in rows)
+
+
+@contextmanager
+def recorded_reads(
+    monkeypatch: pytest.MonkeyPatch, method: Literal["fetchone", "fetchall"]
+) -> Generator[list[tuple[str, Params]]]:
+    """Record the statement and parameters of every ``DbConnection`` read of one kind inside the block."""
+    captured: list[tuple[str, Params]] = []
+    original = getattr(DbConnection, method)
+
+    async def spy(self: DbConnection, query: str, params: Params = None) -> object:
+        captured.append((query, params))
+        return await original(self, query, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DbConnection, method, spy)
+        yield captured
+
+
+async def test_identity_email_lookups_use_the_lowercase_index(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an identity whose address is stored with capitals.
+    await bootstrap_db.main()
+    _ = await bootstrap_db.init_pool()
+    identity = await identity_dao.create(obj_in={"email": "Anna.Smith@Example.com"})
+
+    # When both email lookups search for it in lower case.
+    with recorded_reads(monkeypatch, "fetchone") as captured:
+        by_identifier = await identity_dao.get_by_login_identifier("anna.smith@example.com")
+        by_email = await identity_dao.get_by_email("anna.smith@example.com")
+
+    # Then each finds it, and the one statement each sent can use the lowercase index.
+    assert by_identifier is not None
+    assert by_identifier.id == identity.id
+    assert by_email is not None
+    assert by_email.id == identity.id
+    assert len(captured) == 2
+    # The planner prefers a sequential scan of a one-row table, so sequential scans are off.
+    await schema_db.execute("SET enable_seqscan = off")
+    for query, params in captured:
+        rows = await schema_db.fetchall("EXPLAIN (COSTS OFF) " + query, params)
+        assert "ix_identities_email_lower" in plan_text(rows)
+
+
+async def test_bootstrap_indexes_addresses_that_differ_only_in_case(schema_db: DbConnection) -> None:
+    # Given an older database: no lowercase index, and two addresses that differ only in case.
+    await bootstrap_db.main()
+    await schema_db.execute("DROP INDEX ix_identities_email_lower")
+    await schema_db.execute(
+        "INSERT INTO identities (id, email) VALUES (gen_random_uuid(), 'Anna@example.com'), "
+        "(gen_random_uuid(), 'anna@example.com')"
+    )
+    rows_query = "SELECT * FROM identities ORDER BY email"
+    before = await schema_db.fetchall(rows_query)
+    assert len(before) == 2
+
+    # When bootstrap runs over it.
+    await bootstrap_db.main()
+
+    # Then both rows are unchanged, and only the index on the stored spelling is unique.
+    assert await schema_db.fetchall(rows_query) == before
+    indexes = await schema_db.fetchall(
+        "SELECT i.relname AS name, x.indisunique AS is_unique FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
+        "WHERE i.relnamespace = current_schema()::regnamespace AND i.relname = ANY(%(names)s)",
+        {"names": ["ix_identities_email", "ix_identities_email_lower"]},
+    )
+    assert {row["name"]: row["is_unique"] for row in indexes} == {
+        "ix_identities_email": True,
+        "ix_identities_email_lower": False,
+    }

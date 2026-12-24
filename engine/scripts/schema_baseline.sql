@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS identities (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_identities_email ON identities (email)$ddl$);
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_identities_email_lower ON identities (lower(email))$ddl$);
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_identities_phone ON identities (phone)$ddl$);
 
 CREATE TABLE IF NOT EXISTS identity_providers (
