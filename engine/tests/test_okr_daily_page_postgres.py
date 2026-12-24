@@ -332,6 +332,35 @@ async def test_a_submission_is_labelled_like_the_roster(
     assert {(row["member_type"], row["member_id"]) for row in stored} == set(targets)
 
 
+@pytest.mark.parametrize("target", [{"member_type": "company"}], ids=["type"])
+async def test_a_submission_for_no_known_member_is_refused_and_not_stored(
+    okr_daily_postgres: OKRPostgres, target: dict[str, str]
+) -> None:
+    # Given an admin, who may name the member a report is for.
+    seeded = okr_daily_postgres
+    await seeded.db.execute("UPDATE users SET role = 'org_admin' WHERE display_name = 'Reader'")
+
+    response = await seeded.client.post(
+        DAILY_PATH,
+        json={
+            "report_date": EMPTY_DAY.isoformat(),
+            "content": "Shipped",
+            "member_type": "user",
+            "member_id": str(human_id(1)),
+            **target,
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", *target]]
+    assert (
+        await seeded.db.fetchval(
+            "SELECT count(*) FROM member_daily_reports WHERE report_date = %(day)s", {"day": EMPTY_DAY}
+        )
+        == 0
+    )
+
+
 async def test_a_person_linked_twice_keeps_the_last_label(okr_daily_postgres: OKRPostgres) -> None:
     seeded = okr_daily_postgres
     second = UUID(int=700_000)

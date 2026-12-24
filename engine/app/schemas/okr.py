@@ -7,7 +7,7 @@ from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.domain.okr import KeyResultStatus, PeriodFrequency
+from app.core.domain.okr import KeyResultStatus, MemberType, PeriodFrequency
 from app.core.json_types import JsonObject
 
 
@@ -169,7 +169,7 @@ class MemberDailyReportPageQuery(BaseModel):
 class MemberDailyReportUpsert(BaseModel):
     report_date: str
     content: str
-    member_type: str | None = None
+    member_type: MemberType | None = None
     member_id: str | None = None
     source: str = "manual"
 
