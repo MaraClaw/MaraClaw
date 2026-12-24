@@ -113,7 +113,9 @@ async def open_boards(user: UserRecord) -> BoardCaller:
 
 
 async def access_for(actor: UserRecord, board: BoardRecord) -> BoardAccess | None:
-    return board_access(actor, board, await board_member_dao.get(board.id, actor.id))
+    """``board_access`` with the actor's row, which is read only when the actor is no organization admin."""
+    member = None if is_org_admin(actor, board.tenant_id) else await board_member_dao.get(board.id, actor.id)
+    return board_access(actor, board, member)
 
 
 async def visible_board(caller: BoardCaller, board_id: UUID) -> VisibleBoard:
