@@ -59,8 +59,11 @@ full-conversation sort, look cheaper.
 
 ## Journal retention
 
-Every message insert, update and delete adds one `chat_history_changes` row, and
-only a session cascade removes it otherwise. `recorded_at` is the write time: the
+Every insert, update and delete of a message whose session exists adds one
+`chat_history_changes` row, and only a session cascade removes it otherwise.
+Deleting a chat, an agent or a company removes the session before its messages,
+so the messages of a deleted chat add no journal rows; a message that leaves a
+session that stays is still journaled. `recorded_at` is the write time: the
 `refresh_chat_history_revision` trigger stamps `clock_timestamp()`, and rows that
 predate the column all carry the time of the bootstrap that added it, so they
 become purgeable `CHAT_HISTORY_RETENTION_DAYS` after the upgrade. The worker-role
