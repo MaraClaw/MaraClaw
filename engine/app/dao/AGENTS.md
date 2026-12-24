@@ -7,6 +7,7 @@ Pure-psycopg repositories returning `app.records` dataclasses.
 - `async with self.session() as db` → `DbConnection` (joins `connection_ctx`). `self.read_session()` is for a method that runs one plain `SELECT` without a row lock: outside a bound connection it runs that statement without a transaction (`single_read_ctx`, see `../db/AGENTS.md`). `self.session()` stays the default.
 - Use `get_many(ids)` / `ANY(%(ids)s)` instead of looping `get()`.
 - Parameterized SQL only (`%(name)s`). No SQLAlchemy.
+- Whole-chat deletes remove the sessions, then their messages, in one transaction (`delete_session`, `agent_deletion_sql.py`, `tenant_deletion_sql.py`): the `chat_messages` triggers journal every removal from a session that still exists, so the other order writes one journal row and one session update per message only to delete them again. Pick the messages by their own columns, never through `chat_sessions`: `conversation_id` has no foreign key, and the sessions are already gone.
 - `BaseDAO.create` fills missing columns from the record dataclass **only if** `record_factory` is `Record.from_row` (not a lambda). `None` defaults are skipped so Postgres `DEFAULT now()` can apply.
 - Lambdas today: `UserDAO`, `SkillDAO` - do not copy that pattern. `skills.is_builtin` / `is_default` have no SQL default.
 - Largest DAOs: `agent_dao.py`, `chat_dao.py`. Keep new queries in the owning DAO.
