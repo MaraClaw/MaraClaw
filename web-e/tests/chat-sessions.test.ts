@@ -38,7 +38,7 @@ test('Given rows the viewer can see, only their writable canonical row is their 
 const agentId = '5458ec51-a954-4306-8626-68e16921d95f'
 const row = (index: number, overrides: Record<string, unknown> = {}) => ({
   id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`, agent_id: agentId, user_id: 'viewer', title: `Thread ${index}`,
-  source_channel: 'web', created_at: '2030-01-01T00:00:00Z', last_message_at: null, message_count: 1, unread_count: 0,
+  source_channel: 'web', created_at: '2030-01-01T00:00:00Z', last_message_at: null,
   is_primary: false, ...overrides,
 })
 const ownRow = row(0, { is_primary: true, writable: true })

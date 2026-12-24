@@ -25,8 +25,6 @@ export type ChatSession = {
   is_group?: boolean
   created_at: string
   last_message_at?: string | null
-  message_count: number
-  unread_count: number
   is_primary?: boolean
   writable?: boolean
 }
