@@ -190,6 +190,8 @@ for (const lifecycle of lifecycleCases) {
       await request.requested
       await page.getByRole('button', { name: 'Sign out', exact: true }).first().click()
       await expect(page).toHaveURL('/login')
+      // Its sign-in providers read must start on the real clock: the jump below would expire it into a toast.
+      await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible()
       await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') })
       await page.clock.pauseAt(new Date('2030-01-01T01:00:00Z'))
       const completed = page.waitForEvent('requestfinished', {
