@@ -48,13 +48,13 @@ CORE_AGENT_TOOLS: list[ToolDefinition] = [
         "type": "function",
         "function": {
             "name": "list_focus_items",
-            "description": "List your structured Focus items. Focus is your current working state and is stored in the system database, not in focus.md.",
+            "description": "List your structured Focus items: every open item and the 12 most recently completed ones. Focus is your current working state and is stored in the system database, not in focus.md.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "include_completed": {
                         "type": "boolean",
-                        "description": "Whether to include completed Focus items. Default true.",
+                        "description": "Whether to include the 12 most recently completed Focus items. Default true.",
                     }
                 },
             },
