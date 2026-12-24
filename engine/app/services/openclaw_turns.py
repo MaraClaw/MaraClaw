@@ -22,6 +22,11 @@ def runtime_session_key(message: GatewayMessageRecord) -> str:
     return f"{_SESSION_PREFIX}{message.reply_binding_id or message.conversation_id or message.id}"
 
 
+def chat_session_key(conversation: UUID) -> str:
+    """The guest session of a chat: its reply binding, or the chat session itself when its turns have none."""
+    return f"{_SESSION_PREFIX}{conversation}"
+
+
 def task_goal_conversation_id(task_id: UUID, token: UUID) -> str:
     """The conversation id of the one gateway message that starts the goal of a task attempt (the claim token)."""
     return f"task:{task_id}:{token}"
