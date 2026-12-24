@@ -60,10 +60,10 @@ async def report_result(
     logger.info("[Gateway] report called agent={} msg_id={}", agent.id, body.message_id)
 
     async with connection_ctx() as db:
-        await lock_tenants(db, (agent.tenant_id,))
-        await lock_user(db, agent.creator_id, agent.tenant_id)
+        await lock_tenants(db, (agent.tenant_id,), shared=True)
+        await lock_user(db, agent.creator_id, agent.tenant_id, shared=True)
         await lock_agent(db, agent.id, agent.tenant_id)
-        active = await agent_dao.lock_openclaw(agent)
+        active = await agent_dao.lock_openclaw(agent, shared=True)
         if active is None or (active.creator_id, active.tenant_id) != (agent.creator_id, agent.tenant_id):
             raise HTTPException(status_code=401, detail="Invalid API key")
         agent = active
