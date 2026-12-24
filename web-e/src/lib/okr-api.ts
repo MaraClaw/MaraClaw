@@ -100,7 +100,6 @@ const dailyStatuses: ReadonlySet<string> = new Set(['missing', 'submitted', 'rev
 
 function dailyRowProblem(item: MemberDailyReportOut, reportDate: string, seen: ReadonlySet<string>): string | null {
   if (item.report_date !== reportDate) return 'Report belongs to another day'
-  if (item.member_type !== 'agent' && item.member_type !== 'user') return 'Unknown member type'
   if (!item.member_id.trim()) return 'Missing member identity'
   if (item.id !== `${item.member_type}:${item.member_id}:${reportDate}`) return 'Report identity does not match its member and day'
   if (seen.has(item.id)) return 'Member appears twice on one page'
