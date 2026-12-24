@@ -4,11 +4,18 @@ import anyio
 import pytest
 
 from app.core.json_types import JsonObject, json_object_from
+from app.core.security import create_access_token, hash_password_async
+from app.dao.agent_dao import agent_dao
+from app.dao.identity_dao import identity_dao
+from app.dao.tenant_dao import tenant_dao
 from app.dao.tool_dao import agent_tool_dao, tool_dao
+from app.dao.user_dao import user_dao
 from app.db.session import get_connection
+from app.records.organization_plan import OrganizationPlanId
 from app.records.tool import ToolRecord
 from app.services.mcp_client import MCPClient
-from app.services.tool_config import decrypt_sensitive_fields, encrypt_sensitive_fields
+from app.services.tool_config import decrypt_sensitive_fields, encrypt_sensitive_fields, set_tenant_tool_config
+from okr_outreach_service_fixtures import count_statements
 from tool_management_fixtures import ToolScenario, organization_scenario, tool_scenario
 
 __all__ = ["organization_scenario", "tool_scenario"]
@@ -253,3 +260,67 @@ async def test_saved_probe_rechecks_actor_after_remote_work(
         "/api/tools/test-mcp", headers=scenario.headers, json={"saved": {"tool_id": str(tool.id)}}
     )
     assert response.status_code == 401
+
+
+async def test_agent_tool_configs_read_company_settings_once_and_stay_in_their_company(
+    tool_scenario: ToolScenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenario = tool_scenario
+    company_id = scenario.agent.tenant_id
+    assert company_id is not None
+    for name in ("read_webpage", "vercel_deploy"):
+        await tool_dao.create(
+            obj_in={"name": name, "source": "builtin", "category": "qa_tools", "config": {"region": "shared-row"}}
+        )
+    await tool_dao.create(
+        obj_in={
+            "name": "z_company_lookup",
+            "type": "mcp",
+            "source": "admin",
+            "category": "qa_tools",
+            "tenant_id": company_id,
+            "config": {"region": "own-row"},
+        }
+    )
+    other = await tenant_dao.create(obj_in={"name": "Beta", "slug": "beta", "tier": OrganizationPlanId.ULTRA})
+    identity = await identity_dao.create(
+        obj_in={
+            "email": "beta-admin@platform.test",
+            "email_verified": True,
+            "password_hash": await hash_password_async("qa-password"),
+        }
+    )
+    admin = await user_dao.create(
+        obj_in={"identity_id": identity.id, "tenant_id": other.id, "display_name": "beta-admin", "role": "org_admin"}
+    )
+    other_agent = await agent_dao.create(
+        obj_in={"name": "Beta tools", "tenant_id": other.id, "creator_id": admin.id, "access_mode": "private"}
+    )
+    other_headers = {"Authorization": f"Bearer {await create_access_token(str(admin.id), admin.role)}"}
+    await set_tenant_tool_config(company_id, "vercel_deploy", {"region": "eu", "api_key": "alpha-key-1111"})
+    await set_tenant_tool_config(other.id, "vercel_deploy", {"region": "us", "api_key": "beta-key-2222"})
+    statements = count_statements(monkeypatch)
+    setting_reads: list[int] = []
+
+    async def read(path: str, headers: dict[str, str]):
+        statements.clear()
+        response = await scenario.client.get(f"/api/tools/agents/{path}", headers=headers)
+        assert response.status_code == 200
+        setting_reads.append(sum("FROM tenant_settings" in statement for statement in statements))
+        return response.json()
+
+    listed = await read(f"{scenario.agent.id}/with-config", scenario.headers)
+    other_listed = await read(f"{other_agent.id}/with-config", other_headers)
+    category = await read(f"{scenario.agent.id}/category-config/qa_tools", scenario.headers)
+
+    assert setting_reads == [1, 1, 1]
+    assert [(row["name"], row["global_config"]) for row in listed] == [
+        ("read_webpage", {}),
+        ("vercel_deploy", {"region": "eu", "api_key": "****1111"}),
+        ("z_company_lookup", {"region": "own-row"}),
+    ]
+    assert [(row["name"], row["global_config"]) for row in other_listed] == [
+        ("read_webpage", {}),
+        ("vercel_deploy", {"region": "us", "api_key": "****2222"}),
+    ]
+    assert category["global_config"] == {"region": "eu", "api_key": "****1111"}
