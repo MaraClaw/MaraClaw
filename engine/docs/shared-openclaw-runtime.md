@@ -252,8 +252,13 @@ Skill Workshop off, see `guest-containers.md`), and drops the retired embedding-
 `memory.search` and `agents.defaults.memorySearch` from existing configs. Knowledge grants
 memory only to a session with a durable chat type: every MaraClaw session is a direct,
 owner-private session, so all users of one agent share that agent's single Knowledge vault.
-A fact one user's turn saves is visible to every other user of the same agent. Retrieval is
-keyword search (SQLite FTS5); no embedding service is involved. Native `web_search` and
+A fact one user's turn saves is visible to every other user of the same agent. To keep it clear
+whose fact it is, `build_identity_context` adds the line `- Knowledge attribution for this customer:
+<name> (user <first 8 characters of the ID>)` to every turn with a bound sender, and the guest image's
+`knowledge-guard` saves the customer's words under that name whatever the model wrote. The guard matches the
+wording exactly, so change both sides together. Task goals carry no identity context and keep the model's name, and
+a correction made with `knowledge_correct` from the user's own words is always attributed to `User` by Knowledge itself.
+Retrieval is keyword search (SQLite FTS5); no embedding service is involved. Native `web_search` and
 `web_fetch` are denied and disabled: agents use the Tavily skills, which call the engine's
 Tavily proxy, and pass the pages they fetched to `deep_research` as documents.
 
