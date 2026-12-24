@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
+from tests.chat_authorization_fixtures import pin_agent_projection
 
 from app.api import agents
 from app.core import permissions
@@ -168,6 +170,173 @@ async def test_tenant_check_precedes_creator_admin_company_and_grants(
     assert permissions.decide_agent_access(viewer, agent, grants) is None
     rows.assert_not_awaited()
     department.assert_not_awaited()
+
+
+def _pin_detail_reads(
+    monkeypatch: pytest.MonkeyPatch, agent: AgentRecord | None, *, current: UserRecord, transfer_pending: bool = False
+) -> tuple[AsyncMock, AsyncMock]:
+    """The two reads ahead of any grant row: the agent with its transfer gate, then the member read again."""
+    agent_read = pin_agent_projection(monkeypatch, agent, transfer_pending=transfer_pending)
+    user_read = AsyncMock(return_value=current)
+    monkeypatch.setattr(permissions.user_dao, "get", user_read)
+    return agent_read, user_read
+
+
+async def _refusal(viewer: UserRecord, agent_id: UUID) -> tuple[int, object]:
+    with pytest.raises(HTTPException) as refused:
+        _ = await permissions.check_agent_access_with_reason(viewer, agent_id)
+    return refused.value.status_code, refused.value.detail
+
+
+async def test_detail_access_refuses_a_login_inactive_user_before_any_read(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given login data that already says the member is inactive.
+    viewer, agent, _grants, rows, _department = policy
+    viewer = replace(viewer, is_active=False)
+    agent_read, user_read = _pin_detail_reads(monkeypatch, agent, current=viewer)
+    # When the detail access is decided.
+    refused = await _refusal(viewer, agent.id)
+    # Then it is refused before the agent, the user or any grant is read.
+    assert refused == (403, "User is inactive")
+    agent_read.assert_not_awaited()
+    user_read.assert_not_awaited()
+    rows.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("found", "transfer_pending", "status_code"), [(True, True, 423), (False, True, 423), (False, False, 404)]
+)
+async def test_detail_access_refuses_a_pending_transfer_ahead_of_a_missing_agent(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch, found: bool, transfer_pending: bool, status_code: int
+) -> None:
+    # Given a pending transfer cleanup, with or without its agent row, or just a missing agent.
+    viewer, agent, _grants, rows, _department = policy
+    _ = _pin_detail_reads(monkeypatch, agent if found else None, current=viewer, transfer_pending=transfer_pending)
+    # When the detail access is decided.
+    refused_status, _detail = await _refusal(viewer, agent.id)
+    # Then the gate is reported ahead of the missing row, and no grant is read.
+    assert refused_status == status_code
+    rows.assert_not_awaited()
+
+
+@pytest.mark.parametrize("barred", ["private", "other_company", "no_grant", "inactive_on_second_read"])
+async def test_detail_access_refuses_everyone_without_access(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch, barred: str
+) -> None:
+    # Given a custom agent whose direct grant is voided by one other rule, or is missing.
+    viewer, agent, grants, _rows, department = policy
+    department.return_value = False
+    agent = replace(agent, access_mode=AgentSharingMode.CUSTOM)
+    current = viewer
+    if barred == "private":
+        agent = replace(agent, access_mode=AgentSharingMode.PRIVATE)
+    elif barred == "other_company":
+        agent = replace(agent, tenant_id=uuid4())
+    elif barred == "inactive_on_second_read":
+        current = replace(viewer, is_active=False)
+    if barred != "no_grant":
+        grants.append(AgentPermissionRecord(uuid4(), agent.id, PermissionGrantScope.USER, viewer.id))
+    _ = _pin_detail_reads(monkeypatch, agent, current=current)
+    # When the detail access is decided.
+    refused = await _refusal(viewer, agent.id)
+    # Then each case is a 403.
+    assert refused == (403, "User is inactive" if barred == "inactive_on_second_read" else "No access to this agent")
+
+
+@pytest.mark.parametrize("level", list(PermissionAccessLevel))
+async def test_detail_access_of_an_expired_agent_refuses_use_and_opens_for_manage(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch, level: PermissionAccessLevel
+) -> None:
+    # Given an expired agent shared directly at one level.
+    viewer, agent, grants, _rows, _department = policy
+    agent = replace(agent, access_mode=AgentSharingMode.CUSTOM, is_expired=True)
+    grants.append(AgentPermissionRecord(uuid4(), agent.id, PermissionGrantScope.USER, viewer.id, level))
+    _ = _pin_detail_reads(monkeypatch, agent, current=viewer)
+    # When the detail access is decided, then only a manager still opens it.
+    if level == PermissionAccessLevel.MANAGE:
+        access = await permissions.check_agent_access_with_reason(viewer, agent.id)
+        assert access.decision == AgentAccessDecision(level, AgentAccessReason.DIRECT)
+    else:
+        refused_status, _detail = await _refusal(viewer, agent.id)
+        assert refused_status == 403
+
+
+async def test_detail_access_judges_grants_by_the_user_read_again(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given login data that still names the agent's company for a member who has since moved.
+    viewer, agent, grants, rows, _department = policy
+    agent = replace(agent, access_mode=AgentSharingMode.CUSTOM)
+    grants.append(
+        AgentPermissionRecord(uuid4(), agent.id, PermissionGrantScope.USER, viewer.id, PermissionAccessLevel.MANAGE)
+    )
+    _, user_read = _pin_detail_reads(monkeypatch, agent, current=replace(viewer, tenant_id=uuid4()))
+    # When the detail access is decided.
+    refused = await _refusal(viewer, agent.id)
+    # Then the company found by the second read decides, ahead of any grant.
+    assert refused == (403, "No access to this agent")
+    user_read.assert_awaited_once_with(viewer.id)
+    rows.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "reason", [AgentAccessReason.CREATOR, AgentAccessReason.ADMINISTRATOR, AgentAccessReason.COMPANY]
+)
+async def test_detail_access_settles_from_user_and_agent_without_reading_rows(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch, reason: AgentAccessReason
+) -> None:
+    # Given a viewer whom the user and the agent row alone decide.
+    viewer, agent, _grants, rows, department = policy
+    if reason == AgentAccessReason.CREATOR:
+        agent = replace(agent, creator_id=viewer.id)
+    elif reason == AgentAccessReason.ADMINISTRATOR:
+        viewer = replace(viewer, role=UserRole.ORG_ADMIN)
+        agent = replace(agent, access_mode=AgentSharingMode.CUSTOM)
+    _, user_read = _pin_detail_reads(monkeypatch, agent, current=viewer)
+    # When the detail access is decided.
+    access = await permissions.check_agent_access_with_reason(viewer, agent.id)
+    # Then no grant row is needed and the member is not read again.
+    assert (access.agent, access.decision.reason, access.permissions) == (agent, reason, None)
+    user_read.assert_not_awaited()
+    rows.assert_not_awaited()
+    department.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", [AgentAccessReason.DIRECT, AgentAccessReason.DEPARTMENT, AgentAccessReason.COMPANY])
+async def test_detail_access_returns_the_rows_its_decision_read(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch, reason: AgentAccessReason
+) -> None:
+    # Given a decision that needs grant rows; the legacy company agent has none.
+    viewer, agent, grants, rows, _department = policy
+    if reason == AgentAccessReason.COMPANY:
+        agent = replace(agent, company_access_level="")
+    else:
+        agent = replace(agent, access_mode=AgentSharingMode.CUSTOM)
+        scope = PermissionGrantScope.USER if reason == AgentAccessReason.DIRECT else PermissionGrantScope.DEPARTMENT
+        grants.append(AgentPermissionRecord(uuid4(), agent.id, scope, viewer.id))
+    _, user_read = _pin_detail_reads(monkeypatch, agent, current=viewer)
+    # When the detail access is decided.
+    access = await permissions.check_agent_access_with_reason(viewer, agent.id)
+    # Then those rows come back with the decision, an empty list included, from one read each.
+    assert access.decision.reason == reason
+    assert access.permissions == grants
+    user_read.assert_awaited_once_with(viewer.id)
+    rows.assert_awaited_once_with(agent.id)
+
+
+async def test_permissions_route_does_not_read_an_empty_grant_list_again(
+    policy: Policy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a legacy company agent whose decision reads the grant rows and finds none.
+    viewer, agent, _grants, rows, _department = policy
+    agent = replace(agent, company_access_level="")
+    _ = _pin_detail_reads(monkeypatch, agent, current=viewer)
+    # When the viewer asks for the agent's permissions.
+    response = await agents.get_agent_permissions(agent.id, viewer)
+    # Then the empty list is the answer and it was read once.
+    assert (response["user_access"], response["effective_access_level"]) == ([], "use")
+    rows.assert_awaited_once_with(agent.id)
 
 
 @dataclass(frozen=True, slots=True)
