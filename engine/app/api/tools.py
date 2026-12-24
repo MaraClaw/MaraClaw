@@ -837,10 +837,11 @@ async def get_category_config(
         agent_tenant_id=agent.tenant_id,
         assigned_tool_ids=[uuid.UUID(tid) for tid in assignments],
     )
+    company_configs = await _company_tool_configs(all_cat_tools, agent.tenant_id)
     raw_global: JsonObject = {}
     cat_schema: Mapping[str, object] | None = None
     for ct in all_cat_tools:
-        company_config = await get_tool_company_config(ct, agent.tenant_id)
+        company_config = company_configs[ct.id]
         if company_config:
             cat_schema = ct.config_schema
             raw_global = company_config
