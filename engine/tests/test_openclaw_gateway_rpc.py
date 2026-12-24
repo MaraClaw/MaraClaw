@@ -1429,6 +1429,16 @@ async def test_every_native_turn_rebuilds_identity_from_stored_records(monkeypat
         named = {user.display_name for user in (first, second, creator) if user.display_name in prompt}
         assert named == ({sender.display_name} if sender else set())
         assert (str(sender.id) in prompt) if sender else all(str(user.id) not in prompt for user in turn.users.values())
+        # The guest image's knowledge-guard reads this exact line and saves the customer's facts under that name.
+        speakers = [
+            line for line in prompt.splitlines() if line.startswith("- Knowledge attribution for this customer: ")
+        ]
+        expected = (
+            [f"- Knowledge attribution for this customer: {sender.display_name} (user {str(sender.id)[:8]})"]
+            if sender
+            else []
+        )
+        assert speakers == expected
 
 
 @pytest.mark.asyncio

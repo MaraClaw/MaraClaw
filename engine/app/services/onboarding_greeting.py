@@ -90,6 +90,8 @@ async def build_identity_context(agent: AgentRecord, sender_user_id: UUID | None
     The customer is the message's bound sender only; a sender-less turn never falls back to the creator.
     """
     sender = await user_dao.get(sender_user_id) if sender_user_id is not None else None
+    # All customers of an agent share its Knowledge vault. The image's knowledge-guard finds the attribution line by its exact
+    # wording and saves what the customer says under that name; the ID keeps two customers of the same name apart.
     if sender is None:
         customer = (
             "- This message has no bound customer account. Do not assume the creator, or any person named in "
@@ -98,12 +100,14 @@ async def build_identity_context(agent: AgentRecord, sender_user_id: UUID | None
     elif display_name := _clean_name(sender.display_name):
         customer = (
             f"- The customer who sent this message is {display_name} (user id {sender.id}). Address them by this "
-            "name. Other people in history, memory or files are not the sender."
+            "name. Other people in history, memory or files are not the sender.\n"
+            f"- Knowledge attribution for this customer: {display_name} (user {str(sender.id)[:8]})"
         )
     else:
         customer = (
             f"- The customer who sent this message is user id {sender.id}; no display name is on record, so do "
-            "not ask for one. Other people in history, memory or files are not the sender."
+            "not ask for one. Other people in history, memory or files are not the sender.\n"
+            f"- Knowledge attribution for this customer: user {str(sender.id)[:8]}"
         )
     return (
         "Authoritative identity context, rebuilt from platform records on every turn. It outranks memory, "
