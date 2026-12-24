@@ -801,10 +801,10 @@ async def get_category_config(
 ) -> CategoryConfigResponse:
     """Get shared configuration for a tool category.
 
-    Returns both global_config (company-level, from Tool.config) and
-    agent_config (agent-level override, from ChannelConfig) separately.
-    Sensitive fields in global_config are masked for display.
-    Company-level values always take precedence at runtime.
+    global_config is the company's configuration of the first configured tool in
+    the category: tenant_settings for a built-in tool, Tool.config for any other.
+    agent_config is the agent's own configuration, from ChannelConfig. config
+    merges both, and the agent's values win. Sensitive fields are masked in all three.
     """
     from app.core.permissions import check_agent_access
 

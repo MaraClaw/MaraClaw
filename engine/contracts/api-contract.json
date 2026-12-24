@@ -54334,7 +54334,7 @@
         ]
       },
       "get": {
-        "description": "Get shared configuration for a tool category.\n\nReturns both global_config (company-level, from Tool.config) and\nagent_config (agent-level override, from ChannelConfig) separately.\nSensitive fields in global_config are masked for display.\nCompany-level values always take precedence at runtime.",
+        "description": "Get shared configuration for a tool category.\n\nglobal_config is the company's configuration of the first configured tool in\nthe category: tenant_settings for a built-in tool, Tool.config for any other.\nagent_config is the agent's own configuration, from ChannelConfig. config\nmerges both, and the agent's values win. Sensitive fields are masked in all three.",
         "operationId": "get_2f6170692f746f6f6c732f6167656e74732f7b6167656e745f69647d2f63617465676f72792d636f6e6669672f7b63617465676f72797d",
         "parameters": [
           {
