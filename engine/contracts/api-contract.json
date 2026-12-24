@@ -54723,7 +54723,7 @@
     },
     "/api/tools/agents/{agent_id}/with-config": {
       "get": {
-        "description": "Get agent's enabled tools with per-agent config info and config_schema for settings UI.\n\nBoth global_config and agent_config are decrypted before returning.\nFor global_config, sensitive fields are masked (e.g. \"sk-****abcd\") so the\nfrontend can show that a company key is configured without exposing it.\n\nSpecial handling: some tools (Jina) store their API key in system_settings\nrather than Tool.config. We resolve those as part of the global config so\nthe agent-level UI can show the inherited key hint.",
+        "description": "Get agent's enabled tools with per-agent config info and config_schema for settings UI.\n\nglobal_config is the company's configuration: tenant_settings for a built-in\ntool, Tool.config for any other. Sensitive fields are masked in global_config\nand agent_config (e.g. \"****abcd\"), so the frontend can show that a key is\nconfigured without exposing it.",
         "operationId": "get_2f6170692f746f6f6c732f6167656e74732f7b6167656e745f69647d2f776974682d636f6e666967",
         "parameters": [
           {

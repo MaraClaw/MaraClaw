@@ -685,13 +685,10 @@ async def get_agent_tools_with_config(
 ) -> list[AgentToolWithConfigResponse]:
     """Get agent's enabled tools with per-agent config info and config_schema for settings UI.
 
-    Both global_config and agent_config are decrypted before returning.
-    For global_config, sensitive fields are masked (e.g. "sk-****abcd") so the
-    frontend can show that a company key is configured without exposing it.
-
-    Special handling: some tools (Jina) store their API key in system_settings
-    rather than Tool.config. We resolve those as part of the global config so
-    the agent-level UI can show the inherited key hint.
+    global_config is the company's configuration: tenant_settings for a built-in
+    tool, Tool.config for any other. Sensitive fields are masked in global_config
+    and agent_config (e.g. "****abcd"), so the frontend can show that a key is
+    configured without exposing it.
     """
     _ = await check_agent_access(current_user, agent_id)
     from app.services.agent_tools import _agent_has_feishu
