@@ -1,7 +1,8 @@
 """Avatars of accounts and agents: the built-in ones, what an upload becomes, and the transaction that sets one."""
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Final
@@ -38,19 +39,26 @@ class AvatarImageError(Exception):
     """The upload cannot become an avatar. The message is meant for the person who sent it."""
 
 
-def render_avatar(data: bytes) -> bytes:
-    """The upload's middle square, upright and small, re-encoded so that nothing but pixels is kept."""
+@contextmanager
+def _opened_upload(data: bytes) -> Generator[Image.Image]:
+    """The uploaded picture, its size checked from the header before anything decodes the pixels."""
     try:
         with Image.open(BytesIO(data), formats=_FORMATS) as image:
             if max(image.size) > MAX_SIDE_PIXELS:
                 raise AvatarImageError(_TOO_LARGE)
-            upright = ImageOps.exif_transpose(image).convert("RGBA")
+            yield image
     except AvatarImageError:
         raise
     except Image.DecompressionBombError as exc:
         raise AvatarImageError(_TOO_LARGE) from exc
     except Exception as exc:  # Pillow's decoders raise many types for a broken file.
         raise AvatarImageError(_UNREADABLE) from exc
+
+
+def render_avatar(data: bytes) -> bytes:
+    """The upload's middle square, upright and small, re-encoded so that nothing but pixels is kept."""
+    with _opened_upload(data) as image:
+        upright = ImageOps.exif_transpose(image).convert("RGBA")
     square = ImageOps.fit(upright, (AVATAR_PIXELS, AVATAR_PIXELS), Image.Resampling.LANCZOS)
     output = BytesIO()
     square.save(output, "WEBP", quality=85)
