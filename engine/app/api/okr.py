@@ -26,7 +26,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
 from app.api.auth import get_current_user
 from app.core.domain.channels import ChannelType
-from app.core.domain.okr import KeyResultStatus
+from app.core.domain.okr import KeyResultStatus, MemberType
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject, object_mapping_from, str_from_row, uuid_from_row
 from app.core.logging import logger
@@ -841,11 +841,11 @@ async def upsert_member_daily_report(
         upsert_member_daily_report as _upsert,
     )
 
-    target_member_type = body.member_type or "user"
+    target_member_type = body.member_type or MemberType.USER
     target_member_id = uuid.UUID(body.member_id) if body.member_id not in (None, "") else user.id
 
     if getattr(user, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN) and (
-        target_member_type != "user" or target_member_id != user.id
+        target_member_type != MemberType.USER or target_member_id != user.id
     ):
         raise HTTPException(403, "You can only submit your own daily report")
 
