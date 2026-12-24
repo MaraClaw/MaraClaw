@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-import { invitationEmailSchema, type InviteUsersRequest } from './invitations-api.ts'
+import { INVITATION_EMAILS_MAX, invitationEmailSchema, type InviteUsersRequest } from './invitations-api.ts'
 
 export const INVITATION_TTL_DAYS = 14
 export const invitationDraftSchema = z.object({
@@ -10,7 +10,12 @@ export const invitationDraftSchema = z.object({
       context.addIssue({ code: 'custom', message: 'Enter valid email addresses separated by semicolons, with no empty entries.' })
       return z.NEVER
     }
-    return [...new Set(parsed.data)]
+    const recipients = [...new Set(parsed.data)]
+    if (recipients.length > INVITATION_EMAILS_MAX) {
+      context.addIssue({ code: 'custom', message: 'Invite at most 100 people at a time.' })
+      return z.NEVER
+    }
+    return recipients
   }),
   ttl_days: z.number({ error: 'Enter a whole number of days.' }).int('Enter a whole number of days.')
     .min(1, 'Use at least 1 day.').max(INVITATION_TTL_DAYS, 'Use 14 days or fewer.'),

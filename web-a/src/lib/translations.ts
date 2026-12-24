@@ -684,6 +684,7 @@ export const vietnamese = {
   'Enter a whole number of days.': 'Nhập số ngày nguyên.',
   'Use at least 1 day.': 'Chọn ít nhất 1 ngày.',
   'Use 14 days or fewer.': 'Chọn tối đa 14 ngày.',
+  'Invite at most 100 people at a time.': 'Mỗi lần chỉ mời tối đa 100 người.',
   'Organization email is disabled or not configured. Configure organization SMTP in Settings, then try again.': 'Email tổ chức bị tắt hoặc chưa cấu hình. Cấu hình SMTP trong Cài đặt rồi thử lại.',
   'Organization email is disabled or not configured. Ask your organization’s genesis administrator to configure SMTP in Settings, then try again.': 'Email tổ chức bị tắt hoặc chưa cấu hình. Nhờ quản trị viên khởi tạo cấu hình SMTP trong Cài đặt rồi thử lại.',
   'Could not confirm the invitation was created. Check the history before trying again.': 'Không thể xác nhận lời mời đã được tạo. Kiểm tra lịch sử trước khi thử lại.',
