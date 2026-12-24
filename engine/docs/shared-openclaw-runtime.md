@@ -277,13 +277,21 @@ other schemas; Code Mode does not use it. Observed on that surface: with every K
 saved "remember this" to `MEMORY.md`, which Knowledge never reads; with `deep_research` deferred, a live turn had to
 build its nested `request` inside `dispatch_action`'s open `args`. All six calls put `budget` inside `sources` (the
 first also put `sources` beside `request`); the last three, sent after `tool_describe` returned the full schema, were
-`args` strings missing the `}` that closes `sources`. The guest image's `knowledge-soul.md` and `tavily-soul.md` give
-the matching Tool Search guidance. The config fingerprint prefix is `native-gateway-rpc-v4`; a different fingerprint
-rewrites the file.
+`args` strings missing the `}` that closes `sources`. The memory rules of the guest image's `knowledge-guard` and its
+`tavily-soul.md` give the matching Tool Search guidance. The config fingerprint prefix is `native-gateway-rpc-v4`; a
+different fingerprint rewrites the file.
 
 OpenClaw 2026.12.15 can expose up to eight priority Knowledge tools directly, depending on the
 space other plugins use. On the Tool Search surface keep the explicit exclusions above: a tool in the model's list
 must be called by name, not through `dispatch_action`.
+
+The guest image's `knowledge-guard` puts its memory rules into the system prompt of every user turn, so they no longer
+depend on a soul that points at `skills-soul.md`. It sends a `knowledge_remember` back until the turn has searched
+Knowledge, and when a turn that should have saved something did not, it queues a note for the session's next turn. After
+an agent's first save it creates OpenClaw's weekly Knowledge review as an automation in the guest: one model run per
+agent each Sunday, on the agent's primary model. That run is not an engine turn, so nothing about it, its model use
+included, reaches the engine's records. Setting `plugins.entries.knowledge.config.maintenance.enabled` to `false` before
+the first save prevents it, together with the nightly relink.
 
 For `knowledge_remember`, quote one continuous passage from the current user message in `excerpt`.
 Adding a speaker label that was not in the message causes the save to fail, both in Code Mode and with
