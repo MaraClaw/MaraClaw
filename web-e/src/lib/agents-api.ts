@@ -108,15 +108,6 @@ export async function updateAgentPermissions(
   await apiRequest(`/api/agents/${agentId}/permissions`, { method: 'PUT', body })
 }
 
-export async function listPermissionCandidates(
-  agentId: string,
-): Promise<Array<{ id: string; name?: string; email?: string }>> {
-  const data = await apiRequest<{ users?: Array<{ id: string; name?: string; email?: string }> }>(
-    `/api/agents/${agentId}/permissions/candidates`,
-  )
-  return data.users ?? []
-}
-
 const CANDIDATES_PAGE_SIZE = 50
 
 /** One page of the people the agent can be shared with or handed over to, by name; `cursor` is the engine's opaque position. */
