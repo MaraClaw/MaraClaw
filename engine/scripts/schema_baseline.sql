@@ -3033,6 +3033,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_
 -- Serves the newest-first agent listing of every status (gateway_message_dao.list_recent).
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_messages_agent_created
     ON gateway_messages (agent_id, created_at DESC NULLS LAST)$ddl$);
+-- Serves the reads of a lane's newest message in any status (personal_burst_dao.next_created_at and
+-- gateway_message_dao.latest_for_conversation).
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_messages_lane
+    ON gateway_messages (agent_id, conversation_id, created_at, id)$ddl$);
 -- Serves gateway_message_dao.reclaim_completed_before. Reclaiming clears result, so a reclaimed row leaves the index
 -- and an idle batch reads only completed rows still inside the window or kept for a pending relay.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_messages_completed_at
