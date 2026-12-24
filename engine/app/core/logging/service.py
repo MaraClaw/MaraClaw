@@ -179,6 +179,8 @@ class LoggingService:
         color: bool | None = None,
         sink: Sink | None = None,
     ) -> None:
+        # Records already queued belong to the sink and the format they were logged under.
+        self.flush()
         if level is not None:
             self._min_level = coerce_level(level)
         if sink is not None:
