@@ -458,7 +458,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
         from app.core.acl_locks import lock_agent, lock_tenants
 
         async with self.session() as db:
-            await lock_tenants(db, (agent.tenant_id,))
+            await lock_tenants(db, (agent.tenant_id,), shared=True)
             await lock_agent(db, agent.id, agent.tenant_id)
             row = await db.fetchone(
                 "UPDATE agents SET status = CASE WHEN EXISTS (SELECT 1 FROM agent_start_operations o "
