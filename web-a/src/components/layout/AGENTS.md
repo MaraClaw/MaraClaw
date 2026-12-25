@@ -40,6 +40,8 @@ Scope: console navigation, notification entry point and shared screen chrome.
 9. `SectionRail` items with `to` use `NavLink` and router-derived active state.
    Others call `onSelect(item.id)` through `SectionRailButton`; without `onSelect`, omit them.
    `itemProps` applies only to the button branch.
+   Items are `w-20` on phones, so several show at once, and fill the rail from `md`. The rail scrolls its current item
+   into view through `lib/reveal-in-rail.ts`, as the shell's mobile nav does.
 10. Preserve reduced-motion branches: `AuthShell` suppresses entrance motion;
     `NavIcon` renders one `<img>` without framer-motion; a state change remounts it with a `motion-safe:` CSS enter,
     so reduced motion and first paint show the plain image.
