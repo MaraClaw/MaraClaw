@@ -4084,6 +4084,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_sc
     ON agent_schedule_manual_runs (lease_expires_at, created_at, id) WHERE finished_at IS NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_schedule
     ON agent_schedule_manual_runs (schedule_id)$ddl$);
+-- Serves ON DELETE CASCADE from agents.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_agent_id
+    ON agent_schedule_manual_runs (agent_id)$ddl$);
 
 CREATE TABLE IF NOT EXISTS agent_deletion_requests (
     id UUID PRIMARY KEY,

@@ -115,6 +115,7 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_personal_burst_inputs_notice_id",
         "ix_personal_burst_batches_agent_id",
         "ix_personal_busy_notices_agent_id",
+        "ix_agent_schedule_manual_runs_agent_id",
         "ix_agent_agent_relationships_target_agent_id",
         "ix_agent_tools_tool_id",
         "ix_tasks_origin_session_id",
