@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createServer } from 'vite'
 import { bounded, listPath, makeFixture, responseBarrier } from './admission-fixture.browser.mjs'
+import { profileArgs } from './owned-chromium.mjs'
 
 export const exact = (text) => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'u')
 export const button = (page, name) => name === 'Refresh requests' || name === 'Back to requests' ? page.locator(`button[aria-label="${name}"]`).last() : page.locator('button:not([aria-label])').filter({ hasText: exact(name) }).last()
@@ -159,7 +160,7 @@ export async function runBrowser(exercise) {
       }],
     })
     await server.listen(); checkInterrupted(); verify('real backend proxy disabled', receipt.transport.proxyDisabled)
-    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', `--user-data-dir=${profile}`], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
+    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', ...profileArgs(profile)], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
     checkInterrupted()
     await exercise({ scenario, capture, verify, receipt })
     verify('all response barriers released', receipt.cleanup.barriersReleased, receipt.cleanup.barriersCreated)
