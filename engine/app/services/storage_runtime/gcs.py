@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING, ClassVar, Final, assert_never, override
 
 from botocore.exceptions import ClientError
 
-from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
+from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition, deleted_result
 from app.services.storage_runtime.quota_conditional import Payload, absent_is_creation
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.s3_connection import S3Client
 from app.services.storage_runtime.s3_types import client_error_response, mapping_items
 from app.services.storage_runtime.upload_source import UploadSource
+from app.services.storage_runtime.utils import normalize_storage_key
 
 if TYPE_CHECKING:
     from app.services.storage_runtime.gcs_client import GCSClient
@@ -220,7 +221,9 @@ class GCSStorageBackend(S3StorageBackend):
         generation = _matched_generation(condition)
         if generation is None:
             return await super().delete_if_match(key, condition=condition)
-        return await self._decided(key, await self.delete_if_generation(key, generation))
+        if await self.delete_if_generation(key, generation):
+            return deleted_result(normalize_storage_key(key))
+        return await self._decided(key, False)
 
     async def _decided(self, key: str, applied: bool) -> ConditionalWriteResult:
         """The answer to a send the provider matched itself: applied, or refused because the version moved on."""

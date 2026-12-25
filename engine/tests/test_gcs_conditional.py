@@ -207,7 +207,7 @@ async def test_a_matching_version_is_sent_as_the_providers_own_generation_match(
     assert result.ok
     assert not result.conflict
     read = ["head_object"] if isinstance(backend, ManagedGCSStorageBackend) else []
-    answer = [] if read and operation == "delete" else ["head_object"]
+    answer = [] if operation == "delete" else ["head_object"]
     assert provider.names == [*read, SEND[operation], *answer]
     sent = next(arguments for name, arguments in provider.calls if name == SEND[operation])
     assert sent["generation_match"] == held
