@@ -88,6 +88,7 @@ export async function installSyntheticApi(context: BrowserContext, baseURL: stri
     else if (method === 'GET' && path === '/api/notifications/unread-count') body = { unread_count: 0 }
     else if (method === 'GET' && path === '/api/admin/search-analytics/summary') body = { scope: 'system' }
     else if (method === 'GET' && path === '/api/admin/search-analytics/orgs') body = []
+    else if (method === 'GET' && path === '/api/admin/tavily-keys') body = []
     else if (method === 'GET' && path === `/api/tenants/${company.id}/email-domains`) body = []
     else if (method === 'GET' && path === `/api/admin/companies/${company.id}/agent-sections`) body = { sections: ['chat', 'files'], hidden_sections: [] }
     else if (method === 'GET' && path === '/api/organization-plans') body = { plans: [] }
