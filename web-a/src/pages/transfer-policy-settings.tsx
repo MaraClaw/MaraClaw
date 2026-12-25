@@ -13,7 +13,7 @@ import { useAuth, useSessionCurrent } from '@/hooks/use-auth'
 import { useSessionMutation } from '@/hooks/use-session-mutation'
 import { ApiError } from '@/lib/http'
 import { fetchTransferPolicy, updateTransferPolicy, type TransferPolicy } from '@/lib/transfer-policy-api'
-import { formatMinorAmount, transferPolicyDraftSchema, transferPolicyToDraft } from './transfer-policy-form'
+import { formatFee, transferPolicyDraftSchema, transferPolicyToDraft } from './transfer-policy-form'
 import { useTranslation } from '@/hooks/use-translation'
 
 const policyKey = ['admin-transfer-policy'] as const
@@ -58,7 +58,7 @@ export function TransferPolicySettings() {
 }
 
 function TransferPolicyForm({ policy }: { readonly policy: TransferPolicy }) {
-  const { t, owned, number } = useTranslation()
+  const { t, owned, locale } = useTranslation()
   const id = useId()
   const queryClient = useQueryClient()
   const isSessionCurrent = useSessionCurrent()
@@ -94,7 +94,7 @@ function TransferPolicyForm({ policy }: { readonly policy: TransferPolicy }) {
       <section aria-labelledby={`${id}-saved`} className="rounded-xl border border-border bg-background p-4">
         <h3 id={`${id}-saved`} className="text-sm font-semibold">{t('Current saved policy')}</h3>
         <dl className="mt-3 flex flex-col gap-3 text-sm">
-          <div><dt className="text-muted-foreground">{t('Transfer fee')}</dt><dd className="mt-1 font-medium tabular-nums">{policy.currency} {number(Number(formatMinorAmount(policy.fee_amount_minor, policy.currency)), { maximumFractionDigits: 3 })}</dd></div>
+          <div><dt className="text-muted-foreground">{t('Transfer fee')}</dt><dd className="mt-1 font-medium tabular-nums">{policy.currency} {formatFee(policy.fee_amount_minor, policy.currency, locale)}</dd></div>
           <div><dt className="text-muted-foreground">{t('Payment instructions')}</dt><dd className="mt-1 whitespace-pre-wrap leading-relaxed">{policy.instructions}</dd></div>
         </dl>
       </section>
