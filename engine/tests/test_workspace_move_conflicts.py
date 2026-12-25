@@ -308,6 +308,30 @@ async def test_a_file_moves_into_an_existing_folder_under_its_own_name(
     assert effects.operations == [(DRAFT, "move_source"), ("workspace/archive/draft.md", "move_destination")]
 
 
+async def test_a_move_that_landed_is_recorded_without_reading_storage_again(
+    workspace: Callable[[dict[str, bytes]], Workspace], effects: Effects, monkeypatch: pytest.MonkeyPatch
+):
+    world = workspace({DRAFT: b"the draft", REPORT: b"yesterday's report"})
+
+    async def refuse(key: str, _max_bytes: int, *, offset: int | None = None) -> bytes:
+        raise OSError(f"storage stopped answering reads: {key} {offset}")
+
+    async def reads_start_to_fail() -> None:
+        monkeypatch.setattr(world.storage, "read_bytes_bounded", refuse)
+
+    world.storage.rivals["delete"] = reads_start_to_fail
+
+    result = await world.move(overwrite=True)
+
+    assert result.ok is True
+    assert world.held == {REPORT: b"the draft"}
+    assert effects.invalidated == [(DRAFT, REPORT)]
+    assert [(revision["before_content"], revision["after_content"]) for revision in effects.revisions] == [
+        ("the draft", None),
+        ("yesterday's report", "the draft"),
+    ]
+
+
 @pytest.mark.parametrize("report", [None, b"yesterday's report"], ids=["absent", "present"])
 async def test_a_move_publishes_with_the_versions_it_read_and_removes_only_the_copied_source(
     workspace: Callable[[dict[str, bytes]], Workspace], effects: Effects, report: bytes | None

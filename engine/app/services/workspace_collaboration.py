@@ -585,6 +585,9 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     destination_before = (
         await read_revision_text(storage, move.destination_key) if destination_version.exists else RevisionText()
     )
+    # The copy holds the source's bytes, so its text is taken here: a read that fails after the move would report a
+    # finished move as failed, with nothing recorded.
+    destination_after = await read_revision_text(storage, move.source_key, stored_as=move.destination_key)
     request = CopyRequest(source_version, move.destination_key, destination_version)
     copied = (await storage.copy_batch_if_match([request]))[move.source_key]
     if not copied.ok:
@@ -592,7 +595,6 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
             return WorkspaceWriteResult(False, move.source, f"Conflict detected while moving {move.source}")
         return _replace_conflict(move.destination) if move.overwrite else _destination_exists(move.destination)
     removed = (await storage.delete_batch_if_match([source_version]))[move.source_key].ok
-    destination_after = await read_revision_text(storage, move.destination_key)
     return FileMove(source_before, destination_before, destination_after, removed)
 
 
@@ -749,9 +751,12 @@ async def _collect_tree_versions(storage: StorageBackend, root_key: str) -> list
     return versions
 
 
-async def read_revision_text(storage: StorageBackend, key: str) -> RevisionText:
-    """A file's text for a revision, read within ``MAX_REVISION_TEXT_BYTES``; a binary or larger file is omitted."""
-    if Path(key).suffix.lower() in BINARY_REVISION_EXTENSIONS:
+async def read_revision_text(storage: StorageBackend, key: str, *, stored_as: str | None = None) -> RevisionText:
+    """A file's text for a revision, read within ``MAX_REVISION_TEXT_BYTES``; a binary or larger file is omitted.
+
+    ``stored_as`` is the key a move gives the file: its suffix decides there whether the file is binary.
+    """
+    if Path(stored_as or key).suffix.lower() in BINARY_REVISION_EXTENSIONS:
         return RevisionText(omitted=True)
     try:
         data = await storage.read_bytes_bounded(key, MAX_REVISION_TEXT_BYTES)

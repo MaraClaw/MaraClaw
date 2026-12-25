@@ -2215,6 +2215,32 @@ async def test_a_move_captures_source_and_destination_text_only_within_the_revis
     )
 
 
+@pytest.mark.parametrize(
+    ("source_name", "destination_name", "before", "after"),
+    [("notes.md", "notes.bin", "words", None), ("notes.bin", "notes.md", None, "words")],
+)
+async def test_a_move_captures_each_sides_text_by_its_own_file_type(
+    monkeypatch, captured_revisions, source_name, destination_name, before, after
+):
+    agent_id = uuid.uuid4()
+    storage = MemoryStorageBackend({f"{agent_id}/workspace/{source_name}": b"words"})
+    monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: storage)
+
+    result = await workspace_collaboration.move_workspace_path(
+        agent_id=agent_id,
+        source_path=f"workspace/{source_name}",
+        destination_path=f"workspace/{destination_name}",
+        actor_type="user",
+        actor_id=agent_id,
+        enforce_human_lock=False,
+    )
+
+    assert result.ok is True
+    source, destination = captured_revisions
+    assert (source["before_content"], source["content_omitted"]) == (before, before is None)
+    assert (destination["after_content"], destination["content_omitted"]) == (after, after is None)
+
+
 async def test_a_new_file_and_a_missing_destination_are_not_marked_omitted(monkeypatch, captured_revisions):
     agent_id = uuid.uuid4()
     storage = MemoryStorageBackend({f"{agent_id}/workspace/a.txt": b"small"})
