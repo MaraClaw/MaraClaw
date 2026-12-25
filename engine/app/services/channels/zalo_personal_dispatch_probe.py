@@ -42,7 +42,7 @@ async def has_unsettled(connection: ZaloConnection) -> bool:
 async def settle_uncertain(current: ZaloConnection, dispatched: frozenset[UUID]) -> frozenset[UUID]:
     """Close dispatched sends the bridge left unanswered for 25 seconds as `uncertain`; return those still in flight.
 
-    A read by primary key finds them, because no index covers `dispatch_started`; only a silent one is written."""
+    A read by primary key finds them, because the child knows which sends it dispatched; only a silent one is written."""
     async with connection_ctx() as db:
         rows = [
             InFlight.model_validate(row)
