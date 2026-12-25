@@ -1,0 +1,164 @@
+"""The engine writes and reads an agent's folder beside its guest, so a link the guest plants there leads nowhere."""
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import pytest
+
+from app.records.agent import AgentRecord
+from app.services.agent_manager import _GuestModels, agent_manager
+from app.services.agent_tool_exec import tasks_tool
+from app.services.openclaw_keys import write_gateway_api_key
+from guest_config_fakes import (
+    HAND_OFF_FILES,
+    STALE_XAI,
+    STATE_DATABASE,
+    api_key_model,
+    guest_root,
+    subscription_model,
+    write_auth_store,
+)
+
+__all__ = ["guest_root"]
+
+AGENT, OTHER = UUID(int=1), UUID(int=2)
+GUEST = AgentRecord(id=AGENT, name="A", creator_id=uuid4())
+OTHER_CONFIG = json.dumps({"mcp": {"servers": {"theirs": {"url": "https://mcp.test", "headers": {"k": "secret"}}}}})
+
+
+@pytest.fixture
+def mine(guest_root: Path) -> Path:
+    """The first agent's empty folder, beside the folder of an agent of another company."""
+    theirs = guest_root / str(OTHER)
+    for name in ("soul.md", ".maraclaw-gateway-key", "tasks.json", *HAND_OFF_FILES):
+        (theirs / name).parent.mkdir(parents=True, exist_ok=True)
+        _ = (theirs / name).write_text("theirs")
+    _ = (theirs / "openclaw.json").write_text(OTHER_CONFIG)
+    write_auth_store(theirs, {"version": 1, "profiles": {"xai:default": STALE_XAI}})
+    folder = guest_root / str(AGENT)
+    folder.mkdir()
+    return folder
+
+
+def files(folder: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and not path.is_symlink()
+    }
+
+
+def plant(mine: Path, name: str) -> dict[str, bytes]:
+    """Link ``name`` in the first agent's folder to the same name in the other's; the other's files as they are now."""
+    link = mine / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(Path(*[".."] * len(Path(name).parts), str(OTHER), name))
+    assert link.exists()
+    return files(mine.parent / str(OTHER))
+
+
+def test_the_config_write_goes_through_no_name_the_guest_can_plant(mine: Path):
+    _ = (mine / "openclaw.json.tmp").symlink_to(f"../{OTHER}/soul.md")
+    before = files(mine.parent / str(OTHER))
+
+    path = agent_manager.write_guest_config(GUEST, primary=api_key_model("opus"))
+
+    assert path is not None
+    assert "anthropic/opus" in path.read_text()
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda: agent_manager.write_guest_config(GUEST, primary=api_key_model("opus")),
+        lambda: agent_manager._rehearse_guest_state(GUEST, _GuestModels(api_key_model("opus"), None)),
+    ],
+    ids=["write", "rehearsal"],
+)
+def test_a_config_linked_to_another_agents_is_neither_read_nor_replaced(mine: Path, write: Callable[[], object]):
+    before = plant(mine, "openclaw.json")
+
+    with pytest.raises(OSError, match="symbolic links"):
+        _ = write()
+
+    assert "openclaw.json" not in files(mine)
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize("name", ["credentials", "agents", "agents/main/agent", *HAND_OFF_FILES])
+def test_a_login_is_never_written_into_another_agents_folder(mine: Path, name: str):
+    before = plant(mine, name)
+
+    with pytest.raises(OSError, match=r"symbolic links|directory|non-file"):
+        agent_manager._sync_guest_oauth(mine, {"xai"}, subscription_model())
+
+    assert files(mine.parent / str(OTHER)) == before
+
+
+def test_the_hand_off_files_of_another_agent_are_neither_seen_nor_removed(mine: Path):
+    _ = plant(mine, "credentials")
+    before = plant(mine, "agents")
+
+    assert not agent_manager._handoff_files_exist(mine)
+    agent_manager._remove_oauth_handoff(mine)
+
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize(
+    ("linked", "left"),
+    [
+        ("agents", HAND_OFF_FILES[1]),
+        ("agents/main/agent", HAND_OFF_FILES[1]),
+        (HAND_OFF_FILES[0], HAND_OFF_FILES[1]),
+        ("credentials", HAND_OFF_FILES[0]),
+    ],
+)
+def test_a_link_at_one_hand_off_file_does_not_keep_the_other_beside_the_gateway(mine: Path, linked: str, left: str):
+    before = plant(mine, linked)
+    (mine / left).parent.mkdir(parents=True, exist_ok=True)
+    _ = (mine / left).write_text("mine")
+
+    agent_manager._remove_oauth_handoff(mine)
+
+    assert not (mine / left).exists()
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize("name", ["state", STATE_DATABASE])
+def test_the_logins_another_agent_stores_are_not_read(mine: Path, name: str):
+    _ = plant(mine, name)
+
+    assert agent_manager._stored_logins(mine) == {}
+
+
+def test_a_gateway_key_is_never_written_into_another_agents_file(mine: Path):
+    before = plant(mine, ".maraclaw-gateway-key")
+
+    with pytest.raises(OSError, match="symbolic links"):
+        write_gateway_api_key(GUEST, "oc-mine")
+
+    assert files(mine.parent / str(OTHER)) == before
+
+
+def test_a_new_gateway_key_replaces_the_old_one_and_is_private(mine: Path):
+    (mine / ".maraclaw-gateway-key").write_text("oc-a-much-longer-old-key")
+    (mine / ".maraclaw-gateway-key").chmod(0o644)
+
+    write_gateway_api_key(GUEST, " oc-mine\n")
+
+    assert (mine / ".maraclaw-gateway-key").read_text() == "oc-mine"
+    assert (mine / ".maraclaw-gateway-key").stat().st_mode & 0o777 == 0o600
+
+
+async def test_a_task_list_is_never_written_into_another_agents_file(mine: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(tasks_tool.task_dao, "list_for_agent", AsyncMock(return_value=[]))
+    before = plant(mine, "tasks.json")
+
+    await tasks_tool._sync_tasks_to_file(AGENT, mine)
+
+    assert files(mine.parent / str(OTHER)) == before
