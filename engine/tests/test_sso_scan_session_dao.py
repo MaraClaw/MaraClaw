@@ -10,13 +10,37 @@ from app.db.connection import Params, Row
 
 
 class RecordingConnection:
-    def __init__(self, row: Row | None) -> None:
+    def __init__(self, row: Row | None, *, rows: list[Row] | None = None) -> None:
         self.row = row
+        self.rows = rows or []
         self.calls: list[tuple[str, Params]] = []
 
     async def fetchone(self, query: str, params: Params = None) -> Row | None:
         self.calls.append((" ".join(query.split()), params))
         return self.row
+
+    async def fetchall(self, query: str, params: Params = None) -> list[Row]:
+        self.calls.append((" ".join(query.split()), params))
+        return self.rows
+
+
+async def test_purge_takes_one_bounded_batch_of_the_oldest_expired_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = RecordingConnection(None, rows=[{"id": uuid4()}, {"id": uuid4()}])
+    dao = SSOScanSessionDAO()
+
+    @asynccontextmanager
+    async def session() -> AsyncGenerator[RecordingConnection]:
+        yield connection
+
+    monkeypatch.setattr(dao, "session", session)
+    cutoff = datetime(2030, 1, 1, tzinfo=UTC)
+
+    assert await dao.purge_expired_before(expired_before=cutoff, limit=20) == 2
+
+    [(sql, params)] = connection.calls
+    assert "DELETE FROM sso_scan_sessions" in sql
+    assert "WHERE expires_at < %(cutoff)s ORDER BY expires_at LIMIT %(limit)s FOR UPDATE SKIP LOCKED" in sql
+    assert params == {"cutoff": cutoff, "limit": 20}
 
 
 @pytest.mark.parametrize("transition", ["authorize", "redeem", "expire", "mark_scanned"])
