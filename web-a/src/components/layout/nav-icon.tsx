@@ -13,6 +13,7 @@ const ICON_NAMES = [
   'clawbook',
   'kanban',
   'invitations',
+  'activity',
   'models',
   'tools',
   'account',
