@@ -1,7 +1,8 @@
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from functools import partial
 from uuid import UUID, uuid4
 
 from app.core.json_types import JsonObject, JsonValue
@@ -9,6 +10,7 @@ from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.db.session import connection_ctx
 from app.records.okr import CompanyReportRecord
 from app.services import okr_reporting as reporting
+from app.services.okr_report_failure import ReportModelsFailedError
 
 DAILY_SOURCE_CHAR_BUDGET = 60_000
 REPORT_CHAR_STEPS = (reporting.LLM_PROMPT_CHAR_LIMIT, 600, 300)
@@ -22,7 +24,7 @@ GROUPED_NOTE = (
 @dataclass(frozen=True, slots=True)
 class ReportInputs:
     content: str
-    payload: JsonObject
+    payloads: tuple[JsonObject, ...]
     submitted_count: int
     missing_count: int
     members: tuple[tuple[UUID, datetime | None, date], ...]
@@ -57,21 +59,26 @@ def _daily_forms(base: JsonObject, submitted: list[reporting.SubmittedDailyItem]
         yield {**base, "note": GROUPED_NOTE, "submitted_groups": groups}
 
 
-def _daily_payload(
+def _daily_payloads(
     header: JsonObject, submitted: list[reporting.SubmittedDailyItem], missing: list[reporting.MissingDailyItem]
-) -> JsonObject:
+) -> tuple[JsonObject, ...]:
+    """The forms of the source data that fit the budget, each shorter than the one before."""
     base: JsonObject = {
         **header,
         "submitted_count": len(submitted),
         "missing_count": len(missing),
         "missing_members": [item["display_name"] for item in missing],
     }
+    payloads: list[JsonObject] = []
+    limit = DAILY_SOURCE_CHAR_BUDGET
     payload = base
-    # If no form fits, the last one is still sent: a dropped name would be reported as a missing person.
     for payload in _daily_forms(base, submitted):
-        if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) <= DAILY_SOURCE_CHAR_BUDGET:
-            break
-    return payload
+        size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        if size <= limit:
+            payloads.append(payload)
+            limit = size - 1
+    # If no form fits, the last one is still sent: a dropped name would be reported as a missing person.
+    return tuple(payloads) or (payload,)
 
 
 async def _read_inputs(tenant_id: UUID, report_type: str, start: date, end: date) -> ReportInputs:
@@ -100,7 +107,7 @@ async def _read_inputs(tenant_id: UUID, report_type: str, start: date, end: date
                 submitted.append({"display_name": member.display_name, "content": row.content})
         submitted_count, missing_count = len(submitted), len(missing)
         content = reporting._build_company_daily_content(start, submitted_count, missing, submitted)
-        payload = _daily_payload(payload, submitted, missing)
+        payloads = _daily_payloads(payload, submitted, missing)
     else:
         reader = (
             company_report_dao.list_dailies_in_range
@@ -150,7 +157,32 @@ async def _read_inputs(tenant_id: UUID, report_type: str, start: date, end: date
             submitted_count=submitted_count,
             missing_count=missing_count,
         )
-    return ReportInputs(content, payload, submitted_count, missing_count, members, sources, roster, unrepresented)
+        payloads = (payload,)
+    return ReportInputs(content, payloads, submitted_count, missing_count, members, sources, roster, unrepresented)
+
+
+async def _write_content(
+    tenant_id: UUID,
+    report_type: str,
+    start: date,
+    end: date,
+    snapshot: ReportInputs,
+    models: reporting.ResolvedReportModels,
+) -> str:
+    """Let a model write the report; one that rejects the request is asked again with the next shorter source data."""
+    write = partial(
+        reporting._generate_llm_report_content, tenant_id, report_type, start, end, fallback_content=snapshot.content
+    )
+    *longer, shortest = snapshot.payloads
+    for payload in longer:
+        try:
+            return await write(payload, models=models)
+        except ReportModelsFailedError as failure:
+            if not failure.rejecting:
+                raise
+            primary, fallback = (*failure.rejecting, None)[:2]
+            models = replace(models, primary=primary, fallback=fallback)
+    return await write(shortest, models=models)
 
 
 async def generate_company_report(tenant_id: UUID, report_type: str, anchor: date) -> CompanyReportRecord:
@@ -174,15 +206,7 @@ async def generate_company_report(tenant_id: UUID, report_type: str, anchor: dat
         snapshot = await _read_inputs(tenant_id, report_type, start, end)
         models = await reporting._resolve_report_models(tenant_id)
 
-    content = await reporting._generate_llm_report_content(
-        tenant_id,
-        report_type,
-        start,
-        end,
-        snapshot.payload,
-        fallback_content=snapshot.content,
-        models=models,
-    )
+    content = await _write_content(tenant_id, report_type, start, end, snapshot, models)
 
     async with connection_ctx():
         await company_report_dao.lock_reporting(tenant_id)

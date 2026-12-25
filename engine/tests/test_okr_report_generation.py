@@ -799,3 +799,97 @@ async def test_a_roster_beyond_the_budget_still_names_everyone(
     groups = json.loads(source)["submitted_groups"]
     assert [name for group in groups for name in group["members"]] == list(reports)
     assert {len(text) for group in groups for _, text in _quotes(group["updates"])} == {100}
+
+
+LONG_REPORTS = {f"Member {number:03d}": "x" * 2000 for number in range(40)}
+
+
+def _report_lengths(source: str) -> set[int]:
+    """The lengths of the single reports in the source data."""
+    return {len(item["content"]) for item in json.loads(source)["submitted_reports"]}
+
+
+async def test_a_rejected_daily_request_is_sent_again_with_less_source_data(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 40 long reports that fit the budget and a model that takes only 20,000 characters of them
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    sent = _limited_models(monkeypatch, primary=20_000)
+
+    # When the daily report is generated
+    saved = await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then the reports are cut step by step until the model takes them, and its answer is published
+    assert [_report_lengths(source) for _, source in sent] == [{1200}, {600}, {300}]
+    assert [item["member_name"] for item in json.loads(sent[-1][1])["submitted_reports"]] == list(LONG_REPORTS)
+    assert "written by primary" in saved.content
+    assert saved.needs_refresh is False
+
+
+async def test_the_fallback_gets_the_full_source_data_before_any_report_is_cut(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a primary that takes little source data and a fallback that takes all of it
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    sent = _limited_models(monkeypatch, primary=20_000, fallback=sys.maxsize)
+
+    # When the daily report is generated
+    saved = await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then the fallback writes it from the uncut excerpts
+    assert [(name, _report_lengths(source)) for name, source in sent] == [("primary", {1200}), ("fallback", {1200})]
+    assert "written by fallback" in saved.content
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+async def test_only_a_model_that_rejected_the_request_is_asked_again(
+    status: int, store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a primary that is down and a fallback that rejects whatever it is sent
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    prior = report("daily", DAY, DAY, dirty=True)
+    store.reports[("daily", DAY, DAY)] = prior
+    rejection = LLMHTTPError(status, "input too long")
+    sent = _limited_models(monkeypatch, primary=TimeoutError("provider timeout"), fallback=rejection)
+
+    # When the daily report is generated
+    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then the primary was asked once and the fallback once per form, each shorter and still naming everyone
+    assert [name for name, _ in sent] == ["primary"] + ["fallback"] * 5
+    sizes = [len(source) for _, source in sent[1:]]
+    assert sizes == sorted(set(sizes), reverse=True)
+    groups = json.loads(sent[-1][1])["submitted_groups"]
+    assert [name for group in groups for name in group["members"]] == list(LONG_REPORTS)
+    # And the earlier report stays
+    assert store.reports[("daily", DAY, DAY)] == prior
+
+
+@pytest.mark.parametrize("failure", [LLMHTTPError(401, "bad key"), LLMHTTPError(503, "busy"), TimeoutError("slow")])
+async def test_other_failures_are_not_answered_with_less_source_data(
+    failure: Exception, store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a model that fails for a reason no shorter prompt can change
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    sent = _limited_models(monkeypatch, primary=failure)
+
+    # When the daily report is generated, Then it fails after one request
+    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+    assert len(sent) == 1
+
+
+async def test_a_rejected_request_is_never_repeated_unchanged(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given short reports, which no excerpt length cuts, and a model that takes nothing
+    await _submit_dailies(monkeypatch, store, dict.fromkeys(LONG_REPORTS, "x" * 50))
+    sent = _limited_models(monkeypatch, primary=0)
+
+    # When the daily report is generated
+    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then only the whole reports and one grouped form were sent
+    assert [list(json.loads(source))[-1] for _, source in sent] == ["submitted_reports", "submitted_groups"]
