@@ -535,6 +535,31 @@ async def test_delivered_page_walks_its_index_across_a_fleet(pooled_database: Re
                 assert rows_read(scan) * loops <= 51, outline(plan)
 
 
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "UPDATE openclaw_reply_bindings SET agent_id = %(agent)s WHERE id = %(id)s",
+        "UPDATE openclaw_reply_bindings SET owner_id = %(owner)s WHERE id = %(id)s",
+        (
+            "WITH other AS (INSERT INTO tenants (id, name, slug, tier) "
+            "VALUES (gen_random_uuid(), 'Other', 'other', 'pro') RETURNING id) "
+            "UPDATE openclaw_reply_bindings b SET tenant_id = other.id FROM other WHERE b.id = %(id)s"
+        ),
+    ],
+    ids=["agent", "owner", "tenant"],
+)
+async def test_delivered_page_skips_a_stale_reply_binding(pooled_database: ReceiptDatabase, rebind: str) -> None:
+    # Given two turns in flight, one of them bound to another agent, owner or tenant than its agent has.
+    db = pooled_database
+    await seed_fleet(db, 2)
+    [current, moved], _ = await gateway_message_dao.delivered_dispatch_page(50)
+    async with transaction(db.first):
+        await db.first.execute(rebind, {"id": moved.reply_binding_id, "agent": db.agent.id, "owner": db.user.id})
+    # Then the page returns the other turn only.
+    rows, cursor = await gateway_message_dao.delivered_dispatch_page(50)
+    assert ([row.id for row in rows], cursor) == ([current.id], None)
+
+
 async def test_pending_pages_return_every_head_once_in_order(pooled_database: ReceiptDatabase) -> None:
     # Given NULL and '' conversations, a lane whose earlier row completed, a lane with delivered work, Personal bursts
     # that are held, due and cancelled, and a deep lane longer than two limit-1 scans, then two later heads.
