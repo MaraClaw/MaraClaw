@@ -23,7 +23,7 @@ from app.db.session import transaction
 from app.records.agent import AgentRecord
 from test_chat_submission_postgres import ReceiptDatabase
 from test_deletion_index_plans_postgres import nodes, scans
-from test_gateway_lane_reads_postgres import AT, dao_statements, generic_plan, outline, rows_read, seed_lane
+from test_gateway_lane_reads_postgres import AT, buffers, dao_statements, generic_plan, outline, rows_read, seed_lane
 
 receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
@@ -327,14 +327,16 @@ async def test_task_pages_of_one_status_read_no_other_status(pooled_database: Re
 
 
 async def test_trigger_history_pages_seek_by_time(pooled_database: ReceiptDatabase) -> None:
-    # Given one trigger with 2,400 runs, two for each minute, so that times repeat.
+    # Given one trigger with 2,400 runs, two for each minute, so that times repeat, beside a second trigger of the agent
+    # whose 2,400 runs are all newer.
     db = pooled_database
     trigger_id = UUID(int=42)
-    params = {"trigger": trigger_id, "agent": db.agent.id, "at": AT}
+    params = {"trigger": trigger_id, "other": UUID(int=43), "agent": db.agent.id, "at": AT}
     async with transaction(db.first):
         await db.first.execute(
             "INSERT INTO agent_triggers (id, agent_id, name, type, config, reason, fire_count, cooldown_seconds) "
-            "VALUES (%(trigger)s, %(agent)s, 'minutely', 'cron', '{}'::jsonb, '', 0, 0)",
+            "VALUES (%(trigger)s, %(agent)s, 'minutely', 'cron', '{}'::jsonb, '', 0, 0), "
+            "(%(other)s, %(agent)s, 'newer', 'cron', '{}'::jsonb, '', 0, 0)",
             params,
         )
         await db.first.execute(
@@ -343,8 +345,17 @@ async def test_trigger_history_pages_seek_by_time(pooled_database: ReceiptDataba
             "'run-' || n, '{}'::jsonb, '', %(at)s + (n / 2) * interval '1 minute' FROM generate_series(1, 2400) n",
             params,
         )
+        await db.first.execute(
+            "INSERT INTO trigger_executions (id, trigger_id, agent_id, source, status, idempotency_key, payload, "
+            "payload_text, created_at) SELECT gen_random_uuid(), %(other)s, %(agent)s, 'cron', 'completed', "
+            "'newer-' || n, '{}'::jsonb, '', %(at)s + (1200 + n) * interval '1 minute' FROM generate_series(1, 2400) n",
+            params,
+        )
         await db.first.execute("ANALYZE trigger_executions")
-        rows = await db.first.fetchall("SELECT id FROM trigger_executions ORDER BY created_at DESC, id DESC LIMIT 41")
+        rows = await db.first.fetchall(
+            "SELECT id FROM trigger_executions WHERE trigger_id = %(trigger)s ORDER BY created_at DESC, id DESC LIMIT 41",
+            params,
+        )
     expected = [row["id"] for row in rows]
     # When reading the first history page, and then the page behind its 20th run, as the route's cursor asks.
     first, (statement,) = await dao_statements(
@@ -369,3 +380,6 @@ async def test_trigger_history_pages_seek_by_time(pooled_database: ReceiptDataba
         assert scan.get("Filter") == "(agent_id = $1)", outline(plan)
         assert not [node for node in nodes(plan) if "Sort" in str(node["Node Type"])], outline(plan)
         assert rows_read(scan) == 21, outline(plan)
+        # An index with the time ahead of the trigger returns the same rows, but walks the newer runs of the other
+        # trigger to reach the first page: 21 pages, not 4.
+        assert buffers(scan) < 10, buffers(scan)
