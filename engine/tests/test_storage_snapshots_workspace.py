@@ -1,4 +1,5 @@
 import hashlib
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,15 +21,15 @@ def workspace_backend(tmp_path, monkeypatch):
     backend = LocalStorageBackend(str(tmp_path / "storage"))
     monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: backend)
     monkeypatch.setattr(workspace_temp.tempfile, "tempdir", str(tmp_path))
-    factory = workspace_temp.tempfile.TemporaryDirectory
     created = []
 
-    def retained_temp_directory(*args, **kwargs):
-        temp = factory(*args, **kwargs)
-        created.append(temp)
-        return temp
+    # A class, because modules first imported during a test still write `TemporaryDirectory[str]`.
+    class RetainedTemporaryDirectory(tempfile.TemporaryDirectory[str]):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
 
-    monkeypatch.setattr(workspace_temp.tempfile, "TemporaryDirectory", retained_temp_directory)
+    monkeypatch.setattr(workspace_temp.tempfile, "TemporaryDirectory", RetainedTemporaryDirectory)
 
     @asynccontextmanager
     async def local_locks(*args, **kwargs):
