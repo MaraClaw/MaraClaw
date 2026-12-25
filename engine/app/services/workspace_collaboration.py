@@ -322,8 +322,6 @@ async def delete_workspace_file(
         if storage_is_dir:
             tree = await delete_storage_tree(storage, storage_key)
             failure = tree_failure(agent_id, "deleting", normalized, tree)
-            if failure is not None and not tree.done:
-                return failure
         else:
             delete_result = await storage.delete_if_match(
                 storage_key,
@@ -357,6 +355,8 @@ async def delete_workspace_file(
     from app.services.agent_context_cache import invalidate_for_workspace_paths
 
     await invalidate_for_workspace_paths(agent_id, normalized)
+    if tree is not None and tree.error is not None:
+        raise tree.error
     if failure is not None:
         return failure
     return WorkspaceWriteResult(
@@ -660,13 +660,16 @@ class TreeOutcome:
     ``done`` files were deleted or moved. ``rejected`` files changed since they were listed, or were held by an
     unresolved write, and stay where they were. A file storage deleted while the agent's own copy stayed is in both.
     ``copied`` files are at a move's destination although their source is not in ``done``. ``unreached`` files were not
-    attempted because the workspace lock was lost; it is ``None`` when the lock held to the end.
+    attempted because the workspace lock was lost; it is ``None`` when the lock held to the end. ``error`` is the
+    storage failure that ended the operation: the batch it hit may have landed in part, so the caller records what is
+    known, drops its caches and then raises it.
     """
 
     done: list[str]
     rejected: list[str]
     copied: list[str] = field(default_factory=list)
     unreached: int | None = None
+    error: Exception | None = None
 
 
 def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutcome) -> WorkspaceWriteResult | None:
@@ -704,7 +707,11 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
         chunk = versions[start : start + BATCH_KEY_LIMIT]
         if _lock_lost():
             return replace(outcome, unreached=len(versions) - start)
-        _settle_deletes(outcome, await storage.delete_batch_if_match(chunk))
+        try:
+            results = await storage.delete_batch_if_match(chunk)
+        except Exception as error:
+            return _stopped("deleting", root_key, replace(outcome, error=error))
+        _settle_deletes(outcome, results)
     return outcome
 
 
@@ -744,6 +751,11 @@ def _settle_deletes(outcome: TreeOutcome, results: Mapping[str, ConditionalWrite
             outcome.done.append(key)
         if not deleted.ok:
             outcome.rejected.append(key)
+
+
+def _stopped(action: str, key: str, outcome: TreeOutcome) -> TreeOutcome:
+    logger.error(f"Storage failed while {action} {key} after {len(outcome.done)} file(s): {outcome.error!r}")
+    return outcome
 
 
 async def _record_each_file(
