@@ -13,6 +13,8 @@ from app.core.domain.tasks import TaskStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.capacity_order_dao import capacity_order_dao
 from app.dao.chat_dao import SessionPosition, chat_session_dao
+from app.dao.company_admission_dao import company_admission_dao
+from app.dao.company_transfer_dao import company_transfer_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.openclaw_reply_dao import openclaw_reply_dao
 from app.dao.openclaw_update_dao import openclaw_update_run_dao
@@ -383,3 +385,43 @@ async def test_trigger_history_pages_seek_by_time(pooled_database: ReceiptDataba
         # An index with the time ahead of the trigger returns the same rows, but walks the newer runs of the other
         # trigger to reach the first page: 21 pages, not 4.
         assert buffers(scan) < 10, buffers(scan)
+
+
+async def test_applicant_request_pages_seek_their_index(pooled_database: ReceiptDatabase) -> None:
+    # Given one member with 2,400 withdrawn admission requests and as many transfer requests, one second apart.
+    db = pooled_database
+    source, target = UUID(int=1), UUID(int=2)
+    params = {"user": db.user.id, "source": source, "target": target, "at": AT}
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO tenants (id, name, slug, tier) VALUES (%(source)s, 'Company', 'keyset-source', 'pro'), "
+            "(%(target)s, 'Company', 'keyset-target', 'pro')",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO company_admission_requests (id, applicant_user_id, target_tenant_id, method, status, "
+            "created_at, decided_at) SELECT lpad(to_hex(n), 32, '0')::uuid, %(user)s, %(target)s, 'sso', "
+            "'withdrawn', %(at)s + n * interval '1 second', now() FROM generate_series(1, 2400) n",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO company_transfer_requests (id, applicant_user_id, source_tenant_id, target_tenant_id, "
+            "choice, status, method, fee_amount_minor, currency, instructions, created_at) "
+            "SELECT lpad(to_hex(n), 32, '0')::uuid, %(user)s, %(source)s, %(target)s, 'paid', 'withdrawn', 'sso', 0, "
+            "'VND', 'Pay', %(at)s + n * interval '1 second' FROM generate_series(1, 2400) n",
+            params,
+        )
+        await db.first.execute("ANALYZE company_admission_requests, company_transfer_requests")
+    position = (AT + timedelta(seconds=1800), UUID(int=1800))
+    for index, page_of in (
+        ("ix_company_admission_applicant", partial(company_admission_dao.list_mine_page, db.user.id, None, limit=2)),
+        ("ix_company_transfer_applicant", partial(company_transfer_dao.list_member_page, db.user.id, limit=2)),
+    ):
+        # When the member reads the first page and the page behind their request number 1800.
+        first = await _assert_seek(db, page_of, index, "applicant_user_id =")
+        # Then both seek the index, the later one to its cursor: an index that led with the time would not.
+        page = await _assert_seek(
+            db, partial(page_of, before=position), index, "(applicant_user_id = $1) AND (ROW(created_at, id) <"
+        )
+        assert [record.id for record in first] == [UUID(int=n) for n in (2400, 2399, 2398)]
+        assert [record.id for record in page] == [UUID(int=n) for n in (1799, 1798, 1797)]
