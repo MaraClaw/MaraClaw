@@ -897,6 +897,36 @@ async def test_a_listing_asks_exists_only_for_what_is_no_folder(monkeypatch, tmp
 
 
 @pytest.mark.parametrize(
+    ("path", "asked"),
+    [
+        ("workspace/log.txt", ["is_dir", "is_file"]),
+        ("workspace/dir", ["is_dir", "is_file"]),
+        ("workspace/gone.txt", ["exists", "is_dir", "is_file"]),
+    ],
+)
+@pytest.mark.parametrize("caller", ["files api", "agent tool"])
+async def test_a_delete_asks_exists_only_for_what_is_no_file_or_folder(
+    monkeypatch, workspace_storage, caller, path, asked
+):
+    user, agent, storage = workspace_storage.user, workspace_storage.agent, workspace_storage.storage
+    await storage.write_bytes(f"{agent.id}/workspace/log.txt", b"x")
+    await storage.write_bytes(f"{agent.id}/workspace/dir/inner.txt", b"y")
+    monkeypatch.setattr(files_api, "_persist_workspace_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(workspace_collaboration, "record_revision", AsyncMock(return_value=None))
+    questions = record_existence_questions(monkeypatch, storage)
+
+    if caller == "files api":
+        result = await files_api._delete_workspace_file(user, agent, path, None)
+    else:
+        result = await workspace_collaboration.delete_workspace_file(
+            agent_id=agent.id, path=path, actor_type="user", actor_id=user.id, enforce_human_lock=False
+        )
+
+    assert result.ok is (path != "workspace/gone.txt")
+    assert sorted(name for name, _ in questions) == asked
+
+
+@pytest.mark.parametrize(
     ("revision", "restorable"),
     [
         (

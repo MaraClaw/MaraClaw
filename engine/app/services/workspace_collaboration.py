@@ -316,15 +316,12 @@ async def delete_workspace_file(
                 f"Human is currently editing {normalized}. Do not delete it now.",
                 locked_by_user_id=str(lock.user_id),
             )
-    storage_exists = await storage.exists(storage_key)
+    storage_is_file = await storage.is_file(storage_key)
     storage_is_dir = await storage.is_dir(storage_key)
-    if not storage_exists and not storage_is_dir:
+    # A socket or named pipe on local disk is neither a file nor a folder.
+    if not storage_is_file and not storage_is_dir and not await storage.exists(storage_key):
         return WorkspaceWriteResult(False, normalized, f"File not found: {normalized}")
-    before = (
-        await read_revision_text(storage, storage_key)
-        if storage_exists and await storage.is_file(storage_key)
-        else RevisionText()
-    )
+    before = await read_revision_text(storage, storage_key) if storage_is_file else RevisionText()
     failure: WorkspaceWriteResult | None = None
     tree: TreeOutcome | None = None
     async with workspace_locks(agent_id, [normalized]):

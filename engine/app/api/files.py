@@ -264,15 +264,12 @@ async def _delete_workspace_file(
     normalized = workspace.normalize_workspace_path(path)
     storage = workspace.get_storage_backend()
     storage_key = normalize_storage_key(f"{agent.id}/{normalized}")
-    storage_exists = await storage.exists(storage_key)
+    storage_is_file = await storage.is_file(storage_key)
     storage_is_dir = await storage.is_dir(storage_key)
-    if not storage_exists and not storage_is_dir:
+    # A socket or named pipe on local disk is neither a file nor a folder.
+    if not storage_is_file and not storage_is_dir and not await storage.exists(storage_key):
         return workspace.WorkspaceWriteResult(False, normalized, f"File not found: {normalized}")
-    before = (
-        await workspace.read_revision_text(storage, storage_key)
-        if storage_exists and await storage.is_file(storage_key)
-        else workspace.RevisionText()
-    )
+    before = await workspace.read_revision_text(storage, storage_key) if storage_is_file else workspace.RevisionText()
     failure: workspace.WorkspaceWriteResult | None = None
     async with workspace.workspace_locks(agent.id, [normalized]):
         if storage_is_dir:
