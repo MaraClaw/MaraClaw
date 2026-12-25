@@ -28,7 +28,7 @@ const tabs = [
   { id: 'people', to: 'relationships', label: 'People', icon: 'people' },
   { id: 'access', to: 'permissions', label: 'Access', icon: 'access' },
   { id: 'pages', to: 'pages', label: 'Pages', icon: 'pages' },
-  { id: 'settings', to: 'settings', label: 'Settings', icon: 'settings' },
+  { id: 'settings', to: 'settings', label: 'Settings', icon: 'agent-settings' },
 ] as const satisfies readonly SectionRailItem[]
 
 export function AgentLayout() {

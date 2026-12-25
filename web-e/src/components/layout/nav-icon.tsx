@@ -24,6 +24,7 @@ const ICON_NAMES = [
   'people',
   'access',
   'pages',
+  'agent-settings',
   'departments',
 ] as const
 
