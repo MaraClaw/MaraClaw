@@ -1217,6 +1217,8 @@ async def delete_file(
             status_code=status.HTTP_410_GONE,
             detail="Focus is stored in the system database. Use the Focus API.",
         )
+    if not path:
+        raise HTTPException(status_code=400, detail="Cannot delete the workspace root")
     require_member_visible_path(agent_id, path)
     if is_enterprise_visible_path(path) and current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Only admins can delete enterprise knowledge base files")
