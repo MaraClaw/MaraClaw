@@ -2238,6 +2238,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
     ON zalo_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_sent_message ON zalo_personal_sends(account_id,message_id)
     WHERE message_id IS NOT NULL$ddl$);
+-- Serves `reaped` and the drain check `has_unsettled`; only sends in flight are in it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_sends_in_flight
+    ON zalo_personal_sends (config_id, claim_token) WHERE state='dispatch_started'$ddl$);
 
 -- Explicit member sender linking. Provider and identity checks are installed together below.
 CREATE TABLE IF NOT EXISTS channel_sender_bindings (
