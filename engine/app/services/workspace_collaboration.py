@@ -19,6 +19,7 @@ from app.records.workspace import WorkspaceEditLockRecord, WorkspaceFileRevision
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
+    ConditionalWriteResult,
     CopyRequest,
     StorageBackend,
     StorageReadLimitExceededError,
@@ -34,6 +35,7 @@ EDIT_LOCK_TTL_SECONDS = 90
 TASKS_SNAPSHOT_FILE = "tasks.json"
 PROTECTED_WORKSPACE_FILES = frozenset({TASKS_SNAPSHOT_FILE, "soul.md"})
 MAX_REVISION_TEXT_BYTES = 512 * 1024
+_COPY_STAYED = "the agent's own copy changed or could not be removed, and is still there"
 MAX_NAMED_REJECTED_PATHS = 50
 BINARY_REVISION_EXTENSIONS = {
     ".7z",
@@ -327,8 +329,9 @@ async def delete_workspace_file(
                 if expected_version_token is not None
                 else None,
             )
-            if not delete_result.ok:
-                return WorkspaceWriteResult(False, normalized, f"Conflict detected while deleting {normalized}")
+            failure = delete_failure(normalized, delete_result)
+            if failure is not None and not delete_result.copy_stayed:
+                return failure
     if tree is not None:
         revision = await _record_each_file(
             agent_id,
@@ -360,6 +363,14 @@ async def delete_workspace_file(
         f"Deleted {normalized}",
         revision_id=str(revision.id) if revision else None,
     )
+
+
+def delete_failure(path: str, result: ConditionalWriteResult) -> WorkspaceWriteResult | None:
+    """The failed result for a file that is still there, else ``None``; with ``copy_stayed`` the caller records it too."""
+    if result.ok:
+        return None
+    stayed = f": storage no longer holds it, but {_COPY_STAYED}" if result.copy_stayed else ""
+    return WorkspaceWriteResult(False, path, f"Conflict detected while deleting {path}{stayed}")
 
 
 async def move_workspace_path(

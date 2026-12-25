@@ -281,10 +281,9 @@ async def _delete_workspace_file(
             deleted = await storage.delete_if_match(
                 storage_key, condition=WriteCondition(version_token=token) if token is not None else None
             )
-            if not deleted.ok:
-                return workspace.WorkspaceWriteResult(
-                    False, normalized, f"Conflict detected while deleting {normalized}"
-                )
+            failure = workspace.delete_failure(normalized, deleted)
+            if failure is not None and not deleted.copy_stayed:
+                return failure
     revision = await _persist_workspace_revision(
         current_user,
         agent,
