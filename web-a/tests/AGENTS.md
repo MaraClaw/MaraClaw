@@ -53,6 +53,7 @@ ADMISSIONS_ARTIFACTS=/persistent/evidence node tests/admission-approvals.browser
 ```
 - Entrypoints whose header documents no usage have no endorsed invocation; do not infer a wildcard runner or run fixture/harness modules as checks.
 - Harnesses that load the browser skill's `omowright.mjs` take optional `BROWSER_SKILL_ROOT` and `CHROMIUM_EXECUTABLE` (an existing browser) and guard any set `OMO_BROWSER_ENGINE`; never bypass the guard. Pass the browser its profile through `profileArgs` and read its port with `devToolsPort` (`owned-chromium.mjs`): on macOS omowright refuses `--user-data-dir` and makes its own profile.
+- Pages report a failed request in an error toast (`[data-sonner-toast][data-type="error"]`), not in a `role="alert"` box, and a synthetic session needs GUID ids or the console never leaves its loading screen.
 
 ### Artifacts and ownership
 
