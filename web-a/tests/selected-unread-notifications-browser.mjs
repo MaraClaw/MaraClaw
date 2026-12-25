@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { captureNotifications, inspectNotifications, notificationFixture, visible } from './notifications-browser-evidence.mjs'
+import { assertNoError, captureNotifications, errorToast, inspectNotifications, notificationFixture, visible } from './notifications-browser-evidence.mjs'
 
 export async function exerciseSelectedUnread(page, { active, receipt, output, reload }) {
   const button = (label) => page.locator('main button').filter({ hasText: new RegExp(`^${label}$`, 'u') })
@@ -14,7 +14,7 @@ export async function exerciseSelectedUnread(page, { active, receipt, output, re
     await page.snapshot(); await choose(source[0].title).click(); await choose(source[1].title).click()
     active.failSelected = 404
     await page.snapshot(); await button('Mark selected as unread \\(2\\)').click()
-    await visible(page.locator('[role="alert"]').filter({ hasText: 'Unable to mark selected notifications as unread' }))
+    await visible(errorToast(page, 'Unable to mark selected notifications as unread'))
     assert.equal(await choose(source[1].title).evaluate((el) => el.checked), true)
     assert.deepEqual(active.items, source)
     await capture(`unread-${archived ? 'archived' : 'active'}-error`)
@@ -59,7 +59,7 @@ export async function exerciseSelectedUnread(page, { active, receipt, output, re
       active.hold.released.resolve(); await active.hold.finished.promise
       await page.snapshot()
       assert.equal(await newer.evaluate((el) => el.checked && el === document.activeElement), true)
-      assert.equal(await page.locator('main [role="alert"]').count(), 0)
+      await assertNoError(page)
       assert.equal(receipt.requests.length, beforeRelease)
       await capture(`unread-session-${status}`)
     } finally { active.hold.released.resolve(); active.hold = undefined }
