@@ -174,10 +174,11 @@ def publish_complete_file(root: Path, relative: str, data: bytes | UploadSource)
         return staged.info if staged.create() else None
 
 
-def write_contained_file(root: Path, relative: str, data: bytes | UploadSource) -> None:
+def write_contained_file(root: Path, relative: str, data: bytes | UploadSource) -> os.stat_result:
     """Rewrite `relative` in place, so an existing file keeps its inode and mode; missing parents are created.
 
-    A directory or other non-file at `relative` raises `OSError` and is left untouched.
+    Returns the `fstat` of the written file. A directory or other non-file at `relative` raises `OSError` and is left
+    untouched.
     """
     with contained_parent(root, relative, create=True) as (directory, name):
         try:
@@ -194,6 +195,8 @@ def write_contained_file(root: Path, relative: str, data: bytes | UploadSource) 
         raise
     with os.fdopen(fd, "wb") as stream:
         _fill(stream, data)
+        stream.flush()
+        return os.fstat(stream.fileno())
 
 
 def delete_contained_entry(root: Path, relative: str) -> None:

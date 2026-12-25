@@ -119,7 +119,7 @@ class LocalStorageBackend(StorageBackend):
 
     @override
     async def write_bytes(self, key: str, data: bytes, content_type: str | None = None) -> None:
-        await self._in_thread(lambda root, relative: write_contained_file(root, relative, data), key, abandon=False)
+        _ = await self._in_thread(lambda root, relative: write_contained_file(root, relative, data), key, abandon=False)
 
     @override
     async def delete(self, key: str) -> None:
