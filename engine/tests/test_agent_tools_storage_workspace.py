@@ -636,6 +636,7 @@ async def test_storage_listing_adds_the_enterprise_folder_at_the_root_and_skips_
     [
         ("write_file", {"path": "enterprise_info/report.md", "content": "ignored"}),
         ("edit_file", {"path": "enterprise_info/report.md", "old_string": "a", "new_string": "b"}),
+        ("edit_file", {"path": "workspace/../enterprise_info/report.md", "old_string": "a", "new_string": "b"}),
         ("delete_file", {"path": "enterprise_info/report.md"}),
         ("move_file", {"source_path": "workspace/a.md", "destination_path": "enterprise_info/a.md"}),
         ("move_file", {"source_path": "enterprise_info/a.md", "destination_path": "workspace/a.md"}),

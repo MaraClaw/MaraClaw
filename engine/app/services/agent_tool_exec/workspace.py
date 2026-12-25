@@ -158,14 +158,10 @@ async def _execute_workspace_mutation(
             return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
         if _is_tasks_snapshot(path):
             return _TASKS_SNAPSHOT_READ_ONLY
-        if _is_enterprise_info_path(path):
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
 
         replace_all = arguments.get("replace_all") is True
         storage = get_storage_backend()
-        storage_key, normalized_path, _ = _tool_storage_key(
+        storage_key, normalized_path, is_enterprise = _tool_storage_key(
             agent_id,
             path,
             None,
@@ -174,6 +170,10 @@ async def _execute_workspace_mutation(
             is_enterprise_info_path=_is_enterprise_info_path,
             normalize_storage_key_fn=normalize_storage_key,
         )
+        if is_enterprise:
+            return (
+                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
+            )
         if not await storage.is_file(storage_key):
             return f"File not found: {path}"
 
