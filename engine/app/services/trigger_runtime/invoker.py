@@ -25,6 +25,7 @@ from app.services.agent_work_eligibility import load_agent_for_new_work
 from app.services.llm.base import ToolCallbackData
 from app.services.llm.turn import TurnContext
 from app.services.llm.types import OpenAIMessage
+from app.services.okr_report_failure import ReportTooLongError
 from app.services.trigger_runtime import (
     LEASE_LOST_ERROR,
     RUN_TIMEOUT_ERROR,
@@ -121,8 +122,8 @@ async def invoke_agent_for_triggers(agent_id: uuid.UUID, triggers: list[AgentTri
     """Run one invocation within its run budget; a spent budget fails the still-owned rows while they renew.
 
     The deterministic OKR firings run first and never reach the model. One that fails is queued again on the
-    execution retry schedule, unless a collection settled its recipients with failures that cannot be retried, which
-    fails it; the rest of the invocation settles as before.
+    execution retry schedule, unless no retry can complete it, which fails it: a collection settled its recipients
+    with failures that cannot be retried, or a report is too long for every model. The rest settles as before.
     """
     leases = trigger_execution_leases(triggers)
     okr_firings = [trigger for trigger in triggers if is_okr_firing(trigger)]
@@ -175,8 +176,8 @@ async def _run_okr_firings(firings: list[AgentTriggerRecord], hold: ExecutionLea
             await run_okr_firing(firing, guard=hold.ensure_held)
         except ExecutionLeaseLostError:
             raise
-        except CollectionUnresolvedError as exc:
-            logger.error(f"OKR firing {firing.name} left recipients unresolved: {exc}")
+        except (CollectionUnresolvedError, ReportTooLongError) as exc:
+            logger.error(f"OKR firing {firing.name} failed for good: {exc}")
             outcomes.unresolved.append((firing, str(exc)[:2000]))
         except Exception as exc:
             logger.error(f"OKR firing {firing.name} failed: {exc}")
