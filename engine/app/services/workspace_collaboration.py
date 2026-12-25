@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -633,12 +634,13 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
 
 
 async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
-    """Move a folder file by file; what it replaces at the destination is removed first."""
+    """Move a folder file by file; what it replaces at the destination is removed once its own files are listed."""
     destination_exists = await storage.exists(move.destination_key)
     destination_is_dir = await storage.is_dir(move.destination_key)
+    if (destination_exists or destination_is_dir) and not move.overwrite:
+        return _destination_exists(move.destination)
+    versions = await _collect_tree_versions(storage, move.source_key)
     if destination_exists or destination_is_dir:
-        if not move.overwrite:
-            return _destination_exists(move.destination)
         if destination_is_dir:
             await storage.delete_tree(move.destination_key)
         else:
@@ -650,7 +652,7 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
             )
             if not deleted.ok:
                 return _replace_conflict(move.destination)
-    tree = await move_storage_tree(storage, move.source_key, move.destination_key)
+    tree = await _move_storage_tree(storage, versions, move)
     failure = tree_failure(move.agent_id, "moving", move.source, tree)
     if failure is not None and not tree.done:
         return failure
@@ -708,14 +710,15 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
     return TreeOutcome(done, rejected)
 
 
-async def move_storage_tree(storage: StorageBackend, source_key: str, destination_key: str) -> TreeOutcome:
-    """Move every file under ``source_key`` to ``destination_key``: a server-side copy of up to 1000 files, then a delete.
+async def _move_storage_tree(
+    storage: StorageBackend, versions: Sequence[StorageVersion], move: ResolvedMove
+) -> TreeOutcome:
+    """Move the source folder's listed files: a server-side copy of up to 1000 files, then a delete.
 
     A file is deleted from the source only once its copy landed, and only while it still has its listed version, so a
     file edited after the listing is never lost; it stays at the source and is reported as rejected.
     """
-    source_prefix = source_key.rstrip("/") + "/"
-    versions = await _collect_tree_versions(storage, source_key)
+    source_prefix = move.source_key.rstrip("/") + "/"
     done: list[str] = []
     rejected: list[str] = []
     for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
@@ -724,7 +727,8 @@ async def move_storage_tree(storage: StorageBackend, source_key: str, destinatio
         copies = await storage.copy_batch_if_match(
             [
                 CopyRequest(
-                    version, normalize_storage_key(f"{destination_key}/{version.key.removeprefix(source_prefix)}")
+                    version,
+                    normalize_storage_key(f"{move.destination_key}/{version.key.removeprefix(source_prefix)}"),
                 )
                 for version in chunk
             ]
