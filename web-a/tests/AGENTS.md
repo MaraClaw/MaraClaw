@@ -52,7 +52,7 @@ node tests/chatgpt-subscription.browser.mjs
 ADMISSIONS_ARTIFACTS=/persistent/evidence node tests/admission-approvals.browser.mjs
 ```
 - Entrypoints whose header documents no usage have no endorsed invocation; do not infer a wildcard runner or run fixture/harness modules as checks.
-- Harnesses that load the browser skill's `omowright.mjs` take optional `BROWSER_SKILL_ROOT` and `CHROMIUM_EXECUTABLE` (an existing browser) and guard any set `OMO_BROWSER_ENGINE`; never bypass the guard.
+- Harnesses that load the browser skill's `omowright.mjs` take optional `BROWSER_SKILL_ROOT` and `CHROMIUM_EXECUTABLE` (an existing browser) and guard any set `OMO_BROWSER_ENGINE`; never bypass the guard. Pass the browser its profile through `profileArgs` and read its port with `devToolsPort` (`owned-chromium.mjs`): on macOS omowright refuses `--user-data-dir` and makes its own profile.
 
 ### Artifacts and ownership
 
