@@ -957,6 +957,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_c
     ON company_transfer_requests(applicant_user_id) WHERE status='payment_review'$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_review
     ON company_transfer_requests(status,created_at DESC,id DESC)$ddl$);
+-- Serves a member's own pages (list_member_page) and ON DELETE CASCADE when the member is deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_applicant
+    ON company_transfer_requests (applicant_user_id, created_at DESC, id DESC)$ddl$);
 
 CREATE OR REPLACE FUNCTION protect_company_transfer_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
