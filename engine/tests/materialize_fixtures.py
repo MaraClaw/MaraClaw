@@ -7,6 +7,7 @@ from threading import Event, get_ident
 from typing import Literal, override
 
 import pytest
+from botocore.exceptions import ClientError
 
 from app.services.storage_runtime.s3 import S3StorageBackend
 
@@ -51,7 +52,8 @@ class GatedObject:
         assert self.release.wait(10)
 
     def head_object(self, **request: str) -> dict[str, object]:
-        assert request["Key"] == self.key
+        if request["Key"] != self.key:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return {"ContentLength": len(self.data) if self.reported_size is None else self.reported_size, "ETag": '"e"'}
 
     def list_objects_v2(self, **request: str) -> dict[str, object]:

@@ -72,11 +72,16 @@ class S3StorageBackend(S3CopyBackend):
 
     async def _object_exists(self, key: str) -> bool:
         object_key = self._object_key(key)
+        if not object_key:
+            return False
         client = self._read_client_or_raise()
-        response = await self.lane.run(
-            partial(client.list_objects_v2, Bucket=self.bucket, Prefix=object_key, MaxKeys=1)
-        )
-        return any(item.get("Key") == object_key for item in mapping_items(response.get("Contents")))
+        try:
+            _ = await self.lane.run(partial(client.head_object, Bucket=self.bucket, Key=object_key))
+        except ClientError as exc:
+            if client_error_response(exc).get("Error", {}).get("Code") in _MISSING_OBJECT_CODES:
+                return False
+            raise
+        return True
 
     @override
     async def is_dir(self, key: str) -> bool:

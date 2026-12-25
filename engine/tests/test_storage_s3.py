@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import aclosing
 from io import BytesIO
 from pathlib import Path
@@ -27,6 +27,7 @@ from app.services.storage_runtime.base import (
     StorageVersion,
     WriteCondition,
 )
+from app.services.storage_runtime.r2 import R2StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.upload_source import open_upload_source
 from materialize_fixtures import GatedObject, temp_files, temp_root
@@ -1005,6 +1006,68 @@ def wire_backend(server: S3Server) -> S3StorageBackend:
     return S3StorageBackend(
         bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
     )
+
+
+class RefusedHead:
+    """A read client whose HEAD is refused with ``code``, as botocore reports it."""
+
+    def __init__(self, code: str) -> None:
+        self.code: str = code
+        self.asked: list[dict[str, str]] = []
+
+    def head_object(self, **request: str) -> dict[str, object]:
+        self.asked.append(request)
+        raise ClientError({"Error": {"Code": self.code}}, "HeadObject")
+
+
+EXISTENCE_BACKENDS: dict[str, Callable[[], S3StorageBackend]] = {
+    "s3": lambda: S3StorageBackend(bucket="bucket"),
+    "r2": lambda: R2StorageBackend(
+        bucket="bucket", account_id="account", access_key_id="key", secret_access_key="secret"
+    ),
+}
+
+
+def refusing_backend(monkeypatch: pytest.MonkeyPatch, provider: str, code: str) -> tuple[S3StorageBackend, RefusedHead]:
+    backend, client = EXISTENCE_BACKENDS[provider](), RefusedHead(code)
+    monkeypatch.setattr(backend, "_read_client_or_raise", lambda: client)
+    monkeypatch.setattr(backend, "_client_or_raise", lambda: pytest.fail("an existence check is a read"))
+    return backend, client
+
+
+@pytest.mark.parametrize("provider", EXISTENCE_BACKENDS)
+@pytest.mark.parametrize("code", ["404", "NoSuchKey", "NotFound"])
+async def test_a_missing_object_answers_false_after_one_head(monkeypatch: pytest.MonkeyPatch, provider: str, code: str):
+    backend, client = refusing_backend(monkeypatch, provider, code)
+
+    assert (await backend.exists("report.txt"), await backend.is_file("report.txt")) == (False, False)
+    assert client.asked == [{"Bucket": "bucket", "Key": "report.txt"}] * 2
+
+
+@pytest.mark.parametrize("provider", EXISTENCE_BACKENDS)
+async def test_a_refused_existence_check_is_not_reported_as_a_missing_file(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+):
+    backend, _ = refusing_backend(monkeypatch, provider, "AccessDenied")
+
+    for check in (backend.exists, backend.is_file):
+        with pytest.raises(ClientError) as raised:
+            _ = await check("report.txt")
+        assert raised.value.response["Error"]["Code"] == "AccessDenied"
+
+
+async def test_existence_is_asked_of_one_exact_object_key(wire: S3Server):
+    backend = wire_backend(wire)
+    wire.state.objects["dir/sub/a.txt"] = b"x"
+
+    prefix = (await backend.exists("dir"), await backend.is_file("dir"), await backend.is_dir("dir"))
+    assert prefix == (False, False, True)
+    wire.state.calls.clear()
+    assert await backend.exists("dir/sub/a.txt")
+    assert wire.state.calls == [("HEAD", "dir/sub/a.txt")]
+    wire.state.calls.clear()
+    assert (await backend.exists(""), await backend.is_file("")) == (False, False)
+    assert wire.state.calls == []
 
 
 async def test_s3_streamed_create_sends_the_file_and_reports_an_occupied_key(wire: S3Server, tmp_path: Path):

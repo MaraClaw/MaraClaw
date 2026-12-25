@@ -69,8 +69,8 @@ async def materialized(backend: S3StorageBackend) -> bytes:
 
 type Read = Callable[[S3StorageBackend], Awaitable[object]]
 READS: list[tuple[str, str, Read, object]] = [
-    ("LIST", "dir/a.txt", lambda b: b.exists("dir/a.txt"), True),
-    ("LIST", "dir/a.txt", lambda b: b.is_file("dir/a.txt"), True),
+    ("HEAD", "dir/a.txt", lambda b: b.exists("dir/a.txt"), True),
+    ("HEAD", "dir/a.txt", lambda b: b.is_file("dir/a.txt"), True),
     ("LIST", "dir/", lambda b: b.is_dir("dir"), True),
     ("LIST", "dir/", names, ["a.txt"]),
     ("GET", "dir/a.txt", lambda b: b.read_bytes("dir/a.txt"), b"alpha"),

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from botocore.exceptions import ClientError
 
 from app.services import agent_context_cache
 from app.services.agent_tool_exec import workspace_temp
@@ -160,6 +161,8 @@ async def test_snapshot_workspace_aggregate_skip_consumes_only_remaining_cap_plu
     backend = S3StorageBackend(bucket="bucket")
     bodies = {f"{agent}/workspace/{index}": CountedBody(b"x" * size) for index, size in enumerate([8, 3, 2])}
 
+    headed: list[str] = []
+
     class Client:
         def list_objects_v2(self, **kwargs):
             return {"Contents": [{"Key": key} for key in bodies if key.startswith(kwargs["Prefix"])]}
@@ -168,7 +171,10 @@ async def test_snapshot_workspace_aggregate_skip_consumes_only_remaining_cap_plu
             return {"Body": bodies[kwargs["Key"]], "ContentLength": 0, "ETag": '"opaque"'}
 
         def head_object(self, **kwargs):
-            raise AssertionError("preparation snapshots must not HEAD")
+            headed.append(kwargs["Key"])
+            if kwargs["Key"] not in bodies:
+                raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+            return {"ContentLength": 0, "ETag": '"opaque"'}
 
     monkeypatch.setattr(backend, "_client_or_raise", Client)
     monkeypatch.setattr(backend, "_read_client_or_raise", Client)
@@ -181,5 +187,7 @@ async def test_snapshot_workspace_aggregate_skip_consumes_only_remaining_cap_plu
     try:
         assert {key: entry.size for key, entry in temp.manifest.items()} == {"workspace/0": 8, "workspace/2": 2}
         assert [(body.consumed, body.close_count) for body in bodies.values()] == [(8, 1), (3, 1), (2, 1)]
+        # Each file is asked for once, so no key is asked twice.
+        assert sorted(headed) == sorted(bodies)
     finally:
         temp.cleanup()

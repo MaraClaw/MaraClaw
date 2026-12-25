@@ -958,8 +958,8 @@ async def test_installed_skills_list_the_folder_once_and_check_one_entry_point_p
     assert storage.calls[0] == ("list_dir", root)
     assert sorted(storage.calls[1:]) == sorted(("is_file", key) for key in checks)
     if skills_backend.wire is not None:
-        # One delimiter listing plus one exact-key probe per check reach the provider, and no object is read.
-        assert Counter(verb for verb, _key in skills_backend.wire.calls) == {"LIST": 1 + len(checks)}
+        # One delimiter listing plus one exact-key HEAD per check reach the provider, and no object is read.
+        assert Counter(verb for verb, _key in skills_backend.wire.calls) == {"LIST": 1, "HEAD": len(checks)}
 
 
 @pytest.mark.parametrize(

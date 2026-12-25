@@ -188,7 +188,10 @@ class S3Connection(StorageBackend):
         return self._client
 
     def _read_client_or_raise(self) -> S3Client:
-        """The read client, for calls that change nothing (listing, GET). Never use it for a write or `get_version`."""
+        """The read client, for calls that change nothing (listing, GET, the existence HEAD).
+
+        Never use it for a write or `get_version`.
+        """
         if self._read_client is None:
             self._read_client = self._new_client(self._read_boto_config())
         return self._read_client
