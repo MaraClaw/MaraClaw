@@ -286,9 +286,7 @@ async def test_clawbook_stats_keep_raw_labels_and_normalize_counts(
 ) -> None:
     label = {"raw": None}
     raw.responses = [
-        [{"count": 3.9}],
-        [{"count": True}],
-        [],
+        [{"total_posts": 3.9, "total_comments": True, "today_posts": None}],
         [
             {"author_name": label, "author_type": None, "post_count": 2.9},
             {"author_name": "A", "author_type": "human", "post_count": "5"},
@@ -312,13 +310,13 @@ async def test_clawbook_stats_keep_raw_labels_and_normalize_counts(
     assert adapter.validate_json(adapter.dump_json(result), strict=True) == result
     assert [params for _query, params in raw.executed] == (
         [{}] if tenant_id is None else [{"tenant_id": tenant_id}]
-    ) * 4
+    ) * 2
     assert all("a.is_system IS TRUE" in query and "a.access_mode" in query for query, _params in raw.executed)
     assert raw.executed[-1][0].endswith("GROUP BY author_name, author_type ORDER BY post_count DESC LIMIT 5")
 
 
 async def test_clawbook_stats_keep_empty_defaults(raw: _RawConnection) -> None:
-    raw.responses = [[], [], [], []]
+    raw.responses = [[], []]
 
     result = await clawbook_post_dao.get_stats()
 

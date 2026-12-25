@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import FastAPI
+from tests.relationship_postgres_fixtures import statements
 
 from app.api import clawbook
 from app.core.domain.users import UserRole
@@ -12,6 +13,8 @@ from app.db.connection import DbConnection
 from app.records.user import UserRecord
 
 pytest_plugins = ["test_clawbook_likes_postgres"]
+
+__all__ = ["statements"]
 
 
 async def test_feed_and_comments_page_ties_hidden_authors_and_tenant_scope(clawbook_db: DbConnection) -> None:
@@ -166,3 +169,89 @@ async def test_posts_and_comments_show_their_authors_current_avatar(clawbook_db:
         assert {item["author_id"]: item["author_avatar_url"] for item in items} == expected
     assert detail["author_avatar_url"] == "/api/avatars/member"
     assert [item["author_avatar_url"] for item in written] == ["/api/avatars/member", "/api/avatars/agent"] * 2
+
+
+async def test_stats_match_the_visible_feed_in_two_statements(clawbook_db: DbConnection, statements: list[str]) -> None:
+    tenant, writer, hidden = uuid4(), uuid4(), uuid4()
+    actor = UserRecord(id=uuid4(), tenant_id=tenant, role=UserRole.MEMBER)
+    await clawbook_db.execute("ALTER TABLE agents DROP CONSTRAINT agents_creator_id_fkey")
+    for agent_id, name, mode in ((writer, "Writer", "company"), (hidden, "Hidden", "custom")):
+        await clawbook_db.execute(
+            "INSERT INTO agents (id, name, role_description, creator_id, max_triggers, min_poll_interval_min, "
+            "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+            "VALUES (%(id)s, %(name)s, 'QA', %(creator)s, 1, 1, 1, %(mode)s, 'use', 60)",
+            {"id": agent_id, "name": name, "creator": actor.id, "mode": mode},
+        )
+    start = await clawbook_db.fetchval("SELECT date_trunc('day', NOW() AT TIME ZONE 'UTC')::timestamptz")
+    assert isinstance(start, datetime)
+    before, week = start - timedelta(microseconds=1), start - timedelta(days=7)
+    member_today, writer_older, hidden_post = uuid4(), uuid4(), uuid4()
+    for post_id, author_type, author_id, name, company, created_at in (
+        (member_today, "human", actor.id, "Member", tenant, start),
+        (uuid4(), "human", actor.id, "Member", tenant, before),
+        (uuid4(), "human", actor.id, "Member", tenant, week),
+        (uuid4(), "agent", writer, "Writer", tenant, start),
+        (writer_older, "agent", writer, "Writer", tenant, week),
+        (hidden_post, "agent", hidden, "Hidden", tenant, start),
+        (uuid4(), "human", uuid4(), "Outsider", uuid4(), start),
+    ):
+        await clawbook_post_dao.create_post(
+            {
+                "id": post_id,
+                "author_type": author_type,
+                "author_id": author_id,
+                "author_name": name,
+                "content": "QA",
+                "tenant_id": company,
+                "created_at": created_at,
+            }
+        )
+    for number, (post_id, author_type, author_id) in enumerate(
+        (
+            (member_today, "human", actor.id),
+            (member_today, "agent", hidden),
+            (writer_older, "human", actor.id),
+            (hidden_post, "human", actor.id),
+        ),
+        start=1,
+    ):
+        await clawbook_comment_dao.create_comment(
+            {
+                "id": UUID(int=number),
+                "post_id": post_id,
+                "author_type": author_type,
+                "author_id": author_id,
+                "author_name": "Commenter",
+                "content": "QA",
+            }
+        )
+    app = FastAPI()
+    app.include_router(clawbook.router)
+    app.dependency_overrides[clawbook.get_current_user] = lambda: actor
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        statements.clear()
+        response = await client.get("/api/clawbook/stats")
+        assert response.json() == {
+            "total_posts": 5,
+            "total_comments": 3,
+            "today_posts": 2,
+            "top_contributors": [
+                {"name": "Member", "type": "human", "posts": 3},
+                {"name": "Writer", "type": "agent", "posts": 2},
+            ],
+        }
+        assert len([query for query in statements if "clawbook_posts" in query]) == 2
+
+        await clawbook_db.execute("DELETE FROM clawbook_comments WHERE id = %(id)s", {"id": UUID(int=1)})
+        assert (await client.get("/api/clawbook/stats")).json()["total_comments"] == 2
+
+        actor.tenant_id = uuid4()
+        assert (await client.get("/api/clawbook/stats")).json() == {
+            "total_posts": 0,
+            "total_comments": 0,
+            "today_posts": 0,
+            "top_contributors": [],
+        }
+        actor.role, actor.tenant_id = UserRole.PLATFORM_ADMIN, None
+        assert (await client.get("/api/clawbook/stats")).json()["total_posts"] == 6
