@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { chromium, expect } from '@playwright/test'
 import { createServer } from 'vite'
-import { assertReducedPress, captureCompanyDeletionEvidence, captureCompanyNameStress, deletionCounts } from './company-deletion-browser-evidence.mjs'
+import { assertReducedPress, captureCompanyDeletionEvidence, captureCompanyNameStress, deletionCounts, errorToast } from './company-deletion-browser-evidence.mjs'
 import { companyDeletionAuthorizationScenarios } from './company-deletion-authorization.browser.mjs'
 import { runtimePage } from './company-operations-fixtures.ts'
 
@@ -157,7 +157,7 @@ try {
     // When
     await page.getByRole('button', { name: 'Preview deletion' }).click()
     // Then
-    await expect(page.getByRole('alert')).toContainText('Preview failed:')
+    await expect(errorToast(page)).toHaveText('Preview access rejected')
     await page.screenshot({ path: join(output, 'company-preview-error.png') })
     await expect(page.getByRole('button', { name: 'Delete company permanently' })).toHaveCount(0)
     await expect(page.getByLabel('Enter Alpha Labs to confirm')).toHaveCount(0)
@@ -204,9 +204,9 @@ try {
     // When
     await page.getByRole('button', { name: 'Delete company permanently' }).click()
     // Then
-    await expect(page.getByRole('alert')).toContainText('Deletion failed:')
+    await expect(errorToast(page)).toHaveText('Company is now protected')
     await page.screenshot({ path: join(output, 'company-deletion-error.png') })
-    await expect(page.getByRole('alert')).not.toContainText('Preview failed:')
+    await expect(errorToast(page)).not.toContainText('Preview access rejected')
     await expect(page.getByLabel('Enter Alpha Labs to confirm')).toHaveValue('Alpha Labs')
     await expect(deletionCounts(page)).toBeVisible()
     await expect(page.getByRole('button', { name: 'Delete company permanently' })).toBeEnabled()
@@ -244,7 +244,7 @@ try {
       // Then
       await expect(page).toHaveURL(`${base}companies/${replacement === 'company' ? 'beta' : 'alpha'}`)
       await expect(page.getByRole('button', { name: 'Preview deletion' })).toBeVisible()
-      await expect(page.getByRole('alert')).toHaveCount(0)
+      await expect(page.getByRole('alert').or(errorToast(page))).toHaveCount(0)
       await expect(page.getByText('Company deleted', { exact: true })).toHaveCount(0)
       await expect(deletionCounts(page)).toHaveCount(0)
       assert.equal(state.listCalls, listCalls)
