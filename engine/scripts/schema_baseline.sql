@@ -3184,6 +3184,11 @@ CREATE TABLE IF NOT EXISTS personal_burst_inputs (
                                     AND text_bytes IS NULL AND chat_message_id IS NULL)),
     CHECK (outcome <> 'accepted' OR notice_id IS NULL)
 );
+-- Serve ON DELETE SET NULL when chat messages or busy notices are deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_inputs_chat_message_id
+    ON personal_burst_inputs (chat_message_id) WHERE chat_message_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_inputs_notice_id
+    ON personal_burst_inputs (notice_id) WHERE notice_id IS NOT NULL$ddl$);
 
 CREATE OR REPLACE FUNCTION protect_personal_burst_input() RETURNS trigger AS $$
 BEGIN
