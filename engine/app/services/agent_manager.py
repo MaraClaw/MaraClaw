@@ -90,7 +90,12 @@ from app.services.openclaw_gateway_config import (
 from app.services.service_contracts import GatewayResourceProfile
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageReadLimitExceededError
-from app.services.storage_runtime.channel_files import lstat_guest_path, open_guest_stage, read_guest_file
+from app.services.storage_runtime.channel_files import (
+    delete_guest_file,
+    lstat_guest_path,
+    open_guest_stage,
+    read_guest_file,
+)
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
 __all__ = [
@@ -1391,20 +1396,29 @@ class AgentManager:
 
     @staticmethod
     def _handoff_files_exist(agent_dir: Path) -> bool:
-        return any((agent_dir / path).exists() for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH))
+        for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
+            with suppress(OSError):  # nothing there, or only behind a link the guest planted
+                _ = lstat_guest_path(agent_dir, path)
+                return True
+        return False
 
     @staticmethod
     def _remove_oauth_handoff(agent_dir: Path) -> None:
-        """Delete the retired hand-off files: the doctor archives them when it imports, so any left are stale."""
-        try:
-            for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
-                (agent_dir / path).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning(
-                "[OpenClaw] could not remove the OAuth hand-off files of guest {}: {}",
-                agent_dir.name,
-                type(exc).__name__,
-            )
+        """Delete the retired hand-off files: the doctor archives them when it imports, so any left are stale.
+
+        Each on its own: a link the guest planted on the way to one must not leave the other beside the Gateway.
+        """
+        for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
+            try:
+                with suppress(FileNotFoundError):
+                    delete_guest_file(agent_dir, path)
+            except OSError as exc:
+                logger.warning(
+                    "[OpenClaw] could not remove the OAuth hand-off file {} of guest {}: {}",
+                    path,
+                    agent_dir.name,
+                    type(exc).__name__,
+                )
 
     def _rehearse_guest_state(self, agent: AgentRecord, models: _GuestModels) -> None:
         """Run the failure-prone state steps in a scratch tree so preparation errors never reach the live one."""
