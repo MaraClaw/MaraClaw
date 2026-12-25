@@ -2162,6 +2162,94 @@ async def test_retired_indexes_leave_every_key_served(schema_db: DbConnection) -
     assert by_agent[0].startswith("CREATE UNIQUE INDEX "), by_agent
 
 
+_OLD_LEASE_INDEXES = ["ix_whatsapp_personal_live_leases", "ix_zalo_personal_live_leases"]
+_NEW_LEASE_INDEXES = ["ix_whatsapp_personal_claimed", "ix_zalo_personal_claimed"]
+_LEGACY_LEASE_INDEXES = (
+    "DROP INDEX IF EXISTS ix_whatsapp_personal_claimed, ix_zalo_personal_claimed",
+    (
+        "CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_live_leases ON whatsapp_personal_connections (lease_until) "
+        "WHERE claim_token IS NOT NULL"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS ix_zalo_personal_live_leases ON zalo_personal_connections (lease_until) "
+        "WHERE claim_token IS NOT NULL"
+    ),
+)
+_ONE_CLAIMED_ONE_FREE = (
+    (
+        "INSERT INTO whatsapp_personal_connections (config_id, agent_id, tenant_id, owner_id, auth_epoch, generation, "
+        "attempt_id, claim_token, lease_until) SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "CASE WHEN n = 1 THEN gen_random_uuid() END, CASE WHEN n = 1 THEN now() END FROM generate_series(1, 2) AS n"
+    ),
+    (
+        "INSERT INTO zalo_personal_connections (config_id, agent_id, tenant_id, owner_id, auth_epoch, generation, "
+        "attempt_id, claim_token, lease_until) SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "CASE WHEN n = 1 THEN gen_random_uuid() END, CASE WHEN n = 1 THEN now() END FROM generate_series(1, 2) AS n"
+    ),
+)
+_CONNECTION_ROWS = (
+    "SELECT 'whatsapp' AS bridge, config_id::text AS key, xmin::text AS version, claim_token IS NOT NULL AS claimed "
+    "FROM whatsapp_personal_connections UNION ALL SELECT 'zalo_personal', config_id::text, xmin::text, "
+    "claim_token IS NOT NULL FROM zalo_personal_connections ORDER BY bridge, claimed"
+)
+_CONNECTION_FILES = (
+    "SELECT pg_relation_filenode('whatsapp_personal_connections')::bigint AS whatsapp, "
+    "pg_relation_filenode('zalo_personal_connections')::bigint AS zalo_personal"
+)
+
+
+async def test_legacy_live_lease_indexes_are_replaced_and_connections_kept(schema_db: DbConnection) -> None:
+    # Given a database whose lease indexes are keyed on lease_until, with a claimed and a free connection of each bridge.
+    await bootstrap_db.main()
+    for statement in (*_LEGACY_LEASE_INDEXES, *_ONE_CLAIMED_ONE_FREE):
+        await schema_db.execute(statement)
+    rows = await schema_db.fetchall(_CONNECTION_ROWS)
+    files = await schema_db.fetchall(_CONNECTION_FILES)
+    assert [(row["bridge"], row["claimed"]) for row in rows] == [
+        ("whatsapp", False),
+        ("whatsapp", True),
+        ("zalo_personal", False),
+        ("zalo_personal", True),
+    ]
+    # When bootstrap runs on it.
+    await bootstrap_db.main()
+    # Then only the new indexes are left, both on config_id for claimed rows, and neither table was rewritten.
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, {"names": _OLD_LEASE_INDEXES}) == []
+    upgraded = await schema_db.fetchall(_DELETION_INDEX_ROWS, {"names": _NEW_LEASE_INDEXES})
+    assert [row["name"] for row in upgraded] == _NEW_LEASE_INDEXES
+    for row in upgraded:
+        assert str(row["definition"]).endswith(" USING btree (config_id) WHERE (claim_token IS NOT NULL)"), row
+    assert await schema_db.fetchall(_CONNECTION_ROWS) == rows
+    assert await schema_db.fetchall(_CONNECTION_FILES) == files
+    # And one more run rebuilds neither.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, {"names": _NEW_LEASE_INDEXES}) == upgraded
+
+
+async def test_an_open_read_fails_the_lease_index_upgrade_with_nothing_half_applied(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the old lease indexes, and another session in the middle of reading the Zalo connections.
+    await bootstrap_db.main()
+    for statement in _LEGACY_LEASE_INDEXES:
+        await schema_db.execute(statement)
+    names = {"names": _OLD_LEASE_INDEXES + _NEW_LEASE_INDEXES}
+    old = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    assert [row["name"] for row in old] == _OLD_LEASE_INDEXES
+    _bounded_lock_waits(monkeypatch, 200)
+    async with _peer(schema_db) as reader:
+        await reader.fetchval("SELECT count(*) FROM zalo_personal_connections")
+        # When bootstrap runs, Then it gives up with both old indexes still there and no new one.
+        with fail_after(10), pytest.raises(LockNotAvailableError):
+            await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == old
+    # And when the read has ended, Then the next run completes the upgrade.
+    await bootstrap_db.main()
+    assert [row["name"] for row in await schema_db.fetchall(_DELETION_INDEX_ROWS, names)] == _NEW_LEASE_INDEXES
+
+
 _LIVE_CLAIM_INDEX_ROWS = (
     "SELECT i.relname AS name, i.oid::text AS oid, pg_relation_filenode(i.oid)::bigint AS node, "
     "x.indisvalid AS valid, pg_get_indexdef(i.oid) AS definition "
