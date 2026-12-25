@@ -1838,6 +1838,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_to
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_tools_agent_tool ON agent_tools (agent_id, tool_id)$ddl$);
 
+-- Serves ON DELETE CASCADE from tools.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_tools_tool_id
+    ON agent_tools (tool_id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS agent_triggers (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 

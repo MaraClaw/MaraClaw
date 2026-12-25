@@ -112,6 +112,7 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_skill_files_skill_path",
         "ix_org_members_user_tenant",
         "ix_agent_agent_relationships_target_agent_id",
+        "ix_agent_tools_tool_id",
         "ix_company_admission_applicant",
         "ix_company_transfer_applicant",
     ):
