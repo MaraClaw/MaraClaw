@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { chromium } from '@playwright/test'
+import { devToolsPort, profileArgs } from './owned-chromium.mjs'
 
 export async function launchRosterBrowser() {
   const root = process.env.BROWSER_SKILL_ROOT ?? process.env.USERS_PAGINATION_BROWSER_SKILL ?? join(homedir(), '.config/oh-my-openagent/dist/skills/browser')
@@ -14,17 +15,17 @@ export async function launchRosterBrowser() {
   try {
     owned = await omowright.connectPipe({
       browserPath: process.env.CHROMIUM_EXECUTABLE ?? chromium.executablePath(),
-      browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', `--user-data-dir=${profile}`],
+      browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', ...profileArgs(profile)],
       storageRoot: profile,
     })
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')
+    const port = await devToolsPort(owned)
     browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`)
     owned.browserProcess.once('exit', (code, signal) => {
       console.log(`Owned roster browser exited: code=${code}, signal=${signal}`)
     })
     return {
       browser,
-      resources: { profile, cdpPort: Number(port) },
+      resources: { profile, cdpPort: port },
       async emulate(page, preset) {
         const target = (await owned.listTargets()).find((tab) => tab.url === page.url())
         assertTarget(target)
