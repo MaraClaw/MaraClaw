@@ -22,9 +22,9 @@ AND p.conversation_id = g.conversation_id AND p.status = 'pending'
 AND (p.created_at, p.id) < (g.created_at, g.id))))
 ORDER BY g.created_at, g.id LIMIT 51;
 SELECT g.* FROM gateway_messages g
-JOIN agents a ON a.id = g.agent_id
-JOIN openclaw_reply_bindings b ON b.id = g.reply_binding_id AND b.agent_id = g.agent_id
+CROSS JOIN LATERAL (SELECT FROM agents a JOIN openclaw_reply_bindings b ON b.agent_id = a.id
 AND b.owner_id = a.creator_id AND b.tenant_id IS NOT DISTINCT FROM a.tenant_id
+WHERE a.id = g.agent_id AND b.id = g.reply_binding_id OFFSET 0) current_binding
 WHERE g.status = 'delivered' AND g.reply_binding_id IS NOT NULL
 AND (g.created_at, g.id) > ('0001-01-01 00:00:00+00'::timestamptz, '00000000-0000-0000-0000-000000000000'::uuid)
 ORDER BY g.created_at, g.id LIMIT 51;
