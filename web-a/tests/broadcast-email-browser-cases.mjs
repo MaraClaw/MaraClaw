@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
-import { confirmCancellation, emptyStatus, metric, sendReceipt } from './broadcast-browser-harness.mjs'
+import { confirmCancellation, emptyStatus, errorToast, metric, sendReceipt } from './broadcast-browser-harness.mjs'
 import { runRetiredReceiptCases } from './broadcast-email-retirement-cases.mjs'
 import { runBroadcastEmailFocusCases } from './broadcast-email-focus-cases.mjs'
 
@@ -144,7 +144,7 @@ export async function runBroadcastEmailCases(harness) {
     await page.clock.install()
     state.emailHttpStatus = 503
     const progress = await sendReceipt(page)
-    await expect(progress.getByRole('alert')).toContainText('Could not refresh email progress.')
+    await expect(errorToast(page)).toContainText('Could not refresh email progress.')
     await capture(page, 'email-status-error')
     const requests = state.emailRequests.length
     await page.clock.fastForward(60_000)
@@ -155,9 +155,12 @@ export async function runBroadcastEmailCases(harness) {
     await progress.getByRole('button', { name: 'Refresh email progress', exact: true }).click()
     // Then
     await metric(progress, 'Queued', 5)
+    // Let the first failure's toast expire, so the next one can only come from the new failure
+    await page.clock.fastForward(5_000)
+    await expect(errorToast(page)).toHaveCount(0)
     state.emailHttpStatus = 503
     await page.clock.fastForward(5_000)
-    await expect(progress.getByRole('alert')).toBeVisible()
+    await expect(errorToast(page)).toContainText('Could not refresh email progress.')
     await metric(progress, 'Queued', 5)
     await expect(progress.getByRole('button', { name: 'Cancel queued email', exact: true })).toBeDisabled()
     const stale = state.emailRequests.length
@@ -177,6 +180,8 @@ export async function runBroadcastEmailCases(harness) {
     // When
     await confirmCancellation(progress)
     // Then
+    await expect(errorToast(page)).toContainText('Could not confirm cancellation.')
+    await expect(progress.getByRole('alert')).toHaveText('The cancellation was not confirmed. Review the counts above before trying again.')
     await expect(progress.getByRole('alert')).toBeFocused()
     await metric(progress, 'Queued', 1); await metric(progress, 'Cancelled', 1)
     await page.clock.fastForward(30_000)

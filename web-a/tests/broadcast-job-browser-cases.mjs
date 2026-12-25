@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
-import { acceptance, admin, completedJob, compose, flush, metric } from './broadcast-browser-harness.mjs'
+import { acceptance, admin, completedJob, compose, errorToast, flush, metric } from './broadcast-browser-harness.mjs'
 
 export async function runBroadcastJobCases({ scenario, capture }) {
   for (const mobile of [false, true]) for (const scheme of ['light', 'dark']) {
@@ -35,7 +35,7 @@ export async function runBroadcastJobCases({ scenario, capture }) {
       await capture(page, `${prefix}-progress`)
       state.jobHttpStatus = 503
       await refresh.click()
-      await expect(running.getByRole('alert')).toContainText('The accepted job is kept')
+      await expect(errorToast(page)).toContainText('The accepted job is kept')
       await metric(running, 'Recipients processed', 5)
       await capture(page, `${prefix}-status-error`)
       const requests = state.jobRequests.length
@@ -85,6 +85,7 @@ export async function runBroadcastJobCases({ scenario, capture }) {
       await expect(page.getByRole('button', { name: 'Refresh history', exact: true })).toBeEnabled()
       const historyRequests = state.historyRequests.length
       retired.gate.resolve(); await retired.delivered.promise; await flush(page)
+      await expect(errorToast(page)).toHaveCount(0)
       await page.clock.fastForward(60_000)
       await expect(page.getByLabel('Title', { exact: true })).toHaveValue('Replacement draft')
       await expect(page.getByLabel('Body (optional)')).toHaveValue('Retain this new message')
@@ -102,7 +103,7 @@ export async function runBroadcastJobCases({ scenario, capture }) {
     state.status = 409
     await compose(page)
     await page.getByRole('button', { name: 'Send broadcast', exact: true }).click()
-    await expect(page.getByRole('alert')).toContainText('request key was already used')
+    await expect(errorToast(page)).toContainText('request key was already used')
     await compose(page)
     state.status = 200
     await page.getByRole('button', { name: 'Send broadcast', exact: true }).click()

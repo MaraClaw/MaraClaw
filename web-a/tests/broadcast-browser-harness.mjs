@@ -144,6 +144,8 @@ export async function createBroadcastHarness() {
   return { base, output, scenario, capture, close }
 }
 
+export const errorToast = (page) => page.locator('[data-sonner-toast][data-type="error"]')
+
 export async function compose(page, draft = { title: '  Maintenance  ', body: 'First line\nSecond line', send_email: true }) {
   await page.getByLabel('Title', { exact: true }).fill(draft.title)
   await page.getByLabel('Body (optional)', { exact: true }).fill(draft.body)
