@@ -91,7 +91,7 @@ async def _load_skills_index(agent_id: uuid.UUID) -> str:
     skills: list[tuple[str, str, str]] = []  # (name, description, path_relative_to_skills)
     storage = get_storage_backend()
     skills_prefix = normalize_storage_key(f"{agent_id}/skills")
-    if await storage.exists(skills_prefix) and await storage.is_dir(skills_prefix):
+    if await storage.is_dir(skills_prefix):
         for entry in await storage.list_dir(skills_prefix):
             if entry.name.startswith("."):
                 continue
@@ -102,13 +102,14 @@ async def _load_skills_index(agent_id: uuid.UUID) -> str:
                 skill_md_key = f"{entry_key}/SKILL.md"
                 if not await storage.exists(skill_md_key):
                     skill_md_key = f"{entry_key}/skill.md"
-                if await storage.exists(skill_md_key):
-                    try:
-                        content = (await read_text_head(storage, skill_md_key, SKILL_HEAD_BYTES)).text.strip()
-                        name, desc = _parse_skill_frontmatter(content, entry.name)
-                        skills.append((name, desc, f"{entry.name}/SKILL.md"))
-                    except Exception:
-                        skills.append((entry.name, "", f"{entry.name}/SKILL.md"))
+                    if not await storage.exists(skill_md_key):
+                        continue
+                try:
+                    content = (await read_text_head(storage, skill_md_key, SKILL_HEAD_BYTES)).text.strip()
+                    name, desc = _parse_skill_frontmatter(content, entry.name)
+                    skills.append((name, desc, f"{entry.name}/SKILL.md"))
+                except Exception:
+                    skills.append((entry.name, "", f"{entry.name}/SKILL.md"))
 
             # Case 2: Flat file - skills/<name>.md
             elif Path(entry.name).suffix == ".md":

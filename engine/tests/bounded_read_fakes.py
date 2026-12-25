@@ -38,7 +38,7 @@ class RecordingStorage(StorageBackend):
 
     @override
     async def exists(self, key: str) -> bool:
-        return key in self.files or await self.is_dir(key)
+        return key in self.files  # as on object storage, a folder has no object at its own key
 
     @override
     async def is_file(self, key: str) -> bool:

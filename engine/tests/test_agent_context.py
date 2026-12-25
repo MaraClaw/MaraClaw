@@ -361,6 +361,34 @@ async def test_skills_index_reads_one_head_per_skill_file(monkeypatch: pytest.Mo
     assert storage.whole_reads == []
 
 
+async def test_skills_index_asks_once_for_each_entry_point_it_looks_for(monkeypatch: pytest.MonkeyPatch):
+    agent_id = uuid.uuid4()
+    prefix = f"{agent_id}/skills"
+    storage = _workspace(
+        monkeypatch,
+        {
+            f"{prefix}/reporting/SKILL.md": SKILL.encode(),
+            f"{prefix}/lower/skill.md": b"---\nname: lower\ndescription: lowercase file\n---\n",
+            f"{prefix}/notes/README.md": b"no entry point",
+        },
+    )
+    asked = record_existence_questions(monkeypatch, storage)
+
+    index = await agent_context._load_skills_index(agent_id)
+
+    assert SKILL_ROW in index
+    assert "| lower | lowercase file | skills/lower/SKILL.md |" in index
+    assert "notes" not in index
+    assert asked == [
+        ("is_dir", prefix),
+        ("exists", f"{prefix}/lower/SKILL.md"),
+        ("exists", f"{prefix}/lower/skill.md"),
+        ("exists", f"{prefix}/notes/SKILL.md"),
+        ("exists", f"{prefix}/notes/skill.md"),
+        ("exists", f"{prefix}/reporting/SKILL.md"),
+    ]
+
+
 async def test_skills_index_row_of_a_huge_skill_comes_from_its_head(monkeypatch: pytest.MonkeyPatch):
     agent_id = uuid.uuid4()
     key = f"{agent_id}/skills/reporting/SKILL.md"
