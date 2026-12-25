@@ -232,7 +232,7 @@ async def test_a_draft_that_changes_after_the_copy_is_left_alone_and_the_copy_is
     assert (published["before_content"], published["after_content"]) == ("yesterday's report", "the draft")
 
 
-@pytest.mark.parametrize("guest_change", ["same_stamp", "folder", "new", "none"])
+@pytest.mark.parametrize("guest_change", ["same_stamp", "folder", "link", "new", "new_link", "none"])
 async def test_guest_draft_changed_before_finalization_is_not_removed_with_the_remote_source(
     workspace: Callable[[dict[str, bytes]], Workspace],
     monkeypatch: pytest.MonkeyPatch,
@@ -245,7 +245,7 @@ async def test_guest_draft_changed_before_finalization_is_not_removed_with_the_r
     storage = FallbackStorageBackend(world.storage, guest, promote=False)
     monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: storage)
     key = world.key(DRAFT)
-    if guest_change != "new":
+    if not guest_change.startswith("new"):
         await guest.write_bytes(key, b"first")
     publish = world.storage.copy_batch_if_match
 
@@ -257,6 +257,10 @@ async def test_guest_draft_changed_before_finalization_is_not_removed_with_the_r
             await guest.write_bytes(f"{key}/child", b"later")
         elif guest_change == "new":
             await guest.write_bytes(key, b"later")
+        elif guest_change.endswith("link"):
+            (tmp_path / key).unlink(missing_ok=True)
+            (tmp_path / key).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / key).symlink_to(tmp_path / "elsewhere")
         elif guest_change == "same_stamp":
             old = (tmp_path / key).stat()
             await guest.write_bytes(key, b"later")
@@ -274,9 +278,14 @@ async def test_guest_draft_changed_before_finalization_is_not_removed_with_the_r
     else:
         assert not result.ok
         assert "finalizing" in result.message
-        assert await guest.read_bytes(f"{key}/child" if guest_change == "folder" else key) == b"later"
-        assert effects.operations == [(REPORT, "move_destination")]
-        assert effects.invalidated == [(REPORT,)]
+        if guest_change.endswith("link"):
+            assert (tmp_path / key).is_symlink()
+        else:
+            assert await guest.read_bytes(f"{key}/child" if guest_change == "folder" else key) == b"later"
+        # Storage no longer holds the draft, so its last text is recorded although the guest's own copy stays.
+        assert effects.operations == [(DRAFT, "move_source"), (REPORT, "move_destination")]
+        assert effects.revisions[0]["before_content"] == "first"
+        assert effects.invalidated == [(DRAFT, REPORT)]
 
 
 async def test_a_file_never_erases_a_folder_at_its_destination(

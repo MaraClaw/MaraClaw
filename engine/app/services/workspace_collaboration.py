@@ -10,6 +10,7 @@ import hashlib
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import Enum, auto
 from itertools import batched
 from pathlib import Path
 from typing import assert_never
@@ -479,7 +480,7 @@ async def move_workspace_path(
                     session_id=session_id,
                     content_omitted=published.source_before.omitted,
                 )
-                if published.removed
+                if published.source in (SourceFate.REMOVED, SourceFate.COPY_STAYED)
                 else None
             )
             destination_revision = await record_revision(
@@ -494,15 +495,23 @@ async def move_workspace_path(
                 content_omitted=published.destination_before.omitted or published.destination_after.omitted,
             )
             revision = destination_revision or source_revision
-            if not published.removed:
-                touched = (destination_normalized,)
+            match published.source:
+                case SourceFate.REMOVED:
+                    left = ""
+                case SourceFate.COPY_STAYED:
+                    left = f"storage no longer holds {source_normalized}, but {_COPY_STAYED}"
+                case SourceFate.CHANGED:
+                    touched = (destination_normalized,)
+                    left = f"{source_normalized} was not removed because it changed after it was copied"
+                case _:
+                    assert_never(published.source)
+            if left:
                 failure = WorkspaceWriteResult(
                     False,
                     source_normalized,
                     (
                         f"Conflict detected while finalizing move for {source_normalized}: {destination_normalized} "
-                        f"now holds the copy, and {source_normalized} was not removed because it changed after it "
-                        "was copied"
+                        f"now holds the copy, and {left}"
                     ),
                 )
         case _:
@@ -534,14 +543,22 @@ class ResolvedMove:
     expected_destination_token: str | None
 
 
+class SourceFate(Enum):
+    """What became of a moved file's source after its copy was published."""
+
+    REMOVED = auto()
+    COPY_STAYED = auto()
+    CHANGED = auto()
+
+
 @dataclass(frozen=True, slots=True)
 class FileMove:
-    """A file now published at its destination; ``removed`` is false when its source stayed because it changed."""
+    """A file now published at its destination, and what is left of its source."""
 
     source_before: RevisionText
     destination_before: RevisionText
     destination_after: RevisionText
-    removed: bool
+    source: SourceFate
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,8 +611,9 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
         if not copied.destination_conflict:
             return WorkspaceWriteResult(False, move.source, f"Conflict detected while moving {move.source}")
         return _replace_conflict(move.destination) if move.overwrite else _destination_exists(move.destination)
-    removed = (await storage.delete_batch_if_match([source_version]))[move.source_key].ok
-    return FileMove(source_before, destination_before, destination_after, removed)
+    removed = (await storage.delete_batch_if_match([source_version]))[move.source_key]
+    source = SourceFate.REMOVED if removed.ok else SourceFate.COPY_STAYED if removed.copy_stayed else SourceFate.CHANGED
+    return FileMove(source_before, destination_before, destination_after, source)
 
 
 async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
