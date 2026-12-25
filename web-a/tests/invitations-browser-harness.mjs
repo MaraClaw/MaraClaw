@@ -6,8 +6,8 @@ import { chromium, expect } from '@playwright/test'
 import { createServer } from 'vite'
 
 export const admin = {
-  id: 'operator', identity_id: 'identity', email: 'operator@example.test', display_name: 'Operator',
-  avatar_url: null, role: 'org_admin', is_platform_admin: false, tenant_id: 'tenant-a', title: null,
+  id: '11111111-1111-4111-8111-111111111111', identity_id: '33333333-3333-4333-8333-333333333333', email: 'operator@example.test', display_name: 'Operator',
+  avatar_url: null, role: 'org_admin', is_platform_admin: false, tenant_id: '22222222-2222-4222-8222-222222222222', title: null,
   primary_mobile: null, registration_source: null, is_active: true, email_verified: true,
   must_change_password: false, is_genesis: true, created_at: '2026-10-20T00:00:00Z',
 }
@@ -85,7 +85,7 @@ export async function createInvitationsHarness() {
           status = state.revokeStatus
           state.exchanges.push({ method: 'DELETE', path })
           if (status < 400) state.items = state.items.map((item) => path.endsWith(`/${item.id}`) ? { ...item, status: 'revoked', is_active: false } : item)
-        } else if (path === '/api/tenants/me') body = { id: 'tenant-a', name: 'Synthetic Organization' }
+        } else if (path === '/api/tenants/me') body = { id: admin.tenant_id, name: 'Synthetic Organization' }
         else {
           errors.push(`Unexpected synthetic API ${request.method()} ${path}`)
           await route.abort()
