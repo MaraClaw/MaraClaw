@@ -1,7 +1,8 @@
-import { NavLink } from 'react-router-dom'
+import { NavLink, useLocation } from 'react-router-dom'
 import * as React from 'react'
 
 import { NavIcon, type NavIconName } from '@/components/layout/nav-icon'
+import { revealInRail } from '@/lib/reveal-in-rail'
 import { cn } from '@/lib/utils'
 
 export type SectionRailItem<Id extends string = string> = {
@@ -60,8 +61,16 @@ export function SectionRail<Id extends string>({
   itemProps?: (item: SectionRailItem<Id>, active: boolean) => React.ComponentProps<'button'>
   className?: string
 }) {
+  const { pathname } = useLocation()
+  const rail = React.useRef<HTMLElement>(null)
+  // A section can open from a link, and one that appears later moves the others along.
+  React.useLayoutEffect(() => {
+    revealInRail(rail.current, '[aria-current]')
+  }, [pathname, active, items.length])
+
   return (
     <nav
+      ref={rail}
       role={role}
       aria-label={label}
       onKeyDown={onKeyDown}
