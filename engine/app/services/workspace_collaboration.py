@@ -452,18 +452,21 @@ async def move_workspace_path(
     match outcome:
         case WorkspaceWriteResult():
             return outcome
-        case FolderMove(tree=tree, failure=failure):
-            moved = [key.removeprefix(f"{agent_id}/{source_normalized}/") for key in tree.done]
+        case TreeOutcome() as tree:
+            failure = tree_failure(agent_id, "moving", source_normalized, tree)
+            source_prefix = f"{agent_id}/{source_normalized}/"
+            entries: list[tuple[str, str]] = []
+            for key in tree.done:
+                rel = key.removeprefix(source_prefix)
+                entries.append((f"{source_normalized}/{rel}", "move_source"))
+                entries.append((f"{destination_normalized}/{rel}", "move_destination"))
+            entries.extend(
+                (f"{destination_normalized}/{key.removeprefix(source_prefix)}", "move_destination")
+                for key in tree.copied
+            )
             revision = await _record_each_file(
                 agent_id,
-                [
-                    entry
-                    for rel in moved
-                    for entry in (
-                        (f"{source_normalized}/{rel}", "move_source"),
-                        (f"{destination_normalized}/{rel}", "move_destination"),
-                    )
-                ],
+                entries,
                 actor_type=actor_type,
                 actor_id=actor_id,
                 session_id=session_id,
@@ -569,14 +572,6 @@ class FileMove:
     source: SourceFate
 
 
-@dataclass(frozen=True, slots=True)
-class FolderMove:
-    """A folder move that moved at least one file; ``failure`` says what stayed behind."""
-
-    tree: TreeOutcome
-    failure: WorkspaceWriteResult | None
-
-
 def _destination_exists(destination: str) -> WorkspaceWriteResult:
     return WorkspaceWriteResult(
         False, destination, f"Destination already exists: {destination}. Set overwrite=true to replace it."
@@ -632,7 +627,7 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     return FileMove(source_before, destination_before, destination_after, source)
 
 
-async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
+async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | TreeOutcome:
     """Move a folder file by file; what it replaces at the destination is removed once its own files are listed."""
     destination_exists = await storage.exists(move.destination_key)
     destination_is_dir = await storage.is_dir(move.destination_key)
@@ -655,11 +650,7 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
                 await invalidate_for_workspace_paths(move.agent_id, move.destination)
             if not deleted.ok:
                 return _replace_conflict(move.destination)
-    tree = await _move_storage_tree(storage, versions, move)
-    failure = tree_failure(move.agent_id, "moving", move.source, tree)
-    if failure is not None and not tree.done:
-        return failure
-    return FolderMove(tree, failure)
+    return await _move_storage_tree(storage, versions, move)
 
 
 @dataclass(frozen=True, slots=True)
@@ -668,12 +659,13 @@ class TreeOutcome:
 
     ``done`` files were deleted or moved. ``rejected`` files changed since they were listed, or were held by an
     unresolved write, and stay where they were. A file storage deleted while the agent's own copy stayed is in both.
-    ``unreached`` files were not attempted because the workspace lock was lost; it is ``None`` when the lock held to
-    the end.
+    ``copied`` files are at a move's destination although their source is not in ``done``. ``unreached`` files were not
+    attempted because the workspace lock was lost; it is ``None`` when the lock held to the end.
     """
 
     done: list[str]
     rejected: list[str]
+    copied: list[str] = field(default_factory=list)
     unreached: int | None = None
 
 
@@ -692,10 +684,14 @@ def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutco
         return None
     shown = ", ".join(rejected[:MAX_NAMED_REJECTED_PATHS])
     more = f" and {len(rejected) - MAX_NAMED_REJECTED_PATHS} more" if len(rejected) > MAX_NAMED_REJECTED_PATHS else ""
+    copied = f". The destination already holds a copy of {len(outcome.copied)} of them" if outcome.copied else ""
     return WorkspaceWriteResult(
         False,
         path,
-        f"Conflict detected while {action} {path}: {len(rejected)} file(s) changed and were left in place: {shown}{more}",
+        (
+            f"Conflict detected while {action} {path}: {len(rejected)} file(s) changed and were left in place: "
+            f"{shown}{more}{copied}"
+        ),
         rejected_paths=rejected,
     )
 
@@ -738,6 +734,7 @@ async def _move_storage_tree(
         deletes = await storage.delete_batch_if_match(landed) if landed else {}
         outcome.rejected.extend(version.key for version in chunk if not copies[version.key].ok)
         _settle_deletes(outcome, deletes)
+        outcome.copied.extend(key for key, deleted in deletes.items() if not deleted.ok and not deleted.copy_stayed)
     return outcome
 
 

@@ -2081,10 +2081,13 @@ async def test_a_folder_move_keeps_a_file_edited_after_the_listing_at_its_source
     assert (result.ok, result.rejected_paths) == (False, ["workspace/src/b.txt"])
     assert storage.files[f"{source}/b.txt"] == b"edited by someone else"
     assert {key for key in storage.files if key.startswith(source)} == {f"{source}/b.txt"}
-    moved = {key.removeprefix(f"{agent_id}/") for key in storage.files if "/dst/" in key} - {"workspace/dst/b.txt"}
-    assert moved == {"workspace/dst/a.txt", "workspace/dst/sub/c.txt"}
+    # Edited before the delete, the file had been copied already, so the destination holds what it was and says so.
+    copied = ["workspace/dst/b.txt"] if before == "delete" else []
+    moved = {key.removeprefix(f"{agent_id}/") for key in storage.files if "/dst/" in key}
+    assert moved == {"workspace/dst/a.txt", *copied, "workspace/dst/sub/c.txt"}
     assert sorted(revisions) == [
         ("workspace/dst/a.txt", "move_destination"),
+        *((path, "move_destination") for path in copied),
         ("workspace/dst/sub/c.txt", "move_destination"),
         ("workspace/src/a.txt", "move_source"),
         ("workspace/src/sub/c.txt", "move_source"),
