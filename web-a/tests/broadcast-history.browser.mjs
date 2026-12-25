@@ -2,7 +2,7 @@
 // BROADCAST_HISTORY_BEFORE=1 captures the unchanged compose surface before implementation.
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
-import { admin, broadcastId, compose, createBroadcastHarness, flush } from './broadcast-browser-harness.mjs'
+import { admin, broadcastId, compose, createBroadcastHarness, errorToast, flush } from './broadcast-browser-harness.mjs'
 
 const harness = await createBroadcastHarness()
 const { scenario, capture } = harness
@@ -83,7 +83,7 @@ try {
       await expect(region.getByRole('status')).not.toContainText('Loading')
       state.historyGate = null; state.historyStatus = 503
       await region.getByRole('button', { name: 'Refresh history' }).click()
-      await expect(region.getByRole('alert')).toContainText('Synthetic service unavailable')
+      await expect(errorToast(page)).toContainText('Synthetic service unavailable')
       await capture(page, 'mobile-error-after')
       state.historyStatus = 200; state.history = { items: [recent], next_cursor: 'older/+=' }
       await region.getByRole('button', { name: 'Retry history' }).click()

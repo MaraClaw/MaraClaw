@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+export const errorToast = (page) => page.locator('[data-sonner-toast][data-type="error"] [data-title]')
+export const deletionCounts = (page) => page.locator('dl').filter({ hasText: 'Affected schedules' })
+
 export async function assertReducedPress(page, button, capture) {
   await button.scrollIntoViewIfNeeded()
   const bounds = await button.boundingBox()

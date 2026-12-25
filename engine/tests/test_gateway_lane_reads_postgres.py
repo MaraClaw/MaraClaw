@@ -106,6 +106,31 @@ async def seed_bound(db: ReceiptDatabase, count: int, status: GatewayMessageStat
         await db.first.execute("ANALYZE gateway_messages, openclaw_reply_bindings, chat_sessions, agents")
 
 
+async def seed_fleet(db: ReceiptDatabase, count: int) -> None:
+    """Insert ``count`` agents with an owner each: two bound web sessions, one of them with a turn in flight."""
+    async with transaction(db.first):
+        await db.first.execute(
+            "WITH agent AS (SELECT gen_random_uuid() AS id, gen_random_uuid() AS owner_id "
+            "FROM generate_series(1, %(count)s::int)), "
+            "owners AS (INSERT INTO users (id, display_name, tenant_id) SELECT owner_id, 'Owner', %(tenant)s FROM agent), "
+            "agents AS (INSERT INTO agents (id, name, role_description, creator_id, tenant_id, max_triggers, "
+            "min_poll_interval_min, webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+            "SELECT id, 'Agent', 'fleet', owner_id, %(tenant)s, 20, 5, 5, 'company', 'use', 240 FROM agent), "
+            "session AS (SELECT gen_random_uuid() AS id, gen_random_uuid() AS binding_id, agent.id AS agent_id, owner_id, n "
+            "FROM agent, generate_series(1, 2) AS n), "
+            "sessions AS (INSERT INTO chat_sessions (id, agent_id, user_id, title) "
+            "SELECT id, agent_id, owner_id, 'web' FROM session), "
+            "bindings AS (INSERT INTO openclaw_reply_bindings (id, session_id, agent_id, tenant_id, owner_id, user_id) "
+            "SELECT binding_id, id, agent_id, %(tenant)s, owner_id, owner_id FROM session) "
+            "INSERT INTO gateway_messages (id, agent_id, sender_user_id, conversation_id, content, status, "
+            "reply_binding_id, created_at, delivered_at) "
+            "SELECT gen_random_uuid(), agent_id, owner_id, id::text, 'turn', 'delivered', binding_id, %(at)s, %(at)s "
+            "FROM session WHERE n = 1",
+            {"tenant": db.agent.tenant_id, "count": count, "at": AT},
+        )
+        await db.first.execute("ANALYZE gateway_messages, openclaw_reply_bindings, chat_sessions, agents, users")
+
+
 async def hold_in_burst(db: ReceiptDatabase, gateway: UUID, *, ready: datetime, cancelled: bool = False) -> None:
     """Attach a Personal burst header to a pending row: pending until ``ready``, or already cancelled."""
     async with transaction(db.first):
@@ -489,6 +514,50 @@ async def test_delivered_page_starts_at_its_cursor_as_reply_bindings_grow(pooled
         assert scan["Index Name"] == "ix_gateway_messages_delivered_order", outline(plan)
         assert "Index Cond" in scan, outline(plan)
     assert buffers(large) == buffers(small), [outline(small), outline(large)]
+
+
+async def test_delivered_page_walks_its_index_across_a_fleet(pooled_database: ReceiptDatabase) -> None:
+    # Given 200, then 1,000 agents of different owners, so owner and binding look unrelated to the planner, each with a
+    # turn in flight.
+    db = pooled_database
+    for added in (200, 800):
+        await seed_fleet(db, added)
+        (rows, cursor), [statement] = await dao_statements(lambda: gateway_message_dao.delivered_dispatch_page(50))
+        assert len(rows) == 50
+        assert cursor is not None
+        plan = await generic_plan(db, statement)
+        # Then the page walks its index, and no scan reads more rows than the 51 the page looks at.
+        assert driving_scan(plan).get("Index Name") == "ix_gateway_messages_delivered_order", outline(plan)
+        for scan in nodes(plan):
+            if "Relation Name" in scan:
+                loops = scan["Actual Loops"]
+                assert isinstance(loops, int | float)
+                assert rows_read(scan) * loops <= 51, outline(plan)
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "UPDATE openclaw_reply_bindings SET agent_id = %(agent)s WHERE id = %(id)s",
+        "UPDATE openclaw_reply_bindings SET owner_id = %(owner)s WHERE id = %(id)s",
+        (
+            "WITH other AS (INSERT INTO tenants (id, name, slug, tier) "
+            "VALUES (gen_random_uuid(), 'Other', 'other', 'pro') RETURNING id) "
+            "UPDATE openclaw_reply_bindings b SET tenant_id = other.id FROM other WHERE b.id = %(id)s"
+        ),
+    ],
+    ids=["agent", "owner", "tenant"],
+)
+async def test_delivered_page_skips_a_stale_reply_binding(pooled_database: ReceiptDatabase, rebind: str) -> None:
+    # Given two turns in flight, one of them bound to another agent, owner or tenant than its agent has.
+    db = pooled_database
+    await seed_fleet(db, 2)
+    [current, moved], _ = await gateway_message_dao.delivered_dispatch_page(50)
+    async with transaction(db.first):
+        await db.first.execute(rebind, {"id": moved.reply_binding_id, "agent": db.agent.id, "owner": db.user.id})
+    # Then the page returns the other turn only.
+    rows, cursor = await gateway_message_dao.delivered_dispatch_page(50)
+    assert ([row.id for row in rows], cursor) == ([current.id], None)
 
 
 async def test_pending_pages_return_every_head_once_in_order(pooled_database: ReceiptDatabase) -> None:

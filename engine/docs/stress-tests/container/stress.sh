@@ -1,9 +1,11 @@
 #!/bin/sh
 # Runs inside the disposable PostgreSQL container that run-stress.sh starts. Never point it at a real database.
 #
-# Loads scripts/schema_baseline.sql without the four fix indexes, seeds it, measures the pre-fix SQL, reruns the
-# baseline over the seeded data (what bootstrap does to an existing database), measures the fixed SQL and writes
-# report.txt, plans.txt and the pgbench output to /stress/out. Exits non-zero when a report check fails.
+# Loads scripts/schema_baseline.sql without the four fix indexes and adds the two single-column chat_messages indexes it
+# no longer declares (the slow history plan combines them), seeds it, measures the pre-fix SQL, reruns the baseline over
+# the seeded data (what bootstrap does to an existing database: it builds the four and drops the two), measures the
+# fixed SQL and writes report.txt, plans.txt and the pgbench output to /stress/out. Exits non-zero when a report check
+# fails.
 set -eu
 
 DIR=/stress
@@ -89,10 +91,12 @@ measure() {
 mkdir -p "$OUT"
 started=$(date +%s)
 
-log "schema: scripts/schema_baseline.sql without the four fix indexes"
+log "schema: scripts/schema_baseline.sql without the four fix indexes, with the two retired chat indexes"
 sql -f "$DIR/schema_baseline.sql"
 sql -c "DROP INDEX ix_gateway_messages_pending_order, ix_gateway_messages_delivered_order,
         ix_gateway_messages_agent_created, ix_chat_messages_agent_conv_created"
+sql -c "CREATE INDEX ix_chat_messages_conversation_id ON chat_messages (conversation_id)" \
+    -c "CREATE INDEX ix_chat_messages_agent_id ON chat_messages (agent_id)"
 sql -f "$DIR/setup.sql"
 meta 'PostgreSQL' "'$(value 'SHOW server_version')'"
 meta 'agents' "'$AGENTS'"

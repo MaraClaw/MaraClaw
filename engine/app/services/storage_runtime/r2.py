@@ -2,8 +2,9 @@
 
 An account has one origin, ``https://<account>[.<jurisdiction>].r2.cloudflarestorage.com``, which takes SigV4 requests
 in the region ``auto`` with path-style addressing. Where R2 differs from S3 it is settled here: the SDK's optional
-checksums are off, a 409 on a write is never sent again (it may be a bucket lock), no per-key ``DeleteObjects`` ETag
-check is relied on (R2 documents none), and a ``CopyObject`` destination guard travels as Cloudflare's
+checksums are off, the version id a PUT names is dropped so that a file has one version whichever call reports it, a 409
+on a write is never sent again (it may be a bucket lock), no per-key ``DeleteObjects`` ETag check is relied on (R2
+documents none), and a ``CopyObject`` destination guard travels as Cloudflare's
 ``cf-copy-destination-if-match`` or ``cf-copy-destination-if-none-match``, because a standard ``If-Match`` or
 ``If-None-Match`` guards nothing there. Every setting is checked on construction, and an error names its setting, never
 the value, which may be a credential.
@@ -66,6 +67,11 @@ def _guard_destination_on_cloudflare(*, params: _CopyCall, **_: object) -> None:
     for standard, cloudflare in _DESTINATION_GUARDS.items():
         if standard in headers:
             headers[cloudflare] = headers.pop(standard)
+
+
+def _drop_version_id(*, parsed: dict[str, object], **_call: object) -> None:
+    """Remove the version id R2 names when it stores an object: it keeps no versions, and no HEAD reports that id."""
+    _ = parsed.pop("VersionId", None)
 
 
 def _check(setting: str, holds: bool, rule: str) -> None:
@@ -139,6 +145,7 @@ class R2StorageBackend(S3StorageBackend):
         if not _has_events(client):
             raise RuntimeError("boto3 S3 client has no botocore event hooks")
         client.meta.events.register("before-call.s3.CopyObject", _guard_destination_on_cloudflare)
+        client.meta.events.register("after-call.s3", _drop_version_id)
         return client
 
 

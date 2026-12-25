@@ -5,12 +5,11 @@ import hmac
 import json
 import os
 import secrets
-import shutil
 import sqlite3
 import tempfile
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -78,7 +77,7 @@ from app.services.guest_providers import (
     guest_provider_placeholder,
     resolve_guest_endpoints,
 )
-from app.services.guest_resource_config import preserve_guest_resources
+from app.services.guest_resource_config import preserve_guest_resources, stored_guest_config
 from app.services.llm import get_model_api_key
 from app.services.llm.reasoning import guest_thinking_level
 from app.services.openclaw_gateway_config import (
@@ -90,6 +89,13 @@ from app.services.openclaw_gateway_config import (
 )
 from app.services.service_contracts import GatewayResourceProfile
 from app.services.storage import get_storage_backend, normalize_storage_key
+from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.channel_files import (
+    delete_guest_file,
+    lstat_guest_path,
+    open_guest_stage,
+    read_guest_file,
+)
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
 __all__ = [
@@ -119,8 +125,8 @@ OPENAI_OAUTH_PROFILE_ID = "openai:default"
 # The provider id a subscription row signs in to, with the auth profile that carries its token. The config's auth block and
 # the guest endpoints both read it, so a provider that gets a profile also keeps its default endpoint.
 _OAUTH_PROFILE_IDS = {"xai": XAI_OAUTH_PROFILE_ID, "openai": OPENAI_OAUTH_PROFILE_ID}
-_LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
-_LEGACY_OAUTH_PATH = Path("credentials/oauth.json")
+_LEGACY_AUTH_PROFILES_PATH = "agents/main/agent/auth-profiles.json"
+_LEGACY_OAUTH_PATH = "credentials/oauth.json"
 _STATE_DATABASE = "state/openclaw.sqlite"
 # A stopped guest's state database has no other writer, so a wait this long means something else holds it.
 _AUTH_STORE_LOCK_SECONDS = 5.0
@@ -510,20 +516,26 @@ class AgentManager:
             catalog=catalog,
         )
 
-    def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
-        """Write JSON. False when the file already has the same bytes."""
-        text = json.dumps(data, indent=2)
-        if path.is_file() and path.read_text(encoding="utf-8") == text:
-            return False
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.tmp")
-        owner = path.stat() if path.exists() else None
-        with tmp.open("w", encoding="utf-8") as out:
-            if owner is not None:
-                os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
-                os.fchmod(out.fileno(), owner.st_mode & 0o777)
-            _ = out.write(text)
-        _ = tmp.replace(path)
+    def _atomic_write_json(self, agent_dir: Path, relative: str, data: JsonObject) -> bool:
+        """Write JSON below the agent's folder. False when the file already has the same bytes.
+
+        The guest writes in that folder too, so a link it planted at the file or at a folder above it is refused with
+        ``OSError``: followed, it would put this agent's keys into another agent's files.
+        """
+        body = json.dumps(data, indent=2).encode()
+        try:
+            current = lstat_guest_path(agent_dir, relative)
+        except FileNotFoundError:
+            current = None
+        if current is not None and current.st_size == len(body):
+            with suppress(StorageReadLimitExceededError):
+                if read_guest_file(agent_dir, relative, len(body)) == body:
+                    return False
+        with open_guest_stage(agent_dir, relative) as stage:
+            if current is not None:
+                os.fchown(stage.stream.fileno(), current.st_uid, current.st_gid)
+            _ = stage.stream.write(body)
+            _ = stage.publish()
         return True
 
     @staticmethod
@@ -532,9 +544,11 @@ class AgentManager:
 
         A profile that is not a JSON object is not a stored login.
         """
-        db_uri = (agent_dir / _STATE_DATABASE).absolute().as_uri()
         try:
-            with closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
+            database = guest_database(agent_dir, _STATE_DATABASE)
+            if database is None:
+                return {}
+            with closing(sqlite3.connect(f"{database.absolute().as_uri()}?mode=ro", uri=True)) as conn:
                 _ = conn.execute("PRAGMA query_only=ON")
                 _ = conn.execute("PRAGMA trusted_schema=OFF")
                 cursor = conn.execute(
@@ -556,7 +570,7 @@ class AgentManager:
                     }
                 case _:
                     return {}
-        except sqlite3.Error, ValueError, RecursionError:
+        except OSError, sqlite3.Error, ValueError, RecursionError:
             return {}
 
     @staticmethod
@@ -579,8 +593,8 @@ class AgentManager:
         if not profiles:
             return
         store: JsonObject = {"version": 1, "profiles": profiles}
-        wrote_legacy = self._atomic_write_json(agent_dir / _LEGACY_OAUTH_PATH, legacy)
-        wrote_store = self._atomic_write_json(agent_dir / _LEGACY_AUTH_PROFILES_PATH, store)
+        wrote_legacy = self._atomic_write_json(agent_dir, _LEGACY_OAUTH_PATH, legacy)
+        wrote_store = self._atomic_write_json(agent_dir, _LEGACY_AUTH_PROFILES_PATH, store)
         if wrote_legacy or wrote_store:
             logger.info("[OpenClaw] wrote OAuth profiles for guest {}", agent_dir.name)
 
@@ -706,7 +720,7 @@ class AgentManager:
             config = self._generate_openclaw_config(agent, primary, fallback=fallback, catalog=catalog)
             # A write that fails part-way can leave a new file behind. Never let the previous fingerprint hide it.
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
-            wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
+            wrote = self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
             _guest_config_fingerprints[str(agent.id)] = fingerprint
             if not wrote:
                 logger.info("[OpenClaw] skip guest config write; file already current for {}", agent.id)
@@ -975,7 +989,8 @@ class AgentManager:
         An environment-only restart reconciles saved MCP config even without rehydration.
         A subscription login the state holds stale is replaced by the doctor (see ``_replace_stale_logins``); a doctor
         that fails while the guest had a login for every provider it should replace leaves it the login it had and the
-        start goes on, but a login the state lacked still fails the start.
+        start goes on, but a login the state lacked still fails the start. When the login cannot even be handed over,
+        because the guest left a link in its way, the start goes on with what the state holds.
         Returns container_id or None if Docker not available. The new guest is only ``creating``: its caller
         publishes ``running`` once the current boot's bootstrap event and readiness are proven.
         """
@@ -1382,28 +1397,37 @@ class AgentManager:
 
     @staticmethod
     def _handoff_files_exist(agent_dir: Path) -> bool:
-        return any((agent_dir / path).exists() for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH))
+        for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
+            with suppress(OSError):  # nothing there, or only behind a link the guest planted
+                _ = lstat_guest_path(agent_dir, path)
+                return True
+        return False
 
     @staticmethod
     def _remove_oauth_handoff(agent_dir: Path) -> None:
-        """Delete the retired hand-off files: the doctor archives them when it imports, so any left are stale."""
-        try:
-            for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
-                (agent_dir / path).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning(
-                "[OpenClaw] could not remove the OAuth hand-off files of guest {}: {}",
-                agent_dir.name,
-                type(exc).__name__,
-            )
+        """Delete the retired hand-off files: the doctor archives them when it imports, so any left are stale.
+
+        Each on its own: a link the guest planted on the way to one must not leave the other beside the Gateway.
+        """
+        for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
+            try:
+                with suppress(FileNotFoundError):
+                    delete_guest_file(agent_dir, path)
+            except OSError as exc:
+                logger.warning(
+                    "[OpenClaw] could not remove the OAuth hand-off file {} of guest {}: {}",
+                    path,
+                    agent_dir.name,
+                    type(exc).__name__,
+                )
 
     def _rehearse_guest_state(self, agent: AgentRecord, models: _GuestModels) -> None:
         """Run the failure-prone state steps in a scratch tree so preparation errors never reach the live one."""
-        live_config = self._agent_dir(agent.id) / "openclaw.json"
+        live_config = stored_guest_config(self._agent_dir(agent.id) / "openclaw.json")
         with tempfile.TemporaryDirectory(prefix="maraclaw-guest-stage-") as scratch:
             stage = Path(scratch)
-            if live_config.is_file():
-                _ = shutil.copyfile(live_config, stage / "openclaw.json")
+            if live_config is not None:
+                _ = (stage / "openclaw.json").write_bytes(live_config)
             config = self._generate_openclaw_config(
                 agent,
                 models.primary,
@@ -1411,7 +1435,7 @@ class AgentManager:
                 catalog=models.catalog,
                 gateway_token=ensure_gateway_token(stage),
             )
-            self._atomic_write_json(stage / "openclaw.json", preserve_guest_resources(stage / "openclaw.json", config))
+            self._atomic_write_json(stage, "openclaw.json", preserve_guest_resources(stage / "openclaw.json", config))
             _ = prepare_native_gateway_files(stage)
 
     async def _apply_guest_state(
@@ -1461,7 +1485,7 @@ class AgentManager:
             (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             self._atomic_write_json(
-                agent_dir / "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
+                agent_dir, "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
             )
 
     def _prepare_guest_state(
@@ -1469,7 +1493,14 @@ class AgentManager:
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             pending = self._pending_oauth_providers(agent.id, models.primary, models.fallback)
-            self._sync_guest_oauth(agent_dir, pending, models.primary, models.fallback)
+            try:
+                self._sync_guest_oauth(agent_dir, pending, models.primary, models.fallback)
+            except OSError as exc:
+                # The previous guest is gone by now, and only a running guest can remove a link it planted in the way.
+                logger.error(
+                    "[OpenClaw] guest {} starts without its subscription login: {}", agent.id, type(exc).__name__
+                )
+                self._remove_oauth_handoff(agent_dir)
             _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
                 primary=models.primary,
                 fallback=models.fallback,

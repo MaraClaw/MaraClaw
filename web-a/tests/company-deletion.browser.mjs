@@ -3,12 +3,13 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { chromium, expect } from '@playwright/test'
 import { createServer } from 'vite'
-import { assertReducedPress, captureCompanyDeletionEvidence, captureCompanyNameStress } from './company-deletion-browser-evidence.mjs'
+import { assertReducedPress, captureCompanyDeletionEvidence, captureCompanyNameStress, deletionCounts, errorToast } from './company-deletion-browser-evidence.mjs'
 import { companyDeletionAuthorizationScenarios } from './company-deletion-authorization.browser.mjs'
+import { runtimePage } from './company-operations-fixtures.ts'
 
 const output = process.env.COMPANY_PREVIEW_ARTIFACTS ?? join(process.env.TMPDIR, 'company-preview-artifacts')
 await mkdir(output, { recursive: true })
-const server = await createServer({ server: { host: '127.0.0.1', port: 0, watch: { ignored: (path) => path.startsWith(output) } } })
+const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false, watch: { ignored: (path) => path.startsWith(output) } } })
 await server.listen()
 const base = server.resolvedUrls.local[0]
 const browser = await chromium.launch({ headless: true, args: ['--remote-debugging-port=0', '--enable-automation'] })
@@ -22,9 +23,9 @@ const company = (id, name, extra = {}) => ({
 })
 const initial = [company('alpha', 'Alpha Labs'), company('beta', 'Beta Works'), company('system', 'MaraClaw', { is_system: true }), company('default', 'KABERs', { is_default_end_user_org: true })]
 const admin = {
-  id: 'operator', identity_id: 'identity', email: 'operator@example.test',
+  id: '22222222-2222-4222-8222-222222222222', identity_id: '33333333-3333-4333-8333-333333333333', email: 'operator@example.test',
   display_name: 'Operator', avatar_url: null, role: 'platform_admin', is_platform_admin: true,
-  tenant_id: 'system', is_active: true, email_verified: true, must_change_password: false,
+  tenant_id: '11111111-1111-4111-8111-111111111111', is_active: true, email_verified: true, must_change_password: false,
   created_at: '2026-10-20T00:00:00Z',
 }
 
@@ -53,7 +54,12 @@ async function scenario(name, exercise) {
         body = state.companies.find((item) => item.id === decodeURIComponent(path.split('/').at(-2)))
         if (!body) { status = 404; body = { detail: 'Company not found' } }
       }
+      else if (path === '/api/notifications/unread-count') body = { unread_count: 0 }
+      else if (path === '/api/organization-plans') body = { plans: [] }
       else if (path.endsWith('/email-domains')) body = []
+      else if (path.endsWith('/runtime')) body = { ...runtimePage, items: [] }
+      else if (path.endsWith('/agent-sections')) body = { sections: ['chat', 'files'], hidden_sections: [] }
+      else if (path.endsWith('/boards')) body = { enabled: false }
       else if (path.endsWith('/deletion-preview')) {
         state.previewCalls++
         state.previewStarted.resolve()
@@ -94,7 +100,8 @@ async function preview(page) {
 async function switchCompany(page) {
   await page.getByRole('link', { name: 'Companies', exact: true }).first().click()
   await page.getByRole('link', { name: 'Open Beta Works' }).click()
-  await expect(page.getByRole('heading', { name: 'Beta Works' })).toBeVisible()
+  // The card on the companies list also has a heading with this name; level 1 is the loaded detail page.
+  await expect(page.getByRole('heading', { name: 'Beta Works', level: 1 })).toBeVisible()
 }
 
 async function replaceSameToken(page) {
@@ -115,9 +122,9 @@ try {
     await page.screenshot({ path: join(output, 'company-preview-closed.png') })
     await preview(page)
     assert.equal(state.deleteCalls, 0)
-    await expect(page.locator('dl')).toContainText('7')
-    await expect(page.locator('dl')).toContainText('3')
-    await expect(page.locator('dl')).toContainText('11')
+    await expect(deletionCounts(page)).toContainText('7')
+    await expect(deletionCounts(page)).toContainText('3')
+    await expect(deletionCounts(page)).toContainText('11')
     const input = page.getByLabel('Enter Alpha Labs to confirm')
     const submit = page.getByRole('button', { name: 'Delete company permanently' })
     for (const value of ['alpha labs', ' Alpha Labs', 'Alpha Labs ']) {
@@ -150,7 +157,7 @@ try {
     // When
     await page.getByRole('button', { name: 'Preview deletion' }).click()
     // Then
-    await expect(page.getByRole('alert')).toContainText('Preview failed:')
+    await expect(errorToast(page)).toHaveText('Preview access rejected')
     await page.screenshot({ path: join(output, 'company-preview-error.png') })
     await expect(page.getByRole('button', { name: 'Delete company permanently' })).toHaveCount(0)
     await expect(page.getByLabel('Enter Alpha Labs to confirm')).toHaveCount(0)
@@ -167,7 +174,7 @@ try {
     await assertReducedPress(page, page.getByRole('button', { name: 'Preview deletion' }), join(output, 'company-preview-reduced-motion-pressed.png'))
     await page.getByRole('button', { name: 'Preview deletion' }).click()
     await state.previewStarted.promise
-    await expect(page.getByRole('status')).toBeFocused()
+    await expect(page.getByRole('status').filter({ hasText: 'Loading deletion preview…' })).toBeFocused()
     await page.screenshot({ path: join(output, 'company-preview-loading.png') })
     state.previewGate.resolve()
     const input = page.getByLabel('Enter Alpha Labs to confirm')
@@ -197,11 +204,11 @@ try {
     // When
     await page.getByRole('button', { name: 'Delete company permanently' }).click()
     // Then
-    await expect(page.getByRole('alert')).toContainText('Deletion failed:')
+    await expect(errorToast(page)).toHaveText('Company is now protected')
     await page.screenshot({ path: join(output, 'company-deletion-error.png') })
-    await expect(page.getByRole('alert')).not.toContainText('Preview failed:')
+    await expect(errorToast(page)).not.toContainText('Preview access rejected')
     await expect(page.getByLabel('Enter Alpha Labs to confirm')).toHaveValue('Alpha Labs')
-    await expect(page.locator('dl')).toBeVisible()
+    await expect(deletionCounts(page)).toBeVisible()
     await expect(page.getByRole('button', { name: 'Delete company permanently' })).toBeEnabled()
     assert.equal(state.deleteCalls, 1)
   })
@@ -237,9 +244,9 @@ try {
       // Then
       await expect(page).toHaveURL(`${base}companies/${replacement === 'company' ? 'beta' : 'alpha'}`)
       await expect(page.getByRole('button', { name: 'Preview deletion' })).toBeVisible()
-      await expect(page.getByRole('alert')).toHaveCount(0)
+      await expect(page.getByRole('alert').or(errorToast(page))).toHaveCount(0)
       await expect(page.getByText('Company deleted', { exact: true })).toHaveCount(0)
-      await expect(page.locator('dl')).toHaveCount(0)
+      await expect(deletionCounts(page)).toHaveCount(0)
       assert.equal(state.listCalls, listCalls)
     })
   }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { captureNotifications, inspectNotifications, notificationFixture, visible } from './notifications-browser-evidence.mjs'
+import { assertNoError, captureNotifications, errorToast, inspectNotifications, notificationFixture, visible } from './notifications-browser-evidence.mjs'
 
 export async function exerciseSelectedMoves(page, { active, receipt, output, reload }) {
   const button = (label) => page.locator('main button').filter({ hasText: new RegExp(`^${label}$`, 'u') })
@@ -18,7 +18,7 @@ export async function exerciseSelectedMoves(page, { active, receipt, output, rel
     // Given two mixed-read rows, when a batch fails, then both selections remain retryable.
     active.failSelected = 404
     await page.snapshot(); await button(`${label} \\(2\\)`).click()
-    await visible(page.locator('[role="alert"]').filter({ hasText: 'Unable to move selected' }))
+    await visible(errorToast(page, 'Unable to move selected'))
     assert.equal(await choose(source[0].title).evaluate((el) => el.checked), true)
     assert.equal(await choose(source[1].title).evaluate((el) => el.checked), true)
     await capture(`${action}-selected-error`)
@@ -84,7 +84,7 @@ export async function exerciseSelectedMoves(page, { active, receipt, output, rel
         await visible(button('Archive selected \\(1\\)'))
         assert.equal(await replacement.evaluate((el) => el.checked), true)
         assert.equal(await replacement.evaluate((el) => el === document.activeElement), true)
-        assert.equal(await page.locator('main [role="alert"]').count(), 0)
+        await assertNoError(page)
         assert.equal(receipt.requests.slice(beforeRelease).length, 0)
         await capture(`${action}-selected-session-${status}`)
       } finally { active.hold.released.resolve(); active.hold = undefined }

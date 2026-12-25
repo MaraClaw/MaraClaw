@@ -82,6 +82,7 @@ class S3State:
     replace_next_get: dict[str, bytes] = field(default_factory=dict)
     multi_delete_status: int = 200
     versioning: str = ""
+    put_version_id: str = ""
     lifecycle: bytes | None = None
     refused_bucket_requests: set[str] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -294,7 +295,8 @@ class _Handler(BaseHTTPRequestHandler):
         elif fault == "apply_then_drop":
             self.close_connection = True
         else:
-            self._reply(200, headers={"ETag": f'"{_etag(data)}"'})
+            named = {"x-amz-version-id": state.put_version_id} if state.put_version_id else {}
+            self._reply(200, headers={"ETag": f'"{_etag(data)}"', **named})
 
     def _copy_object(self, key: str, source: str) -> None:
         """CopyObject: the bytes move inside the provider once the source and destination preconditions hold."""

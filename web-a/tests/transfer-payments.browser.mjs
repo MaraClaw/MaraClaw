@@ -1,4 +1,4 @@
-import { button, matrix, runPayments, visible } from './transfer-payment-harness.browser.mjs'
+import { button, errorToast, matrix, runPayments, visible } from './transfer-payment-harness.browser.mjs'
 import { bounded, detailPath, listPath } from './transfer-payment-fixture.browser.mjs'
 
 await runPayments(async ({ scenario, capture, verify }) => {
@@ -59,7 +59,7 @@ await runPayments(async ({ scenario, capture, verify }) => {
       await visible(page.locator('main a[href^="/transfer-payments/"]'))
       state.listStatus = 503
       await page.snapshot(); await button(page, 'Refresh payments').click()
-      await visible(page.locator('main [role="alert"]')); await capture(page, state, 'list-error')
+      await visible(errorToast(page, 'Synthetic payment list unavailable')); await capture(page, state, 'list-error')
       state.listStatus = 200; state.empty = true
       await page.snapshot(); await button(page, 'Retry').click()
       await visible(page.locator('main h2').filter({ hasText: 'No pending payments' })); await capture(page, state, 'empty')
@@ -67,12 +67,12 @@ await runPayments(async ({ scenario, capture, verify }) => {
       verify('invalid link issues no detail read', state.calls.filter((call) => call.path === detailPath).length, 0)
       await capture(page, state, 'invalid-link')
       state.detailStatus = 404
-      await go(`/transfer-payments/${state.row.id}`); await visible(page.locator('main [role="alert"]'))
+      await go(`/transfer-payments/${state.row.id}`); await visible(errorToast(page, 'Synthetic payment detail unavailable'))
       await capture(page, state, 'detail-error')
       state.detailStatus = 200
       await page.snapshot(); await button(page, 'Retry').click(); await visible(page.locator('main input[type="checkbox"]'))
       state.decisionStatus = width === 390 ? 403 : 503
-      await page.snapshot(); await button(page, 'Reject payment').click(); await visible(page.locator('main [role="alert"]'))
+      await page.snapshot(); await button(page, 'Reject payment').click(); await visible(errorToast(page, 'Synthetic payment decision unavailable'))
       await capture(page, state, 'decision-error')
       verify('failed decision not retried', state.calls.filter((call) => call.method === 'POST').length, 1)
       state.decisionStatus = 409

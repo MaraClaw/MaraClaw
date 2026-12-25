@@ -18,10 +18,11 @@ const server = await createServer({
 const scenarios = []
 const captures = []
 const admin = {
-  id: 'operator', identity_id: 'identity', email: 'operator@example.test', display_name: 'Operator',
+  id: '22222222-2222-4222-8222-222222222222', identity_id: '33333333-3333-4333-8333-333333333333', email: 'operator@example.test', display_name: 'Operator',
   avatar_url: null, role: 'platform_admin', is_platform_admin: true, tenant_id: null, title: null, primary_mobile: null,
   registration_source: null, is_active: true, email_verified: true, must_change_password: false, created_at: '2026-10-20T00:00:00Z',
 }
+const errorToast = (page, message) => page.locator('[data-sonner-toast][data-type="error"] [data-title]').filter({ hasText: message })
 const original = { fee_amount_minor: 3719, currency: 'EUR', instructions: 'Contact the platform team to arrange payment.\nInclude your request reference.' }
 let browser
 let skillBrowser
@@ -132,7 +133,7 @@ try {
       await expect(page.getByLabel('Fee amount', { exact: true })).toHaveCount(0)
       await capture('loading')
       getGate.resolve()
-      await expect(page.getByRole('alert')).toHaveText('Synthetic policy error 503')
+      await expect(errorToast(page, /^Synthetic policy error 503$/)).toBeVisible()
       await capture('load-error')
       state.getGate = null; state.getStatus = 200
       await page.getByRole('button', { name: 'Retry loading policy' }).click()
@@ -162,7 +163,7 @@ try {
       await capture('pending')
       state.putGate.resolve()
       // Then: retain the draft and persisted state; successful retry uses server truth.
-      await expect(page.getByRole('alert')).toContainText('Could not confirm')
+      await expect(errorToast(page, 'Could not confirm')).toBeVisible()
       await expect(amount).toHaveValue('0.29')
       await expect(saved).toContainText('EUR 37.19')
       await capture('save-error')
@@ -182,16 +183,17 @@ try {
   }
 
   for (const width of [390, 1440]) for (const scheme of ['light', 'dark']) {
-    for (const [currency, minor, decimal, invalid] of [
-      ['USD', Number.MAX_SAFE_INTEGER, '90071992547409.91', '90071992547409.92'],
+    // The saved policy groups thousands for the locale; the editable amount does not.
+    for (const [currency, minor, decimal, invalid, grouped = decimal] of [
+      ['USD', Number.MAX_SAFE_INTEGER, '90071992547409.91', '90071992547409.92', '90,071,992,547,409.91'],
       ['EUR', 2500, '25.00', '1.001'], ['GBP', 29, '0.29', '1.001'],
-      ['VND', 123, '123', '1.0'], ['JPY', Number.MAX_SAFE_INTEGER, '9007199254740991', '0.01'],
-      ['KWD', Number.MAX_SAFE_INTEGER, '9007199254740.991', '9007199254740.992'],
+      ['VND', 123, '123', '1.0'], ['JPY', Number.MAX_SAFE_INTEGER, '9007199254740991', '0.01', '9,007,199,254,740,991'],
+      ['KWD', Number.MAX_SAFE_INTEGER, '9007199254740.991', '9007199254740.992', '9,007,199,254,740.991'],
     ]) await scenario({ name: `currency-${currency}-${width}-${scheme}`, width, scheme, policy: { currency, fee_amount_minor: minor } }, async (page, state, capture) => {
       const amount = page.getByLabel('Fee amount', { exact: true })
       const saved = page.getByRole('region', { name: 'Current saved policy' })
       await expect(amount).toHaveValue(decimal)
-      await expect(saved).toContainText(`${currency} ${decimal}`)
+      await expect(saved).toContainText(`${currency} ${grouped}`)
       await amount.fill(invalid)
       await page.getByRole('button', { name: 'Save transfer policy', exact: true }).click()
       await expect(amount).toHaveAttribute('aria-invalid', 'true')
@@ -203,7 +205,7 @@ try {
       assert.deepEqual(state.requests.find((request) => request.method === 'PUT').body, { ...original, currency, fee_amount_minor: minor })
       await page.reload()
       await expect(amount).toHaveValue(decimal)
-      await expect(saved).toContainText(`${currency} ${decimal}`)
+      await expect(saved).toContainText(`${currency} ${grouped}`)
       await capture('saved-reloaded')
     })
   }

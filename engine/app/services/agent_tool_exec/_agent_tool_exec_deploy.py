@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+import anyio
 from httpx import Response
 
 from app.core.json_types import (
@@ -23,6 +24,14 @@ from app.core.json_types import (
 from app.core.logging import logger
 from app.services import agent_tools
 from app.services.agent_tool_exec.registry import ToolArguments, ToolArgumentValue
+from app.services.file_storage_paths import is_member_visible_path
+from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.bounded import read_bounded
+from app.services.storage_runtime.local_contained import open_regular_file
+
+MAX_DEPLOY_FILE_BYTES = 100 * 1024 * 1024  # read whole into memory, one file at a time
+_MAX_NAMED_FILES = 20
+_IGNORED_DIRS = frozenset({".git", "node_modules", ".next", "dist", ".vercel", "out", "build"})
 
 
 def _httpx_module():
@@ -48,6 +57,27 @@ def _string_argument(arguments: ToolArguments, name: str, default: str = "") -> 
     return value if isinstance(value, str) else default
 
 
+def _project_files(source_dir: Path) -> list[Path]:
+    """Every file of the project but those of its build output and dependencies; blocking."""
+    found: list[Path] = []
+    for root, dirs, files in os.walk(source_dir):
+        dirs[:] = [name for name in dirs if name not in _IGNORED_DIRS]
+        found.extend(Path(root) / name for name in files)
+    return found
+
+
+def _named(paths: list[str]) -> str:
+    more = f" and {len(paths) - _MAX_NAMED_FILES} more" if len(paths) > _MAX_NAMED_FILES else ""
+    return ", ".join(paths[:_MAX_NAMED_FILES]) + more
+
+
+def _read_project_file(agent_root: Path, path: Path) -> tuple[bytes, str]:
+    """A file's bytes and SHA-1, read through no link the guest planted; blocking."""
+    with open_regular_file(agent_root, path.relative_to(agent_root).as_posix()) as stream:
+        data = read_bounded(stream, MAX_DEPLOY_FILE_BYTES)
+    return data, hashlib.sha1(data, usedforsecurity=False).hexdigest()
+
+
 async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments) -> str:
     project_name = _string_argument(arguments, "project_name")
     source_dir_arg = _string_argument(arguments, "source_dir", ".")
@@ -64,11 +94,17 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
         return "❌ Vercel Access Token is not configured. Please paste your token in the tool settings."
 
     headers = {"Authorization": f"Bearer {token}"}
-    source_dir_path = ws / source_dir_arg.lstrip("/")
-    if not source_dir_path.exists() or not source_dir_path.is_dir():
-        source_dir_path = agent_tools.WORKSPACE_ROOT / str(agent_id) / source_dir_arg.lstrip("/")
-        if not source_dir_path.exists() or not source_dir_path.is_dir():
-            return f"❌ Source directory '{source_dir_arg}' does not exist in workspace."
+    agent_root = Path(await anyio.Path(ws).resolve())
+    source_dir_path = Path(await anyio.Path(agent_root / source_dir_arg.lstrip("/")).resolve())
+    if not source_dir_path.is_relative_to(agent_root):
+        return "❌ Access denied: source directory is outside the workspace"
+    if not await anyio.Path(source_dir_path).is_dir():
+        return f"❌ Source directory '{source_dir_arg}' does not exist in workspace."
+    # A deployment is public, and the agent's own folder holds its keys and settings beside the workspace.
+    if deploy_method != "github" and (
+        source_dir_path == agent_root or not is_member_visible_path(source_dir_path.relative_to(agent_root).as_posix())
+    ):
+        return f"❌ '{source_dir_arg}' holds the agent's own keys and settings. Name the project's folder, e.g. 'workspace/my-app'."
 
     async with _httpx_client(timeout=60.0) as client:
         try:
@@ -94,6 +130,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
 
             dep_id = None
             dep_url = None
+            left_out: list[str] = []
             if deploy_method == "github":
                 if not github_repo:
                     return "❌ Argument 'github_repo' (format 'owner/repo') is required when deploy_method='github'."
@@ -119,31 +156,30 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 dep_url = json_as_str(dep_data.get("url"))
             else:
                 files_payload: list[ToolArgumentValue] = []
-                ignored_dirs = {".git", "node_modules", ".next", "dist", ".vercel", "out", "build"}
-                for root, dirs, files in os.walk(source_dir_path):
-                    dirs[:] = [d for d in dirs if d not in ignored_dirs]
-                    for file in files:
-                        file_path = Path(root) / file
-                        rel_path = file_path.relative_to(source_dir_path)
-                        try:
-                            file_bytes = file_path.read_bytes()
-                        except Exception as e:
-                            logger.warning(f"Could not read file {file_path}: {e}")
-                            continue
-                        sha1 = hashlib.sha1(file_bytes, usedforsecurity=False).hexdigest()
-                        file_size = len(file_bytes)
-                        file_headers = {
-                            **headers,
-                            "Content-Type": "application/octet-stream",
-                            "x-vercel-digest": sha1,
-                            "x-vercel-size": str(file_size),
-                        }
-                        upload_res = await client.post(
-                            "https://api.vercel.com/v2/files", headers=file_headers, content=file_bytes
-                        )
-                        if upload_res.status_code not in (200, 201):
-                            logger.error(f"Failed to upload file {rel_path}: {upload_res.text}")
-                        files_payload.append({"file": str(rel_path), "sha": sha1, "size": file_size})
+                for file_path in await anyio.to_thread.run_sync(_project_files, source_dir_path):
+                    rel_path = file_path.relative_to(source_dir_path)
+                    try:
+                        file_bytes, sha1 = await anyio.to_thread.run_sync(_read_project_file, agent_root, file_path)
+                    except StorageReadLimitExceededError as too_large:
+                        limit = too_large.max_bytes // (1024 * 1024)
+                        return f"❌ '{rel_path}' is larger than the {limit} MB a deployed file may have. Nothing was deployed."
+                    except Exception as e:
+                        logger.warning(f"Could not read file {file_path}: {e}")
+                        left_out.append(str(rel_path))
+                        continue
+                    file_size = len(file_bytes)
+                    file_headers = {
+                        **headers,
+                        "Content-Type": "application/octet-stream",
+                        "x-vercel-digest": sha1,
+                        "x-vercel-size": str(file_size),
+                    }
+                    upload_res = await client.post(
+                        "https://api.vercel.com/v2/files", headers=file_headers, content=file_bytes
+                    )
+                    if upload_res.status_code not in (200, 201):
+                        logger.error(f"Failed to upload file {rel_path}: {upload_res.text}")
+                    files_payload.append({"file": str(rel_path), "sha": sha1, "size": file_size})
 
                 deploy_payload = {"name": project_name, "files": files_payload}
                 if framework:
@@ -172,6 +208,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 await asyncio.sleep(2.0)
 
             quota_summary = await agent_tools._get_vercel_quota_summary(token)
+            missing = f"- **Left out** (a link, or not readable): {_named(left_out)}\n" if left_out else ""
             if status == "READY":
                 return (
                     "✅ **Deployment triggered successfully!**\n\n"
@@ -179,6 +216,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                     "- **Status**: READY (Active)\n"
                     f"- **Project Name**: {project_name}\n"
                     f"- **Deployment ID**: {dep_id}\n"
+                    f"{missing}"
                     "- **Protection Bypass**: Disabled (Automatically turned off for automated debugging)\n\n"
                     f"{quota_summary}"
                 )
@@ -186,6 +224,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 f"⚠️ **Deployment state**: {status}\n"
                 f"- **URL**: https://{dep_url}\n"
                 f"- **Deployment ID**: {dep_id}\n"
+                f"{missing}"
                 "- **Note**: Check build logs using `vercel_get_deploy_logs` to diagnose errors.\n\n"
                 f"{quota_summary}"
             )

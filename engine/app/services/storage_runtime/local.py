@@ -119,7 +119,14 @@ class LocalStorageBackend(StorageBackend):
 
     @override
     async def write_bytes(self, key: str, data: bytes, content_type: str | None = None) -> None:
-        await self._in_thread(lambda root, relative: write_contained_file(root, relative, data), key, abandon=False)
+        _ = await self._in_thread(lambda root, relative: write_contained_file(root, relative, data), key, abandon=False)
+
+    @override
+    async def _put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> ConditionalWriteResult:
+        def write(root: Path, relative: str) -> tuple[os.stat_result, str]:
+            return write_contained_file(root, relative, data), content_hash_bytes(data)
+
+        return _written(key, *await self._in_thread(write, key, abandon=False))
 
     @override
     async def delete(self, key: str) -> None:
@@ -155,7 +162,7 @@ class LocalStorageBackend(StorageBackend):
         )
         if info is None:
             return ConditionalWriteResult(ok=False, conflict=True)
-        return _created(key, info, content_hash_bytes(data))
+        return _written(key, info, content_hash_bytes(data))
 
     @override
     async def write_source_if_match(
@@ -178,12 +185,15 @@ class LocalStorageBackend(StorageBackend):
                 return ConditionalWriteResult(ok=False, conflict=True)
             if source.record_local_create is not None:
                 await source.record_local_create(local_publication_id(published[0]))
-            return _created(key, *published)
+            return _written(key, *published)
         current = await self.get_version(key)
         if condition is not None and condition.version_token is not None and current.token != condition.version_token:
             return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
-        await self._in_thread(lambda root, relative: write_contained_file(root, relative, source), key, abandon=False)
-        return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
+
+        def rewrite(root: Path, relative: str) -> tuple[os.stat_result, str]:
+            return write_contained_file(root, relative, source), _source_hash(source)
+
+        return _written(key, *await self._in_thread(rewrite, key, abandon=False))
 
     @override
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
@@ -215,8 +225,8 @@ class LocalStorageBackend(StorageBackend):
         )
 
 
-def _created(key: str, info: os.stat_result, file_hash: str) -> ConditionalWriteResult:
-    """The version an atomic create published, from the ``fstat`` of the file it wrote; the file is never read back."""
+def _written(key: str, info: os.stat_result, file_hash: str) -> ConditionalWriteResult:
+    """The version a write stored, from the ``fstat`` of the file it wrote; the file is never read back."""
     return ConditionalWriteResult(
         ok=True,
         current_version=StorageVersion(

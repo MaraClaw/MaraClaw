@@ -26,6 +26,7 @@ from tests.skill_replacement_fixtures import (
     settled_version,
     tree,
 )
+from tests.workspace_mirror_fixtures import recorded_scope_checks
 
 from app.config import get_settings
 from app.dao.workspace_mirror_entry_dao import workspace_mirror_entry_dao
@@ -66,7 +67,15 @@ from app.services.workspace_mirror_plan import (
     scope_directories,
 )
 from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile, LocalScan
-from app.services.workspace_mirror_sides import Listing, RemoteListings, Scan, ScanCut, Sides, gather
+from app.services.workspace_mirror_sides import (
+    Listing,
+    RemoteListings,
+    Scan,
+    ScanCut,
+    Sides,
+    gather,
+    recorded_count,
+)
 
 NOW = datetime(2026, 11, 19, 12, 30, 45, tzinfo=UTC)
 NOW_NS = int(NOW.timestamp()) * 1_000_000_000
@@ -1047,3 +1056,78 @@ async def test_a_worker_pass_settles_a_replacement_under_the_guest_write_section
     assert report is not None
     assert order == ["take guest write", "take mirror lock", "settle", "release mirror lock", "release guest write"]
     assert tree(world.durable) == settled_version(2, "after")
+
+
+async def test_a_pass_checks_only_rows_found_on_neither_side_and_keeps_every_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: _Manifest
+):
+    # Given synchronized, edited, unsynchronized, stale and out-of-scope paths on the two sides and in the manifest.
+    generation, _ = read_or_create_generation(tmp_path)
+    older = uuid4()
+    same, edited, big, stored = (f"workspace/{name}.txt" for name in ("same", "edited", "big", "stored"))
+    gone, hidden, old, config = "workspace/gone.txt", "workspace/.hidden", "workspace/old.txt", "openclaw.json"
+    new, memory = "workspace/new.txt", "memory/new.md"
+    rows = {rel: replace(BASE, path=rel, generation=generation) for rel in (same, edited, big, gone, hidden)}
+    rows[big] = replace(rows[big], remote_etag=None)
+    rows |= {rel: replace(BASE, path=rel, generation=older) for rel in (stored, old, config)}
+    sides = Sides(
+        generation,
+        {
+            same: replace(LOCAL, rel=same),
+            edited: replace(EDITED, rel=edited),
+            big: replace(LOCAL, rel=big),
+            new: replace(LOCAL, rel=new),
+        },
+        {same: REMOTE, edited: REMOTE, stored: REMOTE, memory: REMOTE},
+        dict(rows),
+    )
+    manifest.rows = dict(rows)
+    planned: list[list[str]] = []
+    base_counts: list[int] = []
+
+    def recorded_plan(sides: Sides, paths: list[str], frozen: dict[str, str], now_ns: int) -> dict[str, Action]:
+        planned.append(paths)
+        return {}
+
+    def recorded_mass_delete(actions: dict[str, Action], base_count: int, delete: Action) -> bool:
+        base_counts.append(base_count)
+        return False
+
+    monkeypatch.setattr(workspace_mirror, "gather", AsyncMock(return_value=sides))
+    monkeypatch.setattr(workspace_mirror, "plan", recorded_plan)
+    monkeypatch.setattr(workspace_mirror, "mass_delete", recorded_mass_delete)
+    checked = recorded_scope_checks(monkeypatch)
+
+    # When one pass compares them.
+    _ = await reconcile_agent(uuid4(), tmp_path, _VersionedStore(), mode=MirrorMode.FULL)
+
+    # Then it plans every in-scope path, drops exactly the stale rows and checks only what neither side holds.
+    assert planned == [sorted([same, edited, big, stored, gone, old, new, memory])]
+    assert manifest.rows.keys() == {same, edited, big, gone}
+    assert sorted(checked) == sorted([gone, hidden, old, config])
+    # And the mass-delete base keeps the out-of-scope row that the count of recorded files leaves out.
+    assert set(base_counts) == {5}
+    assert recorded_count(rows, generation, {hidden, config}) == 3
+
+
+@pytest.mark.parametrize(
+    ("rel", "on_guest", "held"),
+    [
+        pytest.param("workspace/a.txt", True, True, id="in-scope-on-the-guest"),
+        pytest.param("workspace/a.txt", False, True, id="in-scope-on-neither-side"),
+        pytest.param("workspace/.hidden", False, False, id="out-of-scope"),
+    ],
+)
+async def test_an_empty_bucket_holds_the_pass_only_for_rows_in_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: _Manifest, rel: str, on_guest: bool, held: bool
+):
+    generation, _ = read_or_create_generation(tmp_path)
+    manifest.rows = {rel: replace(BASE, path=rel, generation=generation)}
+    local = {rel: replace(LOCAL, rel=rel)} if on_guest else {}
+    monkeypatch.setattr(
+        workspace_mirror, "gather", AsyncMock(return_value=Sides(generation, local, {}, dict(manifest.rows)))
+    )
+
+    report = await reconcile_agent(uuid4(), tmp_path, _VersionedStore(), mode=MirrorMode.FULL)
+
+    assert (report.remote_missing_guarded, set(manifest.rows)) == ((True, {rel}) if held else (False, set[str]()))

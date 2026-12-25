@@ -32,8 +32,13 @@ schemas retain revision-based caching and transactional invalidation unchanged.
 
 `scripts/schema_baseline.sql` remains a fresh-schema initializer, not a migration,
 apart from the guarded `chat_history_changes.recorded_at` upgrade (see Journal
-retention). `CREATE TABLE IF NOT EXISTS` does not add `history_revision` to an
-existing table, so the trigger setup checks the actual table for the column before
+retention) and the removal of the retired indexes
+`ix_chat_messages_conversation_id`, `ix_chat_messages_agent_id`,
+`ix_chat_sessions_agent_id` and `ix_chat_sessions_is_primary`. The removal locks
+`chat_messages` and `chat_sessions` until the bootstrap commits;
+`../app/scripts/AGENTS.md` says how to drop the indexes beforehand.
+`CREATE TABLE IF NOT EXISTS` does not add `history_revision` to an existing table,
+so the trigger setup checks the actual table for the column before
 installing `chat_history_revision_changed`. If the column is absent, it removes
 that trigger instead; the function is inert without it. No table or message data
 is removed.
@@ -52,10 +57,10 @@ recent-history read stops after its page instead of sorting the whole
 conversation. A bootstrap rerun builds it on an existing database with a plain
 `CREATE INDEX`, which blocks writes to `chat_messages` while it runs; on a large
 table, build it first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and the
-baseline definition. Add no dependency statistics on `agent_id` and
-`conversation_id`: the planner costs a `BitmapAnd` of the single-column indexes
-as if both were independent, and an accurate estimate makes that plan, with its
-full-conversation sort, look cheaper.
+baseline definition. The table has no index on `agent_id` or `conversation_id`
+alone, because the planner combined the two with a `BitmapAnd` and sorted the
+whole conversation. `ix_chat_messages_agent_id` and
+`ix_chat_messages_conversation_id` must not come back.
 
 ## Journal retention
 

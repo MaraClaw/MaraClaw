@@ -1,5 +1,5 @@
 import { bounded, listPath, ordered, responseBarrier, uuid } from './admission-fixture.browser.mjs'
-import { button, detached, enabledButton, exact, visible } from './admission-harness.browser.mjs'
+import { button, detached, enabledButton, errorToast, exact, visible } from './admission-harness.browser.mjs'
 import {
   assertDecided, assertList, backToList, confirmDecision, decisionCall, decisionReady, detailCall, filterList,
   listAction, listCall, openDetail, reasonField, reviewLink,
@@ -11,7 +11,7 @@ export async function exerciseStates(h, page, state) {
   let since = state.calls.length
   await page.snapshot(); await button(page, 'Refresh requests').click()
   await state.waitCall(since, listCall())
-  await visible(page.locator('main [role="alert"]').filter({ hasText: exact('Synthetic admission list unavailable') }))
+  await visible(errorToast(page, 'Synthetic admission list unavailable'))
   await visible(enabledButton(page, 'Retry'))
   await h.capture(page, state, 'list-error-503')
   state.listStatus = 200; since = state.calls.length
@@ -30,7 +30,7 @@ export async function exerciseStates(h, page, state) {
   h.verify('detail loading cannot submit a decision', await button(page, 'Approve request').count(), 0)
   await h.capture(page, state, 'detail-loading')
   loading.release(); await bounded(loading.completed)
-  await visible(page.locator('main [role="alert"]').filter({ hasText: exact('Synthetic admission detail unavailable') }))
+  await visible(errorToast(page, 'Synthetic admission detail unavailable'))
   await visible(enabledButton(page, 'Retry'))
   await h.capture(page, state, 'detail-error-503')
   state.detailStatus = 200; since = state.calls.length
@@ -53,7 +53,7 @@ export async function exerciseStates(h, page, state) {
   h.verify('pending decision disables reason', await reasonField(page).isDisabled())
   await h.capture(page, state, 'detail-submitting')
   decision.release(); await bounded(decision.completed)
-  await visible(page.locator('main [role="alert"]').filter({ hasText: exact('Synthetic admission decision unavailable; retry safely.') }))
+  await visible(errorToast(page, 'Synthetic admission decision unavailable; retry safely.'))
   await visible(decisionReady(page))
   h.verify('503 clears the confirmation', await button(page, 'Approve request').isDisabled())
   h.verify('503 keeps pending backend record', state.rows.find((row) => row.id === id).status, 'pending')
@@ -83,7 +83,7 @@ export async function exerciseStates(h, page, state) {
   await page.snapshot(); await button(page, 'Reject request').click()
   await state.waitCall(since, decisionCall(conflictId))
   const refreshed = await bounded(conflictRefresh.entered, '409 did not refetch the real detail query')
-  await visible(page.locator('main [role="alert"]').filter({ hasText: /This request changed before your decision was saved/u }))
+  await visible(errorToast(page, /This request changed before your decision was saved/u))
   await h.capture(page, state, 'detail-conflict-refreshing')
   conflictRefresh.release(); await bounded(conflictRefresh.completed)
   await visible(page.locator('main p').filter({ hasText: exact('Synthetic concurrent reviewer decision') }))

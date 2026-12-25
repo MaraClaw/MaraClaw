@@ -1059,6 +1059,30 @@ async def test_replace_container_deletes_leftover_hand_off_files_without_running
     assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
 
 
+@pytest.mark.parametrize("linked", ["agents", "credentials"])
+@pytest.mark.parametrize("state", ["no login", "stale login"])
+async def test_replace_container_starts_with_the_login_the_guest_had_when_a_link_blocks_the_hand_off(
+    monkeypatch, tmp_path, linked, state
+) -> None:
+    # Given a guest that put a link where the engine writes a hand-off file; only a running guest can remove it again.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    if state == "stale login":
+        write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    before = stored_profiles(agent_dir)
+    elsewhere = tmp_path / "other agent"
+    elsewhere.mkdir()
+    (agent_dir / linked).symlink_to(elsewhere, target_is_directory=True)
+    # When the guest is created.
+    assert await manager.replace_container(agent) == "container-1234567890"
+    # Then only the gateway ran, with the login it had, no login file beside it and none in the other folder.
+    ((gateway_args, _gateway_kwargs),) = docker_client.run_calls
+    assert gateway_args[1] == ["openclaw", "gateway"]
+    assert stored_profiles(agent_dir) == before
+    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+    assert list(elsewhere.iterdir()) == []
+
+
 def _importing_doctor(monkeypatch, docker_client, agent_dir) -> list[set[str]]:
     """Make the fake client's doctor import like the real one; answers the profiles the store held at each run."""
     stored_at_run: list[set[str]] = []

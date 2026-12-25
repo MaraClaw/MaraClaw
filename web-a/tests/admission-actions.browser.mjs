@@ -78,6 +78,11 @@ export async function assertDecided(h, page, id, status) {
     const icon = link.querySelector('svg')
     const badge = document.querySelector('main [data-slot="badge"]')
     const control = getComputedStyle(link), statusStyle = getComputedStyle(badge)
+    // Chromium 160 reads `flex-start` back as `flow-start`, so compare with what this browser calls it.
+    const reference = document.body.appendChild(document.createElement('i'))
+    reference.style.alignSelf = 'flex-start'
+    const flexStart = getComputedStyle(reference).alignSelf
+    reference.remove()
     const rect = link.getBoundingClientRect(), iconRect = icon.getBoundingClientRect()
     const canvas = document.createElement('canvas'), context = canvas.getContext('2d')
     context.fillStyle = statusStyle.color; context.fillRect(0, 0, 1, 1)
@@ -86,7 +91,7 @@ export async function assertDecided(h, page, id, status) {
       rgb: [...context.getImageData(0, 0, 1, 1).data].slice(0, 3),
       text: link.textContent, name: link.getAttribute('aria-label'), slot: link.dataset.slot, width: rect.width, height: rect.height,
       radius: parseFloat(control.borderTopLeftRadius), border: control.borderTopWidth,
-      alignment: control.alignSelf, decoration: control.textDecorationLine,
+      alignment: control.alignSelf, flexStart, decoration: control.textDecorationLine,
       icon: [icon.getAttribute('aria-hidden'), iconRect.width, iconRect.height],
       focused: link.matches(':focus-visible'), shadow: control.boxShadow,
       viewport: innerWidth, theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
@@ -97,7 +102,7 @@ export async function assertDecided(h, page, id, status) {
   h.verify(`${status} detail uses its semantic status color`, status === 'approved' ? green > red * 1.2 && green > blue : red > green * 1.2 && red > blue)
   h.verify('detail Back retains its accessible name', presentation.name, 'Back to admission approvals')
   h.verify('detail Back is icon only', presentation.text, '')
-  h.verify('detail Back uses the shared outline button', [presentation.slot, presentation.border, presentation.alignment, presentation.decoration], ['button', '1px', 'flex-start', 'none'])
+  h.verify('detail Back uses the shared outline button', [presentation.slot, presentation.border, presentation.alignment, presentation.decoration], ['button', '1px', presentation.flexStart, 'none'])
   h.verify('detail Back is a rounded 44px icon control', presentation.height === 44 && presentation.width === 44 && presentation.radius > 0 && presentation.radius < presentation.height / 2)
   h.verify('detail Back has a decorative 16px arrow', presentation.icon, ['true', 16, 16])
   h.verify('detail Back shows a keyboard focus ring', presentation.focused && presentation.shadow !== 'none')

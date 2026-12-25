@@ -3,12 +3,31 @@
 `RecordingStorage` keeps files as bytes and answers `read_bytes_bounded` like the real backends: with `offset` it returns
 a range, without it a file over `max_bytes` raises `StorageReadLimitExceededError`. A whole-file `read_bytes` (and so
 `read_text`) is recorded in `whole_reads` and fails, so a test sees the read whether or not the code under test swallows
-the error.
+the error. `record_existence_questions` lists the existence calls any storage backend is asked.
 """
 
+from collections.abc import Awaitable, Callable
 from typing import override
 
+import pytest
+
 from app.services.storage_runtime.base import StorageBackend, StorageEntry, StorageReadLimitExceededError
+
+
+def record_existence_questions(monkeypatch: pytest.MonkeyPatch, storage: StorageBackend) -> list[tuple[str, str]]:
+    """Each `exists`, `is_file` and `is_dir` call made on `storage`, in order, as (method, key)."""
+    asked: list[tuple[str, str]] = []
+
+    def recording(name: str, ask: Callable[[str], Awaitable[bool]]) -> Callable[[str], Awaitable[bool]]:
+        async def record(key: str) -> bool:
+            asked.append((name, key))
+            return await ask(key)
+
+        return record
+
+    for name in ("exists", "is_file", "is_dir"):
+        monkeypatch.setattr(storage, name, recording(name, getattr(storage, name)))
+    return asked
 
 
 class RecordingStorage(StorageBackend):
@@ -19,7 +38,7 @@ class RecordingStorage(StorageBackend):
 
     @override
     async def exists(self, key: str) -> bool:
-        return key in self.files or await self.is_dir(key)
+        return key in self.files  # as on object storage, a folder has no object at its own key
 
     @override
     async def is_file(self, key: str) -> bool:

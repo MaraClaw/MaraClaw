@@ -139,5 +139,5 @@ test('export status retains nullable configuration and adapts omitted counters',
   // When
   const result = await getSearchAnalyticsExportStatus()
   // Then
-  assert.deepEqual(result, { ...response, pending: 0, exporting: 0, exported: 0, skipped: 0, last_exported_at: null })
+  assert.deepEqual(result, { ...response, pending: 0, exporting: 0 })
 })

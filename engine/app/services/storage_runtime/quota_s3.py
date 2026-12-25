@@ -164,7 +164,7 @@ class ManagedS3StorageBackend(S3StorageBackend):
         write = ManagedWrite(
             admit=lambda: self._admit_write(key, managed, data),
             create=lambda claim, created: self._create(claim, created, data, content_type),
-            overwrite=lambda stored: S3StorageBackend.write_bytes(self, stored, data, content_type),
+            overwrite=lambda stored: self._put_bytes(stored, data, content_type),
             payload=Payload(data, content_type),
         )
         return await conditional_write(self, managed, write, condition=condition)

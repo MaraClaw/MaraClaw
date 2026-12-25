@@ -207,7 +207,10 @@ async def test_a_matching_version_is_sent_as_the_providers_own_generation_match(
     assert result.ok
     assert not result.conflict
     read = ["head_object"] if isinstance(backend, ManagedGCSStorageBackend) else []
-    assert provider.names == [*read, SEND[operation], "head_object"]
+    assert provider.names == [*read, SEND[operation]]
+    if operation != "delete":
+        assert result.current_version is not None
+        assert (result.current_version.token, result.current_version.size) == (provider.generation, 4)
     sent = next(arguments for name, arguments in provider.calls if name == SEND[operation])
     assert sent["generation_match"] == held
     assert operation == "delete" or (sent["Body"], sent["ContentType"]) == (b"mine", "application/octet-stream")
@@ -284,7 +287,7 @@ async def test_without_a_version_to_match_the_existing_flow_still_reads_then_wri
     plain: GCSStorageBackend, provider: Provider, condition: WriteCondition | None
 ):
     assert (await plain.write_bytes_if_match(KEY, b"new", condition=condition)).ok
-    assert provider.names == ["head_object", "put_object", "head_object"]
+    assert provider.names == ["head_object", "put_object"]
 
 
 async def test_a_key_outside_every_agent_prefix_is_matched_natively_with_no_ledger_entry(
@@ -293,7 +296,7 @@ async def test_a_key_outside_every_agent_prefix_is_matched_natively_with_no_ledg
     generation = provider.store("base/enterprise_info/doc.txt", b"old")
     condition = WriteCondition(version_token=generation)
     assert (await managed.write_bytes_if_match("enterprise_info/doc.txt", b"new", condition=condition)).ok
-    assert provider.names == ["put_generation", "head_object"]
+    assert provider.names == ["put_generation"]
     assert settled == []
 
 
@@ -303,7 +306,7 @@ async def test_s3_still_reads_before_an_unconditional_overwrite_and_keeps_a_fail
     s3 = ManagedS3StorageBackend(bucket="bucket", prefix="base")
     monkeypatch.setattr(s3, "_client_or_raise", lambda: provider)
     assert (await s3.write_bytes_if_match(KEY, b"new", condition=WriteCondition(version_token=held))).ok
-    assert provider.names == ["head_object", "put_object", "head_object"]
+    assert provider.names == ["head_object", "put_object"]
     provider.read_failure = refusal(503)
     with pytest.raises(StorageKeyPendingError):
         _ = await s3.write_bytes_if_match(KEY, b"newer", condition=WriteCondition(version_token=provider.generation))

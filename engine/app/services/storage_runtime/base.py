@@ -83,12 +83,17 @@ class WriteCondition:
 
 @dataclass
 class ConditionalWriteResult:
-    """The answer to a conditional change; ``destination_conflict`` is a copy's: its destination was the one left alone."""
+    """The answer to a conditional change.
+
+    ``destination_conflict`` is a copy's: its destination was the one left alone. ``copy_stayed`` is a fallback
+    delete's: the primary deleted the file, so the caller records that, and only the legacy side's copy is left.
+    """
 
     ok: bool
     conflict: bool = False
     current_version: StorageVersion | None = None
     destination_conflict: bool = False
+    copy_stayed: bool = False
 
     @property
     def key_gone(self) -> bool:
@@ -102,7 +107,10 @@ class ConditionalWriteResult:
 
 
 def deleted_result(key: str) -> ConditionalWriteResult:
-    """A batch delete's answer for a key that is now gone."""
+    """A delete's answer for a key that is now gone.
+
+    Nothing reads the key again first: a request that fails after the delete landed would report it as failed.
+    """
     return ConditionalWriteResult(ok=True, current_version=StorageVersion(key=key, exists=False, is_dir=False))
 
 
@@ -110,6 +118,13 @@ def kept_result(key: str, *, exists: bool) -> ConditionalWriteResult:
     """A batch answer for a key left as it was: its version changed (``exists``), or nothing was there to change."""
     return ConditionalWriteResult(
         ok=False, conflict=True, current_version=StorageVersion(key=key, exists=exists, is_dir=False)
+    )
+
+
+def copy_stayed_result(key: str) -> ConditionalWriteResult:
+    """A fallback delete's answer for a key the primary no longer holds while the legacy side kept its own copy."""
+    return ConditionalWriteResult(
+        ok=False, conflict=True, current_version=StorageVersion(key=key, exists=True, is_dir=False), copy_stayed=True
     )
 
 
@@ -466,6 +481,14 @@ class StorageBackend:
         current = await self.get_version(key)
         if condition and condition.version_token is not None and current.token != condition.version_token:
             return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
+        return await self._put_bytes(key, data, content_type)
+
+    async def _put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> ConditionalWriteResult:
+        """Write whatever the key holds, and answer with the version written; a byte ledger is not asked.
+
+        A backend whose write names that version overrides this: a read that fails after the write landed would report
+        it as failed.
+        """
         await self.write_bytes(key, data, content_type=content_type)
         return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
 
@@ -483,9 +506,10 @@ class StorageBackend:
                 return ConditionalWriteResult(ok=True, current_version=current)
             if condition.version_token is not None and current.token != condition.version_token:
                 return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
-        if current.exists:
-            await self.delete(key)
-        return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
+        if not current.exists:
+            return ConditionalWriteResult(ok=True, current_version=current)
+        await self.delete(key)
+        return deleted_result(current.key)
 
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
         """Delete each key only while it still holds its listed version; one result per key, keyed by storage key.

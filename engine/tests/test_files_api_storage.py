@@ -958,8 +958,8 @@ async def test_installed_skills_list_the_folder_once_and_check_one_entry_point_p
     assert storage.calls[0] == ("list_dir", root)
     assert sorted(storage.calls[1:]) == sorted(("is_file", key) for key in checks)
     if skills_backend.wire is not None:
-        # One delimiter listing plus one exact-key probe per check reach the provider, and no object is read.
-        assert Counter(verb for verb, _key in skills_backend.wire.calls) == {"LIST": 1 + len(checks)}
+        # One delimiter listing plus one exact-key HEAD per check reach the provider, and no object is read.
+        assert Counter(verb for verb, _key in skills_backend.wire.calls) == {"LIST": 1, "HEAD": len(checks)}
 
 
 @pytest.mark.parametrize(
@@ -989,6 +989,40 @@ async def test_a_skills_file_is_refused_as_the_listing_refuses_it(
     # Then
     assert (response.status_code, response.json()) == (listing.value.status_code, {"detail": listing.value.detail})
     assert response.status_code == 400
+
+
+async def test_read_file_through_the_fallback_sends_two_heads_one_get_and_no_listing(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, tmp_path: Path
+):
+    # Given: the primary, on S3, holds the file
+    key = f"{agent_id}/workspace/notes.md"
+    server = S3Server()
+    server.start()
+    try:
+        server.state.objects[key] = b"# notes\n"
+        primary = S3StorageBackend(
+            bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+        )
+        use_storage(monkeypatch, FallbackStorageBackend(primary, LocalStorageBackend(str(tmp_path)), promote=False))
+        # When
+        answer = await files.read_file(agent_id, "workspace/notes.md", current_user=make_user())
+        # Then: one HEAD says it is a file and one reads its version
+        assert answer.content == "# notes\n"
+        assert server.state.calls == [("HEAD", key), ("HEAD", key), ("GET", key)]
+    finally:
+        server.stop()
+
+
+async def test_the_knowledge_base_lists_a_stored_folder(monkeypatch: pytest.MonkeyPatch, skills_backend: SkillsBackend):
+    # Given: on object storage, nothing is stored at the folder's own key
+    await skills_backend.storage.write_bytes(f"enterprise_info_{TENANT_ID}/docs/handbook.md", b"# Handbook\n")
+    use_storage(monkeypatch, skills_backend.storage)
+    # When
+    listing = await files.list_enterprise_kb_files(path="docs", current_user=make_tenant_user())
+    # Then
+    assert [(item["name"], item["path"], item["is_dir"]) for item in listing] == [
+        ("handbook.md", "docs/handbook.md", False)
+    ]
 
 
 class FailingCheck(PrefixOnlyStorage):

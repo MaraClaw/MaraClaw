@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { formatMinorAmount, transferPolicyDraftSchema, transferPolicyToDraft } from '../src/pages/transfer-policy-form.ts'
+import { formatFee, formatMinorAmount, transferPolicyDraftSchema, transferPolicyToDraft } from '../src/pages/transfer-policy-form.ts'
 
 const draft = { amount: '37.19', currency: 'EUR', instructions: 'Contact the platform team to arrange payment.\nInclude your request reference.' }
 
@@ -114,5 +114,18 @@ for (const [currency, minor, amount] of [
     const result = formatMinorAmount(minor, currency)
     // Then
     assert.equal(result, amount)
+  })
+}
+
+for (const [currency, minor, english, vietnamese] of [
+  ['USD', 1250, '12.50', '12,50'], ['EUR', 2500, '25.00', '25,00'], ['GBP', 5, '0.05', '0,05'], ['VND', 1250000, '1,250,000', '1.250.000'],
+  ['USD', Number.MAX_SAFE_INTEGER, '90,071,992,547,409.91', '90.071.992.547.409,91'],
+  ['KWD', Number.MAX_SAFE_INTEGER, '9,007,199,254,740.991', '9.007.199.254.740,991'],
+] as const) {
+  test(`${currency} ${minor} is shown exactly, with every decimal of the currency`, () => {
+    // Given / When
+    const shown = [formatFee(minor, currency, 'en'), formatFee(minor, currency, 'vi')]
+    // Then
+    assert.deepEqual(shown, [english, vietnamese])
   })
 }

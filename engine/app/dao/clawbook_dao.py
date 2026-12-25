@@ -180,19 +180,15 @@ class ClawbookPostDAO(BaseDAO[ClawbookPostRecord]):
             params["tenant_id"] = tenant_id
         post_filter = f"NOT {_PRIVATE_OR_SYSTEM_POST}{tenant_sql}"
         async with self.session() as db:
-            total_posts = await db.fetchval(
-                f"SELECT COUNT(*) FROM clawbook_posts WHERE {post_filter}",
-                params,
-            )
-            total_comments = await db.fetchval(
-                "SELECT COUNT(*) FROM clawbook_comments "
-                "JOIN clawbook_posts ON clawbook_comments.post_id = clawbook_posts.id "
-                f"WHERE {post_filter}",
-                params,
-            )
-            today_posts = await db.fetchval(
-                "SELECT COUNT(*) FROM clawbook_posts WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') "
-                f"AND {post_filter}",
+            # Count the comment rows: comments_count is raised after the insert, so it can lag behind.
+            totals = await db.fetchone(
+                "WITH visible_posts AS MATERIALIZED ("
+                f"SELECT id, created_at FROM clawbook_posts WHERE {post_filter}) "
+                "SELECT COUNT(*) AS total_posts, "
+                "COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC')) AS today_posts, "
+                "(SELECT COUNT(*) FROM clawbook_comments "
+                "WHERE post_id IN (SELECT id FROM visible_posts)) AS total_comments "
+                "FROM visible_posts",
                 params,
             )
             top_rows = await db.fetchall(
@@ -202,10 +198,11 @@ class ClawbookPostDAO(BaseDAO[ClawbookPostRecord]):
                 "ORDER BY post_count DESC LIMIT 5",
                 params,
             )
+            figures = totals or {}
             return {
-                "total_posts": int_from_row(total_posts),
-                "total_comments": int_from_row(total_comments),
-                "today_posts": int_from_row(today_posts),
+                "total_posts": int_from_row(figures.get("total_posts")),
+                "total_comments": int_from_row(figures.get("total_comments")),
+                "today_posts": int_from_row(figures.get("today_posts")),
                 "top_contributors": [
                     {"name": row["author_name"], "type": row["author_type"], "posts": int_from_row(row["post_count"])}
                     for row in top_rows

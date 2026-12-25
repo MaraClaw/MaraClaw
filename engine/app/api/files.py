@@ -173,9 +173,6 @@ async def _persist_workspace_revision(
     content_omitted: bool = False,
     source_revision: WorkspaceFileRevisionRecord | None = None,
 ) -> WorkspaceFileRevisionRecord | None:
-    from app.api.background_tasks import schedule_background_task
-    from app.services.agent_context_cache import invalidate_for_workspace_paths
-
     async with optional_connection_ctx() as conn:
         actor = current_user
         if conn is not None:
@@ -206,8 +203,15 @@ async def _persist_workspace_revision(
             merge_user_autosave=merge_user_autosave,
             content_omitted=content_omitted,
         )
-        schedule_background_task(invalidate_for_workspace_paths(agent.id, path), "invalidate workspace context")
+        _forget_workspace_context(agent.id, path)
     return saved
+
+
+def _forget_workspace_context(agent_id: uuid.UUID, path: str) -> None:
+    from app.api.background_tasks import schedule_background_task
+    from app.services.agent_context_cache import invalidate_for_workspace_paths
+
+    schedule_background_task(invalidate_for_workspace_paths(agent_id, path), "invalidate workspace context")
 
 
 async def _write_workspace_file(
@@ -264,30 +268,31 @@ async def _delete_workspace_file(
     normalized = workspace.normalize_workspace_path(path)
     storage = workspace.get_storage_backend()
     storage_key = normalize_storage_key(f"{agent.id}/{normalized}")
-    storage_exists = await storage.exists(storage_key)
+    storage_is_file = await storage.is_file(storage_key)
     storage_is_dir = await storage.is_dir(storage_key)
-    if not storage_exists and not storage_is_dir:
+    # A socket or named pipe on local disk is neither a file nor a folder.
+    if not storage_is_file and not storage_is_dir and not await storage.exists(storage_key):
         return workspace.WorkspaceWriteResult(False, normalized, f"File not found: {normalized}")
-    before = (
-        await workspace.read_revision_text(storage, storage_key)
-        if storage_exists and await storage.is_file(storage_key)
-        else workspace.RevisionText()
-    )
+    before = await workspace.read_revision_text(storage, storage_key) if storage_is_file else workspace.RevisionText()
     failure: workspace.WorkspaceWriteResult | None = None
+    error: Exception | None = None
     async with workspace.workspace_locks(agent.id, [normalized]):
         if storage_is_dir:
             tree = await workspace.delete_storage_tree(storage, storage_key)
-            failure = workspace.tree_failure(agent.id, "deleting", normalized, tree)
+            failure, error = workspace.tree_failure(agent.id, "deleting", normalized, tree), tree.error
+            if error is not None and not tree.done:
+                # Nothing is confirmed as deleted, so there is no history to write, but the batch may have landed.
+                _forget_workspace_context(agent.id, normalized)
+                raise error
             if failure is not None and not tree.done:
                 return failure
         else:
             deleted = await storage.delete_if_match(
                 storage_key, condition=WriteCondition(version_token=token) if token is not None else None
             )
-            if not deleted.ok:
-                return workspace.WorkspaceWriteResult(
-                    False, normalized, f"Conflict detected while deleting {normalized}"
-                )
+            failure = workspace.delete_failure(normalized, deleted)
+            if failure is not None and not deleted.copy_stayed:
+                return failure
     revision = await _persist_workspace_revision(
         current_user,
         agent,
@@ -297,6 +302,8 @@ async def _delete_workspace_file(
         after_content=None,
         content_omitted=before.omitted,
     )
+    if error is not None:
+        raise error
     if failure is not None:
         return failure
     return workspace.WorkspaceWriteResult(
@@ -445,15 +452,14 @@ async def _require_agent_file_delete_access(
 
 
 async def _require_listable_directory(storage: StorageBackend, storage_key: str, *, lenient: bool) -> bool:
-    """Return whether ``storage_key`` can be listed; 404/400 for a missing path or a file, unless ``lenient``."""
-    path_exists = await storage.exists(storage_key)
-    path_is_dir = await storage.is_dir(storage_key)
-    if not path_exists and not path_is_dir:
-        if not lenient:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Path not found")
-    elif path_exists and not path_is_dir:
+    """Return whether ``storage_key`` can be listed; 400 for a file, and 404 for a missing path unless ``lenient``."""
+    if await storage.is_dir(storage_key):
+        return True
+    if await storage.exists(storage_key):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path is not a directory")
-    return path_exists or path_is_dir
+    if not lenient:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Path not found")
+    return False
 
 
 def _enterprise_info_row() -> FileInfo:
@@ -582,7 +588,7 @@ async def read_file(
         )
     storage = get_storage_backend()
     key, _ = _visible_storage_key(agent_id, path, current_user.tenant_id)
-    if not await storage.exists(key) or not await storage.is_file(key):
+    if not await storage.is_file(key):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
     try:
         version = await storage.get_version_bounded(key, settings.WORKSPACE_FILE_CONTENT_MAX_BYTES)
@@ -852,7 +858,7 @@ async def preview_file(
     _ = await check_agent_access(current_user, agent_id)
     storage = get_storage_backend()
     key, _ = _visible_storage_key(agent_id, path, current_user.tenant_id)
-    if not await storage.exists(key) or not await storage.is_file(key):
+    if not await storage.is_file(key):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
 
     kind = _file_kind(path)
@@ -980,7 +986,7 @@ async def preview_file(
 async def _downloadable_storage_key(agent_id: uuid.UUID, path: str, tenant_id: uuid.UUID | None) -> str:
     storage = get_storage_backend()
     key, _ = _visible_storage_key(agent_id, path, tenant_id)
-    if not await storage.exists(key) or not await storage.is_file(key):
+    if not await storage.is_file(key):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
     return key
 
@@ -1221,6 +1227,8 @@ async def delete_file(
             status_code=status.HTTP_410_GONE,
             detail="Focus is stored in the system database. Use the Focus API.",
         )
+    if not path:
+        raise HTTPException(status_code=400, detail="Cannot delete the workspace root")
     require_member_visible_path(agent_id, path)
     if is_enterprise_visible_path(path) and current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Only admins can delete enterprise knowledge base files")
@@ -1451,7 +1459,7 @@ async def list_enterprise_kb_files(
         return []
     storage = get_storage_backend()
     storage_key = _enterprise_storage_key(str(current_user.tenant_id), path)
-    if not await storage.exists(storage_key) or not await storage.is_dir(storage_key):
+    if not await storage.is_dir(storage_key):
         return []
 
     items: list[EnterpriseFileEntry] = []
@@ -1533,7 +1541,7 @@ async def read_enterprise_file(
         raise HTTPException(status_code=400, detail="No tenant associated")
     storage = get_storage_backend()
     storage_key = _enterprise_storage_key(str(current_user.tenant_id), path)
-    if not await storage.exists(storage_key) or not await storage.is_file(storage_key):
+    if not await storage.is_file(storage_key):
         raise HTTPException(status_code=404, detail="File not found")
 
     data = await _read_bytes_within_limit(storage, storage_key)

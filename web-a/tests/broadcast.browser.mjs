@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { expect } from '@playwright/test'
 import { assertReducedPress } from './company-deletion-browser-evidence.mjs'
-import { admin, compose, createBroadcastHarness, details, flush } from './broadcast-browser-harness.mjs'
+import { admin, compose, createBroadcastHarness, details, errorToast, flush } from './broadcast-browser-harness.mjs'
 import { runBroadcastEmailCases } from './broadcast-email-browser-cases.mjs'
 import { runBroadcastJobCases } from './broadcast-job-browser-cases.mjs'
 
@@ -89,7 +89,8 @@ try {
     assert.equal(state.exchanges.length, 1)
     await capture(page, `${prefix}-pending`)
     state.gate.resolve()
-    await expect(page.getByRole('alert')).toContainText(details[400])
+    await expect(errorToast(page)).toContainText(details[400])
+    await expect(page.getByRole('alert')).toContainText('Your draft is kept below.')
     await expect(page.getByRole('alert')).toBeFocused()
     await capture(page, `${prefix}-error`)
     await expect(page.getByLabel('Title', { exact: true })).toHaveValue(draft.title)
@@ -115,7 +116,8 @@ try {
   for (const status of [403, 503]) await scenario({ name: `HTTP ${status} preserves draft and never retries` }, async (page, state) => {
     state.status = status
     await compose(page); await page.getByRole('button', { name: 'Send broadcast', exact: true }).click()
-    await expect(page.getByRole('alert')).toContainText(details[status])
+    await expect(errorToast(page)).toContainText(details[status])
+    await expect(page.getByRole('alert')).toContainText('Your draft is kept below.')
     await expect(page.getByLabel('Title', { exact: true })).toHaveValue('  Maintenance  ')
     await expect(page.getByLabel('Body (optional)')).toHaveValue('First line\nSecond line')
     await expect(page.getByLabel('Also send email')).toBeChecked()

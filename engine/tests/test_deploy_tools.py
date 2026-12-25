@@ -1,9 +1,14 @@
 import importlib
+import json
+import threading
 import uuid
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
+from app.services import agent_tools
 from app.services.agent_tool_exec import _agent_tool_exec_deploy as deploy_mod
 from app.services.agent_tools import (
     _check_neon_quota_limit,
@@ -97,10 +102,6 @@ async def test_vercel_deploy_github(mock_get, mock_post, mock_patch, mock_get_to
 
 @pytest.mark.asyncio
 async def test_deploy_polling_uses_facade_asyncio_without_live_sleep(monkeypatch, tmp_path):
-    import httpx
-
-    from app.services import agent_tools
-
     async def fake_sleep(delay: float) -> None:
         sleep_delays.append(delay)
 
@@ -158,6 +159,94 @@ async def test_vercel_deploy_missing_token_with_existing_source_dir(mock_get_tok
     )
 
     assert result == "❌ Vercel Access Token is not configured. Please paste your token in the tool settings."
+
+
+@pytest.fixture
+def deployed(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
+    """The files the last deployment was made of, by their path in it."""
+    bodies: dict[str, bytes] = {}
+    files: dict[str, bytes] = {}
+
+    def vercel(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/files":
+            bodies[request.headers["x-vercel-digest"]] = request.content
+        elif request.method == "POST":
+            files.update({file["file"]: bodies[file["sha"]] for file in json.loads(request.content)["files"]})
+        return httpx.Response(200, json={"id": "dep_123", "readyState": "READY", "url": "site.vercel.app"})
+
+    monkeypatch.setattr(agent_tools, "_get_vercel_token", AsyncMock(return_value="fake-token"))
+    monkeypatch.setattr(agent_tools, "_get_vercel_quota_summary", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        deploy_mod, "_httpx_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(vercel))
+    )
+    return files
+
+
+@pytest.fixture
+def agent_folder(tmp_path: Path) -> Path:
+    """An agent with a project in its workspace, beside another agent the guest planted links to."""
+    agent = tmp_path / "agent"
+    for path in ("agent/workspace/site/css/a.css", "agent/openclaw.json", "agent/credentials/key", "other/soul.md"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        _ = (tmp_path / path).write_text(path)
+    (agent / "workspace/up").symlink_to("../../other", target_is_directory=True)
+    (agent / "workspace/site/up").symlink_to("../../../other", target_is_directory=True)
+    (agent / "workspace/site/leak.md").symlink_to("../../../other/soul.md")
+    return agent
+
+
+@pytest.mark.parametrize("source_dir", ["workspace/site", "/workspace/site/", "workspace/./site"])
+async def test_vercel_deploy_uploads_the_project_and_follows_no_link_in_it(
+    deployed: dict[str, bytes], agent_folder: Path, source_dir: str
+):
+    result = await _vercel_deploy(uuid.uuid4(), agent_folder, {"project_name": "site", "source_dir": source_dir})
+
+    assert result.startswith("✅")
+    assert "- **Left out** (a link, or not readable): leak.md\n" in result
+    assert deployed == {"css/a.css": b"agent/workspace/site/css/a.css"}
+
+
+@pytest.mark.parametrize(
+    "source_dir",
+    ["..", "../other", "/../other", "workspace/../../other", "workspace/up", ".", "", "workspace/..", "credentials"],
+)
+async def test_vercel_deploy_publishes_no_folder_outside_the_agents_own_files(
+    deployed: dict[str, bytes], agent_folder: Path, source_dir: str
+):
+    result = await _vercel_deploy(uuid.uuid4(), agent_folder, {"project_name": "site", "source_dir": source_dir})
+
+    assert result.startswith("❌")
+    assert deployed == {}
+
+
+async def test_vercel_deploy_publishes_nothing_when_a_file_is_too_large(
+    deployed: dict[str, bytes], agent_folder: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(deploy_mod, "MAX_DEPLOY_FILE_BYTES", 40)
+    _ = (agent_folder / "workspace/site/big.bin").write_bytes(b"x" * 41)
+
+    result = await _vercel_deploy(uuid.uuid4(), agent_folder, {"project_name": "site", "source_dir": "workspace/site"})
+
+    assert result.startswith("❌ 'big.bin' is larger than")
+    assert deployed == {}
+
+
+async def test_vercel_deploy_reads_the_project_off_the_event_loop(
+    deployed: dict[str, bytes], agent_folder: Path, monkeypatch: pytest.MonkeyPatch
+):
+    read, threads = deploy_mod.open_regular_file, []
+
+    def noted(root: Path, relative: str):
+        threads.append(threading.current_thread())
+        return read(root, relative)
+
+    monkeypatch.setattr(deploy_mod, "open_regular_file", noted)
+
+    _ = await _vercel_deploy(uuid.uuid4(), agent_folder, {"project_name": "site", "source_dir": "workspace/site"})
+
+    assert list(deployed) == ["css/a.css"]
+    assert threads
+    assert threading.current_thread() not in threads
 
 
 @pytest.mark.asyncio

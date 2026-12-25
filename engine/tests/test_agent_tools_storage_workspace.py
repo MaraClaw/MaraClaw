@@ -636,6 +636,7 @@ async def test_storage_listing_adds_the_enterprise_folder_at_the_root_and_skips_
     [
         ("write_file", {"path": "enterprise_info/report.md", "content": "ignored"}),
         ("edit_file", {"path": "enterprise_info/report.md", "old_string": "a", "new_string": "b"}),
+        ("edit_file", {"path": "workspace/../enterprise_info/report.md", "old_string": "a", "new_string": "b"}),
         ("delete_file", {"path": "enterprise_info/report.md"}),
         ("move_file", {"source_path": "workspace/a.md", "destination_path": "enterprise_info/a.md"}),
         ("move_file", {"source_path": "enterprise_info/a.md", "destination_path": "workspace/a.md"}),
@@ -2080,10 +2081,13 @@ async def test_a_folder_move_keeps_a_file_edited_after_the_listing_at_its_source
     assert (result.ok, result.rejected_paths) == (False, ["workspace/src/b.txt"])
     assert storage.files[f"{source}/b.txt"] == b"edited by someone else"
     assert {key for key in storage.files if key.startswith(source)} == {f"{source}/b.txt"}
-    moved = {key.removeprefix(f"{agent_id}/") for key in storage.files if "/dst/" in key} - {"workspace/dst/b.txt"}
-    assert moved == {"workspace/dst/a.txt", "workspace/dst/sub/c.txt"}
+    # Edited before the delete, the file had been copied already, so the destination holds what it was and says so.
+    copied = ["workspace/dst/b.txt"] if before == "delete" else []
+    moved = {key.removeprefix(f"{agent_id}/") for key in storage.files if "/dst/" in key}
+    assert moved == {"workspace/dst/a.txt", *copied, "workspace/dst/sub/c.txt"}
     assert sorted(revisions) == [
         ("workspace/dst/a.txt", "move_destination"),
+        *((path, "move_destination") for path in copied),
         ("workspace/dst/sub/c.txt", "move_destination"),
         ("workspace/src/a.txt", "move_source"),
         ("workspace/src/sub/c.txt", "move_source"),
@@ -2212,6 +2216,32 @@ async def test_a_move_captures_source_and_destination_text_only_within_the_revis
         "x" * size if kept else None,
         not kept,
     )
+
+
+@pytest.mark.parametrize(
+    ("source_name", "destination_name", "before", "after"),
+    [("notes.md", "notes.bin", "words", None), ("notes.bin", "notes.md", None, "words")],
+)
+async def test_a_move_captures_each_sides_text_by_its_own_file_type(
+    monkeypatch, captured_revisions, source_name, destination_name, before, after
+):
+    agent_id = uuid.uuid4()
+    storage = MemoryStorageBackend({f"{agent_id}/workspace/{source_name}": b"words"})
+    monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: storage)
+
+    result = await workspace_collaboration.move_workspace_path(
+        agent_id=agent_id,
+        source_path=f"workspace/{source_name}",
+        destination_path=f"workspace/{destination_name}",
+        actor_type="user",
+        actor_id=agent_id,
+        enforce_human_lock=False,
+    )
+
+    assert result.ok is True
+    source, destination = captured_revisions
+    assert (source["before_content"], source["content_omitted"]) == (before, before is None)
+    assert (destination["after_content"], destination["content_omitted"]) == (after, after is None)
 
 
 async def test_a_new_file_and_a_missing_destination_are_not_marked_omitted(monkeypatch, captured_revisions):

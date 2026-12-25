@@ -135,7 +135,7 @@ async def test_last_deletion_tombstone_survives_stale_snapshot_and_regeneration(
     assert row == {"definition_ciphertext": None}
     mcp.path.write_text(json.dumps(stale))
     regenerated = manager_module.preserve_guest_resources(mcp.path, {"models": {"rebuilt": True}})
-    assert manager_module.agent_manager._atomic_write_json(mcp.path, regenerated)
+    assert manager_module.agent_manager._atomic_write_json(mcp.path.parent, mcp.path.name, regenerated)
     async with setup_workspace_lock(mcp.path.parent):
         assert await sync_mcp_config(mcp.agent.id, mcp.path)
     assert mcp.servers() == {"unmanaged": {"url": "https://keep.test"}}

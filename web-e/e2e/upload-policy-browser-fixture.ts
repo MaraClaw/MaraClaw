@@ -1,8 +1,9 @@
 import { chromium, type Browser, type PlaywrightWorkerArgs } from '@playwright/test'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { devToolsPort, profileArgs } from './owned-chromium'
 
 // Use a task-owned omowright process, with Playwright's CDP bridge for routed fixtures.
 export async function ownedUploadBrowser(
@@ -17,11 +18,10 @@ export async function ownedUploadBrowser(
     try {
       const owned = await omowright.connectPipe({
         browserPath: chromium.executablePath(), storageRoot: profile,
-        browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', `--user-data-dir=${profile}`],
+        browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', ...profileArgs(profile)],
       })
       try {
-        const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')
-        const browser = await playwright.chromium.connectOverCDP(`http://127.0.0.1:${port}`)
+        const browser = await playwright.chromium.connectOverCDP(`http://127.0.0.1:${await devToolsPort(owned)}`)
         try { await provide(browser) }
         finally { await browser.close() }
       } finally { await owned.close() }

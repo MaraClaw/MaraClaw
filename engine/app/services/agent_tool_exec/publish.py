@@ -49,7 +49,7 @@ async def publish_workspace_page(agent_id: uuid.UUID, user_id: uuid.UUID, path: 
         return f"Invalid path: {path}"
 
     storage = get_storage_backend()
-    if not await storage.exists(storage_key) or not await storage.is_file(storage_key):
+    if not await storage.is_file(storage_key):
         return f"File not found: {path}"
 
     max_bytes = get_settings().PUBLISHED_PAGE_MAX_BYTES

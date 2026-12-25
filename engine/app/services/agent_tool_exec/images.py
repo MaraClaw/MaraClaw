@@ -7,6 +7,7 @@ import anyio
 from app.core.json_types import json_as_int, json_as_str_or, json_object_from_response
 from app.core.logging import logger
 from app.services import agent_tools
+from app.services.storage_runtime.local_create import write_contained_file
 
 from .registry import ToolArguments, ToolArgumentValue
 
@@ -187,7 +188,6 @@ async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArgument
     workspace_root = Path(await anyio.Path(ws).resolve())
     if not full_save_path.is_relative_to(workspace_root):
         return "❌ Access denied: save path is outside the workspace"
-    await anyio.Path(full_save_path.parent).mkdir(parents=True, exist_ok=True)
 
     try:
         if provider == "siliconflow":
@@ -243,7 +243,9 @@ async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArgument
         if not image_bytes:
             return "❌ Image generation returned empty result. Please try a different prompt."
 
-        _ = await anyio.Path(full_save_path).write_bytes(image_bytes)
+        # The provider takes up to minutes, in which the guest can put a link into the path checked above.
+        relative = full_save_path.relative_to(workspace_root).as_posix()
+        _ = await anyio.to_thread.run_sync(write_contained_file, workspace_root, relative, image_bytes)
         size_kb = len(image_bytes) / 1024
         api_image_path = f"/api/agents/{agent_id}/files/download?path={save_path}"
 

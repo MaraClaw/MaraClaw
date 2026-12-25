@@ -1,4 +1,4 @@
-"""EXPLAIN plans of agent and company deletion, and of the reply-binding trigger's lookups, over a seeded dataset."""
+"""EXPLAIN plans of deletes over a seeded dataset: agent and company cleanup, reply bindings and foreign keys."""
 
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -119,6 +119,112 @@ async def seeded(db: ReceiptDatabase) -> Company:
         return await _seed(db.first)
 
 
+async def _seed_references(db: ReceiptDatabase, company: Company) -> None:
+    """Rows in the other tables that deletes search by a foreign key, too many for the planner to just read them all."""
+    params = {"config": uuid4(), "agent": company.agent_id, "target": company.tenant_id}
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO personal_burst_batches (gateway_id, agent_id, tenant_id, transcript_session_id, "
+            "reply_session_id, sender_user_id, config_id, provider, account_id, auth_epoch, generation, peer_id, "
+            "first_at, last_at, ready_at, member_count, member_bytes, state, cancel_reason, finished_at) "
+            "SELECT id, agent_id, %(target)s, gen_random_uuid(), gen_random_uuid(), sender_user_id, %(config)s, "
+            "'whatsapp', 'acct', gen_random_uuid(), gen_random_uuid(), 'peer', now(), now(), now(), 1, 1, "
+            "'cancelled', 'operator', now() FROM gateway_messages",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO personal_busy_notices (id, gateway_id, agent_id, tenant_id, transcript_session_id, "
+            "reply_session_id, sender_user_id, config_id, provider, account_id, auth_epoch, generation, peer_id, "
+            "reason) SELECT gen_random_uuid(), id, agent_id, %(target)s, gen_random_uuid(), gen_random_uuid(), "
+            "sender_user_id, %(config)s, 'whatsapp', 'acct', gen_random_uuid(), gen_random_uuid(), 'peer', "
+            "'capacity' FROM gateway_messages",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO channel_configs (id, agent_id, channel_type, is_configured, is_connected) "
+            "VALUES (%(config)s, %(agent)s, 'whatsapp', true, true)",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO channel_event_receipts (config_id, provider, event_key, agent_id, fingerprint) "
+            "SELECT %(config)s, 'whatsapp', id::text, agent_id, 'v1:' || repeat('a', 64) FROM chat_messages "
+            "UNION ALL "
+            "SELECT %(config)s, 'whatsapp', id::text, agent_id, 'v1:' || repeat('a', 64) FROM personal_busy_notices",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO personal_burst_inputs (id, config_id, provider, event_key, outcome, batch_id, ordinal, text, "
+            "text_bytes, chat_message_id) SELECT gen_random_uuid(), %(config)s, 'whatsapp', id::text, 'accepted', "
+            "(SELECT gateway_id FROM personal_burst_batches LIMIT 1), row_number() OVER (), 'a', 1, id "
+            "FROM chat_messages",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO personal_burst_inputs (id, config_id, provider, event_key, outcome, notice_id) "
+            "SELECT gen_random_uuid(), %(config)s, 'whatsapp', id::text, 'quota_rejected', id "
+            "FROM personal_busy_notices",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO tasks (id, agent_id, title, type, status, priority, assignee, created_by, origin_session_id) "
+            "SELECT gen_random_uuid(), agent_id, 'Task', 'todo', 'done', 'medium', 'self', user_id, "
+            "CASE WHEN mod(n, 10) = 0 THEN id END "
+            "FROM (SELECT id, agent_id, user_id, row_number() OVER () AS n FROM chat_sessions) AS sessions"
+        )
+        await db.first.execute(
+            "INSERT INTO agent_agent_relationships (id, agent_id, target_agent_id, relation, description) "
+            "SELECT gen_random_uuid(), %(agent)s, id, 'colleague', repeat('d', 200) "
+            "FROM agents CROSS JOIN generate_series(1, 25)",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO agent_schedules (id, agent_id, name, instruction, cron_expr, run_count, created_by) "
+            "SELECT gen_random_uuid(), id, 'Daily', 'Report', '0 9 * * *', 0, creator_id FROM agents"
+        )
+        await db.first.execute(
+            "INSERT INTO agent_schedule_manual_runs (id, schedule_id, agent_id, requester_id, instruction) "
+            "SELECT gen_random_uuid(), id, agent_id, created_by, repeat('i', 200) "
+            "FROM agent_schedules CROSS JOIN generate_series(1, 25)"
+        )
+        await db.first.execute(
+            "INSERT INTO tools (id, name, display_name, description, type, category, icon, parameters_schema, "
+            "config_schema, is_default) SELECT gen_random_uuid(), 'seeded-' || n, 'Tool', 'Tool', 'builtin', "
+            "'seeded', 'T', '{}', '{}', false FROM generate_series(1, 1000) AS n"
+        )
+        await db.first.execute(
+            "INSERT INTO agent_tools (id, agent_id, tool_id) SELECT gen_random_uuid(), a.id, t.id "
+            "FROM (SELECT id, row_number() OVER () AS n FROM tools WHERE category = 'seeded') AS t "
+            "CROSS JOIN generate_series(0, 9) AS g "
+            "JOIN (SELECT id, row_number() OVER () AS n FROM agents) AS a ON a.n = mod(t.n * 10 + g, 200) + 1"
+        )
+        await db.first.execute(
+            "INSERT INTO users (id, display_name, tenant_id) SELECT gen_random_uuid(), 'Member', id "
+            "FROM tenants CROSS JOIN generate_series(1, 5000) WHERE slug = 'bulk'"
+        )
+        await db.first.execute(
+            "INSERT INTO user_tenant_onboardings (id, user_id, tenant_id, status, current_step, entry_mode, "
+            "personal_assistant_agent_id) "
+            "SELECT gen_random_uuid(), m.id, m.tenant_id, 'completed', 'done', 'join', a.id "
+            "FROM (SELECT id, tenant_id, row_number() OVER () AS n FROM users WHERE display_name = 'Member') AS m "
+            "LEFT JOIN (SELECT id, row_number() OVER () AS n FROM agents) AS a "
+            "ON mod(m.n, 10) = 0 AND a.n = mod(m.n / 10, 200) + 1"
+        )
+        await db.first.execute(
+            "INSERT INTO company_admission_requests (id, applicant_user_id, target_tenant_id, method, status, "
+            "decided_at) SELECT gen_random_uuid(), id, %(target)s, 'sso', 'withdrawn', now() "
+            "FROM users WHERE display_name = 'Member'",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO company_transfer_requests (id, applicant_user_id, source_tenant_id, target_tenant_id, "
+            "choice, status, method, fee_amount_minor, currency, instructions) "
+            "SELECT gen_random_uuid(), id, tenant_id, %(target)s, 'paid', 'withdrawn', 'sso', 0, 'VND', 'Pay' "
+            "FROM users WHERE display_name = 'Member'",
+            params,
+        )
+        await db.first.execute("ANALYZE")
+
+
 def _root(rows: list[dict[str, object]]) -> Plan:
     explained = next(iter(rows[0].values()))
     assert isinstance(explained, list)
@@ -211,6 +317,74 @@ async def test_reply_binding_lookups_use_their_indexes(receipt_database: Receipt
         # Then each reads its table through that one index.
         assert [node.get("Index Name") for node in scans(plan, table) if "Index Name" in node] == [index], outline(plan)
         assert "Seq Scan" not in [node["Node Type"] for node in scans(plan, table)], outline(plan)
+
+
+async def test_foreign_key_lookups_use_their_indexes(receipt_database: ReceiptDatabase) -> None:
+    # Given rows behind the foreign keys that a delete of a chat, an agent, a tool or a member has to look up.
+    company = await seeded(receipt_database)
+    await _seed_references(receipt_database, company)
+    for statement, table, index in (
+        (
+            "UPDATE personal_burst_inputs SET chat_message_id = NULL WHERE chat_message_id = $1",
+            "personal_burst_inputs",
+            "ix_personal_burst_inputs_chat_message_id",
+        ),
+        (
+            "UPDATE personal_burst_inputs SET notice_id = NULL WHERE notice_id = $1",
+            "personal_burst_inputs",
+            "ix_personal_burst_inputs_notice_id",
+        ),
+        (
+            "DELETE FROM personal_burst_batches WHERE agent_id = $1",
+            "personal_burst_batches",
+            "ix_personal_burst_batches_agent_id",
+        ),
+        (
+            "DELETE FROM personal_busy_notices WHERE agent_id = $1",
+            "personal_busy_notices",
+            "ix_personal_busy_notices_agent_id",
+        ),
+        (
+            "DELETE FROM agent_schedule_manual_runs WHERE agent_id = $1",
+            "agent_schedule_manual_runs",
+            "ix_agent_schedule_manual_runs_agent_id",
+        ),
+        (
+            "DELETE FROM agent_agent_relationships WHERE target_agent_id = $1",
+            "agent_agent_relationships",
+            "ix_agent_agent_relationships_target_agent_id",
+        ),
+        ("DELETE FROM agent_tools WHERE tool_id = $1", "agent_tools", "ix_agent_tools_tool_id"),
+        (
+            "UPDATE tasks SET origin_session_id = NULL WHERE origin_session_id = $1",
+            "tasks",
+            "ix_tasks_origin_session_id",
+        ),
+        (
+            (
+                "UPDATE user_tenant_onboardings SET personal_assistant_agent_id = NULL "
+                "WHERE personal_assistant_agent_id = $1"
+            ),
+            "user_tenant_onboardings",
+            "ix_user_tenant_onboardings_personal_assistant_agent_id",
+        ),
+        (
+            "DELETE FROM company_admission_requests WHERE applicant_user_id = $1",
+            "company_admission_requests",
+            "ix_company_admission_applicant",
+        ),
+        (
+            "DELETE FROM company_transfer_requests WHERE applicant_user_id = $1",
+            "company_transfer_requests",
+            "ix_company_transfer_applicant",
+        ),
+    ):
+        # When the lookup is planned as the foreign key's own cached statement plans it.
+        plan = await generic_plan_of(receipt_database, statement, uuid4())
+        # Then its index is the only one read and the table is not scanned.
+        read = [node["Index Name"] for node in nodes(plan) if "Index Name" in node]
+        assert read == [index], f"{statement}\n{outline(plan)}"
+        assert "Seq Scan" not in [node["Node Type"] for node in scans(plan, table)], f"{statement}\n{outline(plan)}"
 
 
 async def test_text_cast_lookup_scans_every_session(receipt_database: ReceiptDatabase) -> None:

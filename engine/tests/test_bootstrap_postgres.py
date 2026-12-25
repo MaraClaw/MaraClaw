@@ -1923,6 +1923,17 @@ _DELETION_INDEXES = {
     "ix_audit_logs_agent_id": "audit_logs",
     "ix_audit_logs_user_id": "audit_logs",
     "ix_approval_requests_agent_id": "approval_requests",
+    "ix_personal_burst_inputs_chat_message_id": "personal_burst_inputs",
+    "ix_personal_burst_inputs_notice_id": "personal_burst_inputs",
+    "ix_personal_burst_batches_agent_id": "personal_burst_batches",
+    "ix_personal_busy_notices_agent_id": "personal_busy_notices",
+    "ix_agent_schedule_manual_runs_agent_id": "agent_schedule_manual_runs",
+    "ix_agent_agent_relationships_target_agent_id": "agent_agent_relationships",
+    "ix_agent_tools_tool_id": "agent_tools",
+    "ix_tasks_origin_session_id": "tasks",
+    "ix_user_tenant_onboardings_personal_assistant_agent_id": "user_tenant_onboardings",
+    "ix_company_admission_applicant": "company_admission_requests",
+    "ix_company_transfer_applicant": "company_transfer_requests",
 }
 _DELETION_INDEX_ROWS = (
     "SELECT i.relname AS name, t.relname AS tbl, i.oid::text AS oid, i.relfilenode::text AS filenode, "
@@ -1937,10 +1948,17 @@ async def test_deletion_indexes_exist_and_a_rerun_leaves_them_alone(schema_db: D
     await bootstrap_db.main()
     names = {"names": list(_DELETION_INDEXES)}
     first = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
-    # Then every deletion index is a plain btree on its table and its one column.
+    # Then every deletion index is a non-unique btree on its table, and only those on a nullable column are partial.
     assert {row["name"]: row["tbl"] for row in first} == _DELETION_INDEXES
     assert all(str(row["definition"]).startswith("CREATE INDEX ") for row in first)
     assert all(" USING btree (" in str(row["definition"]) for row in first)
+    predicates = {row["name"]: str(row["definition"]).partition(" WHERE ")[2] for row in first}
+    assert {name: predicate for name, predicate in predicates.items() if predicate} == {
+        "ix_personal_burst_inputs_chat_message_id": "(chat_message_id IS NOT NULL)",
+        "ix_personal_burst_inputs_notice_id": "(notice_id IS NOT NULL)",
+        "ix_tasks_origin_session_id": "(origin_session_id IS NOT NULL)",
+        "ix_user_tenant_onboardings_personal_assistant_agent_id": "(personal_assistant_agent_id IS NOT NULL)",
+    }
     # When the baseline reruns, Then no index was dropped, rebuilt or replaced.
     await bootstrap_db.main()
     assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == first
@@ -2045,6 +2063,191 @@ async def test_session_page_indexes_replace_the_old_one_and_keep_rows(
     # And one more run rebuilds nothing.
     await bootstrap_db.main()
     assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == upgraded
+
+
+_RETIRED_INDEXES = {
+    "ix_chat_messages_agent_id": "CREATE INDEX ix_chat_messages_agent_id ON chat_messages (agent_id)",
+    "ix_chat_messages_conversation_id": (
+        "CREATE INDEX ix_chat_messages_conversation_id ON chat_messages (conversation_id)"
+    ),
+    "ix_chat_sessions_agent_id": "CREATE INDEX ix_chat_sessions_agent_id ON chat_sessions (agent_id)",
+    "ix_chat_sessions_is_primary": "CREATE INDEX ix_chat_sessions_is_primary ON chat_sessions (is_primary)",
+    "ix_whatsapp_personal_agent": "CREATE INDEX ix_whatsapp_personal_agent ON whatsapp_personal_connections (agent_id)",
+}
+_KEPT_ROWS = (
+    "SELECT 'chat_messages' AS tbl, id::text AS key, xmin::text AS version FROM chat_messages "
+    "UNION ALL SELECT 'chat_sessions', id::text, xmin::text FROM chat_sessions "
+    "UNION ALL SELECT 'whatsapp_personal_connections', config_id::text, xmin::text FROM whatsapp_personal_connections "
+    "ORDER BY tbl, key"
+)
+_KEPT_INDEXES = (
+    "SELECT i.relname AS name, i.oid::text AS oid, pg_get_indexdef(i.oid) AS definition FROM pg_class i "
+    "JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid "
+    "WHERE i.relnamespace = current_schema()::regnamespace AND i.relname <> ALL(%(names)s) "
+    "AND t.relname IN ('chat_messages', 'chat_sessions', 'whatsapp_personal_connections') ORDER BY i.relname"
+)
+_UNINDEXED_CHAT_KEYS = (
+    "SELECT c.conname FROM pg_constraint AS c WHERE c.contype = 'f' "
+    "AND c.conrelid IN ('chat_messages'::regclass, 'chat_sessions'::regclass) AND NOT EXISTS "
+    "(SELECT 1 FROM pg_index AS x WHERE x.indrelid = c.conrelid AND x.indpred IS NULL AND x.indkey[0] = c.conkey[1])"
+)
+_WHATSAPP_INDEXES = (
+    "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
+    "AND tablename = 'whatsapp_personal_connections' ORDER BY indexname"
+)
+
+
+async def test_retired_indexes_are_dropped_and_rows_are_kept(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a database from before the indexes were retired: rows in the three tables and all five indexes.
+    await bootstrap_db.main()
+    retired = {"names": list(_RETIRED_INDEXES)}
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, retired) == []
+    agent = {"agent": await _approval_agent(schema_db)}
+    await schema_db.execute(
+        "INSERT INTO chat_sessions (id, agent_id, user_id, title) "
+        "SELECT gen_random_uuid(), id, creator_id, 'Kept' FROM agents WHERE id = %(agent)s",
+        agent,
+    )
+    await schema_db.execute(
+        "INSERT INTO chat_messages (id, agent_id, user_id, role, content, conversation_id) "
+        "SELECT gen_random_uuid(), id, creator_id, 'user', 'Kept', 'kept' FROM agents WHERE id = %(agent)s",
+        agent,
+    )
+    await schema_db.execute(
+        "INSERT INTO whatsapp_personal_connections "
+        "(config_id, agent_id, tenant_id, owner_id, auth_epoch, generation, attempt_id) "
+        "SELECT gen_random_uuid(), id, tenant_id, creator_id, gen_random_uuid(), gen_random_uuid(), "
+        "gen_random_uuid() FROM agents WHERE id = %(agent)s",
+        agent,
+    )
+    for statement in _RETIRED_INDEXES.values():
+        await schema_db.execute(statement)
+    rows = await schema_db.fetchall(_KEPT_ROWS)
+    others = await schema_db.fetchall(_KEPT_INDEXES, retired)
+    assert [row["tbl"] for row in rows] == ["chat_messages", "chat_sessions", "whatsapp_personal_connections"]
+    _bounded_lock_waits(monkeypatch, 200)
+    # When the runner meets an open read of a table it has to change, Then it gives up with all five in place.
+    async with _peer(schema_db) as reader:
+        await reader.fetchval("SELECT count(*) FROM chat_messages")
+        with fail_after(10), pytest.raises(LockNotAvailableError):
+            await bootstrap_db.main()
+    present = await schema_db.fetchall(_DELETION_INDEX_ROWS, retired)
+    assert [row["name"] for row in present] == list(_RETIRED_INDEXES)
+    # And when the read has ended, Then the five are gone and every row and every other index is the one from before.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, retired) == []
+    assert await schema_db.fetchall(_KEPT_ROWS) == rows
+    assert await schema_db.fetchall(_KEPT_INDEXES, retired) == others
+    # And one more run drops nothing: it completes while an open read holds all three tables.
+    async with _peer(schema_db) as reader:
+        await reader.fetchval(
+            "SELECT (SELECT count(*) FROM chat_messages) + (SELECT count(*) FROM chat_sessions) "
+            "+ (SELECT count(*) FROM whatsapp_personal_connections)"
+        )
+        with fail_after(10):
+            await bootstrap_db.main()
+
+
+async def test_retired_indexes_leave_every_key_served(schema_db: DbConnection) -> None:
+    # Given a fresh database.
+    await bootstrap_db.main()
+    # Then every foreign key of the chat tables still leads a full index, so deleting a parent never scans them.
+    assert await schema_db.fetchall(_UNINDEXED_CHAT_KEYS) == []
+    # And one index alone, the unique constraint, finds an agent's WhatsApp connection.
+    definitions = [str(row["indexdef"]) for row in await schema_db.fetchall(_WHATSAPP_INDEXES)]
+    by_agent = [definition for definition in definitions if definition.endswith("(agent_id)")]
+    assert len(by_agent) == 1, definitions
+    assert by_agent[0].startswith("CREATE UNIQUE INDEX "), by_agent
+
+
+_OLD_LEASE_INDEXES = ["ix_whatsapp_personal_live_leases", "ix_zalo_personal_live_leases"]
+_NEW_LEASE_INDEXES = ["ix_whatsapp_personal_claimed", "ix_zalo_personal_claimed"]
+_LEGACY_LEASE_INDEXES = (
+    "DROP INDEX IF EXISTS ix_whatsapp_personal_claimed, ix_zalo_personal_claimed",
+    (
+        "CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_live_leases ON whatsapp_personal_connections (lease_until) "
+        "WHERE claim_token IS NOT NULL"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS ix_zalo_personal_live_leases ON zalo_personal_connections (lease_until) "
+        "WHERE claim_token IS NOT NULL"
+    ),
+)
+_ONE_CLAIMED_ONE_FREE = (
+    (
+        "INSERT INTO whatsapp_personal_connections (config_id, agent_id, tenant_id, owner_id, auth_epoch, generation, "
+        "attempt_id, claim_token, lease_until) SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "CASE WHEN n = 1 THEN gen_random_uuid() END, CASE WHEN n = 1 THEN now() END FROM generate_series(1, 2) AS n"
+    ),
+    (
+        "INSERT INTO zalo_personal_connections (config_id, agent_id, tenant_id, owner_id, auth_epoch, generation, "
+        "attempt_id, claim_token, lease_until) SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+        "CASE WHEN n = 1 THEN gen_random_uuid() END, CASE WHEN n = 1 THEN now() END FROM generate_series(1, 2) AS n"
+    ),
+)
+_CONNECTION_ROWS = (
+    "SELECT 'whatsapp' AS bridge, config_id::text AS key, xmin::text AS version, claim_token IS NOT NULL AS claimed "
+    "FROM whatsapp_personal_connections UNION ALL SELECT 'zalo_personal', config_id::text, xmin::text, "
+    "claim_token IS NOT NULL FROM zalo_personal_connections ORDER BY bridge, claimed"
+)
+_CONNECTION_FILES = (
+    "SELECT pg_relation_filenode('whatsapp_personal_connections')::bigint AS whatsapp, "
+    "pg_relation_filenode('zalo_personal_connections')::bigint AS zalo_personal"
+)
+
+
+async def test_legacy_live_lease_indexes_are_replaced_and_connections_kept(schema_db: DbConnection) -> None:
+    # Given a database whose lease indexes are keyed on lease_until, with a claimed and a free connection of each bridge.
+    await bootstrap_db.main()
+    for statement in (*_LEGACY_LEASE_INDEXES, *_ONE_CLAIMED_ONE_FREE):
+        await schema_db.execute(statement)
+    rows = await schema_db.fetchall(_CONNECTION_ROWS)
+    files = await schema_db.fetchall(_CONNECTION_FILES)
+    assert [(row["bridge"], row["claimed"]) for row in rows] == [
+        ("whatsapp", False),
+        ("whatsapp", True),
+        ("zalo_personal", False),
+        ("zalo_personal", True),
+    ]
+    # When bootstrap runs on it.
+    await bootstrap_db.main()
+    # Then only the new indexes are left, both on config_id for claimed rows, and neither table was rewritten.
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, {"names": _OLD_LEASE_INDEXES}) == []
+    upgraded = await schema_db.fetchall(_DELETION_INDEX_ROWS, {"names": _NEW_LEASE_INDEXES})
+    assert [row["name"] for row in upgraded] == _NEW_LEASE_INDEXES
+    for row in upgraded:
+        assert str(row["definition"]).endswith(" USING btree (config_id) WHERE (claim_token IS NOT NULL)"), row
+    assert await schema_db.fetchall(_CONNECTION_ROWS) == rows
+    assert await schema_db.fetchall(_CONNECTION_FILES) == files
+    # And one more run rebuilds neither.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, {"names": _NEW_LEASE_INDEXES}) == upgraded
+
+
+async def test_an_open_read_fails_the_lease_index_upgrade_with_nothing_half_applied(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the old lease indexes, and another session in the middle of reading the Zalo connections.
+    await bootstrap_db.main()
+    for statement in _LEGACY_LEASE_INDEXES:
+        await schema_db.execute(statement)
+    names = {"names": _OLD_LEASE_INDEXES + _NEW_LEASE_INDEXES}
+    old = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    assert [row["name"] for row in old] == _OLD_LEASE_INDEXES
+    _bounded_lock_waits(monkeypatch, 200)
+    async with _peer(schema_db) as reader:
+        await reader.fetchval("SELECT count(*) FROM zalo_personal_connections")
+        # When bootstrap runs, Then it gives up with both old indexes still there and no new one.
+        with fail_after(10), pytest.raises(LockNotAvailableError):
+            await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == old
+    # And when the read has ended, Then the next run completes the upgrade.
+    await bootstrap_db.main()
+    assert [row["name"] for row in await schema_db.fetchall(_DELETION_INDEX_ROWS, names)] == _NEW_LEASE_INDEXES
 
 
 _LIVE_CLAIM_INDEX_ROWS = (

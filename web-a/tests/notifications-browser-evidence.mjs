@@ -14,6 +14,14 @@ export const notificationFixture = (archived = false) => [false, true, false, tr
 
 export const visible = (locator) => locator.waitFor({ state: 'visible', timeout: 15_000 })
 
+export const errorToast = (page, text) => page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: text })
+
+export async function assertNoError(page) {
+  // A toast is drawn after the button that caused it has settled
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))
+  assert.equal(await page.locator('main [role="alert"], [data-sonner-toast][data-type="error"]').count(), 0)
+}
+
 export async function inspectNotifications(page, { items, unread, receipt, active }) {
   const rendered = await page.evaluate(() => {
     const canvas = document.createElement('canvas'), context = canvas.getContext('2d')

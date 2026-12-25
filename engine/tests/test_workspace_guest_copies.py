@@ -1,0 +1,197 @@
+"""A change storage made while the guest's own copy stayed is recorded, and is still reported as not finished."""
+
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import override
+
+import pytest
+
+from app.api import background_tasks, files
+from app.services import agent_tools, workspace_collaboration
+from app.services.agent_tool_exec import workspace_temp
+from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, WriteCondition
+from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.workspace_collaboration import WorkspaceWriteResult
+from test_agent_tools_storage_workspace import MemoryStorageBackend
+from test_files_api_storage import make_agent, make_user
+from test_workspace_move_conflicts import Effects, _free_workspace_locks, effects
+
+__all__ = ["_free_workspace_locks", "effects"]
+
+NOTES, FOLDER, ELSEWHERE = "workspace/notes.md", "workspace/dir", "workspace/other"
+
+
+class Primary(MemoryStorageBackend):
+    """Lets the guest act right after a delete or a batch copy landed here."""
+
+    after_delete: Callable[[str], None] | None = None
+    after_copy: Callable[[], Awaitable[None]] | None = None
+
+    @override
+    async def delete_if_match(self, key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
+        result = await super().delete_if_match(key, condition=condition)
+        if result.ok and self.after_delete is not None:
+            self.after_delete(key)
+        return result
+
+    @override
+    async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
+        results = await super().copy_batch_if_match(copies)
+        if self.after_copy is not None:
+            await self.after_copy()
+        return results
+
+
+@dataclass
+class World:
+    agent_id: uuid.UUID
+    primary: Primary
+    guest: Path
+    scheduled: list[Coroutine[object, None, object]]
+
+    async def delete(self, path: str, through: str) -> WorkspaceWriteResult:
+        if through == "service":
+            return await workspace_collaboration.delete_workspace_file(
+                agent_id=self.agent_id, path=path, actor_type="user", actor_id=self.agent_id, enforce_human_lock=False
+            )
+        user = make_user()
+        result = await files._delete_workspace_file(user, make_agent(self.agent_id, user.id), path, None)
+        for work in self.scheduled:
+            _ = await work
+        return result
+
+    async def move(self, source: str, destination: str, *, overwrite: bool = False) -> WorkspaceWriteResult:
+        return await workspace_collaboration.move_workspace_path(
+            agent_id=self.agent_id,
+            source_path=source,
+            destination_path=destination,
+            actor_type="user",
+            actor_id=self.agent_id,
+            enforce_human_lock=False,
+            overwrite=overwrite,
+        )
+
+    @property
+    def stored(self) -> list[str]:
+        return sorted(key.removeprefix(f"{self.agent_id}/") for key in self.primary.files)
+
+
+@pytest.fixture
+def build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[World]]:
+    async def make(*paths: str, guest_act: str = "edit") -> World:
+        agent_id = uuid.uuid4()
+        guest = LocalStorageBackend(str(tmp_path))
+        for path in paths:
+            await guest.write_bytes(f"{agent_id}/{path}", b"words")
+
+        def act(key: str) -> None:
+            copy = tmp_path / key
+            if guest_act == "edit":
+                _ = copy.write_bytes(b"words the guest added meanwhile")
+            else:
+                copy.unlink()
+                copy.symlink_to(tmp_path / "elsewhere")
+
+        primary = Primary({f"{agent_id}/{path}": b"words" for path in paths})
+        primary.after_delete = act
+        storage = FallbackStorageBackend(primary, guest, promote=False)
+        for module in (workspace_collaboration, workspace_temp):
+            monkeypatch.setattr(module, "get_storage_backend", lambda: storage)
+        monkeypatch.setattr(workspace_temp, "workspace_locks", workspace_collaboration.workspace_locks)
+        scheduled: list[Coroutine[object, None, object]] = []
+        monkeypatch.setattr(background_tasks, "schedule_background_task", lambda work, _name: scheduled.append(work))
+        return World(agent_id, primary, tmp_path / str(agent_id), scheduled)
+
+    return make
+
+
+@pytest.mark.parametrize("through", ["service", "http"])
+@pytest.mark.parametrize("guest_act", ["edit", "link"])
+async def test_a_delete_is_recorded_when_only_the_guest_copy_stays(
+    build: Callable[..., Awaitable[World]], effects: Effects, through: str, guest_act: str
+):
+    world = await build(NOTES, guest_act=guest_act)
+
+    result = await world.delete(NOTES, through)
+
+    assert result.ok is False
+    assert "Conflict detected while deleting" in result.message
+    assert "own copy" in result.message
+    assert (world.stored, (world.guest / NOTES).is_symlink()) == ([], guest_act == "link")
+    assert [(row["path"], row["operation"], row["before_content"]) for row in effects.revisions] == [
+        (NOTES, "delete", "words")
+    ]
+    assert effects.invalidated == [(NOTES,)]
+
+
+@pytest.mark.parametrize(("through", "recorded"), [("service", f"{FOLDER}/a.md"), ("http", FOLDER)])
+async def test_a_folder_delete_is_recorded_when_only_the_guest_copies_stay(
+    build: Callable[..., Awaitable[World]], effects: Effects, through: str, recorded: str
+):
+    world = await build(f"{FOLDER}/a.md")
+
+    result = await world.delete(FOLDER, through)
+
+    assert (result.ok, result.rejected_paths, world.stored) == (False, [f"{FOLDER}/a.md"], [])
+    assert effects.operations == [(recorded, "delete")]
+    assert effects.invalidated == [(FOLDER,)]
+
+
+async def test_a_folder_move_is_recorded_when_only_the_guest_copies_stay(
+    build: Callable[..., Awaitable[World]], effects: Effects
+):
+    world = await build(f"{FOLDER}/a.md")
+
+    result = await world.move(FOLDER, ELSEWHERE)
+
+    assert (result.ok, result.rejected_paths, world.stored) == (False, [f"{FOLDER}/a.md"], [f"{ELSEWHERE}/a.md"])
+    assert effects.operations == [(f"{FOLDER}/a.md", "move_source"), (f"{ELSEWHERE}/a.md", "move_destination")]
+    assert effects.invalidated == [(FOLDER, ELSEWHERE)]
+
+
+async def test_a_copy_whose_source_changed_is_recorded_at_the_destination(
+    build: Callable[..., Awaitable[World]], effects: Effects
+):
+    world = await build(f"{FOLDER}/a.md")
+
+    async def another_writer() -> None:
+        await world.primary.write_bytes(f"{world.agent_id}/{FOLDER}/a.md", b"edited after it was copied")
+
+    world.primary.after_copy = another_writer
+
+    result = await world.move(FOLDER, ELSEWHERE)
+
+    assert (result.ok, result.rejected_paths) == (False, [f"{FOLDER}/a.md"])
+    assert "The destination already holds a copy of 1 of them" in result.message
+    assert world.stored == [f"{FOLDER}/a.md", f"{ELSEWHERE}/a.md"]
+    assert effects.operations == [(f"{ELSEWHERE}/a.md", "move_destination")]
+
+
+async def test_a_file_a_folder_replaces_leaves_the_caches_when_only_its_guest_copy_stays(
+    build: Callable[..., Awaitable[World]], effects: Effects
+):
+    world = await build(f"{FOLDER}/a.md", f"{ELSEWHERE}/dir")
+
+    result = await world.move(FOLDER, ELSEWHERE, overwrite=True)
+
+    assert (result.ok, world.stored) == (False, [f"{FOLDER}/a.md"])
+    assert "Conflict detected while replacing" in result.message
+    assert effects.invalidated == [(f"{ELSEWHERE}/dir",)]
+
+
+async def test_a_file_a_tool_deletes_leaves_the_caches_when_only_its_guest_copy_stays(
+    build: Callable[..., Awaitable[World]], effects: Effects
+):
+    world = await build(NOTES)
+    temp = await agent_tools._prepare_temp_workspace(world.agent_id, paths=["workspace"])
+    try:
+        (temp.root / NOTES).unlink()
+        result = await workspace_temp.flush_temp_workspace(temp)
+    finally:
+        temp.cleanup()
+
+    assert (result["deleted"], result["conflicted"], world.stored) == ([], [NOTES], [])
+    assert effects.invalidated == [(NOTES,)]

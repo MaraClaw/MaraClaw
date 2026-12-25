@@ -38,6 +38,7 @@ Downloads redirect to a complete signed URL on the R2 origin, not the relative `
 ## Writes, versions and deletes
 
 - Creation uses `If-None-Match: *`. A guarded copy sends `x-amz-copy-source-if-match` and, when required, Cloudflare's `cf-copy-destination-if-match` or `cf-copy-destination-if-none-match` header. R2 checks the source and destination separately. See [Cloudflare's conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/) for the beta destination conditions.
+- R2 returns an `x-amz-version-id` when it stores an object, but it keeps no versions and later reads do not repeat that ID. The engine ignores the ID and identifies an object by its ETag.
 - R2 does not document per-key ETag checks for `DeleteObjects`. For a conditional batch the engine holds exclusive [ledger claims](managed-storage-quota.md), checks each claimed object's ETag with `HEAD`, and sends only matching keys. **Do not allow other writers under the prefix**: R2 cannot protect the gap between that check and deletion. Conditional batches outside the managed agent namespace are refused because they have no ledger claims.
 - Changed, missing and held keys keep their charge. Only confirmed deletes are refunded. If the provider does not answer, only submitted keys remain blocked pending reconciliation.
 

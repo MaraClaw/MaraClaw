@@ -265,7 +265,7 @@ def test_alternating_selected_slots_write_the_config_once(
     assert path is not None
     for selected in (fallback, primary, fallback):
         assert manager.write_guest_config(agent, primary=primary, fallback=fallback, selected=selected) == path
-    openclaw_writes = [call for call in writes.call_args_list if call.args[0] == path]
+    openclaw_writes = [call for call in writes.call_args_list if call.args[0] / call.args[1] == path]
     assert len(openclaw_writes) == 1
     assert '"primary": "anthropic/opus"' in path.read_text(encoding="utf-8")
 
@@ -1098,7 +1098,7 @@ def test_a_profile_stored_later_rewrites_the_config_once(
         assert manager.write_guest_config(agent, primary=keyed) == path
 
     assert PROXY not in path.read_text(encoding="utf-8")
-    assert len([call for call in writes.call_args_list if call.args[0] == path]) == 2
+    assert len([call for call in writes.call_args_list if call.args[0] / call.args[1] == path]) == 2
 
 
 def test_changing_only_the_base_url_rewrites_the_written_config(manager: AgentManager) -> None:

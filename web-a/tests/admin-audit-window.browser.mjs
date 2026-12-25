@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { expect as playwrightExpect } from '@playwright/test'
 
-import { actorId, event, flush, tenantId } from './admin-audit-browser-harness.mjs'
+import { actorId, errorToast, event, flush, tenantId } from './admin-audit-browser-harness.mjs'
 
 const expect = playwrightExpect.configure({ timeout: 15_000 })
 const start = '2026-10-21T04:30:00.123456Z'
@@ -139,6 +139,7 @@ export async function runWindowScenarios({ scenario, capture }) {
       pending.gate.resolve(); await pending.delivered.promise; await flush(page)
       await expect(page.getByRole('heading', { name: 'retired.window', exact: true })).toHaveCount(0)
       await expect(page.getByRole('alert')).toHaveCount(0)
+      await expect(errorToast(page)).toHaveCount(0)
       await expect(page.getByRole('button', { name: 'Back', exact: true })).toBeDisabled()
       await capture(page, `window-${role}-late-${status}`)
     })

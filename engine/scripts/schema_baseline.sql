@@ -5,7 +5,7 @@ BEGIN;
 
 -- Every start reruns this file against a live database. CREATE INDEX IF NOT EXISTS takes SHARE on its table and
 -- CREATE OR REPLACE TRIGGER takes SHARE ROW EXCLUSIVE before either finds there is nothing to do, and both locks
--- block writers until the run commits. Indexes and triggers therefore go through these two helpers, which run the
+-- block writers until the run commits. Indexes and triggers therefore go through these three helpers, which run the
 -- DDL only when it would change something, so a rerun on a current schema takes no lock a writer waits on. They are
 -- session-temporary (pg_temp): nothing is added to the schema, and a rolled-back run takes them with it.
 CREATE OR REPLACE FUNCTION pg_temp.baseline_ensure_index(ddl TEXT) RETURNS VOID LANGUAGE plpgsql AS $fn$
@@ -18,6 +18,14 @@ BEGIN
     -- IF NOT EXISTS skips any relation of that name in the table's schema; so does this check, without the lock.
     IF to_regclass(format('%I.%I', current_schema(), index_name)) IS NULL THEN
         EXECUTE ddl;
+    END IF;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION pg_temp.baseline_drop_index(index_name TEXT) RETURNS VOID LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF to_regclass(format('%I.%I', current_schema(), index_name)) IS NOT NULL THEN
+        EXECUTE format('DROP INDEX %I.%I', current_schema(), index_name);
     END IF;
 END;
 $fn$;
@@ -192,6 +200,7 @@ CREATE TABLE IF NOT EXISTS sso_scan_sessions (
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	PRIMARY KEY (id)
 );
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_sso_scan_sessions_expires_at ON sso_scan_sessions (expires_at)$ddl$);
 
 CREATE TABLE IF NOT EXISTS system_settings (
 	key VARCHAR(100) NOT NULL, 
@@ -623,6 +632,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_c
     ON company_admission_requests(applicant_user_id) WHERE status='pending'$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_admission_review
     ON company_admission_requests(target_tenant_id,status,created_at DESC)$ddl$);
+-- Serves a member's own pages (list_mine_page) and ON DELETE CASCADE when the member is deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_admission_applicant
+    ON company_admission_requests (applicant_user_id, created_at DESC, id DESC)$ddl$);
 
 CREATE TABLE IF NOT EXISTS organization_admission_requests (
     id UUID PRIMARY KEY,
@@ -946,6 +958,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_c
     ON company_transfer_requests(applicant_user_id) WHERE status='payment_review'$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_review
     ON company_transfer_requests(status,created_at DESC,id DESC)$ddl$);
+-- Serves a member's own pages (list_member_page) and ON DELETE CASCADE when the member is deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_applicant
+    ON company_transfer_requests (applicant_user_id, created_at DESC, id DESC)$ddl$);
 
 CREATE OR REPLACE FUNCTION protect_company_transfer_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -1667,6 +1682,10 @@ CREATE TABLE IF NOT EXISTS agent_agent_relationships (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_agent_relationships_agent_id ON agent_agent_relationships (agent_id)$ddl$);
 
+-- Serves ON DELETE CASCADE from the target agent.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_agent_relationships_target_agent_id
+    ON agent_agent_relationships (target_agent_id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS agent_focus_items (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
@@ -1819,6 +1838,10 @@ CREATE TABLE IF NOT EXISTS agent_tools (
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_tools_agent_id ON agent_tools (agent_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_tools_agent_tool ON agent_tools (agent_id, tool_id)$ddl$);
+
+-- Serves ON DELETE CASCADE from tools.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_tools_tool_id
+    ON agent_tools (tool_id)$ddl$);
 
 CREATE TABLE IF NOT EXISTS agent_triggers (
 	id UUID NOT NULL, 
@@ -2111,10 +2134,15 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_w
     ON whatsapp_personal_connections(pn_jid) WHERE pn_jid IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_whatsapp_personal_lid
     ON whatsapp_personal_connections(lid_jid) WHERE lid_jid IS NOT NULL$ddl$);
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_agent ON whatsapp_personal_connections(agent_id)$ddl$);
--- The fleet ceiling counts unexpired leases under an advisory lock (app/dao/personal_bridge_fleet.py).
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_live_leases
-    ON whatsapp_personal_connections(lease_until) WHERE claim_token IS NOT NULL$ddl$);
+-- Explicit legacy upgrade: lease_until was an index key, so no lease renewal could be a heap-only update. Both drops
+-- stay above the new indexes: a bridge tick reads its row before it updates it, so the other order can deadlock.
+SELECT pg_temp.baseline_drop_index('ix_whatsapp_personal_live_leases');
+SELECT pg_temp.baseline_drop_index('ix_zalo_personal_live_leases');
+-- The fleet ceiling counts unexpired leases under an advisory lock (app/dao/personal_bridge_fleet.py). This index
+-- finds the claimed rows; the lease time is checked on the row. Keep lease_until out of every index on this table:
+-- it changes once a second for each live bridge.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_claimed
+    ON whatsapp_personal_connections(config_id) WHERE claim_token IS NOT NULL$ddl$);
 
 CREATE TABLE IF NOT EXISTS whatsapp_personal_auth (
     config_id UUID NOT NULL REFERENCES whatsapp_personal_connections(config_id) ON DELETE CASCADE,
@@ -2147,6 +2175,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp
 -- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_sends_finished_at
     ON whatsapp_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
+-- Serves `reaped` when a bridge has ended; only sends in flight are in it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_sends_in_flight
+    ON whatsapp_personal_sends (config_id, claim_token) WHERE state='dispatch_started'$ddl$);
 
 -- Personal Zalo reservations intentionally survive agent/config deletion until physical child reap.
 CREATE TABLE IF NOT EXISTS zalo_personal_connections (
@@ -2178,8 +2209,8 @@ CREATE TABLE IF NOT EXISTS zalo_personal_connections (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_account ON zalo_personal_connections(account_id)
     WHERE account_id IS NOT NULL$ddl$);
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_live_leases
-    ON zalo_personal_connections(lease_until) WHERE claim_token IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_claimed
+    ON zalo_personal_connections(config_id) WHERE claim_token IS NOT NULL$ddl$);
 
 CREATE TABLE IF NOT EXISTS zalo_personal_auth (
     config_id UUID NOT NULL REFERENCES zalo_personal_connections(config_id) ON DELETE CASCADE,
@@ -2213,6 +2244,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
     ON zalo_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_sent_message ON zalo_personal_sends(account_id,message_id)
     WHERE message_id IS NOT NULL$ddl$);
+-- Serves `reaped` and the drain check `has_unsettled`; only sends in flight are in it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_sends_in_flight
+    ON zalo_personal_sends (config_id, claim_token) WHERE state='dispatch_started'$ddl$);
 
 -- Explicit member sender linking. Provider and identity checks are installed together below.
 CREATE TABLE IF NOT EXISTS channel_sender_bindings (
@@ -2363,11 +2397,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 	FOREIGN KEY(participant_id) REFERENCES participants (id)
 );
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_conversation_id ON chat_messages (conversation_id)$ddl$);
-
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_created_at ON chat_messages (created_at)$ddl$);
-
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_agent_id ON chat_messages (agent_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_conv_created_id ON chat_messages (conversation_id, created_at DESC, id DESC)$ddl$);
 
@@ -2377,8 +2407,8 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_mes
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_user_id ON chat_messages (user_id)$ddl$);
 
 -- Serves agent-scoped conversation reads (list_recent, list_for_agent_conversation) in created_at order.
--- Add no dependency statistics on (agent_id, conversation_id): the planner costs a BitmapAnd of the single-column
--- indexes as if they were independent, so an accurate estimate makes it sort the whole conversation instead.
+-- The table has no index on agent_id or conversation_id alone, and should get none: the planner combined the two with
+-- a BitmapAnd and sorted the whole conversation.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_agent_conv_created ON chat_messages (agent_id, conversation_id, created_at DESC)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_messages_submission
@@ -2427,8 +2457,6 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_sessions_primary_platform ON chat_sessions (agent_id, user_id) WHERE is_primary = true AND source_channel = 'web' AND is_group = false$ddl$);
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_agent_id ON chat_sessions (agent_id)$ddl$);
-
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_user_id ON chat_sessions (user_id)$ddl$);
 
 -- Serve agent and tenant deletion, which delete sessions by peer_agent_id and by the participants of the deleted
@@ -2436,8 +2464,6 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_ses
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_peer_agent_id ON chat_sessions (peer_agent_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_participant_id ON chat_sessions (participant_id)$ddl$);
-
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_is_primary ON chat_sessions (is_primary)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_created_at ON chat_sessions (created_at)$ddl$);
 
@@ -3087,6 +3113,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal
     ON personal_burst_batches (agent_id, transcript_session_id) WHERE state IN ('pending','sealed')$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_batches_due
     ON personal_burst_batches (ready_at, gateway_id) WHERE state IN ('pending','sealed')$ddl$);
+-- Serves ON DELETE CASCADE from agents, which the two partial indexes above cannot.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_batches_agent_id
+    ON personal_burst_batches (agent_id)$ddl$);
 
 CREATE OR REPLACE FUNCTION protect_personal_burst_batch() RETURNS trigger AS $$
 BEGIN
@@ -3137,6 +3166,9 @@ CREATE TABLE IF NOT EXISTS personal_busy_notices (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_busy_notices_cooldown
     ON personal_busy_notices (transcript_session_id, config_id, created_at DESC)$ddl$);
+-- Serves ON DELETE CASCADE from agents.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_busy_notices_agent_id
+    ON personal_busy_notices (agent_id)$ddl$);
 
 -- One row per native receipt outcome. The identity is the EXISTING composite receipt key (no second dedupe
 -- authority). Accepted members keep their original text and transcript link; rejections retain no body.
@@ -3165,6 +3197,11 @@ CREATE TABLE IF NOT EXISTS personal_burst_inputs (
                                     AND text_bytes IS NULL AND chat_message_id IS NULL)),
     CHECK (outcome <> 'accepted' OR notice_id IS NULL)
 );
+-- Serve ON DELETE SET NULL when chat messages or busy notices are deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_inputs_chat_message_id
+    ON personal_burst_inputs (chat_message_id) WHERE chat_message_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_inputs_notice_id
+    ON personal_burst_inputs (notice_id) WHERE notice_id IS NOT NULL$ddl$);
 
 CREATE OR REPLACE FUNCTION protect_personal_burst_input() RETURNS trigger AS $$
 BEGIN
@@ -3585,6 +3622,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_do
 
 -- Idempotency key of a task started from a chat (the same message never starts two); NULL for every other task.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tasks_origin_key ON tasks (origin_key) WHERE origin_key IS NOT NULL$ddl$);
+-- Serves ON DELETE SET NULL when chats are deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_origin_session_id
+    ON tasks (origin_session_id) WHERE origin_session_id IS NOT NULL$ddl$);
 
 -- One row per accepted chat `/goal` command, keyed like the task a start creates. It is inserted in the transaction that
 -- accepts the message, held by that process (claim_token + lease_expires_at), and records each step before the next:
@@ -3712,6 +3752,10 @@ CREATE TABLE IF NOT EXISTS user_tenant_onboardings (
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_user_tenant_onboardings_user_id ON user_tenant_onboardings (user_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_user_tenant_onboardings_tenant_id ON user_tenant_onboardings (tenant_id)$ddl$);
+
+-- Serves ON DELETE SET NULL when an agent is deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_user_tenant_onboardings_personal_assistant_agent_id
+    ON user_tenant_onboardings (personal_assistant_agent_id) WHERE personal_assistant_agent_id IS NOT NULL$ddl$);
 
 CREATE TABLE IF NOT EXISTS workspace_edit_locks (
 	id UUID NOT NULL, 
@@ -4053,6 +4097,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_sc
     ON agent_schedule_manual_runs (lease_expires_at, created_at, id) WHERE finished_at IS NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_schedule
     ON agent_schedule_manual_runs (schedule_id)$ddl$);
+-- Serves ON DELETE CASCADE from agents.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_agent_id
+    ON agent_schedule_manual_runs (agent_id)$ddl$);
 
 CREATE TABLE IF NOT EXISTS agent_deletion_requests (
     id UUID PRIMARY KEY,
@@ -4241,6 +4288,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
     ON zalo_personal_media_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_personal_media_sends_message
     ON zalo_personal_media_sends(account_id,message_id) WHERE message_id IS NOT NULL$ddl$);
+-- Serves `reaped`, the drain check `has_unsettled` and `pending_media`; only sends in flight are in it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_media_sends_in_flight
+    ON zalo_personal_media_sends (config_id, claim_token) WHERE state='dispatch_started'$ddl$);
 -- Kanban boards of a company (tenants.boards_enabled turns the feature on); version moves on every write to a board or anything on it.
 -- key names the board's tickets (ROAD-12); last_ticket_number is the highest number given out, so a deleted ticket's is not used again.
 CREATE TABLE IF NOT EXISTS boards (
@@ -4507,5 +4557,13 @@ BEGIN
         WHERE source_channel IN ('zalo', 'zalo-bot');
     END IF;
 END $$;
+
+-- Retired indexes: other indexes of their tables serve the same lookups. DROP INDEX locks the whole table until this
+-- run commits, so these calls stay the last statements of the file.
+SELECT pg_temp.baseline_drop_index('ix_chat_messages_conversation_id');
+SELECT pg_temp.baseline_drop_index('ix_chat_messages_agent_id');
+SELECT pg_temp.baseline_drop_index('ix_chat_sessions_agent_id');
+SELECT pg_temp.baseline_drop_index('ix_chat_sessions_is_primary');
+SELECT pg_temp.baseline_drop_index('ix_whatsapp_personal_agent');
 
 COMMIT;

@@ -1,5 +1,4 @@
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
 
 import httpx
@@ -87,28 +86,13 @@ async def test_analytics_http_preserves_complete_projection_values(
     assert response.json() == expected
 
 
-@pytest.mark.parametrize(
-    ("timestamp", "expected"),
-    [
-        (None, None),
-        ("raw-sql-time", "raw-sql-time"),
-        ("2026-10-25T01:02:03+00:00", "2026-10-25T01:02:03+00:00"),
-        (datetime(2026, 10, 25, 1, 2, 3, tzinfo=UTC), "2026-10-25T01:02:03Z"),
-        (
-            datetime(2026, 10, 25, 6, 32, 3, tzinfo=timezone(timedelta(hours=5, minutes=30))),
-            "2026-10-25T06:32:03+05:30",
-        ),
-    ],
-)
-async def test_export_status_http_preserves_raw_timestamp_and_nullable_config(
+async def test_export_status_http_keeps_counts_and_nullable_config(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    timestamp: datetime | str | None,
-    expected: str | None,
 ) -> None:
-    # Given a complete projection at the existing raw SQL-driver timestamp seam.
+    # Given a complete projection.
     async def export_status() -> SearchAnalyticsExportStatusProjection:
-        return export_status_projection(timestamp)
+        return export_status_projection()
 
     monkeypatch.setattr(analytics.web_search_event_dao, "export_status", export_status)
     monkeypatch.setattr(analytics, "analytics_bucket", lambda: "")
@@ -118,14 +102,11 @@ async def test_export_status_http_preserves_raw_timestamp_and_nullable_config(
     monkeypatch.setattr(get_settings(), "WEB_SEARCH_ANALYTICS_CAPTURE_ENABLED", True)
     # When returning the export status over HTTP.
     response = await client.get("/api/admin/search-analytics/export-status")
-    # Then timestamp formatting, complete counts and nullable config stay unchanged.
+    # Then the counts and the nullable config arrive unchanged, and nothing else does.
     assert response.status_code == 200
     assert response.json() == {
         "pending": 1,
-        "exporting": 0,
-        "exported": 2,
-        "skipped": 0,
-        "last_exported_at": expected,
+        "exporting": 2,
         "export_enabled": False,
         "include_raw": False,
         "capture_enabled": True,

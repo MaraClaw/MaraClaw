@@ -95,6 +95,7 @@ export async function createBroadcastHarness() {
           await route.abort()
           return
         }
+        if (exchange) exchange.request = route.request()
         try {
           if (exchange?.gate) await exchange.gate.promise
           status = exchange?.status ?? status
@@ -143,6 +144,11 @@ export async function createBroadcastHarness() {
   }
   return { base, output, scenario, capture, close }
 }
+
+export const errorToast = (page) => page.locator('[data-sonner-toast][data-type="error"]')
+
+// StrictMode mounts twice in development and aborts the first read, so count only the reads the page kept
+export const keptReads = (exchanges) => exchanges.filter(({ request }) => request.failure()?.errorText !== 'net::ERR_ABORTED').length
 
 export async function compose(page, draft = { title: '  Maintenance  ', body: 'First line\nSecond line', send_email: true }) {
   await page.getByLabel('Title', { exact: true }).fill(draft.title)

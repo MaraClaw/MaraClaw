@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import BinaryIO, ClassVar, override
+from typing import BinaryIO, ClassVar, Final, override
 
 from botocore.exceptions import ClientError
 
@@ -54,6 +54,7 @@ from app.services.storage_runtime.s3_types import client_error_response, mapping
 from app.services.storage_runtime.utils import normalize_storage_key
 
 _LAST_CODE_POINT = "\U0010ffff"
+_MISSING_OBJECT_CODES: Final = frozenset({"404", "NoSuchKey", "NotFound"})
 
 
 class S3StorageBackend(S3CopyBackend):
@@ -71,11 +72,16 @@ class S3StorageBackend(S3CopyBackend):
 
     async def _object_exists(self, key: str) -> bool:
         object_key = self._object_key(key)
+        if not object_key:
+            return False
         client = self._read_client_or_raise()
-        response = await self.lane.run(
-            partial(client.list_objects_v2, Bucket=self.bucket, Prefix=object_key, MaxKeys=1)
-        )
-        return any(item.get("Key") == object_key for item in mapping_items(response.get("Contents")))
+        try:
+            _ = await self.lane.run(partial(client.head_object, Bucket=self.bucket, Key=object_key))
+        except ClientError as exc:
+            if client_error_response(exc).get("Error", {}).get("Code") in _MISSING_OBJECT_CODES:
+                return False
+            raise
+        return True
 
     @override
     async def is_dir(self, key: str) -> bool:
@@ -120,6 +126,7 @@ class S3StorageBackend(S3CopyBackend):
         return f"{prefix}/" if prefix else ""
 
     def _listing_entries(self, page: Mapping[str, object], prefix: str) -> list[StorageEntry]:
+        """The children on one page, but for a name its key cannot say: the key ``skills/ `` read again is ``skills``."""
         entries: list[StorageEntry] = []
         for item in mapping_items(page.get("CommonPrefixes")):
             rel = _strip_prefix(str(item.get("Prefix", "")).rstrip("/"), self.prefix)
@@ -128,7 +135,7 @@ class S3StorageBackend(S3CopyBackend):
             raw = str(item.get("Key", ""))
             if raw and raw != prefix:
                 entries.append(self._file_entry(item, _strip_prefix(raw, self.prefix)))
-        return entries
+        return [entry for entry in entries if normalize_storage_key(entry.key) == entry.key]
 
     @override
     def walk(self, key: str) -> AsyncGenerator[StorageEntry]:
@@ -163,7 +170,8 @@ class S3StorageBackend(S3CopyBackend):
                     shared += 1
                 for depth in range(shared, len(directories)):
                     directory_key = _strip_prefix(f"{prefix}{'/'.join(directories[: depth + 1])}", self.prefix)
-                    yield StorageEntry(name=directories[depth], key=directory_key, is_dir=True)
+                    if normalize_storage_key(directory_key) == directory_key:
+                        yield StorageEntry(name=directories[depth], key=directory_key, is_dir=True)
                 open_dirs = directories
                 if hidden is not None:
                     if is_marker or hidden < len(names) - 1:
@@ -272,20 +280,7 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def write_bytes(self, key: str, data: bytes, content_type: str | None = None) -> None:
-        # GCS S3-compatible API requires an explicit Content-Type; without it
-        # the V4 signature body-hash is calculated on an empty content-type,
-        # but GCS applies a different default - causing SignatureDoesNotMatch.
-        resolved_ct = content_type or "application/octet-stream"
-        client = self._client_or_raise()
-        await self.lane.run(
-            partial(
-                client.put_object,
-                Bucket=self.bucket,
-                Key=self._object_key(key),
-                Body=data,
-                ContentType=resolved_ct,
-            )
-        )
+        _ = await self._put_bytes(key, data, content_type)
 
     @override
     async def delete(self, key: str) -> None:
@@ -392,7 +387,7 @@ class S3StorageBackend(S3CopyBackend):
         try:
             response = await self.lane.run(partial(client.head_object, Bucket=self.bucket, Key=object_key))
         except ClientError as exc:
-            if client_error_response(exc).get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+            if client_error_response(exc).get("Error", {}).get("Code") in _MISSING_OBJECT_CODES:
                 return StorageVersion(key=normalize_storage_key(key), exists=False, is_dir=False)
             raise
         return StorageVersion(

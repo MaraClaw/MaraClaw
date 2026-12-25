@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import ClassVar, final
 from uuid import UUID
 
@@ -70,6 +71,26 @@ class SSOScanSessionDAO(BaseDAO[SSOScanSessionRecord]):
                 {"session_id": session_id},
             )
         return self.record_factory(row) if row is not None else None
+
+    async def purge_expired_before(self, *, expired_before: datetime, limit: int) -> int:
+        """Delete up to ``limit`` sessions that expired before ``expired_before``, oldest first, and return how many went.
+
+        Every status ages out. Rows another transaction holds are skipped, never waited on, and the picked rows are
+        deleted by ``ctid`` (a TID scan): the statement's own row locks keep each ``ctid`` in place.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                """
+                WITH expired AS (
+                    SELECT ctid FROM sso_scan_sessions
+                    WHERE expires_at < %(cutoff)s
+                    ORDER BY expires_at LIMIT %(limit)s FOR UPDATE SKIP LOCKED
+                ) DELETE FROM sso_scan_sessions WHERE ctid = ANY(ARRAY(SELECT ctid FROM expired))
+                  RETURNING id
+                """,
+                {"cutoff": expired_before, "limit": limit},
+            )
+        return len(rows)
 
 
 sso_scan_session_dao = SSOScanSessionDAO()

@@ -1,5 +1,6 @@
 import type { Locator } from '@playwright/test'
 import { test, expect } from './fixtures.ts'
+import { company } from './synthetic-roster.ts'
 
 /** Labels of the items the rail shows whole, in order. */
 const shownItems = (rail: Locator) => rail.evaluate((nav) => {
@@ -16,6 +17,21 @@ test('Search engine shows both sections', async ({ page }) => {
   const rail = page.getByRole('tablist', { name: 'Search engine sections', exact: true })
   await expect(rail.getByRole('tab', { name: 'Keys', exact: true })).toHaveAttribute('aria-selected', 'true')
   await expect.poll(() => shownItems(rail)).toEqual(['Keys', 'Analytics'])
+})
+
+test('Analytics opened again right after it was left starts without the company', async ({ page }) => {
+  // The scope comes from the address alone, so the figures can stay missing.
+  await page.route(/\/api\/(admin\/search-analytics\/(dashboard|export-status)|admin\/companies\/options|tenants\/)/,
+    (route) => route.fulfill({ status: 404, json: { detail: 'Not found' } }))
+  await page.goto(`/search-engine?tab=analytics&company=${company.id}&range=30`)
+  const scope = page.getByLabel('Analytics scope')
+  await expect(scope).toHaveValue(company.id)
+  // Both presses land before the page renders again, when only the address knows the company is gone.
+  await page.evaluate(() => {
+    for (const id of ['keys', 'analytics']) document.getElementById(`search-engine-tab-${id}`)?.click()
+  })
+  await expect(page).toHaveURL(/\/search-engine\?tab=analytics$/)
+  await expect(scope).toHaveValue('')
 })
 
 test.describe('genesis platform admin', () => {

@@ -14,6 +14,7 @@ from app.core.logging import logger
 from app.dao.user_dao import user_dao
 from app.records.agent import AgentRecord
 from app.services.storage import get_storage_backend
+from app.services.storage_runtime.agent_files import agent_storage_key
 from app.services.storage_runtime.base import StorageLinkRefusedError
 
 
@@ -87,7 +88,8 @@ async def render_agent_files(
 async def write_missing_agent_files(agent_id: UUID, files: Mapping[str, bytes]) -> None:
     storage = get_storage_backend()
     for relative, content in files.items():
-        key = f"{agent_id}/{relative}"
+        # A skill's folder and file names are an admin's own text, and one may climb: resolve it before the prefix.
+        key = agent_storage_key(agent_id, relative)
         try:
             _ = await storage.create_bytes_if_absent(key, content)
         except StorageLinkRefusedError:

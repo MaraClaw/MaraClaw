@@ -181,6 +181,7 @@ async def flush_temp_workspace(
     conflicted: list[str] = []
     deleted: list[str] = []
     skipped: list[str] = []
+    changed: list[str] = []
 
     try:
         async with workspace_locks(temp_workspace.agent_id, selected_paths):
@@ -218,6 +219,7 @@ async def flush_temp_workspace(
                         return {"updated": updated, "deleted": deleted, "conflicted": conflicted, "skipped": skipped}
                     continue
                 updated.append(rel_path)
+                changed.append(rel_path)
 
             for rel_path, entry in manifest.items():
                 if rel_path in local_files:
@@ -229,6 +231,8 @@ async def flush_temp_workspace(
                     entry.storage_key,
                     condition=WriteCondition(version_token=entry.base_version_token),
                 )
+                if result.ok or result.copy_stayed:
+                    changed.append(rel_path)
                 if not result.ok:
                     conflicted.append(rel_path)
                     if conflict_mode == "fail":
@@ -236,7 +240,6 @@ async def flush_temp_workspace(
                     continue
                 deleted.append(rel_path)
     finally:
-        changed = [*updated, *deleted]
         if changed:
             from app.services.agent_context_cache import invalidate_for_workspace_paths
 

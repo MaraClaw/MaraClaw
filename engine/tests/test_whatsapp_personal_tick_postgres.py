@@ -4,13 +4,20 @@ import anyio
 import pytest
 from fastapi import HTTPException
 from tests.channel_submission_fixtures import channel_db, receipt_db
-from tests.personal_tick_fixtures import TickStoppedError, between_ticks, queries, record_frames, record_statements
+from tests.personal_tick_fixtures import (
+    TickStoppedError,
+    between_ticks,
+    planned_with_index,
+    queries,
+    record_frames,
+    record_statements,
+)
 from tests.test_whatsapp_personal_integration import connected, target_for
 from tests.test_whatsapp_personal_surfaces import use_pool
 
 from app.dao.agent_dao import agent_dao
 from app.dao.user_dao import user_dao
-from app.dao.whatsapp_personal_dao import get_personal
+from app.dao.whatsapp_personal_dao import get_personal, reaped
 from app.db.session import transaction
 from app.records.outbound_plan import OutboundChunk
 from app.services.channels import (
@@ -182,3 +189,17 @@ async def test_pending_send_of_another_generation_is_not_work_for_the_tick(chann
     # Then the probe finds no work, so nothing is authorized and no lock is taken.
     assert not queries(statements, "FOR UPDATE")
     assert [frame["type"] for frame in frames] == ["lease"]
+
+
+async def test_lookups_by_claim_read_the_in_flight_indexes(channel_db, monkeypatch):
+    # Given a connected account.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        statements = record_statements(monkeypatch)
+        # When its ended bridge is reaped.
+        assert await reaped(owner)
+    # Then the one lookup of sends in flight by claim reads the partial index.
+    (lookup,) = [item for item in statements if "state='dispatch_started'" in item[0]]
+    plan = await planned_with_index(f.db.first, lookup)
+    assert "ix_whatsapp_personal_sends_in_flight" in plan, plan

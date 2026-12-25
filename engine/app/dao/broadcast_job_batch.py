@@ -46,10 +46,12 @@ async def process_broadcast_batch(*, limit: int) -> bool:
         return False
     async with get_pool().connection() as raw, raw.transaction():
         db = DbConnection(raw)
+        # The oldest unfinished job picks the company. Order, limit and lock share this SELECT, so a held
+        # company is passed over for the next oldest job. Only the company is locked here, before its job.
         tenant = await db.fetchone(
-            """SELECT t.id, t.is_active FROM tenants t
-               WHERE EXISTS (SELECT 1 FROM broadcast_jobs j WHERE j.tenant_id = t.id AND j.status <> 'completed')
-               ORDER BY t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED"""
+            """SELECT t.id, t.is_active FROM broadcast_jobs j JOIN tenants t ON t.id = j.tenant_id
+               WHERE j.status <> 'completed'
+               ORDER BY j.accepted_at, j.broadcast_id LIMIT 1 FOR UPDATE OF t SKIP LOCKED"""
         )
         if tenant is None:
             return False

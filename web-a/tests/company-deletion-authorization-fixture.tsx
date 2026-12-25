@@ -3,7 +3,9 @@ import { createRoot } from 'react-dom/client'
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { Toaster } from 'sonner'
 
+import { SessionQueryProvider } from '@/hooks/session-query-provider'
 import { AuthProvider, useAuth } from '@/hooks/use-auth'
+import { TranslationProvider } from '@/hooks/use-translation'
 import { type CompanyStats } from '@/lib/companies-api'
 import { CompanyDeletion } from '@/pages/company-deletion'
 import { CompanyDetailPage } from '@/pages/company-detail'
@@ -36,4 +38,8 @@ function AuthorizationFixture() {
 
 const root = document.getElementById('root')
 if (!root) throw new Error('Missing authorization fixture root')
-createRoot(root).render(<AuthProvider><BrowserRouter><AuthorizationFixture /></BrowserRouter></AuthProvider>)
+createRoot(root).render(
+  <TranslationProvider><AuthProvider><SessionQueryProvider>
+    <BrowserRouter><AuthorizationFixture /></BrowserRouter>
+  </SessionQueryProvider></AuthProvider></TranslationProvider>,
+)

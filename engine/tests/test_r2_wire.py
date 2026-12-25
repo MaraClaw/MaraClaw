@@ -27,6 +27,7 @@ from app.services.storage_runtime.base import (
     CopyRequest,
     StorageReadChangedError,
     StorageVersion,
+    WriteCondition,
 )
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from s3_wire_server import S3Server, Throttle, _Handler
@@ -164,6 +165,19 @@ async def test_the_first_create_wins_and_the_loser_is_refused_once_with_the_winn
     assert (second.ok, second.conflict) == (False, True)
     assert wire.state.objects[stored(NOTES)] == b"first"
     assert [put.headers["If-None-Match"] for put in sent(seen, "PUT", NOTES)] == ["*", "*"]
+
+
+async def test_a_write_returns_the_version_a_later_read_reports(r2: ManagedS3StorageBackend, wire: S3Server):
+    wire.state.put_version_id = "7e6d8b2f0c4a49d1a3b5c7d9e1f30214"
+
+    created = (await r2.create_bytes_if_absent(NOTES, b"one")).current_version
+    assert created is not None
+    assert created.token == (await r2.get_version(NOTES)).token
+
+    replaced = await r2.write_bytes_if_match(NOTES, b"two", condition=WriteCondition(version_token=created.token))
+    assert replaced.ok
+    assert replaced.current_version is not None
+    assert replaced.current_version.token == (await r2.get_version(NOTES)).token != created.token
 
 
 async def test_listing_shows_folders_and_files_below_the_prefix_without_it(r2: ManagedS3StorageBackend):

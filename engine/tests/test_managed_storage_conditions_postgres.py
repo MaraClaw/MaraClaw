@@ -16,6 +16,7 @@ from app.services.storage_runtime.quota_errors import (
 from app.services.storage_runtime.quota_keys import ManagedKey
 from app.services.storage_runtime.quota_ledger import Reservation, reserve_write
 from app.services.storage_runtime.quota_outcomes import Outcome
+from app.services.storage_runtime.upload_source import open_upload_source
 from managed_storage_fixtures import DRAFT, REPORT, StorageWorld, quota_world
 from s3_wire_server import Gate
 
@@ -180,8 +181,53 @@ async def test_fallback_conditional_delete_claims_the_key_before_checking_its_ve
     assert (world.stored(key), await world.usage(agent)) == (None, 0)
 
 
+async def test_a_conditional_delete_settles_its_claim_and_asks_storage_nothing_once_it_landed(
+    quota_world: StorageWorld,
+):
+    world = quota_world
+    agent = await world.agent()
+    key = world.key(agent)
+    await world.backend.write_bytes(key, b"old")
+    seen = await world.backend.get_version(key)
+
+    result = await world.backend.delete_if_match(key, condition=WriteCondition(version_token=seen.token))
+
+    assert result.ok
+    assert result.current_version is not None
+    assert not result.current_version.exists
+    assert world.s3.state.calls[-1] == ("DELETE", key)
+    assert (world.stored(key), await world.usage(agent), await world.row(agent)) == (None, 0, None)
+
+
+@pytest.mark.parametrize("payload", ["bytes", "source"])
+async def test_a_conditional_overwrite_settles_its_claim_and_asks_storage_nothing_once_it_landed(
+    quota_world: StorageWorld, tmp_path: Path, payload: str
+):
+    world = quota_world
+    agent = await world.agent()
+    key = world.key(agent)
+    await world.backend.write_bytes(key, b"old")
+    condition = WriteCondition(version_token=(await world.backend.get_version(key)).token)
+
+    if payload == "bytes":
+        result = await world.backend.write_bytes_if_match(key, b"newer", condition=condition)
+    else:
+        _ = (tmp_path / "newer").write_bytes(b"newer")
+        with open_upload_source(tmp_path / "newer", with_md5=True) as source:
+            result = await world.backend.write_source_if_match(key, source, condition=condition)
+
+    assert world.s3.state.calls[-1] == ("PUT", key)
+    assert result.ok
+    assert result.current_version is not None
+    stored = await world.backend.get_version(key)
+    assert (result.current_version.token, result.current_version.size) == (stored.token, 5)
+    assert (world.stored(key), await world.usage(agent)) == (b"newer", 5)
+    # The claim is settled, so the next change of the file is taken at once.
+    assert (await world.backend.write_bytes_if_match(key, b"x", condition=WriteCondition(stored.token))).ok
+
+
 @pytest.mark.parametrize("deleting", [False, True])
-async def test_the_returned_version_is_read_before_another_writer_can_claim_the_key(
+async def test_the_returned_version_is_the_callers_own_when_another_writer_claims_the_key_next(
     quota_world: StorageWorld, monkeypatch: pytest.MonkeyPatch, deleting: bool
 ):
     world = quota_world

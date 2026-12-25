@@ -32,10 +32,9 @@ const trendSchema = SearchAnalyticsTrendingQuerySchema.partial().transform((valu
   distinct_orgs: value.distinct_orgs ?? 0,
 }))
 const exportStatusSchema = SearchAnalyticsExportStatusSchema.partial({
-  pending: true, exporting: true, exported: true, skipped: true, last_exported_at: true,
+  pending: true, exporting: true,
 }).transform((value) => ({
   ...value, pending: value.pending ?? 0, exporting: value.exporting ?? 0,
-  exported: value.exported ?? 0, skipped: value.skipped ?? 0, last_exported_at: value.last_exported_at ?? null,
 }))
 export type SearchAnalyticsSummary = z.infer<typeof summarySchema>
 export type SearchAnalyticsPoint = z.infer<typeof pointSchema>

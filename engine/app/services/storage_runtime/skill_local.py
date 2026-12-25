@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
+from app.services.storage_runtime.local_contained import contained_parent
 from app.services.storage_runtime.skill_journal import Journal, SkillFilesConflictError
 
 
@@ -39,11 +42,15 @@ def fingerprint(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+def _both_exist(name: str) -> SkillFilesConflictError:
+    return SkillFilesConflictError(f"skills/{name} and the copy of it set aside both exist")
+
+
 def _guest_folder(skill_dir: Path, journal: Journal) -> Path:
     """Where the guest's own folder is now: in place, or set aside by a swap that stopped half way."""
     in_place, aside = os.path.lexists(skill_dir), os.path.lexists(journal.aside)
     if in_place and aside:
-        raise SkillFilesConflictError(f"skills/{skill_dir.name} and the copy of it set aside both exist")
+        raise _both_exist(skill_dir.name)
     return journal.aside if aside else skill_dir
 
 
@@ -57,27 +64,58 @@ def check(skill_dir: Path, journal: Journal, expected: str | None) -> None:
         raise SkillFilesConflictError(f"skills/{skill_dir.name} changed in the guest while the replacement ran")
 
 
+@contextmanager
+def _skills_folder(skill_dir: Path, journal: Journal) -> Generator[int]:
+    """The open folder that holds the skill, made when it is missing; the swap is done inside this descriptor.
+
+    The guest may link ``skills`` to another folder of its own, so a link is resolved, but only here and only within
+    the agent's tree: one put in its place while an install was sending its files must not publish into another
+    agent's skills. ``SkillFilesConflictError`` when the folder is outside the agent's tree.
+    """
+    parent = skill_dir.parent.resolve()
+    if not parent.is_relative_to(journal.agent_dir):
+        raise SkillFilesConflictError(f"the folder of skills/{skill_dir.name} leads out of the agent's own folder")
+    relative = (parent.relative_to(journal.agent_dir) / skill_dir.name).as_posix()
+    with contained_parent(journal.agent_dir, relative, create=True) as (directory, _name):
+        yield directory
+
+
+def _holds(directory: int, name: str) -> bool:
+    try:
+        _ = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def publish(skill_dir: Path, journal: Journal, expected: str | None) -> None:
     """Set the guest's folder aside and move the staged one into its place, if the guest's folder is what the plan saw.
 
     ``SkillFilesConflictError`` leaves the guest's folder where it was (see `check`); the folder is compared after it is
     set aside, so an edit that lands between a check and this swap is caught too.
     """
-    skill_dir.parent.mkdir(parents=True, exist_ok=True)
-    if _guest_folder(skill_dir, journal) == skill_dir and os.path.lexists(skill_dir):
-        _ = skill_dir.rename(journal.aside)
-    if fingerprint(journal.aside) != expected:
-        if os.path.lexists(journal.aside):
-            _ = journal.aside.rename(skill_dir)
-        raise SkillFilesConflictError(f"skills/{skill_dir.name} changed in the guest while the replacement ran")
-    _ = journal.staged.rename(skill_dir)
+    name = skill_dir.name
+    with _skills_folder(skill_dir, journal) as directory:
+        if _holds(directory, name):
+            if os.path.lexists(journal.aside):
+                raise _both_exist(name)
+            os.rename(name, journal.aside, src_dir_fd=directory)
+        if fingerprint(journal.aside) != expected:
+            if os.path.lexists(journal.aside):
+                os.rename(journal.aside, name, dst_dir_fd=directory)
+            raise SkillFilesConflictError(f"skills/{name} changed in the guest while the replacement ran")
+        os.rename(journal.staged, name, dst_dir_fd=directory)
 
 
 def put_back(skill_dir: Path, journal: Journal) -> str | None:
-    """Give the guest its folder back after it was set aside; why that is not possible when the guest made a new one."""
+    """Give the guest its folder back after it was set aside; why that is not possible when the guest is in the way."""
     if not os.path.lexists(journal.aside):
         return None
-    if os.path.lexists(skill_dir):
-        return f"skills/{skill_dir.name} exists again while the guest's folder is set aside"
-    _ = journal.aside.rename(skill_dir)
+    try:
+        with _skills_folder(skill_dir, journal) as directory:
+            if _holds(directory, skill_dir.name):
+                return f"skills/{skill_dir.name} exists again while the guest's folder is set aside"
+            os.rename(journal.aside, skill_dir.name, dst_dir_fd=directory)
+    except SkillFilesConflictError as elsewhere:
+        return str(elsewhere)
     return None

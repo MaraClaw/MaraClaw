@@ -7,6 +7,7 @@ from pydantic import JsonValue
 from tests.personal_tick_fixtures import (
     TickStoppedError,
     between_ticks,
+    planned_with_index,
     queries,
     record_frames,
     record_statements,
@@ -17,14 +18,16 @@ from tests.zalo_personal_fixtures import bind, channel_db, connected, receipt_db
 
 from app.dao.agent_dao import agent_dao
 from app.dao.user_dao import user_dao
-from app.dao.zalo_personal_dao import fenced, renew
+from app.dao.zalo_personal_dao import fenced, reaped, renew
 from app.db.session import transaction
 from app.records.outbound_plan import OutboundChunk
 from app.services.channels import zalo_personal_child as child_module
 from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError
 from app.services.channels.zalo_personal_child import ZaloChild
 from app.services.channels.zalo_personal_control import disconnect
+from app.services.channels.zalo_personal_dispatch_probe import has_unsettled
 from app.services.channels.zalo_personal_journal import enqueue
+from app.services.channels.zalo_personal_media_journal import pending_media
 from app.services.channels.zalo_personal_retirement import CLOSE_SECONDS, DRAIN_SECONDS, Retirement
 
 __all__ = ["channel_db", "receipt_db"]
@@ -358,3 +361,21 @@ async def test_a_drain_seen_while_the_lease_is_written_leaves_the_queued_work_fo
     assert [frame["type"] for frame in frames] == ["lease", "shutdown"]
     async with transaction(f.db.first):
         assert await f.db.first.fetchval("SELECT state FROM zalo_personal_sends") == "pending"
+
+
+async def test_lookups_by_claim_read_the_in_flight_indexes(channel_db, monkeypatch):
+    # Given a connected account.
+    f = channel_db
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        statements = record_statements(monkeypatch)
+        # When the drain check, a file job and the reaping of its bridge look up the sends in flight by claim.
+        assert not await has_unsettled(owned)
+        assert await pending_media(owned) is None
+        assert await reaped(owned)
+    # Then every lookup reads the partial index of each journal it touches.
+    lookups = [item for item in statements if "state='dispatch_started'" in item[0]]
+    text, media = "ix_zalo_personal_sends_in_flight", "ix_zalo_personal_media_sends_in_flight"
+    for lookup, names in zip(lookups, ((text, media), (media,), (text,), (media,)), strict=True):
+        plan = await planned_with_index(f.db.first, lookup)
+        assert all(name in plan for name in names), plan

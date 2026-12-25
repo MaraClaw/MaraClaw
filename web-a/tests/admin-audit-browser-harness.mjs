@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { chromium, devices, expect as playwrightExpect } from '@playwright/test'
 import { createServer } from 'vite'
+import { devToolsPort, profileArgs } from './owned-chromium.mjs'
 
 const expect = playwrightExpect.configure({ timeout: 15_000 })
 export const tenantId = 'a8122022-c233-4f10-91df-91e2d065d2cb'
@@ -47,10 +48,10 @@ export async function createHarness() {
     const skillRoot = process.env.BROWSER_SKILL_ROOT ?? join(homedir(), '.config/oh-my-openagent/dist/skills/browser')
     const { loadOmowright } = await import(pathToFileURL(join(skillRoot, 'scripts/omowright.mjs')).href)
     ;({ omowright } = await loadOmowright())
-    owned = await omowright.connectPipe({ browserPath: process.env.CHROMIUM_EXECUTABLE ?? chromium.executablePath(), browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', `--user-data-dir=${profile}`], storageRoot: profile })
+    owned = await omowright.connectPipe({ browserPath: process.env.CHROMIUM_EXECUTABLE ?? chromium.executablePath(), browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', ...profileArgs(profile)], storageRoot: profile })
     receipt.cleanup.browsersCreated++
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')
-    receipt.browserPort = Number(port)
+    const port = await devToolsPort(owned)
+    receipt.browserPort = port
     browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`)
     const cdp = await browser.newBrowserCDPSession()
     receipt.browserProcesses = (await cdp.send('SystemInfo.getProcessInfo')).processInfo
@@ -159,6 +160,9 @@ export async function createHarness() {
   }
   return { base, scenario, capture, close }
 }
+
+// Request failures are toasts; `alert` holds only what stays on the page (field errors, the retry card).
+export const errorToast = (page) => page.locator('[data-sonner-toast][data-type="error"]')
 
 export async function flush(page) {
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))

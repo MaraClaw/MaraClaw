@@ -167,12 +167,12 @@ async def test_ordinary_claim_holds_the_row_until_guest_config_is_written(
     parked = ParkedThread()
     write = AgentManager._atomic_write_json
 
-    def park_write(manager: AgentManager, target: Path, config: JsonObject) -> bool:
-        if target == path:
+    def park_write(manager: AgentManager, agent_dir: Path, relative: str, config: JsonObject) -> bool:
+        if agent_dir / relative == path:
             parked.run()
             if not writable:
                 raise OSError("workspace volume unavailable")
-        return write(manager, target, config)
+        return write(manager, agent_dir, relative, config)
 
     monkeypatch.setattr(AgentManager, "_atomic_write_json", park_write)
     claimed: list[GatewayMessageRecord | None] = []

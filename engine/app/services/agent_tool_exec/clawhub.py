@@ -66,6 +66,12 @@ async def _search_clawhub(agent_id: uuid.UUID, arguments: ToolArguments) -> str:
     return "\n".join(lines)
 
 
+def _skills_folder(ws: Path) -> Path | None:
+    """The agent's skills folder, or None when the guest replaced it by a link that leads out of the agent's folder."""
+    folder = (ws / "skills").resolve()
+    return folder if folder.is_relative_to(ws.resolve()) else None
+
+
 async def _install_skill(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments) -> str:
     """Install a skill from ClawHub slug or GitHub URL into the agent's workspace."""
     source = _string_argument(arguments, "source")
@@ -112,7 +118,9 @@ async def _install_skill(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 return f"❌ No files found for skill '{slug}' in the ClawHub archive."
 
             folder_name = slug
-        skills_root = (ws / "skills").resolve()
+        skills_root = _skills_folder(ws)
+        if skills_root is None:
+            return "❌ Install blocked: the agent's skills folder is a link that leads out of the agent's own folder."
         skill_dir = skills_root / folder_name
         if not skill_dir.resolve().is_relative_to(skills_root):
             return "❌ Invalid skill folder name."

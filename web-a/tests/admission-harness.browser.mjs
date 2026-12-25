@@ -6,11 +6,13 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createServer } from 'vite'
 import { bounded, listPath, makeFixture, responseBarrier } from './admission-fixture.browser.mjs'
+import { profileArgs } from './owned-chromium.mjs'
 
 export const exact = (text) => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'u')
 export const button = (page, name) => name === 'Refresh requests' || name === 'Back to requests' ? page.locator(`button[aria-label="${name}"]`).last() : page.locator('button:not([aria-label])').filter({ hasText: exact(name) }).last()
 export const visible = (locator) => locator.waitFor({ state: 'visible', timeout: 15_000 })
 export const detached = (locator) => locator.waitFor({ state: 'detached', timeout: 15_000 })
+export const errorToast = (page, message) => page.locator('[data-sonner-toast][data-type="error"] [data-title]').filter({ hasText: typeof message === 'string' ? exact(message) : message })
 export const enabledButton = (page, name) => name === 'Refresh requests' || name === 'Back to requests' ? page.locator(`button[aria-label="${name}"]:not(:disabled)`).last() : page.locator('button:not([aria-label]):not(:disabled)').filter({ hasText: exact(name) }).last()
 export const matrix = [390, 1440, 1920].flatMap((width) => ['light', 'dark'].map((theme) => ({ width, theme })))
 const csp = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'"
@@ -159,7 +161,7 @@ export async function runBrowser(exercise) {
       }],
     })
     await server.listen(); checkInterrupted(); verify('real backend proxy disabled', receipt.transport.proxyDisabled)
-    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', `--user-data-dir=${profile}`], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
+    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', ...profileArgs(profile)], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
     checkInterrupted()
     await exercise({ scenario, capture, verify, receipt })
     verify('all response barriers released', receipt.cleanup.barriersReleased, receipt.cleanup.barriersCreated)

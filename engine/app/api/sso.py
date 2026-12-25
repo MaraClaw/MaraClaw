@@ -15,7 +15,11 @@ from app.schemas.organization_response_sso import (
     sso_user_payload,
 )
 from app.schemas.schemas import AuthUser
-from app.services.sso_scan_sessions import ScanLoginUnavailableError, redeem_scan_session
+from app.services.sso_scan_sessions import (
+    ScanLoginUnavailableError,
+    purge_expired_scan_sessions,
+    redeem_scan_session,
+)
 
 router = APIRouter(tags=["sso"])
 
@@ -31,6 +35,7 @@ async def create_sso_session(tenant_id: uuid.UUID | None = None) -> SSOSessionRe
             "expires_at": datetime.now(UTC) + timedelta(minutes=5),
         }
     )
+    await purge_expired_scan_sessions()
     return {"session_id": str(session.id), "expires_at": session.expires_at}
 
 

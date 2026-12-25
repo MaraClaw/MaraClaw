@@ -20,6 +20,7 @@ from redis.exceptions import RedisError
 
 from app.core.events import get_redis
 from app.core.logging import logger
+from app.services.storage_runtime.utils import normalize_storage_key
 
 LOCK_PREFIX = "workspace-lock"
 DEFAULT_LOCK_TTL_SECONDS = 60
@@ -75,22 +76,8 @@ class _Lease:
 _active_lease: ContextVar[_Lease | None] = ContextVar("workspace_lock_lease", default=None)
 
 
-def _normalize_workspace_path(path: str) -> str:
-    clean = (path or "").replace("\\", "/").strip().lstrip("/")
-    parts: list[str] = []
-    for part in clean.split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if parts:
-                _ = parts.pop()
-            continue
-        parts.append(part)
-    return "/".join(parts)
-
-
 def _lock_key(agent_id: uuid.UUID, path: str) -> str:
-    normalized = _normalize_workspace_path(path) or "."
+    normalized = normalize_storage_key(path) or "."
     return f"{LOCK_PREFIX}:{agent_id}:{normalized}"
 
 
@@ -164,7 +151,7 @@ async def workspace_locks(
     ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS,
     clock: LockClock = SYSTEM_CLOCK,
 ):
-    normalized = sorted({_normalize_workspace_path(path) or "." for path in paths if cast("object", path) is not None})
+    normalized = sorted({normalize_storage_key(path) or "." for path in paths if cast("object", path) is not None})
     owner_token = uuid.uuid4().hex
     acquired: list[str] = []
     try:

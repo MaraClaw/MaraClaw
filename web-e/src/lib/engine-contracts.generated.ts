@@ -1416,7 +1416,7 @@ export type SearchAnalyticsTrendingQuery = z.infer<typeof SearchAnalyticsTrendin
 export const SearchAnalyticsDashboardSchema = z.looseObject({ ["end"]: z.iso.datetime({ offset: true, local: true }), ["orgs"]: z.array(SearchAnalyticsOrgRankingSchema), ["selected_summary"]: SearchAnalyticsSummarySchema, ["start"]: z.iso.datetime({ offset: true, local: true }), ["system_summary"]: SearchAnalyticsSummarySchema, ["tenant_id"]: z.union([z.string(), z.null()]), ["timeseries"]: z.array(SearchAnalyticsTimeBucketSchema), ["trending"]: z.array(SearchAnalyticsTrendingQuerySchema) });
 export type SearchAnalyticsDashboard = z.infer<typeof SearchAnalyticsDashboardSchema>;
 
-export const SearchAnalyticsExportStatusSchema = z.looseObject({ ["bucket"]: z.union([z.string(), z.null()]), ["capture_enabled"]: z.boolean(), ["export_enabled"]: z.boolean(), ["exported"]: z.number().refine(Number.isInteger), ["exporting"]: z.number().refine(Number.isInteger), ["include_raw"]: z.boolean(), ["last_exported_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.string(), z.null()]), ["pending"]: z.number().refine(Number.isInteger), ["prefix"]: z.string(), ["skipped"]: z.number().refine(Number.isInteger) });
+export const SearchAnalyticsExportStatusSchema = z.looseObject({ ["bucket"]: z.union([z.string(), z.null()]), ["capture_enabled"]: z.boolean(), ["export_enabled"]: z.boolean(), ["exporting"]: z.number().refine(Number.isInteger), ["include_raw"]: z.boolean(), ["pending"]: z.number().refine(Number.isInteger), ["prefix"]: z.string() });
 export type SearchAnalyticsExportStatus = z.infer<typeof SearchAnalyticsExportStatusSchema>;
 
 export const SelectedNotificationsRequestSchema = z.looseObject({ ["ids"]: z.array(z.guid()).min(1).max(200) });

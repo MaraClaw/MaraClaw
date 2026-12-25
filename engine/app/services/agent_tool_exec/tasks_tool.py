@@ -9,6 +9,7 @@ from app.core.logging import logger
 from app.dao.task_dao import task_dao, task_log_dao
 from app.db.session import connection_ctx
 from app.services.agent_tool_exec.registry import ToolArguments, tool_arg_str
+from app.services.storage_runtime.local_create import write_contained_file
 
 
 async def _sync_tasks_to_file(agent_id: uuid.UUID, ws: Path):
@@ -31,10 +32,8 @@ async def _sync_tasks_to_file(agent_id: uuid.UUID, ws: Path):
             for t in tasks
         ]
 
-        _ = tasks_path.write_text(
-            json.dumps(task_list, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        # In place, and through no link: the guest can point this name at another agent's file.
+        _ = write_contained_file(ws, tasks_path.name, json.dumps(task_list, ensure_ascii=False, indent=2).encode())
     except Exception as e:
         logger.error(f"[AgentTools] Failed to sync tasks: {e}")
 

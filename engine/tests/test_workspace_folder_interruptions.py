@@ -1,0 +1,180 @@
+"""A workspace folder change that storage or the request itself stops: nothing is lost, and what was done is recorded."""
+
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from typing import override
+
+import pytest
+
+from app.api import background_tasks, files
+from app.services import workspace_collaboration
+from app.services.storage_runtime.base import (
+    BATCH_KEY_LIMIT,
+    ConditionalWriteResult,
+    CopyRequest,
+    StorageEntry,
+    StorageVersion,
+)
+from app.services.workspace_collaboration import WorkspaceWriteResult
+from test_agent_tools_storage_workspace import MemoryStorageBackend
+from test_files_api_storage import make_agent, make_user
+from test_workspace_move_conflicts import Effects, _free_workspace_locks, effects
+
+__all__ = ["_free_workspace_locks", "effects"]
+
+SOURCE, DESTINATION = "workspace/src", "workspace/dst"
+MANY = {f"f{index:04d}.txt": b"x" for index in range(BATCH_KEY_LIMIT + 500)}
+
+
+class StoppingStorage(MemoryStorageBackend):
+    """Raises instead of answering the chosen call, counted from 1."""
+
+    def __init__(self, files: dict[str, bytes], stops: tuple[str, int]):
+        super().__init__(files)
+        self.stops = stops
+        self.seen: list[str] = []
+
+    def _answer(self, call: str) -> None:
+        self.seen.append(call)
+        if (call, self.seen.count(call)) == self.stops:
+            raise OSError(f"storage stopped answering: {call}")
+
+    @override
+    async def list_dir(self, key: str) -> list[StorageEntry]:
+        self._answer("list")
+        return await super().list_dir(key)
+
+    @override
+    async def delete_tree(self, key: str) -> None:
+        await super().delete_tree(key)
+        self._answer("delete_tree")
+
+    @override
+    async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
+        self._answer("copy")
+        return await super().copy_batch_if_match(copies)
+
+    @override
+    async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+        self._answer("delete")
+        return await super().delete_batch_if_match(versions)
+
+
+type Build = Callable[[dict[str, bytes], tuple[str, int]], tuple[uuid.UUID, StoppingStorage]]
+
+
+@pytest.fixture
+def workspace(monkeypatch: pytest.MonkeyPatch) -> Build:
+    def build(files: dict[str, bytes], stops: tuple[str, int]) -> tuple[uuid.UUID, StoppingStorage]:
+        agent_id = uuid.uuid4()
+        storage = StoppingStorage({f"{agent_id}/{path}": data for path, data in files.items()}, stops)
+        monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: storage)
+        return agent_id, storage
+
+    return build
+
+
+def move(agent_id: uuid.UUID, source: str, destination: str, *, overwrite: bool) -> Awaitable[WorkspaceWriteResult]:
+    return workspace_collaboration.move_workspace_path(
+        agent_id=agent_id,
+        source_path=source,
+        destination_path=destination,
+        actor_type="user",
+        actor_id=agent_id,
+        enforce_human_lock=False,
+        overwrite=overwrite,
+    )
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+async def test_a_folder_never_replaces_the_folder_it_is_in(workspace: Build, effects: Effects, overwrite: bool):
+    # Moving into a folder keeps the name, so notes/notes moved to the top would land on its own parent.
+    held = {"workspace/notes/notes/keep.md": b"keep", "workspace/notes/other.md": b"other"}
+    agent_id, storage = workspace(held, ("", 0))
+
+    result = await move(agent_id, "workspace/notes/notes", "workspace", overwrite=overwrite)
+
+    assert result.ok is False
+    assert "overwrite" not in result.message
+    assert storage.files == {f"{agent_id}/{path}": data for path, data in held.items()}
+    assert effects.revisions == []
+
+
+async def test_a_folder_whose_files_cannot_be_listed_replaces_nothing(workspace: Build):
+    held = {f"{SOURCE}/a.md": b"new", f"{DESTINATION}/src/a.md": b"old"}
+    agent_id, storage = workspace(held, ("list", 1))
+
+    with pytest.raises(OSError, match="stopped answering: list"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=True)
+
+    assert storage.files == {f"{agent_id}/{path}": data for path, data in held.items()}
+
+
+async def test_a_replaced_folder_is_dropped_from_the_caches_even_when_the_move_then_stops(
+    workspace: Build, effects: Effects
+):
+    agent_id, _ = workspace({f"{SOURCE}/a.md": b"new", f"{DESTINATION}/src/a.md": b"old"}, ("delete_tree", 1))
+
+    with pytest.raises(OSError, match="stopped answering: delete_tree"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=True)
+
+    assert effects.invalidated == [(SOURCE, f"{DESTINATION}/src")]
+
+
+@pytest.mark.parametrize("call", ["copy", "delete"])
+@pytest.mark.parametrize(("batch", "moved"), [(1, 0), (2, BATCH_KEY_LIMIT)])
+async def test_a_folder_move_that_storage_stops_records_the_files_it_moved(
+    workspace: Build, effects: Effects, call: str, batch: int, moved: int
+):
+    agent_id, storage = workspace({f"{SOURCE}/{name}": data for name, data in MANY.items()}, (call, batch))
+
+    with pytest.raises(OSError, match=f"stopped answering: {call}"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
+
+    names = sorted(MANY)[:moved]
+    # A batch that was copied before its delete failed is in the destination, whatever became of its sources.
+    copied = sorted(MANY)[moved : moved + BATCH_KEY_LIMIT] if call == "delete" else []
+    assert sum(key.startswith(f"{agent_id}/{SOURCE}/") for key in storage.files) == len(MANY) - moved
+    assert sorted(effects.operations) == sorted(
+        [(f"{SOURCE}/{name}", "move_source") for name in names]
+        + [(f"{DESTINATION}/{name}", "move_destination") for name in [*names, *copied]]
+    )
+    assert effects.invalidated == [(SOURCE, DESTINATION)]
+
+
+@pytest.mark.parametrize(("batch", "deleted"), [(1, 0), (2, BATCH_KEY_LIMIT)])
+async def test_a_folder_delete_that_storage_stops_records_the_files_it_deleted(
+    workspace: Build, effects: Effects, batch: int, deleted: int
+):
+    agent_id, storage = workspace({f"{SOURCE}/{name}": data for name, data in MANY.items()}, ("delete", batch))
+
+    with pytest.raises(OSError, match="stopped answering: delete"):
+        _ = await workspace_collaboration.delete_workspace_file(
+            agent_id=agent_id, path=SOURCE, actor_type="user", actor_id=agent_id, enforce_human_lock=False
+        )
+
+    assert len(storage.files) == len(MANY) - deleted
+    assert sorted(effects.operations) == [(f"{SOURCE}/{name}", "delete") for name in sorted(MANY)[:deleted]]
+    assert effects.invalidated == [(SOURCE,)]
+
+
+@pytest.mark.parametrize(("batch", "recorded"), [(1, []), (2, [(SOURCE, "delete")])])
+async def test_a_folder_deleted_over_http_is_recorded_when_storage_stops_partway(
+    workspace: Build,
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: int,
+    recorded: list[tuple[str, str]],
+):
+    scheduled: list[Coroutine[object, None, object]] = []
+    monkeypatch.setattr(background_tasks, "schedule_background_task", lambda work, _name: scheduled.append(work))
+    agent_id, _ = workspace({f"{SOURCE}/{name}": data for name, data in MANY.items()}, ("delete", batch))
+    user = make_user()
+
+    with pytest.raises(OSError, match="stopped answering: delete"):
+        _ = await files._delete_workspace_file(user, make_agent(agent_id, user.id), SOURCE, None)
+    for work in scheduled:
+        _ = await work
+
+    assert effects.operations == recorded
+    assert effects.invalidated == [(SOURCE,)]

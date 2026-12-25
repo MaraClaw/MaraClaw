@@ -23,7 +23,7 @@ async function open(page, state, base) {
   await page.getByRole('button', { name: 'Merge Operations', exact: true }).click()
 }
 async function select(page) {
-  await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+  await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
   await expect(panel(page).locator('dd')).toHaveText(['2', '2', '1', '3', '4', '2'])
 }
 
@@ -34,12 +34,14 @@ export async function runMergeCases(harness) {
     await page.keyboard.press('Enter')
     await expect(apply(page)).toBeDisabled()
     await page.keyboard.press('Tab')
-    await expect(panel(page).getByLabel('Destination department')).toBeFocused()
+    await expect(panel(page).getByLabel('Find destination department')).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(panel(page).getByLabel('Destination department', { exact: true })).toBeFocused()
     await page.keyboard.press('e')
     await expect(panel(page).locator('dd')).toHaveCount(6)
     await expect(checkbox(page)).not.toBeChecked()
     await expect(apply(page)).toBeDisabled()
-    await expect(panel(page).getByLabel('Destination department').locator('option')).toHaveText(['Select a department', 'Engineering'])
+    await expect(panel(page).getByLabel('Destination department', { exact: true }).locator('option')).toHaveText(['Select a department', 'Engineering'])
     assert.equal(state.merges.length, 0)
     await page.keyboard.press('Escape')
     await expect(page.getByRole('button', { name: 'Merge Operations', exact: true })).toBeFocused()
@@ -58,7 +60,7 @@ export async function runMergeCases(harness) {
     await apply(page).focus()
     await page.keyboard.press('Enter')
     await expect(panel(page)).toHaveAttribute('aria-busy', 'true')
-    await expect(panel(page).getByLabel('Destination department')).toBeDisabled()
+    await expect(panel(page).getByLabel('Destination department', { exact: true })).toBeDisabled()
     await expect(checkbox(page)).toBeDisabled()
     await expect(panel(page).getByRole('button', { name: 'Cancel' })).toBeDisabled()
     await page.keyboard.press('Enter')
@@ -81,7 +83,7 @@ export async function runMergeCases(harness) {
   await harness.scenario({ name: 'merge preview and apply failures recover without success; selection resets consent' }, async (page, state, base) => {
     state.mergePreviewStatus = 503
     await open(page, state, base)
-    await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+    await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
     await expect(errorToast(page)).toBeVisible()
     await expect(apply(page)).toBeDisabled()
     await harness.capture(page, 'merge-preview-error')
@@ -90,7 +92,7 @@ export async function runMergeCases(harness) {
     await expect(panel(page).getByRole('heading')).toBeFocused()
     await expect(panel(page).locator('dd')).toHaveCount(6)
     await checkbox(page).check()
-    await panel(page).getByLabel('Destination department').selectOption('')
+    await panel(page).getByLabel('Destination department', { exact: true }).selectOption('')
     await expect(apply(page)).toBeDisabled()
     await select(page)
     await expect(checkbox(page)).not.toBeChecked()
@@ -130,7 +132,7 @@ export async function runMergeCases(harness) {
       }
       const name = transition === 'tenant' ? 'Beta operations' : 'Operations'
       await expect(page.getByRole('button', { name: `Merge ${name}`, exact: true })).toBeVisible()
-      const before = state.calls.filter((call) => call.path === '/api/departments' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length
+      const before = state.calls.filter((call) => call.path === '/api/departments/page' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length
       const previewsBefore = state.mergePreviews.length
       state.mergeGate.resolve()
       await state.merges[0].delivered.promise
@@ -138,7 +140,7 @@ export async function runMergeCases(harness) {
       await expect(page.getByRole('button', { name: `Merge ${name}`, exact: true })).toBeVisible()
       await expect(page.getByText('Synthetic merge denied', { exact: true })).toHaveCount(0)
       await expect(page.getByText('Merged “Operations” into “Engineering”', { exact: true })).toHaveCount(0)
-      assert.equal(state.calls.filter((call) => call.path === '/api/departments' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length, before)
+      assert.equal(state.calls.filter((call) => call.path === '/api/departments/page' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length, before)
       assert.equal(state.mergePreviews.length, previewsBefore)
     })
   }
@@ -147,7 +149,7 @@ export async function runMergeCases(harness) {
     state.mergePreviewGate = Promise.withResolvers()
     state.mergeCounts = { source_membership_count: 91 }
     await open(page, state, base)
-    await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+    await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
     await expect.poll(() => state.mergePreviews.length).toBe(1)
     await expect(apply(page)).toBeDisabled()
     await page.keyboard.press('Escape')
@@ -164,21 +166,28 @@ export async function runMergeCases(harness) {
 
   await harness.scenario({ name: 'merge offers no source or foreign-tenant destination and explains an empty selection' }, async (page, state, base) => {
     seed(state)
-    state.directories[tenant].departments[1].tenant_id = otherTenant
+    const [engineering] = state.directories[tenant].departments.splice(1, 1)
     await page.goto(`${base}users?company=${tenant}`)
     await page.getByRole('button', { name: 'Merge Operations', exact: true }).click()
-    await expect(panel(page).getByLabel('Destination department')).toBeDisabled()
+    await expect(panel(page).getByLabel('Destination department', { exact: true })).toBeDisabled()
     await expect(panel(page).getByText('Create another department before merging.', { exact: true })).toBeVisible()
+    await expect(apply(page)).toBeDisabled()
+    await harness.capture(page, 'merge-no-destination')
+    // A page holding another company's department is refused whole, so a search that finds one offers nothing.
+    state.directories[tenant].departments.push({ ...engineering, tenant_id: otherTenant })
+    await panel(page).getByLabel('Find destination department').fill('Engineering')
+    await expect(errorToast(page)).toHaveText('Failed to load departments')
+    await expect(panel(page).getByLabel('Destination department', { exact: true }).locator('option')).toHaveText(['Select a department'])
+    await expect(panel(page).getByLabel('Destination department', { exact: true })).toBeDisabled()
     await expect(apply(page)).toBeDisabled()
     assert.equal(state.mergePreviews.length, 0)
     assert.equal(state.merges.length, 0)
-    await harness.capture(page, 'merge-no-destination')
   })
 
   await harness.scenario({ name: 'zero-association merge still requires consent' }, async (page, state, base) => {
     state.mergeCounts = Object.fromEntries(['source_membership_count', 'destination_membership_count', 'overlapping_membership_count', 'source_agent_grant_count', 'destination_agent_grant_count', 'overlapping_agent_grant_count'].map((key) => [key, 0]))
     await open(page, state, base)
-    await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+    await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
     await expect(panel(page).locator('dd')).toHaveText(['0', '0', '0', '0', '0', '0'])
     await expect(apply(page)).toBeDisabled()
     await checkbox(page).check()

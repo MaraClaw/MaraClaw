@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createServer } from 'vite'
 import { bounded, makeFixture } from './organization-admission-fixture.browser.mjs'
+import { profileArgs } from './owned-chromium.mjs'
 export { button, enabledButton, exact, visible, detached } from './admission-harness.browser.mjs'
 
 export async function runBrowser(exercise) {
@@ -105,7 +106,7 @@ export async function runBrowser(exercise) {
           receipt.violations.push('API outside scenario'); response.writeHead(502); response.end()
         }) } }] })
     await server.listen()
-    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', `--user-data-dir=${profile}`], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
+    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', ...profileArgs(profile)], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
     await exercise({ scenario, capture, verify, receipt }); verify('synthetic firewall held', receipt.violations, [])
     receipt.status = 'passed'
   } catch (error) { receipt.status = 'failed'; receipt.error = String(error); process.exitCode = 1 }

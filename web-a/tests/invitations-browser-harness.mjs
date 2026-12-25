@@ -6,8 +6,8 @@ import { chromium, expect } from '@playwright/test'
 import { createServer } from 'vite'
 
 export const admin = {
-  id: 'operator', identity_id: 'identity', email: 'operator@example.test', display_name: 'Operator',
-  avatar_url: null, role: 'org_admin', is_platform_admin: false, tenant_id: 'tenant-a', title: null,
+  id: '11111111-1111-4111-8111-111111111111', identity_id: '33333333-3333-4333-8333-333333333333', email: 'operator@example.test', display_name: 'Operator',
+  avatar_url: null, role: 'org_admin', is_platform_admin: false, tenant_id: '22222222-2222-4222-8222-222222222222', title: null,
   primary_mobile: null, registration_source: null, is_active: true, email_verified: true,
   must_change_password: false, is_genesis: true, created_at: '2026-10-20T00:00:00Z',
 }
@@ -44,7 +44,7 @@ export async function createInvitationsHarness() {
     let skillBrowser
     const state = {
       user: { ...admin, ...options.user }, token: 'synthetic-token', items: options.items ?? [], total: options.total ?? options.items?.length ?? 0,
-      listStatus: options.listStatus ?? 200, listGate: options.listGate ?? null, sendStatus: 200, sendGate: null, revokeStatus: 204,
+      listStatus: options.listStatus ?? 200, listGate: options.listGate ?? null, sendStatus: 200, sendGate: null, failureDetail: 'Organization email is disabled. Configure SMTP in Settings.', revokeStatus: 204,
       exchanges: [], lists: [], barriers: [],
     }
     const errors = []
@@ -68,6 +68,7 @@ export async function createInvitationsHarness() {
         else if (path === '/api/auth/login') body = { access_token: state.token, token_type: 'bearer', user: state.user }
         else if (path === '/api/notifications/unread-count') body = { unread_count: 0 }
         else if (path === '/api/enterprise/transfer-review-access') body = { can_review: false }
+        else if (path === '/api/notifications/broadcast/history') body = { items: [], next_cursor: null }
         else if (path === '/api/enterprise/invitation-codes/page' && request.method() === 'GET') {
           state.lists.push(url.search)
           gate = state.listGate
@@ -85,7 +86,7 @@ export async function createInvitationsHarness() {
           status = state.revokeStatus
           state.exchanges.push({ method: 'DELETE', path })
           if (status < 400) state.items = state.items.map((item) => path.endsWith(`/${item.id}`) ? { ...item, status: 'revoked', is_active: false } : item)
-        } else if (path === '/api/tenants/me') body = { id: 'tenant-a', name: 'Synthetic Organization' }
+        } else if (path === '/api/tenants/me') body = { id: admin.tenant_id, name: 'Synthetic Organization' }
         else {
           errors.push(`Unexpected synthetic API ${request.method()} ${path}`)
           await route.abort()
@@ -98,7 +99,7 @@ export async function createInvitationsHarness() {
           state.items = [...created, ...state.items]
           state.total += created.length
         }
-        await route.fulfill({ status, contentType: 'application/json', body: status === 204 ? '' : JSON.stringify(status < 400 ? body : { detail: 'Organization email is disabled. Configure SMTP in Settings.' }) }).catch((error) => {
+        await route.fulfill({ status, contentType: 'application/json', body: status === 204 ? '' : JSON.stringify(status < 400 ? body : { detail: state.failureDetail }) }).catch((error) => {
           if (!String(error).includes('closed') && !String(error).includes('cancel')) throw error
         })
       })

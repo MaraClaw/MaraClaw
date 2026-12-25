@@ -11,6 +11,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createServer } from 'vite'
+import { profileArgs } from './owned-chromium.mjs'
 const browserSkillRoot = process.env.BROWSER_SKILL_ROOT ?? join(homedir(), '.config/oh-my-openagent/dist/skills/browser')
 const { loadOmowright } = await import(pathToFileURL(join(browserSkillRoot, 'scripts/omowright.mjs')).href)
 
@@ -291,7 +292,7 @@ async function scenario(options, exercise) {
   // scenario boundary instead of retaining closed-target sessions across cases.
   profile = await mkdtemp(join(output, 'owned-profile-'))
   receipt.cleanup.profilesCreated++
-  browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', `--user-data-dir=${profile}`], storageRoot: profile, commandTimeoutMs: 10_000, dialogPolicy: { accept: false } })
+  browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', ...profileArgs(profile)], storageRoot: profile, commandTimeoutMs: 10_000, dialogPolicy: { accept: false } })
   receipt.cleanup.browsersCreated++
   const tabs = omowright.createAgentTabs(browser)
   const viewport = { width: state.width, height: state.width === 390 ? 844 : 1000 }

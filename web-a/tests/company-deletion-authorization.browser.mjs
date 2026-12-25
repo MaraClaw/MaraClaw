@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
+import { deletionCounts, errorToast } from './company-deletion-browser-evidence.mjs'
 
 async function directMount(page, detail = false) {
   await page.route('**/src/main.tsx', (route) => route.fulfill({
@@ -21,7 +22,7 @@ async function assertHidden(page) {
   await expect(page.getByRole('heading', { name: 'Delete company', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Preview deletion|Retry preview|Delete company permanently/ })).toHaveCount(0)
   await expect(page.getByLabel('Enter Alpha Labs to confirm')).toHaveCount(0)
-  await expect(page.locator('dl')).toHaveCount(0)
+  await expect(deletionCounts(page)).toHaveCount(0)
 }
 
 export async function companyDeletionAuthorizationScenarios(scenario) {
@@ -97,7 +98,7 @@ export async function companyDeletionAuthorizationScenarios(scenario) {
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
 
     await assertHidden(page)
-    await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('alert').or(errorToast(page))).toHaveCount(0)
     assert.equal(state.previewCalls, 0)
     assert.equal(state.deleteCalls, 0)
   })
@@ -116,7 +117,7 @@ export async function companyDeletionAuthorizationScenarios(scenario) {
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
 
     await assertHidden(page)
-    await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('alert').or(errorToast(page))).toHaveCount(0)
     await expect(page.getByText('Company deleted', { exact: true })).toHaveCount(0)
     assert.equal(state.deleteCalls, 0)
   })
@@ -143,7 +144,7 @@ export async function companyDeletionAuthorizationScenarios(scenario) {
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
 
     await assertHidden(page)
-    await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('alert').or(errorToast(page))).toHaveCount(0)
     await expect(page.getByText('Company deleted', { exact: true })).toHaveCount(0)
     assert.equal(new URL(page.url()).pathname, '/companies/alpha')
     assert.equal(state.previewCalls, 1)

@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import botocore.endpoint
@@ -13,9 +14,12 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.thread_slots import SlotsBusyError
 from app.services.storage_runtime.base import WriteCondition
+from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.s3_connection import LANE_WAITERS_PER_THREAD, READ_RETRIES
+from app.services.storage_runtime.upload_source import open_upload_source
 from s3_wire_server import Gate, S3Server, Throttle
 
 READ_ATTEMPTS = READ_RETRIES["total_max_attempts"]
@@ -69,8 +73,8 @@ async def materialized(backend: S3StorageBackend) -> bytes:
 
 type Read = Callable[[S3StorageBackend], Awaitable[object]]
 READS: list[tuple[str, str, Read, object]] = [
-    ("LIST", "dir/a.txt", lambda b: b.exists("dir/a.txt"), True),
-    ("LIST", "dir/a.txt", lambda b: b.is_file("dir/a.txt"), True),
+    ("HEAD", "dir/a.txt", lambda b: b.exists("dir/a.txt"), True),
+    ("HEAD", "dir/a.txt", lambda b: b.is_file("dir/a.txt"), True),
     ("LIST", "dir/", lambda b: b.is_dir("dir"), True),
     ("LIST", "dir/", names, ["a.txt"]),
     ("GET", "dir/a.txt", lambda b: b.read_bytes("dir/a.txt"), b"alpha"),
@@ -154,6 +158,48 @@ async def test_get_version_is_never_retried_and_a_conditional_write_stops_before
     assert server.state.count("HEAD", "plain/a.txt") == 2
     assert server.state.count("PUT", "plain/a.txt") == 0
     assert backoffs == []
+
+
+@pytest.mark.parametrize("held_by", ["primary", "legacy"])
+async def test_a_conditional_delete_asks_storage_nothing_once_it_landed(server: S3Server, tmp_path: Path, held_by: str):
+    # A request sent after the delete could be throttled, and the caller would take a file that is gone for a failure.
+    legacy = LocalStorageBackend(str(tmp_path))
+    if held_by == "primary":
+        server.state.objects["plain/a.txt"] = b"before"
+    else:
+        await legacy.write_bytes("plain/a.txt", b"before")
+    storage = FallbackStorageBackend(managed(server), legacy, promote=False)
+    seen = await storage.get_version("plain/a.txt")
+
+    result = await storage.delete_if_match("plain/a.txt", condition=WriteCondition(version_token=seen.token))
+
+    assert result.ok
+    assert result.current_version is not None
+    assert not result.current_version.exists
+    assert server.state.calls[-1] == ("DELETE", "plain/a.txt")
+    assert not await storage.exists("plain/a.txt")
+
+
+@pytest.mark.parametrize("payload", ["bytes", "source"])
+async def test_a_conditional_overwrite_asks_storage_nothing_once_it_landed(
+    server: S3Server, tmp_path: Path, payload: str
+):
+    server.state.objects["plain/a.txt"] = b"before"
+    backend = managed(server)
+    condition = WriteCondition(version_token=(await backend.get_version("plain/a.txt")).token)
+
+    if payload == "bytes":
+        result = await backend.write_bytes_if_match("plain/a.txt", b"after", condition=condition)
+    else:
+        _ = (tmp_path / "after").write_bytes(b"after")
+        with open_upload_source(tmp_path / "after", with_md5=False) as source:
+            result = await backend.write_source_if_match("plain/a.txt", source, condition=condition)
+
+    assert server.state.calls[-1] == ("PUT", "plain/a.txt")
+    assert result.ok
+    assert result.current_version is not None
+    stored = await backend.get_version("plain/a.txt")
+    assert (result.current_version.token, result.current_version.size) == (stored.token, 5)
 
 
 async def test_environment_retry_settings_change_neither_clients_attempts(

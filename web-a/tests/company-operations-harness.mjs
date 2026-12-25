@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { appendFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { chromium, devices, expect } from '@playwright/test'
 import { createServer } from 'vite'
+import { runtimePage } from './company-operations-fixtures.ts'
+import { devToolsPort, profileArgs } from './owned-chromium.mjs'
 
 export const company = {
   id: '11111111-1111-4111-8111-111111111111', name: 'Synthetic Company', slug: 'synthetic-company',
@@ -76,7 +78,7 @@ export async function companyHarness() {
     })
     const owned = await omowright.connectPipe({
       browserPath: process.env.CHROMIUM_EXECUTABLE ?? chromium.executablePath(),
-      browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', `--user-data-dir=${profile}`],
+      browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', ...profileArgs(profile)],
       storageRoot: profile, commandTimeoutMs: 15_000, readinessTimeoutMs: 15_000,
     })
     scope.defer(async () => {
@@ -86,7 +88,7 @@ export async function companyHarness() {
     resource.browserPid = owned.browserProcess.pid
     owned.browserProcess.stderr.on('data', chunk => appendFileSync(join(output, `${name}.stderr.log`), chunk))
     owned.browserProcess.on('exit', (code, signal) => { resource.exit = { code, signal } })
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')
+    const port = await devToolsPort(owned)
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15_000 })
     scope.defer(() => browser.close())
     const context = await browser.newContext({ ...(options.mobile ? devices['iPhone 14'] : { viewport: { width: options.width ?? 1440, height: 1000 } }), colorScheme: options.theme, reducedMotion: 'reduce' })
@@ -123,6 +125,8 @@ export async function companyHarness() {
         else if (path.endsWith('/stats')) body = state.company
         else if (path.endsWith('/email-domains')) body = []
         else if (path.endsWith('/agent-sections')) body = { sections: ['chat', 'files'], hidden_sections: [] }
+        else if (path.endsWith('/runtime')) body = { ...runtimePage, items: [] }
+        else if (path.endsWith('/boards')) body = { enabled: false }
         else if (path === '/api/organization-plans') body = { plans: [] }
         else throw new Error(`Unexpected synthetic API ${path}`)
         await route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) })

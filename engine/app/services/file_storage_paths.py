@@ -6,7 +6,6 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from app.config import get_settings
-from app.services.file_download_tickets import normalize_download_path
 from app.services.storage_runtime.utils import normalize_storage_key
 
 # Root entries members may reach; everything else at the agent root is guest runtime state (keys, tokens, gateway config).
@@ -49,7 +48,7 @@ def is_enterprise_visible_path(rel_path: str) -> bool:
 
 def member_path(rel_path: str) -> str:
     """The agent-relative path a member route acts on: stripped, with `.` and `..` collapsed like storage keys."""
-    return normalize_storage_key(normalize_download_path(rel_path))
+    return normalize_storage_key(rel_path)
 
 
 def is_member_visible_path(rel_path: str) -> bool:

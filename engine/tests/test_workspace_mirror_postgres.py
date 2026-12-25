@@ -7,6 +7,7 @@ import shutil
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID
@@ -17,6 +18,7 @@ from agent_deletion_fixtures import deletion_scenario
 from app.api import files
 from app.config import get_settings
 from app.dao.agent_storage_dao import agent_storage_dao
+from app.dao.workspace_mirror_entry_dao import workspace_mirror_entry_dao
 from app.db.errors import DbError
 from app.db.session import connection_ctx
 from app.services import workspace_mirror, workspace_mirror_ops, workspace_mirror_sides
@@ -52,6 +54,7 @@ from workspace_mirror_fixtures import (
     member_redis,
     member_storage,
     mirror,
+    recorded_scope_checks,
     sha256_hex,
 )
 
@@ -859,6 +862,29 @@ async def test_idle_passes_reuse_the_listing_and_the_pass_own_pushes_cost_one_mo
         REUSED,
     ]
     assert mirror.stored("workspace/a.txt") == b"alpha, edited"
+
+
+async def test_an_idle_pass_checks_no_path_that_a_side_holds(mirror: Mirror, monkeypatch: pytest.MonkeyPatch):
+    kept = {"workspace/a.txt", "workspace/b.txt"}
+    for rel in kept:
+        _ = mirror.write(rel, rel.encode())
+    listings = RemoteListings()
+    for _ in range(2):
+        _ = await listed_pass(mirror, listings)
+    checked = recorded_scope_checks(monkeypatch)
+
+    _, requests = await listed_pass(mirror, listings)
+
+    assert (requests, checked) == (REUSED, [])
+
+    row = (await mirror.entries())["workspace/a.txt"]
+    leftover = ["workspace/.hidden", "workspace/gone.txt"]
+    for rel in leftover:
+        await workspace_mirror_entry_dao.upsert(replace(row, path=rel))
+
+    _ = await listed_pass(mirror, listings)
+
+    assert (sorted(checked), set(await mirror.entries())) == (leftover, kept)
 
 
 async def test_a_same_size_files_api_write_between_passes_reaches_the_guest_on_the_next_pass(

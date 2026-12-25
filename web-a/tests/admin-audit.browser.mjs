@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { expect as playwrightExpect } from '@playwright/test'
 
-import { actorId, createHarness, event, flush, nullableEvent, signInReplacement, tenantId } from './admin-audit-browser-harness.mjs'
+import { actorId, createHarness, errorToast, event, flush, nullableEvent, signInReplacement, tenantId } from './admin-audit-browser-harness.mjs'
 import { runPagingScenarios } from './admin-audit-paging.browser.mjs'
 import { runWindowScenarios } from './admin-audit-window.browser.mjs'
 import { runTargetScenarios } from './admin-audit-target.browser.mjs'
@@ -83,7 +83,8 @@ try {
       state.status = 503
       await page.context().setOffline(false)
     }
-    await expect(page.getByRole('alert')).toContainText('Could not load recent activity.')
+    await expect(errorToast(page)).toContainText(status === 'malformed' ? 'Could not load recent activity.' : status === 403 ? 'Synthetic access denied' : 'Synthetic activity service unavailable')
+    await expect(page.getByRole('alert').getByRole('button', { name: 'Try again', exact: true })).toBeVisible()
     await expect(page.getByRole('heading', { name: event.action, exact: true })).toHaveCount(0)
     await capture(page, `failure-${status}`)
     state.status = 200; state.result = [event]
@@ -111,6 +112,7 @@ try {
     pending.gate.resolve(); await pending.delivered.promise; await flush(page)
     await expect(page.getByRole('heading', { name: 'retired.filter.result', exact: true })).toHaveCount(0)
     await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(errorToast(page)).toHaveCount(0)
     await capture(page, `filter-${lateStatus}-current`)
   })
 
@@ -146,6 +148,7 @@ try {
     pending.gate.resolve(); await pending.delivered.promise; await flush(page)
     await expect(page.getByRole('heading', { name: 'retired.owner.result', exact: true })).toHaveCount(0)
     await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(errorToast(page)).toHaveCount(0)
     await expect(page).toHaveURL(`${base}activity`)
     await capture(page, `replacement-${sameToken}-${status}`)
   })

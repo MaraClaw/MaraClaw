@@ -43,13 +43,10 @@ class SearchAnalyticsTrendingQueryProjection(TypedDict):
 
 
 class SearchAnalyticsExportStatusProjection(TypedDict):
-    """Counters are normalized; the timestamp retains its SQL-driver value."""
+    """Counters are normalized."""
 
     pending: int
     exporting: int
-    exported: int
-    skipped: int
-    last_exported_at: object
 
 
 class ClawbookContributorProjection(TypedDict):

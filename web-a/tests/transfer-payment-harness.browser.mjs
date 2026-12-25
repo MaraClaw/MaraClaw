@@ -6,6 +6,9 @@ import { pathToFileURL } from 'node:url'
 import { createServer } from 'vite'
 
 import { bounded, paymentFixture, responseBarrier } from './transfer-payment-fixture.browser.mjs'
+import { profileArgs } from './owned-chromium.mjs'
+
+export { errorToast } from './admission-harness.browser.mjs'
 
 export const visible = (locator) => locator.waitFor({ state: 'visible', timeout: 15_000 })
 export const button = (page, text) => text === 'Refresh payments' ? page.locator('main button[aria-label="Refresh payments"]').last() : page.locator('main button').filter({ hasText: new RegExp(`^${text}$`, 'u') }).last()
@@ -50,7 +53,7 @@ export async function runPayments(exercise) {
     const state = paymentFixture(receipt, { width: 1440, theme: 'light', ...options })
     states.add(state); active = state
     const profile = join(work, state.name); await mkdir(profile)
-    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', `--user-data-dir=${profile}`], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
+    browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', ...profileArgs(profile)], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
     const viewport = { width: state.width, height: state.width === 390 ? 844 : 1000 }
     const manager = omowright.createAgentTabs(browser), tab = await manager.create('about:blank', { viewport })
     tabs.add(tab)

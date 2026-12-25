@@ -68,7 +68,7 @@ async def test_remote_crud_preserves_native_config_and_hides_sensitive_values(
     assert json_object_from(mcp.config()["mcp"])["other"] == "preserved"
     regenerated = preserve_guest_resources(mcp.path, {"models": {"refreshed": True}})
     assert json_object_from(regenerated["mcp"])["servers"] == {"other": preserved_other}
-    assert agent_manager._atomic_write_json(mcp.path, regenerated)
+    assert agent_manager._atomic_write_json(mcp.path.parent, mcp.path.name, regenerated)
     assert mcp.path.stat().st_mode & 0o777 == 0o600
     assert (mcp.path.stat().st_uid, mcp.path.stat().st_gid) == (before_owner.st_uid, before_owner.st_gid)
     assert (await client.delete(mcp.url + "/search")).status_code == 404

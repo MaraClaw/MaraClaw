@@ -21,7 +21,8 @@ CONFLICT_ATTEMPTS: Final = 3
 """How many times a conditional write that met a 409 ``ConditionalRequestConflict`` is sent before it gives up."""
 
 
-def _created(key: str, size: int, response: Mapping[str, object]) -> ConditionalWriteResult:
+def written_result(key: str, size: int, response: Mapping[str, object]) -> ConditionalWriteResult:
+    """The version a PUT stored, as its own answer names it; nothing reads the object back."""
     return ConditionalWriteResult(
         ok=True,
         current_version=StorageVersion(
@@ -66,7 +67,7 @@ class S3CreateBackend(S3Connection):
                 if result is None:
                     continue
                 return result
-            return _created(key, len(data), response)
+            return written_result(key, len(data), response)
         raise StorageConditionalRaceError(key, CONFLICT_ATTEMPTS)
 
     @override
@@ -85,6 +86,24 @@ class S3CreateBackend(S3Connection):
         if self._is_gcs():
             raise AtomicCreateUnsupportedError("GCS S3-compatible endpoint", key)
         return await self.lane.run(partial(self._put_source, self._sender(key, content_type, absent=True), key, source))
+
+    @override
+    async def _put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> ConditionalWriteResult:
+        # GCS S3-compatible API requires an explicit Content-Type; without it
+        # the V4 signature body-hash is calculated on an empty content-type,
+        # but GCS applies a different default - causing SignatureDoesNotMatch.
+        resolved_ct = content_type or "application/octet-stream"
+        client = self._client_or_raise()
+        response = await self.lane.run(
+            partial(
+                client.put_object,
+                Bucket=self.bucket,
+                Key=self._object_key(key),
+                Body=data,
+                ContentType=resolved_ct,
+            )
+        )
+        return written_result(key, len(data), response)
 
     async def put_source(self, key: str, source: UploadSource, content_type: str | None) -> ConditionalWriteResult:
         """Stream an already-open source as one unconditional PutObject; the caller closes it."""
@@ -163,7 +182,7 @@ class S3CreateBackend(S3Connection):
                 if result is None:
                     continue
                 return result
-            return _created(key, source.size, response)
+            return written_result(key, source.size, response)
         raise StorageConditionalRaceError(key, CONFLICT_ATTEMPTS)
 
     def _put_file(
