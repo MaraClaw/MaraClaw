@@ -280,20 +280,7 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def write_bytes(self, key: str, data: bytes, content_type: str | None = None) -> None:
-        # GCS S3-compatible API requires an explicit Content-Type; without it
-        # the V4 signature body-hash is calculated on an empty content-type,
-        # but GCS applies a different default - causing SignatureDoesNotMatch.
-        resolved_ct = content_type or "application/octet-stream"
-        client = self._client_or_raise()
-        await self.lane.run(
-            partial(
-                client.put_object,
-                Bucket=self.bucket,
-                Key=self._object_key(key),
-                Body=data,
-                ContentType=resolved_ct,
-            )
-        )
+        _ = await self._put_bytes(key, data, content_type)
 
     @override
     async def delete(self, key: str) -> None:

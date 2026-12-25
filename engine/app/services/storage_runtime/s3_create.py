@@ -87,6 +87,24 @@ class S3CreateBackend(S3Connection):
             raise AtomicCreateUnsupportedError("GCS S3-compatible endpoint", key)
         return await self.lane.run(partial(self._put_source, self._sender(key, content_type, absent=True), key, source))
 
+    @override
+    async def _put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> ConditionalWriteResult:
+        # GCS S3-compatible API requires an explicit Content-Type; without it
+        # the V4 signature body-hash is calculated on an empty content-type,
+        # but GCS applies a different default - causing SignatureDoesNotMatch.
+        resolved_ct = content_type or "application/octet-stream"
+        client = self._client_or_raise()
+        response = await self.lane.run(
+            partial(
+                client.put_object,
+                Bucket=self.bucket,
+                Key=self._object_key(key),
+                Body=data,
+                ContentType=resolved_ct,
+            )
+        )
+        return written_result(key, len(data), response)
+
     async def put_source(self, key: str, source: UploadSource, content_type: str | None) -> ConditionalWriteResult:
         """Stream an already-open source as one unconditional PutObject; the caller closes it."""
         return await self.lane.run(

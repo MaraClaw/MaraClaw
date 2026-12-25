@@ -285,7 +285,7 @@ async def test_without_a_version_to_match_the_existing_flow_still_reads_then_wri
     plain: GCSStorageBackend, provider: Provider, condition: WriteCondition | None
 ):
     assert (await plain.write_bytes_if_match(KEY, b"new", condition=condition)).ok
-    assert provider.names == ["head_object", "put_object", "head_object"]
+    assert provider.names == ["head_object", "put_object"]
 
 
 async def test_a_key_outside_every_agent_prefix_is_matched_natively_with_no_ledger_entry(

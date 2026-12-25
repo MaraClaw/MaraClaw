@@ -19,6 +19,7 @@ from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.s3_connection import LANE_WAITERS_PER_THREAD, READ_RETRIES
+from app.services.storage_runtime.upload_source import open_upload_source
 from s3_wire_server import Gate, S3Server, Throttle
 
 READ_ATTEMPTS = READ_RETRIES["total_max_attempts"]
@@ -177,6 +178,28 @@ async def test_a_conditional_delete_asks_storage_nothing_once_it_landed(server: 
     assert not result.current_version.exists
     assert server.state.calls[-1] == ("DELETE", "plain/a.txt")
     assert not await storage.exists("plain/a.txt")
+
+
+@pytest.mark.parametrize("payload", ["bytes", "source"])
+async def test_a_conditional_overwrite_asks_storage_nothing_once_it_landed(
+    server: S3Server, tmp_path: Path, payload: str
+):
+    server.state.objects["plain/a.txt"] = b"before"
+    backend = managed(server)
+    condition = WriteCondition(version_token=(await backend.get_version("plain/a.txt")).token)
+
+    if payload == "bytes":
+        result = await backend.write_bytes_if_match("plain/a.txt", b"after", condition=condition)
+    else:
+        _ = (tmp_path / "after").write_bytes(b"after")
+        with open_upload_source(tmp_path / "after", with_md5=False) as source:
+            result = await backend.write_source_if_match("plain/a.txt", source, condition=condition)
+
+    assert server.state.calls[-1] == ("PUT", "plain/a.txt")
+    assert result.ok
+    assert result.current_version is not None
+    stored = await backend.get_version("plain/a.txt")
+    assert (result.current_version.token, result.current_version.size) == (stored.token, 5)
 
 
 async def test_environment_retry_settings_change_neither_clients_attempts(
