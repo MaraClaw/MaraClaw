@@ -19,7 +19,7 @@ const sections = [
   { id: 'transfers', label: 'Organization transfers', icon: 'transfers' },
   { id: 'capacity', label: 'Extra accounts and agents', icon: 'capacity' },
   { id: 'admissions', label: 'Organization admissions', icon: 'organization-admissions' },
-  { id: 'renewals', label: 'Organization renewals', icon: 'analytics' },
+  { id: 'renewals', label: 'Organization renewals', icon: 'renewals' },
   { id: 'settings', label: 'Payment settings', icon: 'settings' },
 ] as const satisfies readonly SectionRailItem[]
 
