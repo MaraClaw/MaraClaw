@@ -22,9 +22,9 @@ const company = (id, name, extra = {}) => ({
 })
 const initial = [company('alpha', 'Alpha Labs'), company('beta', 'Beta Works'), company('system', 'MaraClaw', { is_system: true }), company('default', 'KABERs', { is_default_end_user_org: true })]
 const admin = {
-  id: 'operator', identity_id: 'identity', email: 'operator@example.test',
+  id: '22222222-2222-4222-8222-222222222222', identity_id: '33333333-3333-4333-8333-333333333333', email: 'operator@example.test',
   display_name: 'Operator', avatar_url: null, role: 'platform_admin', is_platform_admin: true,
-  tenant_id: 'system', is_active: true, email_verified: true, must_change_password: false,
+  tenant_id: '11111111-1111-4111-8111-111111111111', is_active: true, email_verified: true, must_change_password: false,
   created_at: '2026-10-20T00:00:00Z',
 }
 
