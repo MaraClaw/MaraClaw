@@ -10,7 +10,7 @@ from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.db.session import connection_ctx
 from app.records.okr import CompanyReportRecord
 from app.services import okr_reporting as reporting
-from app.services.okr_report_failure import ReportModelsFailedError
+from app.services.okr_report_failure import ReportModelsFailedError, ReportTooLongError
 
 DAILY_SOURCE_CHAR_BUDGET = 60_000
 REPORT_CHAR_STEPS = (reporting.LLM_PROMPT_CHAR_LIMIT, 600, 300)
@@ -169,7 +169,11 @@ async def _write_content(
     snapshot: ReportInputs,
     models: reporting.ResolvedReportModels,
 ) -> str:
-    """Let a model write the report; one that rejects the request is asked again with the next shorter source data."""
+    """Let a model write the report; one that rejects the request is asked again with the next shorter source data.
+
+    Raises ``ReportTooLongError`` once every configured model found all of it too long.
+    """
+    configured = sum(model is not None for model in (models.primary, models.fallback))
     write = partial(
         reporting._generate_llm_report_content, tenant_id, report_type, start, end, fallback_content=snapshot.content
     )
@@ -182,7 +186,12 @@ async def _write_content(
                 raise
             primary, fallback = (*failure.rejecting, None)[:2]
             models = replace(models, primary=primary, fallback=fallback)
-    return await write(shortest, models=models)
+    try:
+        return await write(shortest, models=models)
+    except ReportModelsFailedError as failure:
+        if len(failure.too_long) < configured:
+            raise
+        raise ReportTooLongError from failure
 
 
 async def generate_company_report(tenant_id: UUID, report_type: str, anchor: date) -> CompanyReportRecord:

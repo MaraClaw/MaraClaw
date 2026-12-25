@@ -28,6 +28,7 @@ from app.services import okr_report_generation as generation, okr_reporting as r
 from app.services.llm.provider_health import Admission, is_unavailable, model_key
 from app.services.llm.retry_policy import LLMHTTPError
 from app.services.okr_collection_run import CollectionRun
+from app.services.okr_report_failure import ReportTooLongError
 from app.services.trigger_runtime import okr
 from app.services.trigger_runtime.executions import ExecutionLeaseLostError
 
@@ -888,8 +889,80 @@ async def test_a_rejected_request_is_never_repeated_unchanged(
     sent = _limited_models(monkeypatch, primary=0)
 
     # When the daily report is generated
-    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+    with pytest.raises(ReportTooLongError):
         await generation.generate_company_report(TENANT, "daily", DAY)
 
     # Then only the whole reports and one grouped form were sent
     assert [list(json.loads(source))[-1] for _, source in sent] == ["submitted_reports", "submitted_groups"]
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+async def test_a_report_too_long_for_every_model_fails_for_good(
+    kind: str, store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two models that take less than the shortest source data, and an earlier report
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    end = DAY + timedelta(days=6) if kind == "weekly" else DAY
+    prior = report(kind, DAY, end, dirty=True)
+    store.reports[(kind, DAY, end)] = prior
+    sent = _limited_models(monkeypatch, primary=100, fallback=50)
+
+    # When the report is generated, Then the error says that no attempt can succeed
+    with pytest.raises(ReportTooLongError):
+        await generation.generate_company_report(TENANT, kind, DAY)
+
+    # And both models had the shortest source data, and the earlier report stays
+    [(first, shortest), (second, same)] = sent[-2:]
+    assert (first, second) == ("primary", "fallback")
+    assert shortest == same
+    assert store.reports[(kind, DAY, end)] == prior
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        LLMHTTPError(400, "prompt is too long: 213462 tokens > 200000 maximum"),
+        LLMHTTPError(400, "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"),
+        LLMHTTPError(400, "Your input exceeds the context window of this model"),
+        LLMHTTPError(400, "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens"),
+        LLMHTTPError(400, "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)"),
+        LLMHTTPError(400, "This model's maximum prompt length is 131072 but the request contains 537812 tokens"),
+        LLMHTTPError(400, "Range of input length should be [1, 30720]"),
+        LLMHTTPError(400, '{"code":"1261","message":"Prompt exceeds max length"}'),
+        LLMHTTPError(400, "Prompt tokens too long"),
+        LLMHTTPError(400, "Invalid request: Your request exceeded model token limit: 8192"),
+        LLMHTTPError(400, "The decoder prompt (length 9000) is longer than the maximum model length of 8192"),
+        LLMHTTPError(400, "the request exceeds the available context size, try increasing it"),
+        LLMHTTPError(413, ""),
+    ],
+    ids=str,
+)
+async def test_each_provider_wording_of_a_prompt_too_long_fails_for_good(
+    rejection: LLMHTTPError, monkeypatch: pytest.MonkeyPatch, store: ReportStore
+) -> None:
+    # Given a model whose provider rejects every length in its own words
+    _limited_models(monkeypatch, primary=rejection)
+
+    # When the daily report is generated, Then the error says that no attempt can succeed
+    with pytest.raises(ReportTooLongError):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        LLMHTTPError(400, "Your credit balance is too low to access the Anthropic API"),
+        LLMHTTPError(400, "API key not valid. Please pass a valid API key."),
+        LLMHTTPError(422, "temperature: Input should be less than or equal to 1"),
+    ],
+    ids=str,
+)
+async def test_a_rejection_that_an_admin_can_lift_keeps_the_retries(
+    rejection: LLMHTTPError, monkeypatch: pytest.MonkeyPatch, store: ReportStore
+) -> None:
+    # Given a model that rejects every request for a reason other than its length
+    _limited_models(monkeypatch, primary=rejection)
+
+    # When the daily report is generated, Then it fails as an attempt that may be repeated
+    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+        await generation.generate_company_report(TENANT, "daily", DAY)
