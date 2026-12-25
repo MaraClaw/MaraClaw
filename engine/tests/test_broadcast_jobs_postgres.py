@@ -145,6 +145,60 @@ async def test_concurrent_acceptance_and_workers_produce_one_job_and_unique_effe
     ) == {"notifications": 7, "history": 1, "cursor": 7}
 
 
+async def test_oldest_job_advances_first_whatever_its_company_id(broadcast_db: PersistenceDB) -> None:
+    low, high = sorted(
+        [await admin(broadcast_db, 3), await admin(broadcast_db, 3)], key=lambda sender: str(sender.tenant_id)
+    )
+    older, newer = await accept(high), await accept(low)
+    progress: list[tuple[int, int]] = []
+    for _ in range(3):
+        assert await process_broadcast_batch(limit=2)
+        first = await api.broadcast_job_status(older["broadcast_id"], high)
+        second = await api.broadcast_job_status(newer["broadcast_id"], low)
+        progress.append((first["processed"], second["processed"]))
+    assert progress == [(2, 0), (3, 0), (3, 2)]
+
+
+async def test_locked_company_is_skipped_for_the_next_oldest_job(broadcast_db: PersistenceDB) -> None:
+    low, high = sorted(
+        [await admin(broadcast_db, 3), await admin(broadcast_db, 3)], key=lambda sender: str(sender.tenant_id)
+    )
+    first_draft, second_draft = await accept(high), await accept(high, "draft-2")
+    newest = await accept(low)
+
+    async def processed() -> list[int]:
+        return [
+            (await api.broadcast_job_status(receipt["broadcast_id"], sender))["processed"]
+            for receipt, sender in ((first_draft, high), (second_draft, high), (newest, low))
+        ]
+
+    with anyio.fail_after(10):
+        async with broadcast_db.admin.raw.transaction():
+            await broadcast_db.admin.execute(
+                "SELECT id FROM tenants WHERE id = %(id)s FOR UPDATE", {"id": high.tenant_id}
+            )
+            assert await process_broadcast_batch(limit=3)
+            assert await processed() == [0, 0, 3]
+    assert await process_broadcast_batch(limit=3)
+    assert await processed() == [3, 0, 3]
+
+
+async def test_inactive_company_job_completes_in_its_turn(broadcast_db: PersistenceDB) -> None:
+    low, high = sorted(
+        [await admin(broadcast_db, 3), await admin(broadcast_db, 3)], key=lambda sender: str(sender.tenant_id)
+    )
+    older, newer = await accept(high), await accept(low)
+    await broadcast_db.admin.execute("UPDATE tenants SET is_active = false WHERE id = %(id)s", {"id": high.tenant_id})
+
+    assert await process_broadcast_batch(limit=3)
+    closed = await api.broadcast_job_status(older["broadcast_id"], high)
+    assert (closed["status"], closed["skipped"], closed["users_notified"]) == (BroadcastJobStatus.COMPLETED, 3, 0)
+    assert (await api.broadcast_job_status(newer["broadcast_id"], low))["processed"] == 0
+    assert await process_broadcast_batch(limit=3)
+    delivered = await api.broadcast_job_status(newer["broadcast_id"], low)
+    assert (delivered["status"], delivered["users_notified"]) == (BroadcastJobStatus.COMPLETED, 3)
+
+
 @pytest.mark.parametrize("mutation", ["delete", "inactive", "move"])
 async def test_captured_ineligible_targets_skip_without_losing_cursor_positions(
     broadcast_db: PersistenceDB, mutation: str
