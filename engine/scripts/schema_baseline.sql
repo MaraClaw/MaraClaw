@@ -2431,8 +2431,6 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_sessions_primary_platform ON chat_sessions (agent_id, user_id) WHERE is_primary = true AND source_channel = 'web' AND is_group = false$ddl$);
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_agent_id ON chat_sessions (agent_id)$ddl$);
-
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_user_id ON chat_sessions (user_id)$ddl$);
 
 -- Serve agent and tenant deletion, which delete sessions by peer_agent_id and by the participants of the deleted
@@ -2440,8 +2438,6 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_ses
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_peer_agent_id ON chat_sessions (peer_agent_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_participant_id ON chat_sessions (participant_id)$ddl$);
-
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_is_primary ON chat_sessions (is_primary)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_sessions_created_at ON chat_sessions (created_at)$ddl$);
 
@@ -4516,5 +4512,7 @@ END $$;
 -- run commits, so these calls stay the last statements of the file.
 SELECT pg_temp.baseline_drop_index('ix_chat_messages_conversation_id');
 SELECT pg_temp.baseline_drop_index('ix_chat_messages_agent_id');
+SELECT pg_temp.baseline_drop_index('ix_chat_sessions_agent_id');
+SELECT pg_temp.baseline_drop_index('ix_chat_sessions_is_primary');
 
 COMMIT;
