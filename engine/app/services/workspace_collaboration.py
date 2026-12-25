@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
-from itertools import batched
 from pathlib import Path
 from typing import assert_never
 
@@ -650,6 +649,10 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
                 if move.expected_destination_token is not None
                 else None,
             )
+            if deleted.copy_stayed:
+                from app.services.agent_context_cache import invalidate_for_workspace_paths
+
+                await invalidate_for_workspace_paths(move.agent_id, move.destination)
             if not deleted.ok:
                 return _replace_conflict(move.destination)
     tree = await _move_storage_tree(storage, versions, move)
@@ -664,8 +667,9 @@ class TreeOutcome:
     """What a batched folder delete or move did, as storage keys.
 
     ``done`` files were deleted or moved. ``rejected`` files changed since they were listed, or were held by an
-    unresolved write, and stay where they were. ``unreached`` files were not attempted because the workspace lock was
-    lost; it is ``None`` when the lock held to the end.
+    unresolved write, and stay where they were. A file storage deleted while the agent's own copy stayed is in both.
+    ``unreached`` files were not attempted because the workspace lock was lost; it is ``None`` when the lock held to
+    the end.
     """
 
     done: list[str]
@@ -699,15 +703,13 @@ def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutco
 async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOutcome:
     """Delete every file under ``root_key`` with batch deletes of at most 1000 files, each still at its listed version."""
     versions = await _collect_tree_versions(storage, root_key)
-    done: list[str] = []
-    rejected: list[str] = []
-    for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
+    outcome = TreeOutcome([], [])
+    for start in range(0, len(versions), BATCH_KEY_LIMIT):
+        chunk = versions[start : start + BATCH_KEY_LIMIT]
         if _lock_lost():
-            return TreeOutcome(done, rejected, unreached=len(versions) - len(done) - len(rejected))
-        results = await storage.delete_batch_if_match(chunk)
-        for version in chunk:
-            (done if results[version.key].ok else rejected).append(version.key)
-    return TreeOutcome(done, rejected)
+            return replace(outcome, unreached=len(versions) - start)
+        _settle_deletes(outcome, await storage.delete_batch_if_match(chunk))
+    return outcome
 
 
 async def _move_storage_tree(
@@ -719,26 +721,32 @@ async def _move_storage_tree(
     file edited after the listing is never lost; it stays at the source and is reported as rejected.
     """
     source_prefix = move.source_key.rstrip("/") + "/"
-    done: list[str] = []
-    rejected: list[str] = []
-    for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
+    outcome = TreeOutcome([], [])
+    for start in range(0, len(versions), BATCH_KEY_LIMIT):
+        chunk = versions[start : start + BATCH_KEY_LIMIT]
         if _lock_lost():
-            return TreeOutcome(done, rejected, unreached=len(versions) - len(done) - len(rejected))
-        copies = await storage.copy_batch_if_match(
-            [
-                CopyRequest(
-                    version,
-                    normalize_storage_key(f"{move.destination_key}/{version.key.removeprefix(source_prefix)}"),
-                )
-                for version in chunk
-            ]
-        )
-        copied = [version for version in chunk if copies[version.key].ok]
-        rejected.extend(version.key for version in chunk if not copies[version.key].ok)
-        deletes = await storage.delete_batch_if_match(copied) if copied else {}
-        for version in copied:
-            (done if deletes[version.key].ok else rejected).append(version.key)
-    return TreeOutcome(done, rejected)
+            return replace(outcome, unreached=len(versions) - start)
+        requests = [
+            CopyRequest(
+                version,
+                normalize_storage_key(f"{move.destination_key}/{version.key.removeprefix(source_prefix)}"),
+            )
+            for version in chunk
+        ]
+        copies = await storage.copy_batch_if_match(requests)
+        landed = [version for version in chunk if copies[version.key].ok]
+        deletes = await storage.delete_batch_if_match(landed) if landed else {}
+        outcome.rejected.extend(version.key for version in chunk if not copies[version.key].ok)
+        _settle_deletes(outcome, deletes)
+    return outcome
+
+
+def _settle_deletes(outcome: TreeOutcome, results: Mapping[str, ConditionalWriteResult]) -> None:
+    for key, deleted in results.items():
+        if deleted.ok or deleted.copy_stayed:
+            outcome.done.append(key)
+        if not deleted.ok:
+            outcome.rejected.append(key)
 
 
 async def _record_each_file(
