@@ -14,7 +14,7 @@ import httpx
 import pytest
 from fastapi import Depends, FastAPI
 from pydantic import TypeAdapter
-from tests.bounded_read_fakes import RecordingStorage
+from tests.bounded_read_fakes import RecordingStorage, record_existence_questions
 
 import test_shared_gateway_postgres as shared_fixtures
 from app.api import pages as pages_api
@@ -145,6 +145,21 @@ async def test_publish_rejects_unsafe_paths_before_storage_access(monkeypatch: p
     )
     assert backend_calls == []
     assert storage.reads == []
+
+
+@pytest.mark.asyncio
+async def test_publish_asks_once_whether_the_source_is_a_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent_id = uuid.uuid4()
+    key, gone_key = f"{agent_id}/workspace/index.html", f"{agent_id}/workspace/missing.html"
+    storage = RecordingStorage({key: b"<title>T</title>"})
+    patch_publish(monkeypatch, storage, agent=SimpleNamespace(tenant_id=uuid.uuid4()))
+    asked = record_existence_questions(monkeypatch, storage)
+
+    _ = await publish.publish_workspace_page(agent_id, uuid.uuid4(), "workspace/index.html")
+    missing = await publish.publish_workspace_page(agent_id, uuid.uuid4(), "workspace/missing.html")
+
+    assert missing == "File not found: workspace/missing.html"
+    assert asked == [("is_file", key), ("is_file", gone_key)]
 
 
 @pytest.mark.asyncio
