@@ -9,5 +9,5 @@
   <path fill="url(#t)" d="M32 2.5C54.5 2.5 61.5 9.5 61.5 32S54.5 61.5 32 61.5 2.5 54.5 2.5 32 9.5 2.5 32 2.5z"/>
   <path fill="url(#s)" d="M32 2.5C54.5 2.5 61.5 9.5 61.5 32c-14 5.5-45 5.5-59 0C2.5 9.5 9.5 2.5 32 2.5z"/>
   <path stroke="url(#e)" stroke-width="1.5" d="M32 3.25C54 3.25 60.75 10 60.75 32S54 60.75 32 60.75 3.25 54 3.25 32 10 3.25 32 3.25z"/>
-  <g stroke="#FFE6CC" opacity=".55"><path d="M12.5 30.5V27l6-4.7M51.5 30.5V27l-6-4.7"/></g><g fill="url(#c)" stroke="url(#c)"><path d="M12.5 30.5L32 42.5l19.5-12V46a5 5 0 0 1-5 5h-29a5 5 0 0 1-5-5z"/></g><g stroke="url(#g)" stroke-width="4.4"><path d="M32 12v18M23 21h18"/></g>
+  <g stroke="#FFE6CC" opacity=".55"><path d="M12.5 30.5V27l4.5-3.5M51.5 30.5V27l-4.5-3.5"/></g><g fill="url(#c)" stroke="url(#c)"><path d="M12.5 30.5L32 42.5l19.5-12V46a5 5 0 0 1-5 5h-29a5 5 0 0 1-5-5z"/></g><g stroke="url(#g)" stroke-width="4.4"><path d="M32 12v18M23 21h18"/></g>
 </svg>
