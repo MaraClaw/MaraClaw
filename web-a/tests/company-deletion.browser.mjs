@@ -100,7 +100,8 @@ async function preview(page) {
 async function switchCompany(page) {
   await page.getByRole('link', { name: 'Companies', exact: true }).first().click()
   await page.getByRole('link', { name: 'Open Beta Works' }).click()
-  await expect(page.getByRole('heading', { name: 'Beta Works' })).toBeVisible()
+  // The card on the companies list also has a heading with this name; level 1 is the loaded detail page.
+  await expect(page.getByRole('heading', { name: 'Beta Works', level: 1 })).toBeVisible()
 }
 
 async function replaceSameToken(page) {
