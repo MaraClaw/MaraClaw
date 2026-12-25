@@ -173,9 +173,6 @@ async def _persist_workspace_revision(
     content_omitted: bool = False,
     source_revision: WorkspaceFileRevisionRecord | None = None,
 ) -> WorkspaceFileRevisionRecord | None:
-    from app.api.background_tasks import schedule_background_task
-    from app.services.agent_context_cache import invalidate_for_workspace_paths
-
     async with optional_connection_ctx() as conn:
         actor = current_user
         if conn is not None:
@@ -206,8 +203,15 @@ async def _persist_workspace_revision(
             merge_user_autosave=merge_user_autosave,
             content_omitted=content_omitted,
         )
-        schedule_background_task(invalidate_for_workspace_paths(agent.id, path), "invalidate workspace context")
+        _forget_workspace_context(agent.id, path)
     return saved
+
+
+def _forget_workspace_context(agent_id: uuid.UUID, path: str) -> None:
+    from app.api.background_tasks import schedule_background_task
+    from app.services.agent_context_cache import invalidate_for_workspace_paths
+
+    schedule_background_task(invalidate_for_workspace_paths(agent_id, path), "invalidate workspace context")
 
 
 async def _write_workspace_file(
