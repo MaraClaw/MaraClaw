@@ -166,15 +166,22 @@ export async function runMergeCases(harness) {
 
   await harness.scenario({ name: 'merge offers no source or foreign-tenant destination and explains an empty selection' }, async (page, state, base) => {
     seed(state)
-    state.directories[tenant].departments[1].tenant_id = otherTenant
+    const [engineering] = state.directories[tenant].departments.splice(1, 1)
     await page.goto(`${base}users?company=${tenant}`)
     await page.getByRole('button', { name: 'Merge Operations', exact: true }).click()
     await expect(panel(page).getByLabel('Destination department', { exact: true })).toBeDisabled()
     await expect(panel(page).getByText('Create another department before merging.', { exact: true })).toBeVisible()
     await expect(apply(page)).toBeDisabled()
+    await harness.capture(page, 'merge-no-destination')
+    // A page holding another company's department is refused whole, so a search that finds one offers nothing.
+    state.directories[tenant].departments.push({ ...engineering, tenant_id: otherTenant })
+    await panel(page).getByLabel('Find destination department').fill('Engineering')
+    await expect(errorToast(page)).toHaveText('Failed to load departments')
+    await expect(panel(page).getByLabel('Destination department', { exact: true }).locator('option')).toHaveText(['Select a department'])
+    await expect(panel(page).getByLabel('Destination department', { exact: true })).toBeDisabled()
+    await expect(apply(page)).toBeDisabled()
     assert.equal(state.mergePreviews.length, 0)
     assert.equal(state.merges.length, 0)
-    await harness.capture(page, 'merge-no-destination')
   })
 
   await harness.scenario({ name: 'zero-association merge still requires consent' }, async (page, state, base) => {
