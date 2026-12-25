@@ -14,6 +14,7 @@ const ICON_NAMES = [
   'kanban',
   'invitations',
   'activity',
+  'admissions',
   'models',
   'tools',
   'account',
