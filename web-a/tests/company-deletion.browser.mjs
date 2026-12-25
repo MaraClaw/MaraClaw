@@ -174,7 +174,7 @@ try {
     await assertReducedPress(page, page.getByRole('button', { name: 'Preview deletion' }), join(output, 'company-preview-reduced-motion-pressed.png'))
     await page.getByRole('button', { name: 'Preview deletion' }).click()
     await state.previewStarted.promise
-    await expect(page.getByRole('status')).toBeFocused()
+    await expect(page.getByRole('status').filter({ hasText: 'Loading deletion preview…' })).toBeFocused()
     await page.screenshot({ path: join(output, 'company-preview-loading.png') })
     state.previewGate.resolve()
     const input = page.getByLabel('Enter Alpha Labs to confirm')
