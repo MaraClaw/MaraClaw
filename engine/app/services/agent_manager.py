@@ -5,7 +5,6 @@ import hmac
 import json
 import os
 import secrets
-import shutil
 import sqlite3
 import tempfile
 import uuid
@@ -78,7 +77,7 @@ from app.services.guest_providers import (
     guest_provider_placeholder,
     resolve_guest_endpoints,
 )
-from app.services.guest_resource_config import preserve_guest_resources
+from app.services.guest_resource_config import preserve_guest_resources, stored_guest_config
 from app.services.llm import get_model_api_key
 from app.services.llm.reasoning import guest_thinking_level
 from app.services.openclaw_gateway_config import (
@@ -1407,11 +1406,11 @@ class AgentManager:
 
     def _rehearse_guest_state(self, agent: AgentRecord, models: _GuestModels) -> None:
         """Run the failure-prone state steps in a scratch tree so preparation errors never reach the live one."""
-        live_config = self._agent_dir(agent.id) / "openclaw.json"
+        live_config = stored_guest_config(self._agent_dir(agent.id) / "openclaw.json")
         with tempfile.TemporaryDirectory(prefix="maraclaw-guest-stage-") as scratch:
             stage = Path(scratch)
-            if live_config.is_file():
-                _ = shutil.copyfile(live_config, stage / "openclaw.json")
+            if live_config is not None:
+                _ = (stage / "openclaw.json").write_bytes(live_config)
             config = self._generate_openclaw_config(
                 agent,
                 models.primary,

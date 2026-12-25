@@ -4,6 +4,9 @@ from typing import Final, NotRequired, TypedDict
 from pydantic import TypeAdapter
 
 from app.core.json_types import JsonObject, is_json_object, json_loads_object, json_object_from, str_list_from_row
+from app.services.storage_runtime.channel_files import read_guest_file
+
+_MAX_CONFIG_BYTES: Final = 16 * 1024 * 1024
 
 
 class _Entries(TypedDict):
@@ -107,9 +110,20 @@ def _normalized_skill_dir(directory: str) -> str:
     return directory
 
 
+def stored_guest_config(path: Path) -> bytes | None:
+    """The guest's config file as it is, None when there is none.
+
+    ``OSError`` for a link the guest planted in its place, which would copy another agent's settings and keys.
+    """
+    try:
+        return read_guest_file(path.parent, path.name, _MAX_CONFIG_BYTES)
+    except FileNotFoundError:
+        return None
+
+
 def preserve_guest_resources(path: Path, generated: JsonObject) -> JsonObject:
     """Retain guest-owned config; generated platform records always win."""
-    stored = path.read_bytes() if path.exists() else b"{}"
+    stored = stored_guest_config(path) or b"{}"
     previous = _GUEST_CONFIG.validate_json(stored, strict=True)
     result = _merge(_guest_owned(json_loads_object(stored)), generated)
     for section, key, entries in (
