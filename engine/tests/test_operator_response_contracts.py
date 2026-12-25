@@ -335,11 +335,10 @@ async def test_analytics_summary_keeps_complete_projection_identity_and_scope(
     assert result == {**summary_projection(), "scope": "org" if tenant_id else "system"}
 
 
-async def test_export_status_wire_keeps_datetime_encoding_and_complete_counts(
+async def test_export_status_wire_keeps_counts_and_nullable_bucket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    exported_at = datetime(2026, 10, 20, 1, 2, 3, tzinfo=UTC)
-    payload = export_status_projection(exported_at)
+    payload = export_status_projection()
 
     async def status() -> analytics_contracts.SearchAnalyticsExportStatusProjection:
         return payload
@@ -356,9 +355,8 @@ async def test_export_status_wire_keeps_datetime_encoding_and_complete_counts(
 
     body = TypeAdapter(JsonObject).validate_json(response.content)
     assert response.status_code == 200
-    assert body["last_exported_at"] == "2026-10-20T01:02:03Z"
+    assert (body["pending"], body["exporting"]) == (1, 2)
     assert body["bucket"] is None
-    assert body["exported"] == 2
 
 
 async def test_email_test_keeps_optional_fields_absent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -525,7 +523,7 @@ async def test_analytics_list_wire_keeps_complete_projection_values(
         (analytics_contracts.SearchAnalyticsTimeBucket, {"date": None, "event_count": 2}),
         (analytics_contracts.SearchAnalyticsOrgRanking, {"tenant_id": None, "name": "org"}),
         (analytics_contracts.SearchAnalyticsTrendingQuery, {"query_normalized": "query", "hits": 2}),
-        (analytics_contracts.SearchAnalyticsExportStatus, {"pending": 1, "last_exported_at": None}),
+        (analytics_contracts.SearchAnalyticsExportStatus, {"pending": 1}),
     ],
 )
 def test_fixed_contracts_reject_missing_required_fields_or_wrong_variants(
@@ -542,10 +540,7 @@ def test_complete_analytics_contracts_support_pydantic_json_serialization() -> N
     }
     status: analytics_contracts.SearchAnalyticsExportStatus = {
         "pending": 1,
-        "exporting": 0,
-        "exported": 2,
-        "skipped": 0,
-        "last_exported_at": datetime(2026, 10, 20, tzinfo=UTC),
+        "exporting": 2,
         "export_enabled": False,
         "include_raw": False,
         "capture_enabled": True,
@@ -554,9 +549,12 @@ def test_complete_analytics_contracts_support_pydantic_json_serialization() -> N
     }
 
     assert TypeAdapter(analytics_contracts.SearchAnalyticsSummary).validate_python(summary) == summary
-    assert TypeAdapter(JsonObject).validate_json(
-        TypeAdapter(analytics_contracts.SearchAnalyticsExportStatus).dump_json(status)
-    ) == {**status, "last_exported_at": "2026-10-20T00:00:00Z"}
+    assert (
+        TypeAdapter(JsonObject).validate_json(
+            TypeAdapter(analytics_contracts.SearchAnalyticsExportStatus).dump_json(status)
+        )
+        == status
+    )
     assert TypeAdapter(list[analytics_contracts.SearchAnalyticsTimeBucket]).validate_python(
         [{"date": "2026-10-20", "event_count": 2, "error_count": 0, "quota_count": 1}]
     ) == [{"date": "2026-10-20", "event_count": 2, "error_count": 0, "quota_count": 1}]

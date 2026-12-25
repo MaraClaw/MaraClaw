@@ -1,5 +1,5 @@
 from collections.abc import Iterator, Mapping
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Self, assert_type
 from uuid import UUID
@@ -149,38 +149,17 @@ async def test_summary_keeps_missing_totals_defaults(raw: _RawConnection, totals
     assert isinstance(result["avg_latency_ms"], float)
 
 
-@pytest.mark.parametrize("rows", [[], [{"pending": 3.9, "exporting": True, "exported": "2", "skipped": None}]])
+@pytest.mark.parametrize("rows", [[], [{"pending": 3.9, "exporting": True}]])
 async def test_export_status_keeps_counter_defaults(raw: _RawConnection, rows: list[Row]) -> None:
     raw.responses = [rows]
 
     result = await web_search_event_dao.export_status()
 
     assert_type(result, SearchAnalyticsExportStatusProjection)
-    assert result == {
-        "pending": 3 if rows else 0,
-        "exporting": 0,
-        "exported": 0,
-        "skipped": 0,
-        "last_exported_at": None,
-    }
+    assert result == {"pending": 3 if rows else 0, "exporting": 0}
     adapter = TypeAdapter(SearchAnalyticsExportStatusProjection)
     assert adapter.validate_json(adapter.dump_json(result), strict=True) == result
     assert raw.executed[0][1] == {}
-
-
-@pytest.mark.parametrize(
-    "exported_at", [None, datetime(2026, 10, 20, 1, 2, 3, tzinfo=timezone(timedelta(hours=5, minutes=30))), "raw-time"]
-)
-async def test_export_status_preserves_raw_timestamp(raw: _RawConnection, exported_at: object) -> None:
-    raw.responses = [[{"pending": 1, "last_exported_at": exported_at}]]
-
-    result = await web_search_event_dao.export_status()
-
-    assert result["last_exported_at"] is exported_at
-    adapter = TypeAdapter(SearchAnalyticsExportStatusProjection)
-    assert adapter.validate_python(result, strict=True) == result
-    wire = adapter.validate_json(adapter.dump_json(result))
-    assert wire["last_exported_at"] == (exported_at.isoformat() if isinstance(exported_at, datetime) else exported_at)
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -333,7 +312,7 @@ async def test_clawbook_stats_keep_empty_defaults(raw: _RawConnection) -> None:
             {"tenant_id": None, "name": "Org", "event_count": "bad", "quota_count": 0},
         ),
         (SearchAnalyticsTrendingQueryProjection, {"query_hash": "hash", "hits": 1}),
-        (SearchAnalyticsExportStatusProjection, {"pending": 0, "exporting": 0, "exported": 0, "skipped": 0}),
+        (SearchAnalyticsExportStatusProjection, {"pending": 0}),
         (
             ClawbookStatsProjection,
             {

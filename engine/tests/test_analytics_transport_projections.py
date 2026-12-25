@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
@@ -14,11 +13,8 @@ from app.dao.analytics_projection_contracts import SearchAnalyticsExportStatusPr
 from app.records.user import UserRecord
 
 
-@pytest.mark.parametrize("exported_at", [None, datetime(2026, 10, 20, tzinfo=UTC), "raw-sql-time"])
-async def test_export_status_keeps_complete_projection_identity_and_raw_timestamp(
-    monkeypatch: pytest.MonkeyPatch, exported_at: object
-) -> None:
-    payload = export_status_projection(exported_at)
+async def test_export_status_keeps_projection_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = export_status_projection()
 
     async def status() -> SearchAnalyticsExportStatusProjection:
         return payload
@@ -30,8 +26,7 @@ async def test_export_status_keeps_complete_projection_identity_and_raw_timestam
     result = await admin_search_analytics.get_search_analytics_export_status(current_user=UserRecord(id=uuid4()))
 
     assert result is payload
-    assert result["last_exported_at"] is exported_at
-    assert result["exported"] == 2
+    assert (result["pending"], result["exporting"]) == (1, 2)
     assert result["bucket"] is None
     assert result["prefix"] == "web-search"
 

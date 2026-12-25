@@ -19644,10 +19644,6 @@
             "title": "Export Enabled",
             "type": "boolean"
           },
-          "exported": {
-            "title": "Exported",
-            "type": "integer"
-          },
           "exporting": {
             "title": "Exporting",
             "type": "integer"
@@ -19656,21 +19652,6 @@
             "title": "Include Raw",
             "type": "boolean"
           },
-          "last_exported_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Exported At"
-          },
           "pending": {
             "title": "Pending",
             "type": "integer"
@@ -19678,10 +19659,6 @@
           "prefix": {
             "title": "Prefix",
             "type": "string"
-          },
-          "skipped": {
-            "title": "Skipped",
-            "type": "integer"
           }
         },
         "required": [
@@ -19691,10 +19668,7 @@
           "bucket",
           "prefix",
           "pending",
-          "exporting",
-          "exported",
-          "skipped",
-          "last_exported_at"
+          "exporting"
         ],
         "title": "SearchAnalyticsExportStatus",
         "type": "object"

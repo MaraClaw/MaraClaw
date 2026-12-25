@@ -40,8 +40,8 @@ def trending_query_projection() -> SearchAnalyticsTrendingQueryProjection:
     }
 
 
-def export_status_projection(timestamp: object = None) -> SearchAnalyticsExportStatusProjection:
-    return {"pending": 1, "exporting": 0, "exported": 2, "skipped": 0, "last_exported_at": timestamp}
+def export_status_projection() -> SearchAnalyticsExportStatusProjection:
+    return {"pending": 1, "exporting": 2}
 
 
 def dashboard_projection() -> SearchAnalyticsDashboardProjection:

@@ -7,8 +7,10 @@ import pytest
 from tests.search_analytics_postgres_fixtures import END, START, TENANT, AnalyticsDatabase, analytics_db
 
 from app.core.json_types import JsonObject, is_json_value, json_object_from
-from app.dao.web_search_analytics_sql import DASHBOARD, KINDS, ORGS, SUMMARY, TIMESERIES, TRENDING
+from app.dao.web_search_analytics_sql import DASHBOARD, EXPORT_STATUS, KINDS, ORGS, SUMMARY, TIMESERIES, TRENDING
+from app.dao.web_search_event_dao import web_search_event_dao
 from app.db.connection import DbConnection
+from app.scripts.bootstrap_db import SCHEMA_BASELINE, _statement_bodies
 
 __all__ = ["analytics_db"]
 
@@ -20,6 +22,16 @@ def event_scans(plan: JsonObject) -> Iterator[JsonObject]:
     assert isinstance(children, list)
     for child in children:
         yield from event_scans(json_object_from(child))
+
+
+def index_names(plan: JsonObject) -> Iterator[str]:
+    name = plan.get("Index Name")
+    if isinstance(name, str):
+        yield name
+    children = plan.get("Plans", [])
+    assert isinstance(children, list)
+    for child in children:
+        yield from index_names(json_object_from(child))
 
 
 async def explain(db: DbConnection, query: str, params: dict[str, object]) -> JsonObject:
@@ -99,3 +111,28 @@ async def test_dashboard_postgres_plan_comparison(
     )
     assert new_metrics["event_rows"] < old_metrics["event_rows"], evidence
     assert len(list(event_scans(json_object_from(combined["Plan"])))) == 4
+
+
+async def test_export_status_reads_only_the_partial_index(analytics_db: AnalyticsDatabase) -> None:
+    db = analytics_db.db
+    for statement in _statement_bodies(SCHEMA_BASELINE.read_text()):
+        if statement.startswith("CREATE OR REPLACE FUNCTION pg_temp.baseline_ensure_index") or (
+            "ix_web_search_events_export_pending" in statement
+        ):
+            await db.execute(statement)
+    await db.execute(
+        "INSERT INTO web_search_events (id, occurred_at, kind, method, http_status, status_class, latency_ms, "
+        "query_hash, export_state) SELECT md5(i::text)::uuid, %(start)s, 'search', 'POST', 200, 'ok', 5, 'hash', "
+        "CASE WHEN i <= 40 THEN 'pending' WHEN i <= 45 THEN 'exporting' WHEN i %% 2 = 0 THEN 'exported' "
+        "ELSE 'skipped' END FROM generate_series(1, 30000) i",
+        {"start": START},
+    )
+    await db.execute("ANALYZE web_search_events")
+
+    root = json_object_from((await explain(db, EXPORT_STATUS, {}))["Plan"])
+
+    assert set(index_names(root)) == {"ix_web_search_events_export_pending"}
+    scans = list(event_scans(root))
+    assert scans
+    assert all(scan["Node Type"] != "Seq Scan" for scan in scans)
+    assert await web_search_event_dao.export_status() == {"pending": 40, "exporting": 5}

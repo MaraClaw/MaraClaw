@@ -59,9 +59,6 @@ def schemas() -> dict[str, JsonObject]:
             {
                 "pending",
                 "exporting",
-                "exported",
-                "skipped",
-                "last_exported_at",
                 "export_enabled",
                 "include_raw",
                 "capture_enabled",
@@ -98,14 +95,6 @@ def test_analytics_openapi_distinguishes_required_nullable_strings(
     assert variants == [{"type": "string"}, {"type": "null"}]
 
 
-def test_analytics_openapi_describes_export_datetime_string_and_null(schemas: dict[str, JsonObject]) -> None:
-    # Given the DAO's driver-dependent timestamp representation.
-    # When inspecting the HTTP timestamp contract.
-    field = json_object_from(json_object_from(schemas["export-status"]["properties"])["last_exported_at"])
-    # Then datetime strings, opaque legacy strings and explicit null remain supported.
-    assert field["anyOf"] == [{"type": "string", "format": "date-time"}, {"type": "string"}, {"type": "null"}]
-
-
 @pytest.mark.parametrize(
     ("path", "types"),
     [
@@ -131,8 +120,6 @@ def test_analytics_openapi_describes_export_datetime_string_and_null(schemas: di
             {
                 "pending": "integer",
                 "exporting": "integer",
-                "exported": "integer",
-                "skipped": "integer",
                 "export_enabled": "boolean",
                 "include_raw": "boolean",
                 "capture_enabled": "boolean",

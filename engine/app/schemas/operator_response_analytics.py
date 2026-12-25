@@ -59,9 +59,6 @@ class SearchAnalyticsExportStatusPayload(SearchAnalyticsExportStatusProjection, 
 class SearchAnalyticsExportStatus(SearchAnalyticsExportConfig):
     pending: int
     exporting: int
-    exported: int
-    skipped: int
-    last_exported_at: datetime | str | None
 
 
 type SearchAnalyticsSummaryPassthrough = SearchAnalyticsSummary

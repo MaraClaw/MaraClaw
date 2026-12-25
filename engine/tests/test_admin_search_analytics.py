@@ -41,7 +41,7 @@ async def test_summary_and_trending_scope(monkeypatch: pytest.MonkeyPatch) -> No
             return [trending_query_projection()]
 
         async def export_status(self):
-            return {"pending": 1, "exporting": 0, "exported": 0, "skipped": 3, "last_exported_at": None}
+            return {"pending": 1, "exporting": 0}
 
     monkeypatch.setattr(api, "web_search_event_dao", FakeDao())
     monkeypatch.setattr(

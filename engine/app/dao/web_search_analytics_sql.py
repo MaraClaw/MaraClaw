@@ -54,6 +54,12 @@ TRENDING = (
     f"FROM web_search_events WHERE {RANGE} AND query_normalized <> '' "
     "GROUP BY query_hash, query_normalized, kind "
 )
+# The WHERE repeats the condition of ix_web_search_events_export_pending, without which that index is not used.
+EXPORT_STATUS = (
+    "SELECT count(*) FILTER (WHERE export_state = 'pending') AS pending, "
+    "count(*) FILTER (WHERE export_state = 'exporting') AS exporting "
+    "FROM web_search_events WHERE export_state IN ('pending', 'exporting')"
+)
 
 # Only grouped rows are shared. Event ranges remain available to the planner for
 # tenant-selective access; no event-sized CTE is forced into a materialized spool.

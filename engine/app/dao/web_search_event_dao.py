@@ -18,6 +18,7 @@ from app.dao.base import BaseDAO
 from app.dao.web_search_analytics_sql import (
     DASHBOARD,
     DASHBOARD_ADAPTER,
+    EXPORT_STATUS,
     KINDS,
     ORGS,
     SUMMARY,
@@ -226,29 +227,12 @@ class WebSearchEventDAO(BaseDAO[WebSearchEventRecord]):
 
     async def export_status(self) -> SearchAnalyticsExportStatusProjection:
         async with self.session() as db:
-            row = await db.fetchone(
-                "SELECT "
-                "count(*) FILTER (WHERE export_state = 'pending') AS pending, "
-                "count(*) FILTER (WHERE export_state = 'exporting') AS exporting, "
-                "count(*) FILTER (WHERE export_state = 'exported') AS exported, "
-                "count(*) FILTER (WHERE export_state = 'skipped') AS skipped, "
-                "max(exported_at) AS last_exported_at "
-                "FROM web_search_events"
-            )
+            row = await db.fetchone(EXPORT_STATUS)
         if row is None:
-            return {
-                "pending": 0,
-                "exporting": 0,
-                "exported": 0,
-                "skipped": 0,
-                "last_exported_at": None,
-            }
+            return {"pending": 0, "exporting": 0}
         return {
             "pending": int_from_row(row.get("pending")),
             "exporting": int_from_row(row.get("exporting")),
-            "exported": int_from_row(row.get("exported")),
-            "skipped": int_from_row(row.get("skipped")),
-            "last_exported_at": row.get("last_exported_at"),
         }
 
     async def summary(
