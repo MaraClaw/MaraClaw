@@ -91,18 +91,8 @@ def content_hash(content: str | None) -> str:
 
 
 def normalize_workspace_path(path: str) -> str:
-    """Normalize a workspace path without allowing absolute traversal."""
-    clean = (path or "").replace("\\", "/").strip().lstrip("/")
-    parts: list[str] = []
-    for part in clean.split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if parts:
-                _ = parts.pop()
-            continue
-        parts.append(part)
-    return "/".join(parts)
+    """Normalize a workspace path without allowing absolute traversal; it names the same file as its storage key."""
+    return normalize_storage_key(path)
 
 
 async def cleanup_expired_locks() -> None:
