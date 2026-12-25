@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { expect as playwrightExpect } from '@playwright/test'
 
-import { actorId, event, flush, tenantId } from './admin-audit-browser-harness.mjs'
+import { actorId, errorToast, event, flush, tenantId } from './admin-audit-browser-harness.mjs'
 
 const expect = playwrightExpect.configure({ timeout: 15_000 })
 const firstCursor = 'opaque+/=&page=2'
@@ -89,7 +89,10 @@ export async function runPagingScenarios({ scenario, capture }) {
     state.status = result === 'invalid-cursor' ? 400 : 200; state.nextCursor = null
     await page.getByRole('button', { name: 'Older', exact: true }).click()
     if (result === 'empty') await expect(page.getByRole('heading', { name: '0 recent events' })).toBeVisible()
-    else await expect(page.getByRole('alert')).toBeVisible()
+    else {
+      await expect(errorToast(page)).toContainText(result === 'malformed' ? 'Could not load recent activity.' : 'Invalid cursor')
+      await expect(page.getByRole('alert')).toContainText('refresh activity to restart')
+    }
     await expect(page.getByRole('button', { name: 'Older', exact: true })).toBeDisabled()
     await capture(page, `paging-recovery-${result}`)
     state.status = 200; state.result = [{ ...event, action: 'recovered.root' }]
@@ -122,6 +125,7 @@ export async function runPagingScenarios({ scenario, capture }) {
     pending.gate.resolve(); await pending.delivered.promise; await flush(page)
     await expect(page.getByRole('heading', { name: 'retired.older', exact: true })).toHaveCount(0)
     await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(errorToast(page)).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Back', exact: true })).toBeDisabled()
   })
 }

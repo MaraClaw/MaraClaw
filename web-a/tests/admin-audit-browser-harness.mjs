@@ -161,6 +161,9 @@ export async function createHarness() {
   return { base, scenario, capture, close }
 }
 
+// Request failures are toasts; `alert` holds only what stays on the page (field errors, the retry card).
+export const errorToast = (page) => page.locator('[data-sonner-toast][data-type="error"]')
+
 export async function flush(page) {
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
 }
