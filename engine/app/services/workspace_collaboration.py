@@ -398,11 +398,9 @@ async def move_workspace_path(
         destination_normalized = normalize_workspace_path(f"{destination_normalized}/{Path(source_normalized).name}")
         destination_key = normalize_storage_key(f"{agent_id}/{destination_normalized}")
 
-    if source_normalized == destination_normalized:
+    if source_key == destination_key:
         return WorkspaceWriteResult(False, source_normalized, "Source and destination are the same")
-    if source_is_dir and (
-        destination_normalized == source_normalized or destination_normalized.startswith(source_normalized + "/")
-    ):
+    if source_is_dir and destination_key.startswith(source_key + "/"):
         return WorkspaceWriteResult(False, source_normalized, "Cannot move a folder into itself")
 
     if enforce_human_lock and actor_type != "user":
