@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
 
 from app.records.agent import AgentRecord
@@ -18,9 +19,14 @@ def mint_openclaw_gateway_key() -> tuple[str, str]:
 
 
 def write_gateway_api_key(agent: AgentRecord, raw_key: str) -> None:
-    """Write the one-time key into the bind-mounted agent dir for the guest."""
+    """Write the one-time key into the bind-mounted agent dir for the guest.
+
+    A link the guest planted there is refused with ``OSError``: followed, it would give the key to another agent.
+    """
     agent_dir = agent_manager._agent_dir(agent.id)
     agent_dir.mkdir(parents=True, exist_ok=True)
-    path = agent_dir / GATEWAY_KEY_FILENAME
-    path.write_text(raw_key.strip(), encoding="utf-8")
-    path.chmod(0o600)
+    fd = os.open(agent_dir / GATEWAY_KEY_FILENAME, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        _ = stream.write(raw_key.strip())
