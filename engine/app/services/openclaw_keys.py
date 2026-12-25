@@ -24,11 +24,3 @@ def write_gateway_api_key(agent: AgentRecord, raw_key: str) -> None:
     path = agent_dir / GATEWAY_KEY_FILENAME
     path.write_text(raw_key.strip(), encoding="utf-8")
     path.chmod(0o600)
-
-
-def read_gateway_api_key(agent: AgentRecord) -> str | None:
-    path = agent_manager._agent_dir(agent.id) / GATEWAY_KEY_FILENAME
-    if not path.is_file():
-        return None
-    value = path.read_text(encoding="utf-8").strip()
-    return value or None
