@@ -3609,6 +3609,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_do
 
 -- Idempotency key of a task started from a chat (the same message never starts two); NULL for every other task.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tasks_origin_key ON tasks (origin_key) WHERE origin_key IS NOT NULL$ddl$);
+-- Serves ON DELETE SET NULL when chats are deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_origin_session_id
+    ON tasks (origin_session_id) WHERE origin_session_id IS NOT NULL$ddl$);
 
 -- One row per accepted chat `/goal` command, keyed like the task a start creates. It is inserted in the transaction that
 -- accepts the message, held by that process (claim_token + lease_expires_at), and records each step before the next:
