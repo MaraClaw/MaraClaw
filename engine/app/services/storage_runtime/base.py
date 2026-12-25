@@ -102,7 +102,10 @@ class ConditionalWriteResult:
 
 
 def deleted_result(key: str) -> ConditionalWriteResult:
-    """A batch delete's answer for a key that is now gone."""
+    """A delete's answer for a key that is now gone.
+
+    Nothing reads the key again first: a request that fails after the delete landed would report it as failed.
+    """
     return ConditionalWriteResult(ok=True, current_version=StorageVersion(key=key, exists=False, is_dir=False))
 
 
@@ -483,9 +486,10 @@ class StorageBackend:
                 return ConditionalWriteResult(ok=True, current_version=current)
             if condition.version_token is not None and current.token != condition.version_token:
                 return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
-        if current.exists:
-            await self.delete(key)
-        return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
+        if not current.exists:
+            return ConditionalWriteResult(ok=True, current_version=current)
+        await self.delete(key)
+        return deleted_result(current.key)
 
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
         """Delete each key only while it still holds its listed version; one result per key, keyed by storage key.
