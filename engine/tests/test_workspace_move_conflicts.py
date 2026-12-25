@@ -232,6 +232,29 @@ async def test_a_draft_that_changes_after_the_copy_is_left_alone_and_the_copy_is
     assert (published["before_content"], published["after_content"]) == ("yesterday's report", "the draft")
 
 
+async def test_a_copy_is_recorded_when_storage_fails_while_its_source_is_removed(
+    workspace: Callable[[dict[str, bytes]], Workspace], effects: Effects
+):
+    world = workspace({DRAFT: b"the draft", REPORT: b"yesterday's report"})
+
+    async def storage_stops_answering() -> None:
+        raise OSError("connection reset")
+
+    world.storage.rivals["delete"] = storage_stops_answering
+
+    result = await world.move(overwrite=True)
+
+    assert result.ok is False
+    assert "did not confirm" in result.message
+    assert (DRAFT in result.message, REPORT in result.message) == (True, True)
+    assert world.held == {DRAFT: b"the draft", REPORT: b"the draft"}
+    assert effects.operations == [(REPORT, "move_destination")]
+    # The source may be gone, so both paths are dropped from the context cache.
+    assert effects.invalidated == [(DRAFT, REPORT)]
+    [published] = effects.revisions
+    assert (published["before_content"], published["after_content"]) == ("yesterday's report", "the draft")
+
+
 @pytest.mark.parametrize("guest_change", ["same_stamp", "folder", "link", "new", "new_link", "none"])
 async def test_guest_draft_changed_before_finalization_is_not_removed_with_the_remote_source(
     workspace: Callable[[dict[str, bytes]], Workspace],

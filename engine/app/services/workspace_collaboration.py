@@ -15,6 +15,7 @@ from itertools import batched
 from pathlib import Path
 from typing import assert_never
 
+from app.core.logging import logger
 from app.dao.workspace_dao import workspace_edit_lock_dao, workspace_file_revision_dao
 from app.records.workspace import WorkspaceEditLockRecord, WorkspaceFileRevisionRecord
 from app.services.storage import get_storage_backend, normalize_storage_key
@@ -503,15 +504,21 @@ async def move_workspace_path(
                 case SourceFate.CHANGED:
                     touched = (destination_normalized,)
                     left = f"{source_normalized} was not removed because it changed after it was copied"
+                case SourceFate.UNCONFIRMED:
+                    left = (
+                        f"storage did not confirm that {source_normalized} was removed. "
+                        "Check both files before trying again"
+                    )
                 case _:
                     assert_never(published.source)
             if left:
+                cause = "Storage failed" if published.source is SourceFate.UNCONFIRMED else "Conflict detected"
                 failure = WorkspaceWriteResult(
                     False,
                     source_normalized,
                     (
-                        f"Conflict detected while finalizing move for {source_normalized}: {destination_normalized} "
-                        f"now holds the copy, and {left}"
+                        f"{cause} while finalizing move for {source_normalized}: {destination_normalized} now holds "
+                        f"the copy, and {left}"
                     ),
                 )
         case _:
@@ -549,6 +556,7 @@ class SourceFate(Enum):
     REMOVED = auto()
     COPY_STAYED = auto()
     CHANGED = auto()
+    UNCONFIRMED = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,8 +619,16 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
         if not copied.destination_conflict:
             return WorkspaceWriteResult(False, move.source, f"Conflict detected while moving {move.source}")
         return _replace_conflict(move.destination) if move.overwrite else _destination_exists(move.destination)
-    removed = (await storage.delete_batch_if_match([source_version]))[move.source_key]
-    source = SourceFate.REMOVED if removed.ok else SourceFate.COPY_STAYED if removed.copy_stayed else SourceFate.CHANGED
+    try:
+        removed = (await storage.delete_batch_if_match([source_version]))[move.source_key]
+    except Exception as error:
+        # The destination is published by now, so the caller still records what it held before.
+        logger.error(f"Move left {move.source_key} unsettled: {type(error).__name__}: {error}")
+        source = SourceFate.UNCONFIRMED
+    else:
+        source = (
+            SourceFate.REMOVED if removed.ok else SourceFate.COPY_STAYED if removed.copy_stayed else SourceFate.CHANGED
+        )
     return FileMove(source_before, destination_before, destination_after, source)
 
 
