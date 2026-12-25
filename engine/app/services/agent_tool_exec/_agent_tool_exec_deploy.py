@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+import anyio
 from httpx import Response
 
 from app.core.json_types import (
@@ -64,11 +65,12 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
         return "❌ Vercel Access Token is not configured. Please paste your token in the tool settings."
 
     headers = {"Authorization": f"Bearer {token}"}
-    source_dir_path = ws / source_dir_arg.lstrip("/")
-    if not source_dir_path.exists() or not source_dir_path.is_dir():
-        source_dir_path = agent_tools.WORKSPACE_ROOT / str(agent_id) / source_dir_arg.lstrip("/")
-        if not source_dir_path.exists() or not source_dir_path.is_dir():
-            return f"❌ Source directory '{source_dir_arg}' does not exist in workspace."
+    agent_root = Path(await anyio.Path(ws).resolve())
+    source_dir_path = Path(await anyio.Path(agent_root / source_dir_arg.lstrip("/")).resolve())
+    if not source_dir_path.is_relative_to(agent_root):
+        return "❌ Access denied: source directory is outside the workspace"
+    if not await anyio.Path(source_dir_path).is_dir():
+        return f"❌ Source directory '{source_dir_arg}' does not exist in workspace."
 
     async with _httpx_client(timeout=60.0) as client:
         try:
