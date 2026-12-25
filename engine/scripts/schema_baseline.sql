@@ -3153,6 +3153,9 @@ CREATE TABLE IF NOT EXISTS personal_busy_notices (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_busy_notices_cooldown
     ON personal_busy_notices (transcript_session_id, config_id, created_at DESC)$ddl$);
+-- Serves ON DELETE CASCADE from agents.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_busy_notices_agent_id
+    ON personal_busy_notices (agent_id)$ddl$);
 
 -- One row per native receipt outcome. The identity is the EXISTING composite receipt key (no second dedupe
 -- authority). Accepted members keep their original text and transcript link; rejections retain no body.
