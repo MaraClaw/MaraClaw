@@ -1681,6 +1681,10 @@ CREATE TABLE IF NOT EXISTS agent_agent_relationships (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_agent_relationships_agent_id ON agent_agent_relationships (agent_id)$ddl$);
 
+-- Serves ON DELETE CASCADE from the target agent.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_agent_relationships_target_agent_id
+    ON agent_agent_relationships (target_agent_id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS agent_focus_items (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
