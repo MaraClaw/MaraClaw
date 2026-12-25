@@ -989,7 +989,8 @@ class AgentManager:
         An environment-only restart reconciles saved MCP config even without rehydration.
         A subscription login the state holds stale is replaced by the doctor (see ``_replace_stale_logins``); a doctor
         that fails while the guest had a login for every provider it should replace leaves it the login it had and the
-        start goes on, but a login the state lacked still fails the start.
+        start goes on, but a login the state lacked still fails the start. When the login cannot even be handed over,
+        because the guest left a link in its way, the start goes on with what the state holds.
         Returns container_id or None if Docker not available. The new guest is only ``creating``: its caller
         publishes ``running`` once the current boot's bootstrap event and readiness are proven.
         """
@@ -1492,7 +1493,14 @@ class AgentManager:
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             pending = self._pending_oauth_providers(agent.id, models.primary, models.fallback)
-            self._sync_guest_oauth(agent_dir, pending, models.primary, models.fallback)
+            try:
+                self._sync_guest_oauth(agent_dir, pending, models.primary, models.fallback)
+            except OSError as exc:
+                # The previous guest is gone by now, and only a running guest can remove a link it planted in the way.
+                logger.error(
+                    "[OpenClaw] guest {} starts without its subscription login: {}", agent.id, type(exc).__name__
+                )
+                self._remove_oauth_handoff(agent_dir)
             _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
                 primary=models.primary,
                 fallback=models.fallback,
