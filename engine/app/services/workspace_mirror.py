@@ -57,7 +57,7 @@ from app.services.workspace_mirror_plan import (
     freeze_reason,
     mass_delete,
 )
-from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile, in_scope, is_shareable
+from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile, is_shareable
 from app.services.workspace_mirror_sides import (
     RemoteListings,
     ScanCut,
@@ -67,6 +67,7 @@ from app.services.workspace_mirror_sides import (
     moment,
     plan,
     recorded_count,
+    rows_out_of_scope,
     stores_nothing,
 )
 
@@ -248,7 +249,9 @@ async def _reconcile(
         report.scan_cut = True
         logger.debug(f"Workspace mirror of agent {agent_id} paused its walk of the guest tree in pass {sides.passes}")
         return
-    recorded = recorded_count(sides.manifest, generation)
+    filtered = sides.local.keys() | sides.remote.keys()
+    outside = rows_out_of_scope(sides.manifest, filtered)
+    recorded = recorded_count(sides.manifest, generation, outside)
     if recorded > 0 and not sides.remote:
         report.remote_missing_guarded = True
         logger.warning(
@@ -256,8 +259,8 @@ async def _reconcile(
             "recorded there; it holds the whole pass rather than read a wrong or wiped bucket as deletes"
         )
         return
-    paths = sorted(rel for rel in sides.local.keys() | sides.remote.keys() | sides.manifest.keys() if in_scope(rel))
-    stale = {rel for rel, entry in sides.manifest.items() if entry.generation != generation or not in_scope(rel)}
+    paths = sorted((filtered | sides.manifest.keys()) - outside)
+    stale = {rel for rel, entry in sides.manifest.items() if entry.generation != generation or rel in outside}
     now_ns = _wall_clock_ns()
     frozen = await frozen_paths(agent_dir, sides, paths)
     # A skill folder whose replacement is unfinished is neither side's change: its files are never pulled, pushed or deleted.
@@ -464,7 +467,11 @@ async def _sync_one(agent_id: UUID, agent_dir: Path, store: StorageBackend, rel:
     manifest = await workspace_mirror_entry_dao.list_for_agent(agent_id)
     entry = manifest.get(rel)
     base = entry if entry is not None and entry.generation == generation else None
-    if remote is None and recorded_count(manifest, generation) > 0 and await stores_nothing(store, agent_id):
+    if (
+        remote is None
+        and recorded_count(manifest, generation, rows_out_of_scope(manifest, {rel})) > 0
+        and await stores_nothing(store, agent_id)
+    ):
         raise MirrorBusyError(f"Storage lists nothing for agent {agent_id} although the mirror recorded files there")
     now_ns = _wall_clock_ns()
     reason = freeze_reason(local, remote, base, now_ns=now_ns, settle_local=False)

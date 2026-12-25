@@ -18,7 +18,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.workspace_mirror_entry_dao import workspace_mirror_entry_dao
 from app.records.agent import AgentRecord
 from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
-from app.services import workspace_mirror
+from app.services import workspace_mirror, workspace_mirror_sides
 from app.services.storage_runtime import facade
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
@@ -115,6 +115,19 @@ class Mirror:
 
     def downloads(self, rel: str) -> int:
         return self.world.s3.state.count("GET", self.key(rel))
+
+
+def recorded_scope_checks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every path a pass runs the scope rule on from now on; the walk of the guest tree holds its own reference."""
+    checked: list[str] = []
+    rule = workspace_mirror_sides.in_scope
+
+    def recorded(rel: str) -> bool:
+        checked.append(rel)
+        return rule(rel)
+
+    monkeypatch.setattr(workspace_mirror_sides, "in_scope", recorded)
+    return checked
 
 
 def sha256_hex(data: bytes) -> str:

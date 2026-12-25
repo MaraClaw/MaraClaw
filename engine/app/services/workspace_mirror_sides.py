@@ -126,6 +126,8 @@ class RemoteListings:
 class Sides:
     """The guest's files, storage's objects and the manifest of one agent, as one pass gathered them.
 
+    `local` and `remote` hold only in-scope paths: each one passed `in_scope` or is a name from `ROOT_FILES`. A pass
+    relies on this and does not check them again. `manifest` can hold other paths, which an older scope recorded.
     `listing` is the storage side as the pass may keep it for the next one: `None` when it cannot stand for a stamp.
     `passes` and `restarts` are the guest walk's: the passes it took to reach the end and how often it started over.
     """
@@ -163,12 +165,17 @@ def moment(now_ns: int) -> datetime:
     return datetime.fromtimestamp(now_ns / 1_000_000_000, UTC)
 
 
-def recorded_count(manifest: dict[str, WorkspaceMirrorEntryRecord], generation: UUID) -> int:
+def rows_out_of_scope(manifest: dict[str, WorkspaceMirrorEntryRecord], filtered: Collection[str]) -> set[str]:
+    """Manifest paths outside the mirror's scope; a path in `filtered` is known to be in scope and is not checked."""
+    return {rel for rel in manifest if rel not in filtered and not in_scope(rel)}
+
+
+def recorded_count(manifest: dict[str, WorkspaceMirrorEntryRecord], generation: UUID, outside: Collection[str]) -> int:
     """In-scope paths of this generation the manifest saw in storage: what an empty listing would call deleted."""
     return sum(
         1
         for rel, entry in manifest.items()
-        if entry.generation == generation and entry.remote_etag is not None and in_scope(rel)
+        if entry.generation == generation and entry.remote_etag is not None and rel not in outside
     )
 
 
