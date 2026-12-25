@@ -82,6 +82,23 @@ def test_credential_scrub_removes_the_last_good_copy_of_the_guest_config(
     assert not (root / "openclaw.json.last-good").exists()
 
 
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("folder", ["", "credentials", "agents/main/agent"])
+def test_credential_scrub_removes_what_an_interrupted_write_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free: bool, folder: str
+) -> None:
+    # Given a config or login write of the engine that stopped before it replaced the file.
+    root = tmp_path / str(uuid4())
+    (root / folder).mkdir(parents=True)
+    left = root / folder / ".mirror-0123456789abcdef"
+    left.write_text('{"env": {"SOURCE_API_KEY": "secret"}}', encoding="utf-8")
+    monkeypatch.setattr(credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / root.name / "k")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(root, free=free, source_tool_names=frozenset())
+    # Then the staged copy is gone.
+    assert not left.exists()
+
+
 def test_credential_cleanup_refuses_symlinked_parent(tmp_path: Path) -> None:
     # Given guest storage reached through a symlink to someone else's directory.
     real = tmp_path / "real"

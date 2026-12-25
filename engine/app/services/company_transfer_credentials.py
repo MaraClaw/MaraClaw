@@ -74,6 +74,10 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         "openclaw.json.*",
         "agents/main/agent/auth-profiles.json.*",
         "credentials/oauth.json.*",
+        # The staged copy of the three files above, left by an engine that stopped before it replaced one.
+        ".mirror-*",
+        "agents/main/agent/.mirror-*",
+        "credentials/.mirror-*",
         "state/openclaw.sqlite.pre-startup-migration-*.bak",
         # The copies OpenClaw makes before it converges a new build still hold the profile rows the live databases
         # lose below.
