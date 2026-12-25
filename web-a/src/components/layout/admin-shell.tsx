@@ -6,6 +6,7 @@ import { MaraClawLogo } from '@/components/brand/maraclaw-logo'
 import { NavIcon, type NavIconName } from '@/components/layout/nav-icon'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { useTranslation } from '@/hooks/use-translation'
+import { revealInRail } from '@/lib/reveal-in-rail'
 import type { PlainMessageKey } from '@/lib/translations'
 import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
@@ -200,13 +201,8 @@ export function AdminShell() {
   const { pathname } = useLocation()
   const mobileNav = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
-    const rail = mobileNav.current
     const activePath = navItems.find((item) => matchesNavItem(item, pathname))?.to
-    const active = rail?.querySelector<HTMLAnchorElement>(`[aria-current="page"][href="${activePath}"]`)
-    if (!rail || !active || rail.clientWidth === 0) return
-    const bounds = rail.getBoundingClientRect()
-    const target = active.getBoundingClientRect()
-    rail.scrollLeft += Math.max(0, target.right - bounds.right) + Math.min(0, target.left - bounds.left)
+    revealInRail(mobileNav.current, `[aria-current="page"][href="${activePath}"]`)
   }, [pathname])
   const section = navItems.find((item) => matchesNavItem(item, pathname))
   useEffect(() => {
