@@ -13,14 +13,19 @@ class GatewayMessageDeliveryDAO(BaseDAO[GatewayMessageRecord]):
     async def delivered_dispatch_page(
         self, limit: int, *, after: tuple[datetime, UUID] | None = None
     ) -> tuple[list[GatewayMessageRecord], tuple[datetime, UUID] | None]:
-        """Page delivered rows whose reply binding still belongs to the agent's current owner and tenant."""
+        """Page delivered rows whose reply binding still belongs to the agent's current owner and tenant.
+
+        Nearly every binding does, but the planner expects those conditions to leave one row, which made it read and sort
+        every binding for one page. ``OFFSET 0`` hides them from it, so the page walks
+        ``ix_gateway_messages_delivered_order`` and checks one binding per row.
+        """
         after_time, after_id = after or _DISPATCH_START
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list('g')} FROM gateway_messages g "
-                "JOIN agents a ON a.id = g.agent_id "
-                "JOIN openclaw_reply_bindings b ON b.id = g.reply_binding_id AND b.agent_id = g.agent_id "
+                "CROSS JOIN LATERAL (SELECT FROM agents a JOIN openclaw_reply_bindings b ON b.agent_id = a.id "
                 "AND b.owner_id = a.creator_id AND b.tenant_id IS NOT DISTINCT FROM a.tenant_id "
+                "WHERE a.id = g.agent_id AND b.id = g.reply_binding_id OFFSET 0) current_binding "
                 "WHERE g.status = 'delivered' AND g.reply_binding_id IS NOT NULL "
                 "AND (g.created_at, g.id) > (%(after_time)s, %(after_id)s) "
                 "ORDER BY g.created_at, g.id LIMIT %(limit)s",
