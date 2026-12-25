@@ -2371,11 +2371,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 	FOREIGN KEY(participant_id) REFERENCES participants (id)
 );
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_conversation_id ON chat_messages (conversation_id)$ddl$);
-
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_created_at ON chat_messages (created_at)$ddl$);
-
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_agent_id ON chat_messages (agent_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_conv_created_id ON chat_messages (conversation_id, created_at DESC, id DESC)$ddl$);
 
@@ -2385,8 +2381,8 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_mes
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_user_id ON chat_messages (user_id)$ddl$);
 
 -- Serves agent-scoped conversation reads (list_recent, list_for_agent_conversation) in created_at order.
--- Add no dependency statistics on (agent_id, conversation_id): the planner costs a BitmapAnd of the single-column
--- indexes as if they were independent, so an accurate estimate makes it sort the whole conversation instead.
+-- The table has no index on agent_id or conversation_id alone, and should get none: the planner combined the two with
+-- a BitmapAnd and sorted the whole conversation.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_messages_agent_conv_created ON chat_messages (agent_id, conversation_id, created_at DESC)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_messages_submission
@@ -4515,5 +4511,10 @@ BEGIN
         WHERE source_channel IN ('zalo', 'zalo-bot');
     END IF;
 END $$;
+
+-- Retired indexes: other indexes of their tables serve the same lookups. DROP INDEX locks the whole table until this
+-- run commits, so these calls stay the last statements of the file.
+SELECT pg_temp.baseline_drop_index('ix_chat_messages_conversation_id');
+SELECT pg_temp.baseline_drop_index('ix_chat_messages_agent_id');
 
 COMMIT;
