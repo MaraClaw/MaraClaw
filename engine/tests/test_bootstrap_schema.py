@@ -113,6 +113,7 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_org_members_user_tenant",
         "ix_whatsapp_personal_sends_in_flight",
         "ix_zalo_personal_sends_in_flight",
+        "ix_zalo_personal_media_sends_in_flight",
         "ix_personal_burst_inputs_chat_message_id",
         "ix_personal_burst_inputs_notice_id",
         "ix_personal_burst_batches_agent_id",

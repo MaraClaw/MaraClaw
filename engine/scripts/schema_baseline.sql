@@ -4282,6 +4282,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
     ON zalo_personal_media_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_personal_media_sends_message
     ON zalo_personal_media_sends(account_id,message_id) WHERE message_id IS NOT NULL$ddl$);
+-- Serves `reaped`, the drain check `has_unsettled` and `pending_media`; only sends in flight are in it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_media_sends_in_flight
+    ON zalo_personal_media_sends (config_id, claim_token) WHERE state='dispatch_started'$ddl$);
 -- Kanban boards of a company (tenants.boards_enabled turns the feature on); version moves on every write to a board or anything on it.
 -- key names the board's tickets (ROAD-12); last_ticket_number is the highest number given out, so a deleted ticket's is not used again.
 CREATE TABLE IF NOT EXISTS boards (
