@@ -16,7 +16,7 @@ const RenewalReviewPanel = retryingLazy(() => import('@/pages/organization-renew
 const CapacityPaymentSettingsSection = retryingLazy(() => import('@/pages/capacity-payment-settings').then((module) => module.CapacityPaymentSettingsSection))
 
 const sections = [
-  { id: 'transfers', label: 'Organization transfers', icon: 'users' },
+  { id: 'transfers', label: 'Organization transfers', icon: 'transfers' },
   { id: 'capacity', label: 'Extra accounts and agents', icon: 'analytics' },
   { id: 'admissions', label: 'Organization admissions', icon: 'companies' },
   { id: 'renewals', label: 'Organization renewals', icon: 'analytics' },

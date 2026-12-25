@@ -23,6 +23,7 @@ const ICON_NAMES = [
   'tools',
   'account',
   'settings',
+  'transfers',
   'keys',
   'analytics',
 ] as const
