@@ -20,7 +20,7 @@ from app.services.storage_runtime.quota_conditional import Payload, absent_is_cr
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.s3_connection import S3Client
-from app.services.storage_runtime.s3_types import client_error_response
+from app.services.storage_runtime.s3_types import client_error_response, mapping_items
 from app.services.storage_runtime.upload_source import UploadSource
 
 if TYPE_CHECKING:
@@ -109,6 +109,16 @@ class GCSStorageBackend(S3StorageBackend):
     @override
     def _read_client_or_raise(self) -> S3Client:
         return self._gcs_client()
+
+    @override
+    async def _object_exists(self, key: str) -> bool:
+        """Answered by a listing, not a HEAD: the GCS client retries listings but sends ``head_object`` once."""
+        object_key = self._object_key(key)
+        client = self._read_client_or_raise()
+        response = await self.lane.run(
+            partial(client.list_objects_v2, Bucket=self.bucket, Prefix=object_key, MaxKeys=1)
+        )
+        return any(item.get("Key") == object_key for item in mapping_items(response.get("Contents")))
 
     @override
     def _can_carry(self, etag: str) -> bool:

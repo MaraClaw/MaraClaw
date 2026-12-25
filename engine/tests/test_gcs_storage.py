@@ -184,6 +184,19 @@ def snapshot_key() -> tuple[str, str]:
     return parent, f"{parent}/object.bin"
 
 
+async def test_existence_checks_use_the_retried_listing(gcs: FakeGCS, storage: StorageBackend) -> None:
+    parent, key = snapshot_key()
+    _ = await storage.create_bytes_if_absent(key, b"data")
+    missing = f"{parent}/missing.bin"
+    gcs.sent.clear()
+
+    stored = (await storage.exists(key), await storage.is_file(key))
+    absent = (await storage.exists(missing), await storage.is_file(missing))
+
+    assert (stored, absent) == ((True, True), (False, False))
+    assert [call.kind for call in gcs.sent] == ["list"] * 4
+
+
 @pytest.mark.parametrize("data", PAYLOADS.values(), ids=PAYLOADS)
 async def test_create_list_stat_and_download_name_one_generation_and_the_exact_bytes(
     gcs: FakeGCS, storage: StorageBackend, tmp_path: Path, data: bytes
