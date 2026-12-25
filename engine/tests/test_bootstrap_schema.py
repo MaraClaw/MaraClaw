@@ -111,6 +111,7 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_identities_email_lower",
         "ix_skill_files_skill_path",
         "ix_org_members_user_tenant",
+        "ix_whatsapp_personal_sends_in_flight",
         "ix_personal_burst_inputs_chat_message_id",
         "ix_personal_burst_inputs_notice_id",
         "ix_personal_burst_batches_agent_id",

@@ -2169,6 +2169,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp
 -- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_sends_finished_at
     ON whatsapp_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
+-- Serves `reaped` when a bridge has ended; only sends in flight are in it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_sends_in_flight
+    ON whatsapp_personal_sends (config_id, claim_token) WHERE state='dispatch_started'$ddl$);
 
 -- Personal Zalo reservations intentionally survive agent/config deletion until physical child reap.
 CREATE TABLE IF NOT EXISTS zalo_personal_connections (
