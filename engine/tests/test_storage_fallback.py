@@ -801,6 +801,62 @@ async def test_unpromoted_conditional_delete_of_a_local_only_key_compares_the_le
     assert not (tmp_path / "primary" / KEY).exists()
 
 
+@pytest.mark.parametrize("batched", [False, True])
+async def test_a_link_the_guest_swaps_in_during_a_delete_stays_and_the_delete_still_answers(
+    tmp_path: Path, batched: bool
+):
+    beside = f"{KEY}.bak"
+
+    class SwappedDuringDelete(MemoryStorageBackend):
+        @override
+        async def delete(self, key: str) -> None:
+            await super().delete(key)
+            if key == KEY:
+                (tmp_path / KEY).unlink()
+                (tmp_path / KEY).symlink_to(tmp_path / "elsewhere")
+
+    primary = SwappedDuringDelete({KEY: b"stored", beside: b"stored"})
+    legacy = LocalStorageBackend(str(tmp_path))
+    for key in (KEY, beside):
+        await legacy.write_bytes(key, b"legacy")
+    storage = FallbackStorageBackend(primary, legacy, promote=False)
+
+    if batched:
+        versions = [await storage.get_version(key) for key in (KEY, beside)]
+        results = await storage.delete_batch_if_match(versions)
+        assert results[beside].ok
+        assert not (tmp_path / beside).exists()
+    else:
+        results = {KEY: await storage.delete_if_match(KEY)}
+
+    assert (results[KEY].ok, results[KEY].conflict) == (False, True)
+    assert KEY not in primary.files
+    assert (tmp_path / KEY).is_symlink()
+
+
+async def test_a_local_only_file_removed_before_a_link_ends_its_batch_is_reported_as_deleted(tmp_path: Path):
+    first, second = f"{KEY}.1", f"{KEY}.2"
+
+    class SwappedDuringDelete(MemoryStorageBackend):
+        @override
+        async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+            answer = await super().delete_batch_if_match(versions)
+            (tmp_path / second).unlink()
+            (tmp_path / second).symlink_to(tmp_path / "elsewhere")
+            return answer
+
+    legacy = LocalStorageBackend(str(tmp_path))
+    for key in (first, second):
+        await legacy.write_bytes(key, b"legacy")
+    storage = FallbackStorageBackend(SwappedDuringDelete(), legacy, promote=False)
+
+    results = await storage.delete_batch_if_match([await storage.get_version(key) for key in (first, second)])
+
+    assert (results[first].ok, results[second].ok) == (True, False)
+    assert not (tmp_path / first).exists()
+    assert (tmp_path / second).is_symlink()
+
+
 async def test_promoting_fallback_conditional_write_with_a_legacy_token_still_conflicts_without_copying(
     tmp_path: Path,
 ):
