@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException
-from tests.bounded_read_fakes import RecordingStorage
+from tests.bounded_read_fakes import RecordingStorage, record_existence_questions
 
 from app.api import pages as pages_api
 from app.config import get_settings
@@ -113,6 +113,21 @@ async def test_render_page_serves_the_source_bytes_and_counts_one_view() -> None
     views.assert_awaited_once_with(page.id)
     assert storage.reads == [(key, get_settings().PUBLISHED_PAGE_MAX_BYTES, None)]
     assert storage.whole_reads == []
+
+
+@pytest.mark.asyncio
+async def test_render_page_asks_once_whether_the_source_is_a_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    page, gone = _page(), _page()
+    key, gone_key = f"{page.agent_id}/{page.source_path}", f"{gone.agent_id}/{gone.source_path}"
+    storage = RecordingStorage({key: b"<p>x</p>"})
+    asked = record_existence_questions(monkeypatch, storage)
+
+    _ = await _render(page, storage, AsyncMock())
+    with pytest.raises(HTTPException) as error:
+        await _render(gone, storage, AsyncMock())
+
+    assert (error.value.status_code, error.value.detail) == (404, "Source file no longer exists")
+    assert asked == [("is_file", key), ("is_file", gone_key)]
 
 
 @pytest.mark.asyncio

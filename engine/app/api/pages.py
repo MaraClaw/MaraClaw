@@ -46,7 +46,7 @@ async def render_page(short_id: str) -> HTMLResponse:
 
     storage = get_storage_backend()
     storage_key = normalize_storage_key(f"{page.agent_id}/{page.source_path}")
-    if not await storage.exists(storage_key) or not await storage.is_file(storage_key):
+    if not await storage.is_file(storage_key):
         raise HTTPException(status_code=404, detail="Source file no longer exists")
 
     try:
