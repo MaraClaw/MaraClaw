@@ -7,7 +7,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -146,10 +146,7 @@ async def test_sync_tasks_to_file_logs_and_swallows_write_failure(monkeypatch, t
     logger = FakeLogger()
     monkeypatch.setattr(tasks_tool, "logger", logger, raising=False)
 
-    def failing_write(_path, _text, *, encoding):
-        raise OSError("write failed")
-
-    monkeypatch.setattr(Path, "write_text", failing_write)
+    monkeypatch.setattr(tasks_tool, "write_contained_file", Mock(side_effect=OSError("write failed")))
 
     # When
     await tasks_tool._sync_tasks_to_file(uuid.uuid4(), tmp_path)
