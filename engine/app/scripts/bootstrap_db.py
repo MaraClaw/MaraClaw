@@ -5,6 +5,8 @@ organization admission provisioning, approval arguments and execution outcomes, 
 ``chat_history_changes.recorded_at``, ``users.membership_generation``, gateway report plan versions,
 workspace usage, trigger due times and scan observations, gateway delivery failures, workspace file revisions,
 primary workspace IDs, built-in avatars, and the replacement of the session list index),
+the removal of the retired indexes ``ix_chat_messages_conversation_id``, ``ix_chat_messages_agent_id``,
+``ix_chat_sessions_agent_id``, ``ix_chat_sessions_is_primary`` and ``ix_whatsapp_personal_agent``,
 plus the Telegram/Personal channel enum additions and the in-place Zalo connector rename. The trigger upgrade also
 backfills due times in this transaction.
 Schema errors are fatal, except lock timeouts and deadlocks: those retry the whole transaction a few times.
