@@ -11,7 +11,7 @@ const server = await createServer({ server: { host: '127.0.0.1', port: 0 } })
 await server.listen()
 const base = server.resolvedUrls.local[0]
 const admin = {
-  id: 'operator', identity_id: 'identity', email: 'operator@example.test', display_name: 'Operator',
+  id: '11111111-1111-4111-8111-111111111111', identity_id: '33333333-3333-4333-8333-333333333333', email: 'operator@example.test', display_name: 'Operator',
   avatar_url: null, role: 'platform_admin', is_platform_admin: true, tenant_id: null, title: null, primary_mobile: null,
   registration_source: null, is_active: true, email_verified: true, must_change_password: false, created_at: '2026-10-20T00:00:00Z',
 }
@@ -189,7 +189,7 @@ try {
     await expect(page.getByRole('button', { name: 'Retry this notice', exact: true })).toBeVisible()
     await page.reload()
     await expect(page.getByRole('button', { name: 'Retry this notice', exact: true })).toBeVisible()
-    state.user = { ...admin, id: 'other-operator' }
+    state.user = { ...admin, id: '44444444-4444-4444-8444-444444444444' }
     await page.reload()
     await expect(page.getByLabel('Title', { exact: true })).toHaveValue('')
     state.user = { ...admin }
@@ -242,7 +242,7 @@ try {
 
   for (const saved of ['{', '{"title":"Incomplete saved request"}']) await scenario({ name: `corrupt storage explicit recovery/${saved}` }, async (page, state) => {
     // Given: accessible storage contains an unreadable request, which must not be silently discarded.
-    await page.evaluate((value) => sessionStorage.setItem('maraclaw-admin-openclaw-update:operator', value), saved)
+    await page.evaluate(([id, value]) => sessionStorage.setItem(`maraclaw-admin-openclaw-update:${id}`, value), [admin.id, saved])
     await page.reload()
     await expect(page.getByRole('alert')).toBeVisible()
     await expect(page.getByLabel('Title', { exact: true })).toHaveCount(0)
