@@ -17,7 +17,7 @@ const CapacityPaymentSettingsSection = retryingLazy(() => import('@/pages/capaci
 
 const sections = [
   { id: 'transfers', label: 'Organization transfers', icon: 'transfers' },
-  { id: 'capacity', label: 'Extra accounts and agents', icon: 'analytics' },
+  { id: 'capacity', label: 'Extra accounts and agents', icon: 'capacity' },
   { id: 'admissions', label: 'Organization admissions', icon: 'companies' },
   { id: 'renewals', label: 'Organization renewals', icon: 'analytics' },
   { id: 'settings', label: 'Payment settings', icon: 'settings' },
