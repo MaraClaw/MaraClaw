@@ -20,6 +20,7 @@ from app.services.storage_runtime.quota_conditional import Payload, absent_is_cr
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.s3_connection import S3Client
+from app.services.storage_runtime.s3_create import written_result
 from app.services.storage_runtime.s3_types import client_error_response, mapping_items
 from app.services.storage_runtime.upload_source import UploadSource
 from app.services.storage_runtime.utils import normalize_storage_key
@@ -125,14 +126,14 @@ class GCSStorageBackend(S3StorageBackend):
     def _can_carry(self, etag: str) -> bool:
         return _is_generation(etag)
 
-    async def overwrite_if_generation(self, key: str, payload: Payload, generation: str) -> bool:
+    async def overwrite_if_generation(self, key: str, payload: Payload, generation: str) -> ConditionalWriteResult:
         """Overwrite ``key`` with one request the provider applies only while the object holds ``generation``.
 
-        ``False`` when it refused: the object changed, is gone, or no object can hold such a generation. Every other
+        A conflict when it refused: the object changed, is gone, or no object can hold such a generation. Every other
         failure raises, and the send is never replayed.
         """
         if not _is_generation(generation):
-            return False
+            return ConditionalWriteResult(ok=False, conflict=True)
         client = self._gcs_client()
         object_key = self._object_key(key)
         content_type = payload.content_type or "application/octet-stream"
@@ -157,12 +158,12 @@ class GCSStorageBackend(S3StorageBackend):
                     assert_never(body)
 
         try:
-            _ = await self.lane.run(send)
+            response = await self.lane.run(send)
         except ClientError as exc:
             if _refused(exc):
-                return False
+                return ConditionalWriteResult(ok=False, conflict=True)
             raise
-        return True
+        return written_result(key, len(body) if isinstance(body, bytes) else body.size, response)
 
     async def delete_if_generation(self, key: str, generation: str) -> bool:
         """Delete ``key`` with one request the provider applies only while the object holds ``generation``.
@@ -194,9 +195,8 @@ class GCSStorageBackend(S3StorageBackend):
         generation = _matched_generation(condition)
         if generation is None:
             return await super().write_bytes_if_match(key, data, condition=condition, content_type=content_type)
-        return await self._decided(
-            key, await self.overwrite_if_generation(key, Payload(data, content_type), generation)
-        )
+        written = await self.overwrite_if_generation(key, Payload(data, content_type), generation)
+        return written if written.ok else await self._changed_since(key)
 
     @override
     async def write_source_if_match(
@@ -211,9 +211,8 @@ class GCSStorageBackend(S3StorageBackend):
         generation = _matched_generation(condition)
         if generation is None:
             return await super().write_source_if_match(key, source, condition=condition, content_type=content_type)
-        return await self._decided(
-            key, await self.overwrite_if_generation(key, Payload(source, content_type), generation)
-        )
+        written = await self.overwrite_if_generation(key, Payload(source, content_type), generation)
+        return written if written.ok else await self._changed_since(key)
 
     @override
     async def delete_if_match(self, key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
@@ -223,11 +222,11 @@ class GCSStorageBackend(S3StorageBackend):
             return await super().delete_if_match(key, condition=condition)
         if await self.delete_if_generation(key, generation):
             return deleted_result(normalize_storage_key(key))
-        return await self._decided(key, False)
+        return await self._changed_since(key)
 
-    async def _decided(self, key: str, applied: bool) -> ConditionalWriteResult:
-        """The answer to a send the provider matched itself: applied, or refused because the version moved on."""
-        return ConditionalWriteResult(ok=applied, conflict=not applied, current_version=await self.get_version(key))
+    async def _changed_since(self, key: str) -> ConditionalWriteResult:
+        """The conflict for a send the provider refused because the version moved on, with the version there now."""
+        return ConditionalWriteResult(ok=False, conflict=True, current_version=await self.get_version(key))
 
     @override
     async def presign_download_url(

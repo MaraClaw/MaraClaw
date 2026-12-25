@@ -28,11 +28,11 @@ class Payload:
 class GenerationStore(Protocol):
     """A store whose provider compares the version itself while it writes or deletes (a GCS ``ifGenerationMatch``).
 
-    Each call returns ``False`` when the provider refused because the object no longer holds ``generation`` and raises
-    for every other failure, so no read can go stale between the check and the send.
+    When the provider refused because the object no longer holds ``generation``, an overwrite answers with a conflict
+    and a delete with ``False``. Every other failure raises, so no read can go stale between the check and the send.
     """
 
-    async def overwrite_if_generation(self, key: str, payload: Payload, generation: str) -> bool: ...
+    async def overwrite_if_generation(self, key: str, payload: Payload, generation: str) -> ConditionalWriteResult: ...
 
     async def delete_if_generation(self, key: str, generation: str) -> bool: ...
 
@@ -62,7 +62,7 @@ class ManagedWrite:
 
     admit: Callable[[], Awaitable[Admission]]
     create: Callable[[Reservation, str], Awaitable[ConditionalWriteResult]]
-    overwrite: Callable[[str], Awaitable[object]]
+    overwrite: Callable[[str], Awaitable[ConditionalWriteResult]]
     payload: Payload
 
 
@@ -88,15 +88,11 @@ async def conditional_write(
                     return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
                 if condition is not None and condition.require_absent:
                     return await write.create(claim, key)
-                if not await _overwritten(storage, claim, key, write, condition):
+                written = await _overwrite(storage, claim, key, write, condition)
+                if not written.ok:
                     return await _changed(storage, claim, key)
-                # The claim keeps every other managed writer off the key until it settles, so this version is ours.
-                # The write landed even when the HEAD fails, so the claim settles as landed either way.
-                try:
-                    written = await storage.get_version(key)
-                finally:
-                    await storage._finish(claim, Outcome.LANDED)
-                return ConditionalWriteResult(ok=True, current_version=written)
+                await storage._finish(claim, Outcome.LANDED)
+                return written
             case _:
                 assert_never(admission)
 
@@ -145,19 +141,18 @@ async def _version_under(storage: ManagedS3StorageBackend, claim: Reservation, k
         raise
 
 
-async def _overwritten(
+async def _overwrite(
     storage: ManagedS3StorageBackend,
     claim: Reservation,
     key: str,
     write: ManagedWrite,
     condition: WriteCondition | None,
-) -> bool:
-    """Send the overwrite that follows a passed version check; ``False`` when the provider refused it as changed."""
+) -> ConditionalWriteResult:
+    """Send the overwrite that follows a passed version check; a conflict when the provider refused it as changed."""
     if condition is not None and condition.version_token is not None and isinstance(storage, GenerationStore):
         generation = condition.version_token
         return await storage._call(claim, lambda: storage.overwrite_if_generation(key, write.payload, generation))
-    await storage._call(claim, lambda: write.overwrite(key))
-    return True
+    return await storage._call(claim, lambda: write.overwrite(key))
 
 
 async def _deleted(
