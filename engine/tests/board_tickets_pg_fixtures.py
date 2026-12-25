@@ -16,7 +16,7 @@ from httpx import ASGITransport, AsyncClient, Response
 
 from app.api import board_members, board_tickets
 from app.core.json_types import int_from_row, is_str_dict, str_from_row, str_from_row_opt, uuid_from_row
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.identity_dao import identity_dao
 from app.dao.user_dao import user_dao
 from app.db.connection import Row
@@ -25,6 +25,7 @@ from app.services import board_writes
 from app.services.board_positions import generate_key_between, generate_n_keys_between
 from board_members_pg_fixtures import PeopleScenario, people_scenario
 from board_page_fixtures import add_board, add_column, add_member, add_ticket
+from password_fixtures import SEEDED_PASSWORD_HASH
 
 __all__ = ["people_scenario"]
 
@@ -199,7 +200,7 @@ async def add_caller(
         obj_in={
             "email": f"{name}@{uuid4().hex[:6]}.test",
             "email_verified": True,
-            "password_hash": await hash_password_async("qa-password"),
+            "password_hash": SEEDED_PASSWORD_HASH,
             "is_platform_admin": platform_admin,
         }
     )

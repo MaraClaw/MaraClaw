@@ -51,7 +51,7 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
     {
         "name": "list_focus_items",
         "display_name": "List Focus Items",
-        "description": "List structured Focus items from the system database.",
+        "description": "List structured Focus items from the system database: every open item and the 12 most recently completed ones.",
         "category": "file",
         "icon": "◎",
         "is_default": True,
@@ -60,7 +60,7 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
             "properties": {
                 "include_completed": {
                     "type": "boolean",
-                    "description": "Whether to include completed Focus items. Default true.",
+                    "description": "Whether to include the 12 most recently completed Focus items. Default true.",
                 },
             },
         },

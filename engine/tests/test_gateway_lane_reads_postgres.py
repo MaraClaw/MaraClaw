@@ -10,7 +10,9 @@ from psycopg import sql
 import test_shared_gateway_postgres as shared_fixtures
 from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import JsonObject, is_json_object
+from app.dao.chat_dao import chat_session_dao
 from app.dao.gateway_message_dao import PendingDuplicateProbe, gateway_message_dao
+from app.dao.personal_burst_dao import personal_burst_dao
 from app.db.connection import DbConnection, Params, Row
 from app.db.session import transaction
 from app.records.agent import AgentRecord
@@ -18,6 +20,7 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.records.openclaw_dispatch import PreparedOpenClawMessage
 from app.services import openclaw_enqueue, openclaw_routing as routing
 from test_chat_submission_postgres import ReceiptDatabase
+from test_deletion_index_plans_postgres import nodes
 
 receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
@@ -200,6 +203,15 @@ def rows_read(scan: Plan) -> float:
     assert isinstance(returned, int | float)
     assert isinstance(removed, int | float)
     return returned + removed
+
+
+async def lane_scan(db: ReceiptDatabase, statement: Statement) -> Plan:
+    """The one scan of gateway_messages in the generic plan of a lane tail read."""
+    plan = await generic_plan(db, statement)
+    [scan] = [node for node in nodes(plan) if node.get("Relation Name") == "gateway_messages"]
+    assert scan.get("Index Name") == "ix_gateway_messages_lane", outline(plan)
+    assert "conversation_id" in str(scan.get("Index Cond")), outline(plan)
+    return scan
 
 
 def buffers(plan: Plan) -> int:
@@ -533,3 +545,47 @@ async def test_agent_listing_index_serves_newest_first_without_a_sort(pooled_dat
     # Then the newest-first listing of every status reads one agent's index range in order.
     assert "ix_gateway_messages_agent_created" in plan, plan
     assert "Sort" not in plan, plan
+
+
+async def test_lane_tail_reads_stay_inside_their_lane(pooled_database: ReceiptDatabase) -> None:
+    # Given a member's lane that is still empty, beside 20 other lanes of the agent whose 2,000 rows are newer than
+    # every row the member's lane gets later.
+    db = pooled_database
+    async with transaction(db.first):
+        session = await chat_session_dao.insert_primary_platform(db.agent.id, db.user.id)
+    lane = str(session.id)
+    for other in range(20):
+        first = 300_001_000 + other * 100
+        await seed_lane(db, f"other-{other}", first, first + 99)
+
+    async def tail_reads() -> tuple[datetime, GatewayMessageRecord | None, list[float]]:
+        async with transaction(db.first):
+            created_at, (_lock, lookup) = await dao_statements(
+                lambda: personal_burst_dao.next_created_at(db.agent.id, session.id)
+            )
+        latest, (newest,) = await dao_statements(lambda: gateway_message_dao.latest_for_conversation(db.agent.id, lane))
+        tails = [await lane_scan(db, statement) for statement in (lookup, newest)]
+        # An index with the time ahead of the lane returns the same rows, but walks all 2,000 entries: 19 pages, not 3.
+        assert all(buffers(tail) < 10 for tail in tails), [buffers(tail) for tail in tails]
+        return created_at, latest, [rows_read(tail) for tail in tails]
+
+    # When both tails of the empty lane are read.
+    _, latest, read = await tail_reads()
+    # Then there is no newest message and neither read touches a row.
+    assert latest is None
+    assert read == [0, 0]
+    # When the lane gets a pending, a delivered and two completed rows, the completed ones far in the future.
+    *_, done, done_too = await seed(
+        db,
+        (lane, GatewayMessageStatus.PENDING, 1),
+        (lane, GatewayMessageStatus.DELIVERED, 2),
+        (lane, GatewayMessageStatus.COMPLETED, 300_000_000),
+        (lane, GatewayMessageStatus.COMPLETED, 300_000_000),
+    )
+    created_at, latest, read = await tail_reads()
+    # Then the next timestamp follows the completed tail rather than the clock, the higher id wins the tie, and each
+    # read takes at most one row.
+    assert created_at == AT + timedelta(seconds=300_000_000, microseconds=1)
+    assert latest is not None
+    assert latest.id == max(done.id, done_too.id)
+    assert all(rows <= 1 for rows in read), read

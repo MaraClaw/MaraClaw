@@ -16,11 +16,11 @@ const RenewalReviewPanel = retryingLazy(() => import('@/pages/organization-renew
 const CapacityPaymentSettingsSection = retryingLazy(() => import('@/pages/capacity-payment-settings').then((module) => module.CapacityPaymentSettingsSection))
 
 const sections = [
-  { id: 'transfers', label: 'Organization transfers', icon: 'users' },
-  { id: 'capacity', label: 'Extra accounts and agents', icon: 'analytics' },
-  { id: 'admissions', label: 'Organization admissions', icon: 'companies' },
-  { id: 'renewals', label: 'Organization renewals', icon: 'analytics' },
-  { id: 'settings', label: 'Payment settings', icon: 'settings' },
+  { id: 'transfers', label: 'Organization transfers', icon: 'transfers' },
+  { id: 'capacity', label: 'Extra accounts and agents', icon: 'capacity' },
+  { id: 'admissions', label: 'Organization admissions', icon: 'organization-admissions' },
+  { id: 'renewals', label: 'Organization renewals', icon: 'renewals' },
+  { id: 'settings', label: 'Payment settings', icon: 'payment-settings' },
 ] as const satisfies readonly SectionRailItem[]
 
 type PaymentsTab = (typeof sections)[number]['id']
@@ -107,7 +107,6 @@ export function PaymentsPage() {
           'aria-selected': isActive,
           'aria-controls': `payments-panel-${item.id}`,
           tabIndex: isActive ? 0 : -1,
-          className: 'w-20 md:w-full',
         })}
       />
       <div className="min-h-0 overflow-y-auto overscroll-y-contain p-6 md:col-start-2 md:row-start-2">

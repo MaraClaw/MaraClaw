@@ -18,6 +18,7 @@ import { createSessionQueryScope } from '@/hooks/session-query-scope'
 import { notificationUnreadOptions } from '@/hooks/notification-options'
 import { authSession, type SessionOwner } from '@/lib/auth-session'
 import { myTenantOptions } from '@/lib/auth-api'
+import { revealInRail } from '@/lib/reveal-in-rail'
 import { isTenantGatedPath, tenantAllowsPath, visibleWorkspaceNav } from '@/lib/workspace-access'
 import { cn } from '@/lib/utils'
 import { prefetchAgentChat } from '@/lib/workspace-prefetch'
@@ -110,12 +111,7 @@ function AppShellFrame() {
   const tenant = tenantQuery.isSuccess ? tenantQuery.data : undefined
   const visibleNav = visibleWorkspaceNav(nav, { workspaceAllowed, tenant })
   useLayoutEffect(() => {
-    const rail = mobileNav.current
-    const active = rail?.querySelector<HTMLAnchorElement>('[aria-current="page"]')
-    if (!rail || !active || rail.clientWidth === 0) return
-    const bounds = rail.getBoundingClientRect()
-    const target = active.getBoundingClientRect()
-    rail.scrollLeft += Math.max(0, target.right - bounds.right) + Math.min(0, target.left - bounds.left)
+    revealInRail(mobileNav.current, '[aria-current="page"]')
   })
   const section = nav.find((item) => isNavItemActive(item.to, pathname))
   const sectionTitle = section ? owned(section.label) : null

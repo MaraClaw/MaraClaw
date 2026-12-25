@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
+from typing import Final
 
 from app.core.domain.focus import FocusKind, FocusStatus
 from app.services import focus_service
@@ -18,6 +20,14 @@ def _string_argument(arguments: ToolArguments, name: str, default: str = "") -> 
 def _integer_argument(arguments: ToolArguments, name: str, default: int) -> int:
     value = arguments.get(name, default)
     return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
+_SHOWN_COMPLETED: Final = 12
+
+
+def _completion_time(item: focus_service.SerializedFocusItem) -> datetime:
+    completed_at = item["completed_at"]
+    return datetime.min.replace(tzinfo=UTC) if completed_at is None else datetime.fromisoformat(completed_at)
 
 
 @register("list_files")
@@ -61,14 +71,23 @@ async def list_focus_items(
     if not items:
         return "No Focus items."
 
+    open_items = [item for item in items if item["status"] != "completed"]
+    completed = sorted(
+        (item for item in items if item["status"] == "completed"),
+        key=_completion_time,
+        reverse=True,
+    )
     lines = ["Focus items:"]
-    for item in items:
+    for item in [*open_items, *completed[:_SHOWN_COMPLETED]]:
         label = "completed" if item["status"] == "completed" else "in_progress"
         kind = f", {item['kind']}" if item.get("kind") == "system" else ""
         if item.get("title") not in (None, ""):
             lines.append(f"- {item['title']} ({item['key']}) [{label}{kind}]: {item['description']}")
         else:
             lines.append(f"- {item['key']} [{label}{kind}]: {item['description']}")
+    hidden = len(completed) - _SHOWN_COMPLETED
+    if hidden > 0:
+        lines.append(f"Older completed items not shown: {hidden}")
     return "\n".join(lines)
 
 

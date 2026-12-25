@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS identities (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_identities_email ON identities (email)$ddl$);
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_identities_email_lower ON identities (lower(email))$ddl$);
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_identities_phone ON identities (phone)$ddl$);
 
 CREATE TABLE IF NOT EXISTS identity_providers (
@@ -1009,6 +1011,8 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_org_memb
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_org_members_name_translit_initial ON org_members (name_translit_initial)$ddl$);
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_org_members_user_tenant ON org_members (user_id, tenant_id) WHERE user_id IS NOT NULL$ddl$);
+
 CREATE TABLE IF NOT EXISTS skill_files (
 	id UUID NOT NULL, 
 	skill_id UUID NOT NULL, 
@@ -1017,6 +1021,8 @@ CREATE TABLE IF NOT EXISTS skill_files (
 	PRIMARY KEY (id), 
 	FOREIGN KEY(skill_id) REFERENCES skills (id)
 );
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_skill_files_skill_path ON skill_files (skill_id, path)$ddl$);
 
 CREATE TABLE IF NOT EXISTS agents (
 	id UUID NOT NULL, 
@@ -3033,6 +3039,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_
 -- Serves the newest-first agent listing of every status (gateway_message_dao.list_recent).
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_messages_agent_created
     ON gateway_messages (agent_id, created_at DESC NULLS LAST)$ddl$);
+-- Serves the reads of a lane's newest message in any status (personal_burst_dao.next_created_at and
+-- gateway_message_dao.latest_for_conversation).
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_messages_lane
+    ON gateway_messages (agent_id, conversation_id, created_at, id)$ddl$);
 -- Serves gateway_message_dao.reclaim_completed_before. Reclaiming clears result, so a reclaimed row leaves the index
 -- and an idle batch reads only completed rows still inside the window or kept for a pending relay.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_gateway_messages_completed_at
@@ -3567,6 +3577,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_li
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_agent_created_id ON tasks (agent_id, created_at DESC, id DESC)$ddl$);
 
+-- Serves task pages of one status (`TaskDAO.list_page_for_agent`), such as the open-task poll: its filter and order.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_agent_status_created_id ON tasks (agent_id, status, created_at DESC, id DESC)$ddl$);
+
 -- Serves the done-task retention purge; a task marked done without completed_at is aged from updated_at.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_done_finished_at ON tasks ((COALESCE(completed_at, updated_at))) WHERE status = 'done'$ddl$);
 
@@ -3804,6 +3817,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_agent_id ON trigger_executions (agent_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_trigger_id ON trigger_executions (trigger_id)$ddl$);
+
+-- Serves a trigger's execution history (`TriggerExecutionDAO.list_history_for_trigger`), read backwards: newest first.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_trigger_created_id ON trigger_executions (trigger_id, created_at, id)$ddl$);
 
 -- Serves the hourly limit on an agent's on_message executions (trigger_execution_dao.try_enqueue): its recent ones by
 -- creation time.

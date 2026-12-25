@@ -6,7 +6,7 @@ Scope: console navigation, notification entry point and shared screen chrome.
 
 - `admin-shell.tsx`: console frame, navigation visibility and routed content.
 - `auth-shell.tsx`: titled auth-screen chrome with optional description and footer.
-- `nav-icon.tsx`: active/inactive navigation icon rendering.
+- `nav-icon.tsx`: active/inactive navigation icon rendering from `public/nav-icons/{name}.svg` + `{name}-inactive.svg`. Every menu entry has its own icon that pictures the feature; `tests/admin-navigation.test.ts` refuses a reused icon, a missing file or a leftover one. Both files share one drawing: active is a copper tile with a cream glyph and a gold accent, inactive a translucent tile with a `#8D7566` line glyph and a `#C75A22` accent. An `<img>` cannot see the `.dark` class, so keep the inactive colors readable (3:1) on both themes. `clawbook`, `kanban` (`boards`), `users` (`people`), `activity`, `tools` and `settings` are the same drawings in `web-e`.
 - `section-rail.tsx`: routed or locally selected secondary navigation.
 
 ## Invariants
@@ -40,6 +40,8 @@ Scope: console navigation, notification entry point and shared screen chrome.
 9. `SectionRail` items with `to` use `NavLink` and router-derived active state.
    Others call `onSelect(item.id)` through `SectionRailButton`; without `onSelect`, omit them.
    `itemProps` applies only to the button branch.
+   Items are `w-20` on phones, so several show at once, and fill the rail from `md`. The rail scrolls its current item
+   into view through `lib/reveal-in-rail.ts`, as the shell's mobile nav does.
 10. Preserve reduced-motion branches: `AuthShell` suppresses entrance motion;
     `NavIcon` renders one `<img>` without framer-motion; a state change remounts it with a `motion-safe:` CSS enter,
     so reduced motion and first paint show the plain image.

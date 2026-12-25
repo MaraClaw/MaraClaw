@@ -1,10 +1,11 @@
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -29,10 +30,13 @@ from app.dao.agent_dao import agent_dao
 from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.gateway_message_dao import gateway_message_dao
+from app.dao.identity_dao import identity_dao
+from app.dao.org_member_dao import org_member_dao
+from app.dao.skill_dao import skill_dao, skill_file_dao
 from app.dao.trigger_dao import trigger_execution_dao
 from app.dao.user_dao import user_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
-from app.db.connection import DbConnection
+from app.db.connection import DbConnection, Params, Row
 from app.db.errors import (
     CheckViolationError,
     DbError,
@@ -2399,3 +2403,223 @@ async def test_workspace_revisions_keep_the_omitted_content_marker_through_the_d
     _ = await bootstrap_db.init_pool()
     assert await workspace_file_revision_dao.get_for_agent(ordinary, agent_id) is not None
     assert await schema_db.fetchval("SELECT count(*) FROM workspace_file_revisions WHERE content_omitted") == 2
+
+
+def plan_text(rows: list[Row]) -> str:
+    return "\n".join(str(row["QUERY PLAN"]) for row in rows)
+
+
+@contextmanager
+def recorded_reads(
+    monkeypatch: pytest.MonkeyPatch, method: Literal["fetchone", "fetchall"]
+) -> Generator[list[tuple[str, Params]]]:
+    """Record the statement and parameters of every ``DbConnection`` read of one kind inside the block."""
+    captured: list[tuple[str, Params]] = []
+    original = getattr(DbConnection, method)
+
+    async def spy(self: DbConnection, query: str, params: Params = None) -> object:
+        captured.append((query, params))
+        return await original(self, query, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DbConnection, method, spy)
+        yield captured
+
+
+async def test_identity_email_lookups_use_the_lowercase_index(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an identity whose address is stored with capitals.
+    await bootstrap_db.main()
+    _ = await bootstrap_db.init_pool()
+    identity = await identity_dao.create(obj_in={"email": "Anna.Smith@Example.com"})
+
+    # When both email lookups search for it in lower case.
+    with recorded_reads(monkeypatch, "fetchone") as captured:
+        by_identifier = await identity_dao.get_by_login_identifier("anna.smith@example.com")
+        by_email = await identity_dao.get_by_email("anna.smith@example.com")
+
+    # Then each finds it, and the one statement each sent can use the lowercase index.
+    assert by_identifier is not None
+    assert by_identifier.id == identity.id
+    assert by_email is not None
+    assert by_email.id == identity.id
+    assert len(captured) == 2
+    # The planner prefers a sequential scan of a one-row table, so sequential scans are off.
+    await schema_db.execute("SET enable_seqscan = off")
+    for query, params in captured:
+        rows = await schema_db.fetchall("EXPLAIN (COSTS OFF) " + query, params)
+        assert "ix_identities_email_lower" in plan_text(rows)
+
+
+async def test_bootstrap_indexes_addresses_that_differ_only_in_case(schema_db: DbConnection) -> None:
+    # Given an older database: no lowercase index, and two addresses that differ only in case.
+    await bootstrap_db.main()
+    await schema_db.execute("DROP INDEX ix_identities_email_lower")
+    await schema_db.execute(
+        "INSERT INTO identities (id, email) VALUES (gen_random_uuid(), 'Anna@example.com'), "
+        "(gen_random_uuid(), 'anna@example.com')"
+    )
+    rows_query = "SELECT * FROM identities ORDER BY email"
+    before = await schema_db.fetchall(rows_query)
+    assert len(before) == 2
+
+    # When bootstrap runs over it.
+    await bootstrap_db.main()
+
+    # Then both rows are unchanged, and only the index on the stored spelling is unique.
+    assert await schema_db.fetchall(rows_query) == before
+    indexes = await schema_db.fetchall(
+        "SELECT i.relname AS name, x.indisunique AS is_unique FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
+        "WHERE i.relnamespace = current_schema()::regnamespace AND i.relname = ANY(%(names)s)",
+        {"names": ["ix_identities_email", "ix_identities_email_lower"]},
+    )
+    assert {row["name"]: row["is_unique"] for row in indexes} == {
+        "ix_identities_email": True,
+        "ix_identities_email_lower": False,
+    }
+
+
+async def test_skill_file_index_is_built_over_duplicate_paths_and_a_rerun_leaves_it_alone(
+    schema_db: DbConnection,
+) -> None:
+    # Given an older database: no skill file index, and one skill that holds the same path twice.
+    await bootstrap_db.main()
+    await schema_db.execute("DROP INDEX ix_skill_files_skill_path")
+    skill_id = uuid4()
+    await schema_db.execute(
+        "INSERT INTO skills (id, name, description, category, icon, folder_name, is_builtin, is_default) "
+        "VALUES (%(id)s, 'Notes', '', 'custom', 'x', 'notes', false, false)",
+        {"id": skill_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO skill_files (id, skill_id, path, content) VALUES "
+        "(gen_random_uuid(), %(skill)s, 'SKILL.md', 'first'), (gen_random_uuid(), %(skill)s, 'SKILL.md', 'second')",
+        {"skill": skill_id},
+    )
+    rows_query = "SELECT * FROM skill_files ORDER BY content"
+    files = await schema_db.fetchall(rows_query)
+    assert len(files) == 2
+
+    # When bootstrap runs over it.
+    await bootstrap_db.main()
+
+    # Then it builds the index, not unique and with no extra columns, and keeps both files.
+    names = {"names": ["ix_skill_files_skill_path"]}
+    built = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    assert len(built) == 1
+    definition = str(built[0]["definition"])
+    assert definition.startswith("CREATE INDEX ")
+    assert definition.endswith("USING btree (skill_id, path)")
+    assert await schema_db.fetchall(rows_query) == files
+    # And a rerun leaves it alone.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == built
+    # And the DAO still stores a repeated path and returns every file.
+    _ = await bootstrap_db.init_pool()
+    await skill_dao.replace_files(skill_id, [("SKILL.md", "third"), ("SKILL.md", "fourth")])
+    stored = await skill_file_dao.list_for_skill(skill_id)
+    assert sorted((file.path, file.content) for file in stored) == [("SKILL.md", "fourth"), ("SKILL.md", "third")]
+
+
+async def test_listing_one_skills_files_uses_the_skill_file_index(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 400 skills of ten files each, with collected statistics.
+    await bootstrap_db.main()
+    _ = await bootstrap_db.init_pool()
+    await schema_db.execute(
+        "INSERT INTO skills (id, name, description, category, icon, folder_name, is_builtin, is_default) "
+        "SELECT gen_random_uuid(), 'skill-' || n, '', 'custom', 'x', 'skill-' || n, false, false "
+        "FROM generate_series(1, 400) n"
+    )
+    await schema_db.execute(
+        "INSERT INTO skill_files (id, skill_id, path, content) "
+        "SELECT gen_random_uuid(), s.id, 'docs/' || lpad(n::text, 2, '0') || '.md', repeat('x', 500) "
+        "FROM skills s CROSS JOIN generate_series(1, 10) n"
+    )
+    await schema_db.execute("ANALYZE skill_files")
+    skill_id = await schema_db.fetchval("SELECT id FROM skills WHERE name = 'skill-1'")
+    assert isinstance(skill_id, UUID)
+
+    # When the DAO lists the files of one skill.
+    with recorded_reads(monkeypatch, "fetchall") as captured:
+        files = await skill_file_dao.list_for_skill(skill_id)
+
+    # Then it returns all ten in path order, with one statement.
+    assert [file.path for file in files] == [f"docs/{n:02d}.md" for n in range(1, 11)]
+    assert len(captured) == 1
+    query, params = captured[0]
+    # And with the default planner settings that statement reads them through the index.
+    plan = plan_text(await schema_db.fetchall(f"EXPLAIN (COSTS OFF) {query}", params))
+    assert "ix_skill_files_skill_path" in plan
+    assert "Seq Scan" not in plan
+    # And without bitmap scans the index supplies the path order, so nothing sorts.
+    async with schema_db.raw.transaction():
+        await schema_db.execute("SET LOCAL enable_bitmapscan = off")
+        rows = await schema_db.fetchall(f"EXPLAIN (COSTS OFF) {query}", params)
+    plan = plan_text(rows)
+    assert "Index Scan using ix_skill_files_skill_path" in plan
+    assert "Sort" not in plan
+
+
+async def test_org_member_user_index_is_partial_and_a_rerun_leaves_it_alone(schema_db: DbConnection) -> None:
+    # Given an older database: no member index by user, and one member with an account and one without.
+    await bootstrap_db.main()
+    await schema_db.execute("DROP INDEX ix_org_members_user_tenant")
+    await schema_db.execute(
+        "INSERT INTO org_members (id, name, title, status, user_id) VALUES "
+        "(gen_random_uuid(), 'Linked', '', 'active', gen_random_uuid()), "
+        "(gen_random_uuid(), 'Unlinked', '', 'active', NULL)"
+    )
+    rows_query = "SELECT * FROM org_members ORDER BY name"
+    members = await schema_db.fetchall(rows_query)
+    assert len(members) == 2
+
+    # When bootstrap runs over it.
+    await bootstrap_db.main()
+
+    # Then it builds the partial index, not unique, and keeps both members.
+    names = {"names": ["ix_org_members_user_tenant"]}
+    built = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
+    assert len(built) == 1
+    definition = str(built[0]["definition"])
+    assert definition.startswith("CREATE INDEX ")
+    assert definition.endswith("USING btree (user_id, tenant_id) WHERE (user_id IS NOT NULL)")
+    assert await schema_db.fetchall(rows_query) == members
+    # And a rerun leaves it alone.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == built
+
+
+async def test_org_member_lookup_by_user_and_provider_uses_the_user_index(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 4,000 members of one provider, half of them linked to an account.
+    await bootstrap_db.main()
+    _ = await bootstrap_db.init_pool()
+    provider_id, user_id = uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO org_members (id, name, title, status, provider_id, user_id) "
+        "SELECT gen_random_uuid(), 'Member ' || n, '', 'active', %(provider)s, "
+        "CASE WHEN n <= 2000 THEN gen_random_uuid() END "
+        "FROM generate_series(1, 4000) n",
+        {"provider": provider_id},
+    )
+    # And one more user with a member for that provider and one for another, neither in a company.
+    wanted = await org_member_dao.create(obj_in={"name": "Wanted", "provider_id": provider_id, "user_id": user_id})
+    _ = await org_member_dao.create(obj_in={"name": "Elsewhere", "provider_id": uuid4(), "user_id": user_id})
+    await schema_db.execute("ANALYZE org_members")
+
+    # When the DAO looks the user up for that provider.
+    with recorded_reads(monkeypatch, "fetchall") as captured:
+        found = await org_member_dao.list_by_user_and_provider(user_id, provider_id)
+
+    # Then it returns only the member of that provider, with one statement.
+    assert [row.id for row in found] == [wanted.id]
+    assert len(captured) == 1
+    query, params = captured[0]
+    # And with the default planner settings that statement reads through the index by user.
+    plan = plan_text(await schema_db.fetchall(f"EXPLAIN (COSTS OFF) {query}", params))
+    assert "ix_org_members_user_tenant" in plan
+    assert "Seq Scan" not in plan

@@ -1,7 +1,8 @@
-import { NavLink } from 'react-router-dom'
+import { NavLink, useLocation } from 'react-router-dom'
 import * as React from 'react'
 
 import { NavIcon, type NavIconName } from '@/components/layout/nav-icon'
+import { revealInRail } from '@/lib/reveal-in-rail'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/hooks/use-translation'
 
@@ -13,7 +14,7 @@ export type SectionRailItem<Id extends string = string> = {
 }
 
 const itemClassName =
-  'relative flex min-h-12 w-full shrink-0 touch-manipulation select-none flex-col items-center justify-center gap-0.5 rounded-lg px-2 py-1.5 text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background active:scale-[0.96] motion-reduce:active:scale-100 motion-reduce:transition-none md:px-1'
+  'relative flex min-h-12 w-20 shrink-0 touch-manipulation select-none flex-col items-center justify-center gap-0.5 rounded-lg px-2 py-1.5 text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background active:scale-[0.96] motion-reduce:active:scale-100 motion-reduce:transition-none md:w-full md:px-1'
 
 export function SectionRailButton<Id extends string>({
   item,
@@ -63,8 +64,16 @@ export function SectionRail<Id extends string>({
   className?: string
 }) {
   const { owned } = useTranslation()
+  const { pathname } = useLocation()
+  const rail = React.useRef<HTMLElement>(null)
+  // A section can open from a link, and one that appears later moves the others along.
+  React.useLayoutEffect(() => {
+    revealInRail(rail.current, '[aria-current]')
+  }, [pathname, active, items.length])
+
   return (
     <nav
+      ref={rail}
       role={role}
       aria-label={label}
       onKeyDown={onKeyDown}

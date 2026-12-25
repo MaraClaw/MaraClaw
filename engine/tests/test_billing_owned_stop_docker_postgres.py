@@ -1,4 +1,8 @@
-"""Opt-in stop proof for two labelled, isolated throwaway guests and real PostgreSQL."""
+"""Opt-in stop proof for two labelled, isolated throwaway guests and real PostgreSQL.
+
+Set ``BILLING_STOP_TEST_DOCKER_HOST`` to a local Docker socket (``unix://...``) and ``BILLING_STOP_TEST_RUN_ID`` to a new
+UUID, beside the database variable of ``organization_scenario``.
+"""
 
 import os
 from collections.abc import Callable, Generator
@@ -21,7 +25,8 @@ from test_organization_billing_settlement_postgres import DAY, enrolled
 
 __all__ = ["organization_scenario"]
 
-_IMAGE = "sha256:fab9b7afa6c7429cf90a636de3a6ca35f95a486375e32aa715da568339a8a0bc"
+# The guests only need a shell. This is the image of scripts/pg-throwaway.sh, so it is already there and nothing is pulled.
+_IMAGE = "postgres:18.6-alpine"
 _QA_LABEL = "maraclaw.qa.billing-stop"
 
 
@@ -30,9 +35,6 @@ def isolated_guests(client: DockerClient, run_id: UUID, agent: UUID) -> Generato
     run_label = {_QA_LABEL: run_id.hex}
     base = f"billing-stop-{run_id.hex}"
     owned_name, foreign_name = f"{base}-owned", f"{base}-foreign"
-    image = client.image.inspect(_IMAGE)
-    assert image.id == _IMAGE
-    assert image.architecture == "arm64"
     network = client.network.create(f"{base}-net", labels=run_label, internal=True)
     try:
         ids: list[str] = []
@@ -73,7 +75,7 @@ async def test_paid_checkpoint_stops_only_owned_guest_and_observes_absence(
     host = os.environ.get("BILLING_STOP_TEST_DOCKER_HOST")
     raw_run_id = os.environ.get("BILLING_STOP_TEST_RUN_ID")
     if host is None or raw_run_id is None:
-        pytest.skip("requires an explicitly designated local Docker socket and new run UUID")
+        pytest.skip("BILLING_STOP_TEST_DOCKER_HOST and BILLING_STOP_TEST_RUN_ID are required for Docker stop QA")
     assert host.startswith("unix://")
     run_id = UUID(raw_run_id)
     client = DockerClient(host=host, default_timeout=45)

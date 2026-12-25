@@ -1,6 +1,6 @@
 import unicodedata
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -11,6 +11,8 @@ from app.records.agent import AgentRecord
 from app.records.focus import AgentFocusItemRecord
 from app.records.okr import OKRKeyResultRecord, OKRObjectiveRecord, OKRProgressLogRecord
 from app.services import focus_service, okr_scheduler
+from app.services.agent_tool_exec import _agent_tool_exec_storage as storage
+from app.services.agent_tool_exec.registry import ToolArguments
 
 
 class FocusDAO:
@@ -234,6 +236,62 @@ async def test_render_focus_uses_db_items_and_caps_completed(monkeypatch: pytest
     assert "system:okr: Report" in result
     assert "done11:" in result
     assert "done12:" not in result
+
+
+def _completed_at_hour(agent_id: UUID, hour: int) -> AgentFocusItemRecord:
+    return AgentFocusItemRecord(
+        uuid4(),
+        agent_id,
+        f"done{hour}",
+        status=FocusStatus.COMPLETED,
+        completed_at=datetime(2026, 1, 1, hour, tzinfo=UTC),
+    )
+
+
+async def _list_focus_tool(agent_id: UUID, arguments: ToolArguments) -> str:
+    result = storage.list_focus_items(
+        arguments=arguments, agent_id=agent_id, user_id=agent_id, session_id="focus", on_output=None
+    )
+    assert not isinstance(result, str)
+    return await result
+
+
+async def test_list_focus_tool_keeps_open_items_and_latest_completed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given: thirteen open items and sixteen completed ones, stored in an order that differs from completion time.
+    agent_id = uuid4()
+    undated = AgentFocusItemRecord(uuid4(), agent_id, "undated", status=FocusStatus.COMPLETED)
+    completed = [_completed_at_hour(agent_id, hour) for hour in [*range(0, 15, 2), *range(1, 15, 2)]]
+    open_items = [AgentFocusItemRecord(uuid4(), agent_id, f"open{i}") for i in range(12)]
+    system_item = AgentFocusItemRecord(uuid4(), agent_id, "system:okr", kind=FocusKind.SYSTEM)
+    dao = FocusDAO([undated, *completed, *open_items, system_item])
+    monkeypatch.setattr(focus_service, "agent_focus_item_dao", dao)
+    open_lines = [f"- open{i} [in_progress]: open{i}" for i in range(12)]
+    open_lines.append("- system:okr [in_progress, system]: system:okr")
+
+    # When: the tool lists with its default arguments.
+    shown = await _list_focus_tool(agent_id, {})
+
+    # Then: every open item comes first, then the twelve completed last, newest first, and the rest is counted.
+    latest = [f"- done{hour} [completed]: done{hour}" for hour in range(14, 2, -1)]
+    assert shown == "\n".join(["Focus items:", *open_lines, *latest, "Older completed items not shown: 4"])
+
+    # And: the service still returns every item, and a list without completed items has no count line.
+    assert len(await focus_service.list_focus_items(agent_id)) == 29
+    assert await _list_focus_tool(agent_id, {"include_completed": False}) == "\n".join(["Focus items:", *open_lines])
+
+
+async def test_list_focus_tool_has_no_count_line_at_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given: exactly twelve completed items, stored in an order that differs from completion time.
+    agent_id = uuid4()
+    rows = [_completed_at_hour(agent_id, hour) for hour in [*range(0, 12, 2), *range(1, 12, 2)]]
+    monkeypatch.setattr(focus_service, "agent_focus_item_dao", FocusDAO(rows))
+
+    # When: the tool lists them.
+    shown = await _list_focus_tool(agent_id, {})
+
+    # Then: all twelve appear, newest first, with no count line.
+    latest = [f"- done{hour} [completed]: done{hour}" for hour in range(11, -1, -1)]
+    assert shown == "\n".join(["Focus items:", *latest])
 
 
 @pytest.mark.parametrize(

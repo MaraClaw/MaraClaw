@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 
 test('Notifications follows Overview in shared navigation without a role restriction', () => {
@@ -67,4 +67,18 @@ test('desktop and compact navigation share the unread count without standalone n
     assert.match(props, /\bunreadCount=\{unread\.data\?\.unread_count\}/)
   }
   assert.doesNotMatch(shell, /NotificationBell|notification-bell/)
+})
+
+test('every menu entry has its own icon, and each icon ships an active and an inactive file', () => {
+  // Given
+  const menus = ['components/layout/admin-shell.tsx', 'pages/payments.tsx', 'pages/search-engine.tsx']
+  // When
+  const icons = menus.flatMap((file) => {
+    const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
+    return [...source.matchAll(/\bicon:\s*'([^']+)'/g)].map((match) => match[1] ?? '')
+  })
+  const files = readdirSync(new URL('../public/nav-icons/', import.meta.url)).filter((file) => file.endsWith('.svg'))
+  // Then
+  assert.deepEqual(icons.filter((icon, index) => icons.indexOf(icon) !== index), [])
+  assert.deepEqual(files.sort(), icons.flatMap((icon) => [`${icon}.svg`, `${icon}-inactive.svg`]).sort())
 })

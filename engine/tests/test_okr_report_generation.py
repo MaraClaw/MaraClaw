@@ -1,4 +1,6 @@
-from collections.abc import AsyncGenerator
+import json
+import sys
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -13,7 +15,7 @@ from tests.test_transaction_boundaries import pool
 from tests.transaction_pool_fakes import CountingPool
 
 from app.core.domain.okr import MemberType
-from app.core.json_types import JsonObject
+from app.core.json_types import JsonObject, is_json_object, is_json_value
 from app.dao.okr_collection_delivery_dao import DeliveryFence, DeliveryFenceError
 from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.db.session import get_connection
@@ -26,6 +28,7 @@ from app.services import okr_report_generation as generation, okr_reporting as r
 from app.services.llm.provider_health import Admission, is_unavailable, model_key
 from app.services.llm.retry_policy import LLMHTTPError
 from app.services.okr_collection_run import CollectionRun
+from app.services.okr_report_failure import ReportTooLongError
 from app.services.trigger_runtime import okr
 from app.services.trigger_runtime.executions import ExecutionLeaseLostError
 
@@ -636,3 +639,330 @@ async def test_a_collection_without_an_execution_lease_fails_so_it_is_retried(ok
     with pytest.raises(ValueError, match="execution lease"):
         await okr.run_okr_firing(bare, guard=Mock())
     assert okr_run.calls == []
+
+
+async def _submit_dailies(
+    monkeypatch: pytest.MonkeyPatch, store: ReportStore, reports: dict[str, str], missing: Sequence[str] = ()
+) -> None:
+    """Track these members and store the reports of those who submitted."""
+    roster = {name: uuid4() for name in [*reports, *missing]}
+    members = [reporting.CompanyMember(MemberType.USER, roster[name], name, None, "People") for name in roster]
+    monkeypatch.setattr(reporting, "list_tracked_okr_members", AsyncMock(return_value=members))
+    for name, content in reports.items():
+        await store.member_create(
+            obj_in={
+                "tenant_id": TENANT,
+                "member_type": MemberType.USER,
+                "member_id": roster[name],
+                "report_date": DAY,
+                "content": content,
+            }
+        )
+
+
+def _source_of(messages: object) -> str:
+    """The source data in the user message of one provider request."""
+    assert is_json_value(messages)
+    assert isinstance(messages, list)
+    user = messages[-1]
+    assert is_json_object(user)
+    content = user["content"]
+    assert isinstance(content, str)
+    return content.split("Source data (JSON):\n", 1)[1]
+
+
+def _limited_models(monkeypatch: pytest.MonkeyPatch, **limits: int | Exception) -> list[tuple[str, str]]:
+    """Configure these models, primary first, and return the ``(model, source data)`` pairs they are sent.
+
+    A model answers source data up to its limit and rejects anything longer; one with an exception always raises it.
+    """
+    primary, fallback = (*(health_model(name) for name in limits), None)[:2]
+    monkeypatch.setattr(
+        reporting,
+        "_resolve_report_models",
+        AsyncMock(return_value=reporting.ResolvedReportModels(primary, fallback, None)),
+    )
+    sent: list[tuple[str, str]] = []
+
+    async def complete(**kwargs: object) -> dict[str, object]:
+        name, source = str(kwargs["model"]), _source_of(kwargs["messages"])
+        sent.append((name, source))
+        limit = limits[name]
+        if isinstance(limit, Exception):
+            raise limit
+        if len(source) > limit:
+            raise LLMHTTPError(400, '{"error": {"code": "context_length_exceeded"}}')
+        return {"choices": [{"message": {"content": f"written by {name}"}}]}
+
+    monkeypatch.setattr(reporting, "chat_complete", complete)
+    return sent
+
+
+async def _daily_source(
+    monkeypatch: pytest.MonkeyPatch, store: ReportStore, reports: dict[str, str], missing: Sequence[str] = ()
+) -> str:
+    """Generate the daily report for this roster and return the source data that reached the model."""
+    await _submit_dailies(monkeypatch, store, reports, missing)
+    sent = _limited_models(monkeypatch, primary=sys.maxsize)
+    await generation.generate_company_report(TENANT, "daily", DAY)
+    [(_, source)] = sent
+    return source
+
+
+def _quotes(lines: list[str]) -> list[list[str]]:
+    """The ``[author, text]`` pairs of a group's ``Bucket N: author: text | author: text`` lines."""
+    return [quote.split(": ", 1) for line in lines for quote in line.split(": ", 1)[1].split(" | ")]
+
+
+async def test_daily_reports_that_fit_keep_their_full_excerpt(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 20 members with long reports
+    long_reports = {f"Member {number:03d}": "x" * 2000 for number in range(20)}
+
+    # When the daily report is generated
+    source = await _daily_source(monkeypatch, store, long_reports)
+
+    # Then each report arrives at the full excerpt length
+    payload = json.loads(source)
+    assert [len(item["content"]) for item in payload["submitted_reports"]] == [1200] * 20
+    # And the data carries no indentation and no second list of the submitters
+    assert source == json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    assert "submitted_members" not in payload
+
+    # Given 300 members whose short reports still fit together
+    short_reports = {f"Writer {number:03d}": "x" * 100 for number in range(300)}
+
+    # When the daily report is generated again
+    payload = json.loads(await _daily_source(monkeypatch, store, short_reports))
+
+    # Then no report is cut
+    assert [item["content"] for item in payload["submitted_reports"]] == ["x" * 100] * 300
+
+
+async def test_daily_reports_are_cut_alike_before_they_are_grouped(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 100 long reports, which do not fit at 1,200 or at 600 characters each
+    reports = {f"Member {number:03d}": "x" * 2000 for number in range(100)}
+
+    # When the daily report is generated
+    payload = json.loads(await _daily_source(monkeypatch, store, reports))
+
+    # Then every member still has a single report, all cut to the same 300 characters
+    assert [item["member_name"] for item in payload["submitted_reports"]] == list(reports)
+    assert [len(item["content"]) for item in payload["submitted_reports"]] == [300] * 100
+    assert "submitted_groups" not in payload
+
+
+async def test_a_large_daily_roster_is_grouped_and_names_everyone(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 400 long reports and 100 missing members, where one report opens with a blocker and another
+    # mentions one only far past any excerpt
+    reports = {f"Member {number:03d}": "x" * 2000 for number in range(400)}
+    reports["Member 045"] = "blocked " + "x" * 1992
+    reports["Member 065"] = "y" * 1992 + " blocked"
+    absent = [f"Absent {number:03d}" for number in range(100)]
+
+    # When the daily report is generated
+    source = await _daily_source(monkeypatch, store, reports, missing=absent)
+
+    # Then the grouped data stays within the budget and names everyone exactly once
+    assert len(source) <= generation.DAILY_SOURCE_CHAR_BUDGET
+    payload = json.loads(source)
+    groups = payload["submitted_groups"]
+    assert sorted(name for group in groups for name in group["members"]) == list(reports)
+    assert payload["missing_members"] == absent
+    assert payload["note"] == generation.GROUPED_NOTE
+    # And the risks of the blocked member's group quote that report with its author
+    [blocked_group] = [group for group in groups if "Member 045" in group["members"]]
+    [(author, text)] = _quotes(blocked_group["risks"])
+    assert author == "Member 045"
+    assert text.startswith("blocked ")
+    # And every text quoted as a risk shows the word that makes it one
+    risk_texts = [text for group in groups for _, text in _quotes(group["risks"])]
+    assert all(any(word in text.lower() for word in reporting.RISK_KEYWORDS) for text in risk_texts)
+
+
+async def test_a_roster_beyond_the_budget_still_names_everyone(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a budget that no form of 40 long reports can meet
+    monkeypatch.setattr(generation, "DAILY_SOURCE_CHAR_BUDGET", 1_000)
+    reports = {f"Member {number:03d}": "x" * 2000 for number in range(40)}
+
+    # When the daily report is generated
+    source = await _daily_source(monkeypatch, store, reports)
+
+    # Then the shortest form is sent although it is too long, and it still names everyone
+    assert len(source) > 1_000
+    groups = json.loads(source)["submitted_groups"]
+    assert [name for group in groups for name in group["members"]] == list(reports)
+    assert {len(text) for group in groups for _, text in _quotes(group["updates"])} == {100}
+
+
+LONG_REPORTS = {f"Member {number:03d}": "x" * 2000 for number in range(40)}
+
+
+def _report_lengths(source: str) -> set[int]:
+    """The lengths of the single reports in the source data."""
+    return {len(item["content"]) for item in json.loads(source)["submitted_reports"]}
+
+
+async def test_a_rejected_daily_request_is_sent_again_with_less_source_data(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 40 long reports that fit the budget and a model that takes only 20,000 characters of them
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    sent = _limited_models(monkeypatch, primary=20_000)
+
+    # When the daily report is generated
+    saved = await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then the reports are cut step by step until the model takes them, and its answer is published
+    assert [_report_lengths(source) for _, source in sent] == [{1200}, {600}, {300}]
+    assert [item["member_name"] for item in json.loads(sent[-1][1])["submitted_reports"]] == list(LONG_REPORTS)
+    assert "written by primary" in saved.content
+    assert saved.needs_refresh is False
+
+
+async def test_the_fallback_gets_the_full_source_data_before_any_report_is_cut(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a primary that takes little source data and a fallback that takes all of it
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    sent = _limited_models(monkeypatch, primary=20_000, fallback=sys.maxsize)
+
+    # When the daily report is generated
+    saved = await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then the fallback writes it from the uncut excerpts
+    assert [(name, _report_lengths(source)) for name, source in sent] == [("primary", {1200}), ("fallback", {1200})]
+    assert "written by fallback" in saved.content
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+async def test_only_a_model_that_rejected_the_request_is_asked_again(
+    status: int, store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a primary that is down and a fallback that rejects whatever it is sent
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    prior = report("daily", DAY, DAY, dirty=True)
+    store.reports[("daily", DAY, DAY)] = prior
+    rejection = LLMHTTPError(status, "input too long")
+    sent = _limited_models(monkeypatch, primary=TimeoutError("provider timeout"), fallback=rejection)
+
+    # When the daily report is generated
+    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then the primary was asked once and the fallback once per form, each shorter and still naming everyone
+    assert [name for name, _ in sent] == ["primary"] + ["fallback"] * 5
+    sizes = [len(source) for _, source in sent[1:]]
+    assert sizes == sorted(set(sizes), reverse=True)
+    groups = json.loads(sent[-1][1])["submitted_groups"]
+    assert [name for group in groups for name in group["members"]] == list(LONG_REPORTS)
+    # And the earlier report stays
+    assert store.reports[("daily", DAY, DAY)] == prior
+
+
+@pytest.mark.parametrize("failure", [LLMHTTPError(401, "bad key"), LLMHTTPError(503, "busy"), TimeoutError("slow")])
+async def test_other_failures_are_not_answered_with_less_source_data(
+    failure: Exception, store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a model that fails for a reason no shorter prompt can change
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    sent = _limited_models(monkeypatch, primary=failure)
+
+    # When the daily report is generated, Then it fails after one request
+    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+    assert len(sent) == 1
+
+
+async def test_a_rejected_request_is_never_repeated_unchanged(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given short reports, which no excerpt length cuts, and a model that takes nothing
+    await _submit_dailies(monkeypatch, store, dict.fromkeys(LONG_REPORTS, "x" * 50))
+    sent = _limited_models(monkeypatch, primary=0)
+
+    # When the daily report is generated
+    with pytest.raises(ReportTooLongError):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+
+    # Then only the whole reports and one grouped form were sent
+    assert [list(json.loads(source))[-1] for _, source in sent] == ["submitted_reports", "submitted_groups"]
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+async def test_a_report_too_long_for_every_model_fails_for_good(
+    kind: str, store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two models that take less than the shortest source data, and an earlier report
+    await _submit_dailies(monkeypatch, store, LONG_REPORTS)
+    end = DAY + timedelta(days=6) if kind == "weekly" else DAY
+    prior = report(kind, DAY, end, dirty=True)
+    store.reports[(kind, DAY, end)] = prior
+    sent = _limited_models(monkeypatch, primary=100, fallback=50)
+
+    # When the report is generated, Then the error says that no attempt can succeed
+    with pytest.raises(ReportTooLongError):
+        await generation.generate_company_report(TENANT, kind, DAY)
+
+    # And both models had the shortest source data, and the earlier report stays
+    [(first, shortest), (second, same)] = sent[-2:]
+    assert (first, second) == ("primary", "fallback")
+    assert shortest == same
+    assert store.reports[(kind, DAY, end)] == prior
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        LLMHTTPError(400, "prompt is too long: 213462 tokens > 200000 maximum"),
+        LLMHTTPError(400, "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"),
+        LLMHTTPError(400, "Your input exceeds the context window of this model"),
+        LLMHTTPError(400, "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens"),
+        LLMHTTPError(400, "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)"),
+        LLMHTTPError(400, "This model's maximum prompt length is 131072 but the request contains 537812 tokens"),
+        LLMHTTPError(400, "Range of input length should be [1, 30720]"),
+        LLMHTTPError(400, '{"code":"1261","message":"Prompt exceeds max length"}'),
+        LLMHTTPError(400, "Prompt tokens too long"),
+        LLMHTTPError(400, "Invalid request: Your request exceeded model token limit: 8192"),
+        LLMHTTPError(400, "The decoder prompt (length 9000) is longer than the maximum model length of 8192"),
+        LLMHTTPError(400, "the request exceeds the available context size, try increasing it"),
+        LLMHTTPError(413, ""),
+    ],
+    ids=str,
+)
+async def test_each_provider_wording_of_a_prompt_too_long_fails_for_good(
+    rejection: LLMHTTPError, monkeypatch: pytest.MonkeyPatch, store: ReportStore
+) -> None:
+    # Given a model whose provider rejects every length in its own words
+    _limited_models(monkeypatch, primary=rejection)
+
+    # When the daily report is generated, Then the error says that no attempt can succeed
+    with pytest.raises(ReportTooLongError):
+        await generation.generate_company_report(TENANT, "daily", DAY)
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        LLMHTTPError(400, "Your credit balance is too low to access the Anthropic API"),
+        LLMHTTPError(400, "API key not valid. Please pass a valid API key."),
+        LLMHTTPError(422, "temperature: Input should be less than or equal to 1"),
+    ],
+    ids=str,
+)
+async def test_a_rejection_that_an_admin_can_lift_keeps_the_retries(
+    rejection: LLMHTTPError, monkeypatch: pytest.MonkeyPatch, store: ReportStore
+) -> None:
+    # Given a model that rejects every request for a reason other than its length
+    _limited_models(monkeypatch, primary=rejection)
+
+    # When the daily report is generated, Then it fails as an attempt that may be repeated
+    with pytest.raises(RuntimeError, match="All configured OKR report models failed"):
+        await generation.generate_company_report(TENANT, "daily", DAY)

@@ -45,7 +45,10 @@ class PersonalConnection:
 
     @classmethod
     def from_row(cls, row: object) -> PersonalConnection:
-        return TypeAdapter(cls).validate_python(row)
+        return _CONNECTION.validate_python(row)
+
+
+_CONNECTION: Final = TypeAdapter(PersonalConnection)
 
 
 class PersonalRuntime(BaseModel):

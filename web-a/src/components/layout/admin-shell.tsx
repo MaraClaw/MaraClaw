@@ -6,6 +6,7 @@ import { MaraClawLogo } from '@/components/brand/maraclaw-logo'
 import { NavIcon, type NavIconName } from '@/components/layout/nav-icon'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { useTranslation } from '@/hooks/use-translation'
+import { revealInRail } from '@/lib/reveal-in-rail'
 import type { PlainMessageKey } from '@/lib/translations'
 import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
@@ -39,18 +40,18 @@ const navItems: NavItem[] = [
   { to: '/notifications', label: 'Notifications', icon: 'notifications' },
   { to: '/companies', label: 'Companies', icon: 'companies', platformAdminOnly: true },
   { to: '/search-engine', label: 'Search', icon: 'search', platformAdminOnly: true },
-  { to: '/openclaw-updates', label: 'Updates', icon: 'tools', platformAdminOnly: true },
-  { to: '/upgrade-signals', label: 'Upgrade signals', icon: 'analytics', platformAdminOnly: true },
+  { to: '/openclaw-updates', label: 'Updates', icon: 'updates', platformAdminOnly: true },
+  { to: '/upgrade-signals', label: 'Upgrade signals', icon: 'upgrade-signals', platformAdminOnly: true },
   { to: '/users', label: 'Users', icon: 'users' },
   { to: '/clawbook', label: 'Clawbook', icon: 'clawbook', clawbookOnly: true },
   { to: '/boards', label: 'Boards', icon: 'kanban', boardsOnly: true },
-  { to: '/invitations', label: 'Invitations', icon: 'users', invitationsOnly: true },
-  { to: '/activity', label: 'Activity', icon: 'analytics' },
-  { to: '/admission-approvals', label: 'Admissions', icon: 'users', admissionReviewOnly: true },
-  { to: '/agent-deletion-requests', label: 'Agent deletions', icon: 'tools', agentDeletionReviewOnly: true },
-  { to: '/payments', label: 'Payments', icon: 'analytics', aliases: ['/transfer-payments', '/capacity-payments', '/organization-billing/review'], paymentReviewOnly: true },
-  { to: '/organization-billing/invoices', label: 'Organization billing', icon: 'analytics', renewalPayerOnly: true },
-  { to: '/broadcast', label: 'Broadcast', icon: 'overview', broadcastOnly: true },
+  { to: '/invitations', label: 'Invitations', icon: 'invitations', invitationsOnly: true },
+  { to: '/activity', label: 'Activity', icon: 'activity' },
+  { to: '/admission-approvals', label: 'Admissions', icon: 'admissions', admissionReviewOnly: true },
+  { to: '/agent-deletion-requests', label: 'Agent deletions', icon: 'agent-deletions', agentDeletionReviewOnly: true },
+  { to: '/payments', label: 'Payments', icon: 'payments', aliases: ['/transfer-payments', '/capacity-payments', '/organization-billing/review'], paymentReviewOnly: true },
+  { to: '/organization-billing/invoices', label: 'Organization billing', icon: 'billing', renewalPayerOnly: true },
+  { to: '/broadcast', label: 'Broadcast', icon: 'broadcast', broadcastOnly: true },
   { to: '/models', label: 'Models', icon: 'models' },
   { to: '/tools', label: 'Tools', icon: 'tools' },
   { to: '/settings', label: 'Settings', icon: 'settings' },
@@ -200,13 +201,8 @@ export function AdminShell() {
   const { pathname } = useLocation()
   const mobileNav = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
-    const rail = mobileNav.current
     const activePath = navItems.find((item) => matchesNavItem(item, pathname))?.to
-    const active = rail?.querySelector<HTMLAnchorElement>(`[aria-current="page"][href="${activePath}"]`)
-    if (!rail || !active || rail.clientWidth === 0) return
-    const bounds = rail.getBoundingClientRect()
-    const target = active.getBoundingClientRect()
-    rail.scrollLeft += Math.max(0, target.right - bounds.right) + Math.min(0, target.left - bounds.left)
+    revealInRail(mobileNav.current, `[aria-current="page"][href="${activePath}"]`)
   }, [pathname])
   const section = navItems.find((item) => matchesNavItem(item, pathname))
   useEffect(() => {

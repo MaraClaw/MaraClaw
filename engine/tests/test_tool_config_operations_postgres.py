@@ -4,7 +4,7 @@ import anyio
 import pytest
 
 from app.core.json_types import JsonObject, json_object_from
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.agent_dao import agent_dao
 from app.dao.identity_dao import identity_dao
 from app.dao.tenant_dao import tenant_dao
@@ -16,6 +16,7 @@ from app.records.tool import ToolRecord
 from app.services.mcp_client import MCPClient
 from app.services.tool_config import decrypt_sensitive_fields, encrypt_sensitive_fields, set_tenant_tool_config
 from okr_outreach_service_fixtures import count_statements
+from password_fixtures import SEEDED_PASSWORD_HASH
 from tool_management_fixtures import ToolScenario, organization_scenario, tool_scenario
 
 __all__ = ["organization_scenario", "tool_scenario"]
@@ -287,7 +288,7 @@ async def test_agent_tool_configs_read_company_settings_once_and_stay_in_their_c
         obj_in={
             "email": "beta-admin@platform.test",
             "email_verified": True,
-            "password_hash": await hash_password_async("qa-password"),
+            "password_hash": SEEDED_PASSWORD_HASH,
         }
     )
     admin = await user_dao.create(

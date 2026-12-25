@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, ClassVar, Final, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
@@ -66,7 +66,10 @@ class ZaloConnection:
 
     @classmethod
     def from_row(cls, row: object) -> ZaloConnection:
-        return TypeAdapter(cls).validate_python(row)
+        return _CONNECTION.validate_python(row)
+
+
+_CONNECTION: Final = TypeAdapter(ZaloConnection)
 
 
 @dataclass(frozen=True, slots=True)

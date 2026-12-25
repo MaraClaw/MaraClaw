@@ -9,6 +9,7 @@ from uuid import MAX, UUID
 import pytest
 
 import test_shared_gateway_postgres as shared_fixtures
+from app.core.domain.tasks import TaskStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.capacity_order_dao import capacity_order_dao
 from app.dao.chat_dao import SessionPosition, chat_session_dao
@@ -16,11 +17,13 @@ from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.openclaw_reply_dao import openclaw_reply_dao
 from app.dao.openclaw_update_dao import openclaw_update_run_dao
 from app.dao.published_page_dao import PublishedPagePosition, published_page_dao
+from app.dao.task_dao import task_dao
+from app.dao.trigger_dao import trigger_execution_dao
 from app.db.session import transaction
 from app.records.agent import AgentRecord
 from test_chat_submission_postgres import ReceiptDatabase
 from test_deletion_index_plans_postgres import nodes, scans
-from test_gateway_lane_reads_postgres import AT, dao_statements, generic_plan, outline, rows_read, seed_lane
+from test_gateway_lane_reads_postgres import AT, buffers, dao_statements, generic_plan, outline, rows_read, seed_lane
 
 receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
@@ -279,3 +282,104 @@ async def test_session_pages_seek_the_activity_indexes_without_sorting(
         ("all", True): (1200, 1199, 1199),
     }[scope, last_message_at is None]
     assert [session.created_at for session in page] == [AT + timedelta(seconds=second) for second in created]
+
+
+async def test_task_pages_of_one_status_read_no_other_status(pooled_database: ReceiptDatabase) -> None:
+    # Given 2,400 tasks of one agent, of which the ones at seconds 1, 801 and 1601 are running.
+    db = pooled_database
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO tasks (id, agent_id, title, type, status, priority, assignee, created_by, created_at) "
+            "SELECT gen_random_uuid(), %(agent)s, 'Task', 'todo', "
+            "(CASE WHEN n %% 800 = 1 THEN 'doing' ELSE 'done' END)::task_status_enum, 'medium', 'self', %(user)s, "
+            "%(at)s + n * interval '1 second' FROM generate_series(1, 2400) n",
+            {"agent": db.agent.id, "user": db.user.id, "at": AT},
+        )
+        await db.first.execute("ANALYZE tasks")
+    # When reading a page of running tasks, and then the page behind its first task.
+    first, (statement,) = await dao_statements(
+        lambda: task_dao.list_page_for_agent(db.agent.id, status=TaskStatus.DOING, limit=100)
+    )
+    later, (after_cursor,) = await dao_statements(
+        lambda: task_dao.list_page_for_agent(
+            db.agent.id, status=TaskStatus.DOING, limit=100, before=(AT + timedelta(seconds=1601), first[0].id)
+        )
+    )
+    # Then both pages hold only running tasks, newest first.
+    assert [task.created_at for task in first] == [AT + timedelta(seconds=n) for n in (1601, 801, 1)]
+    assert [task.created_at for task in later] == [AT + timedelta(seconds=n) for n in (801, 1)]
+    # And each is read from the status index in its own order: no other status, no sort, the cursor in the seek.
+    for sent, keyset, read in ((statement, False, 3), (after_cursor, True, 2)):
+        plan = await generic_plan(db, sent)
+        [scan] = scans(plan, "tasks")
+        assert scan.get("Index Name") == "ix_tasks_agent_status_created_id", outline(plan)
+        assert "(agent_id = $1) AND (status = $2)" in str(scan.get("Index Cond")), outline(plan)
+        assert ("ROW(created_at, id) <" in str(scan.get("Index Cond"))) is keyset, outline(plan)
+        assert "Filter" not in scan, outline(plan)
+        assert not [node for node in nodes(plan) if "Sort" in str(node["Node Type"])], outline(plan)
+        assert rows_read(scan) == read, outline(plan)
+    # And the list of every status stays on the index in time order, reading its page and one row more.
+    _, (unfiltered,) = await dao_statements(lambda: task_dao.list_page_for_agent(db.agent.id, limit=2))
+    plan = await generic_plan(db, unfiltered)
+    [scan] = scans(plan, "tasks")
+    assert scan.get("Index Name") == "ix_tasks_agent_created_id", outline(plan)
+    assert rows_read(scan) == 3, outline(plan)
+
+
+async def test_trigger_history_pages_seek_by_time(pooled_database: ReceiptDatabase) -> None:
+    # Given one trigger with 2,400 runs, two for each minute, so that times repeat, beside a second trigger of the agent
+    # whose 2,400 runs are all newer.
+    db = pooled_database
+    trigger_id = UUID(int=42)
+    params = {"trigger": trigger_id, "other": UUID(int=43), "agent": db.agent.id, "at": AT}
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO agent_triggers (id, agent_id, name, type, config, reason, fire_count, cooldown_seconds) "
+            "VALUES (%(trigger)s, %(agent)s, 'minutely', 'cron', '{}'::jsonb, '', 0, 0), "
+            "(%(other)s, %(agent)s, 'newer', 'cron', '{}'::jsonb, '', 0, 0)",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO trigger_executions (id, trigger_id, agent_id, source, status, idempotency_key, payload, "
+            "payload_text, created_at) SELECT gen_random_uuid(), %(trigger)s, %(agent)s, 'cron', 'completed', "
+            "'run-' || n, '{}'::jsonb, '', %(at)s + (n / 2) * interval '1 minute' FROM generate_series(1, 2400) n",
+            params,
+        )
+        await db.first.execute(
+            "INSERT INTO trigger_executions (id, trigger_id, agent_id, source, status, idempotency_key, payload, "
+            "payload_text, created_at) SELECT gen_random_uuid(), %(other)s, %(agent)s, 'cron', 'completed', "
+            "'newer-' || n, '{}'::jsonb, '', %(at)s + (1200 + n) * interval '1 minute' FROM generate_series(1, 2400) n",
+            params,
+        )
+        await db.first.execute("ANALYZE trigger_executions")
+        rows = await db.first.fetchall(
+            "SELECT id FROM trigger_executions WHERE trigger_id = %(trigger)s ORDER BY created_at DESC, id DESC LIMIT 41",
+            params,
+        )
+    expected = [row["id"] for row in rows]
+    # When reading the first history page, and then the page behind its 20th run, as the route's cursor asks.
+    first, (statement,) = await dao_statements(
+        lambda: trigger_execution_dao.list_history_for_trigger(db.agent.id, trigger_id, limit=21)
+    )
+    later, (after_cursor,) = await dao_statements(
+        lambda: trigger_execution_dao.list_history_for_trigger(
+            db.agent.id, trigger_id, limit=21, before=(first[19].created_at, first[19].id)
+        )
+    )
+    # Then each call returns 21 runs, newest first, though the cursor splits two runs of the same time.
+    assert first[19].created_at == first[20].created_at
+    assert [run.id for run in first] == expected[:21]
+    assert [run.id for run in later] == expected[20:]
+    # And each page is read in order from the trigger's index of times, starting at the cursor, without a sort.
+    for sent, keyset in ((statement, False), (after_cursor, True)):
+        plan = await generic_plan(db, sent)
+        [scan] = scans(plan, "trigger_executions")
+        assert scan.get("Index Name") == "ix_trigger_executions_trigger_created_id", outline(plan)
+        assert "(trigger_id = $2)" in str(scan.get("Index Cond")), outline(plan)
+        assert ("ROW(created_at, id) <" in str(scan.get("Index Cond"))) is keyset, outline(plan)
+        assert scan.get("Filter") == "(agent_id = $1)", outline(plan)
+        assert not [node for node in nodes(plan) if "Sort" in str(node["Node Type"])], outline(plan)
+        assert rows_read(scan) == 21, outline(plan)
+        # An index with the time ahead of the trigger returns the same rows, but walks the newer runs of the other
+        # trigger to reach the first page: 21 pages, not 4.
+        assert buffers(scan) < 10, buffers(scan)

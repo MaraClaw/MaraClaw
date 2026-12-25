@@ -35,6 +35,7 @@ from app.records.okr import CompanyReportRecord, MemberDailyReportRecord
 from app.services.llm.factory import chat_complete
 from app.services.llm.provider_health import ProviderUnavailableError, guarded
 from app.services.llm.utils import get_max_tokens, get_model_api_key
+from app.services.okr_report_failure import ReportModelsFailedError
 
 MEMBER_DAILY_CHAR_LIMIT = 2000
 BUCKET_SIZE = 20
@@ -503,7 +504,7 @@ async def _generate_llm_report_content(
         "- Do not copy raw entries line by line if they can be merged.\n"
         "- If the source data is sparse, state that clearly and keep the structure complete.\n\n"
         "Source data (JSON):\n"
-        f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
+        f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
     )
 
     async def _try_model(model: LLMModelRecord) -> str:
@@ -528,27 +529,26 @@ async def _generate_llm_report_content(
         return response.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
 
     candidates = [candidate for candidate in (models.primary, models.fallback) if candidate]
-    refused = 0
+    failures: list[tuple[LLMModelRecord, Exception]] = []
     for candidate in candidates:
         try:
             generated = await _try_model(candidate)
-            normalized = _sanitize_llm_report_output(report_type, period_start, period_end, generated)
-            if normalized:
+            if normalized := _sanitize_llm_report_output(report_type, period_start, period_end, generated):
                 return normalized
-        except ProviderUnavailableError:
-            refused += 1
         except Exception as exc:
-            logger.warning(
-                f"[OKR] LLM company report generation failed tenant={tenant_id} "
-                f"report_type={report_type} model={getattr(candidate, 'model', '?')}: {exc}"
-            )
+            failures.append((candidate, exc))
+            if not isinstance(exc, ProviderUnavailableError):
+                logger.warning(
+                    f"[OKR] LLM company report generation failed tenant={tenant_id} "
+                    f"report_type={report_type} model={getattr(candidate, 'model', '?')}: {exc}"
+                )
 
-    if refused == len(candidates):
+    if sum(isinstance(error, ProviderUnavailableError) for _, error in failures) == len(candidates):
         logger.warning(
             f"[OKR] no healthy report model tenant={tenant_id} report_type={report_type}: deterministic report"
         )
         return fallback_content
-    raise RuntimeError("All configured OKR report models failed")
+    raise ReportModelsFailedError(failures)
 
 
 def _extract_section_lines(content: str, section: str) -> list[str]:

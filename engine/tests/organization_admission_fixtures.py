@@ -14,7 +14,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 
 from app.api import organization_admission_evidence, organization_admissions
-from app.core.security import create_access_token, hash_password_async
+from app.core.security import create_access_token
 from app.dao.identity_dao import identity_dao
 from app.dao.system_setting_dao import system_setting_dao
 from app.dao.tenant_dao import tenant_dao
@@ -31,6 +31,7 @@ from app.services import organization_admissions as admission_service
 from app.services.capacity_payment_settings import SETTINGS_KEY, PaymentSettings
 from app.services.organization_plans import plan_for
 from app.services.storage_runtime.local import LocalStorageBackend
+from password_fixtures import SEEDED_PASSWORD_HASH
 
 PHONE = "+84912345678"
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
@@ -195,7 +196,7 @@ async def organization_scenario(
                         "email": f"{name}@platform.test",
                         "email_verified": True,
                         "is_platform_admin": role == "platform_admin",
-                        "password_hash": await hash_password_async("qa-password"),
+                        "password_hash": SEEDED_PASSWORD_HASH,
                     }
                 )
                 user = await user_dao.create(

@@ -42,6 +42,7 @@ from app.services.openclaw_update_snapshot import snapshot_path
 from guest_config_fakes import saturate
 from guest_io_fixtures import BusyFiles
 from host_disk_fakes import full_disk
+from loop_clock_fixtures import freeze_loop_clock
 from test_agent_start_retry import retry_metadata
 from test_openclaw_update_postgres import agent as insert_agent, member, tenant
 
@@ -769,20 +770,24 @@ async def test_a_request_that_gave_up_before_begin_begins_nothing(recovering, mo
 
 
 async def test_a_request_that_gave_up_after_begin_leaves_the_operation_running(recovering, monkeypatch):
-    # Given the route's wait runs out while the begin is still committing.
+    # Given the route's wait runs out while the begin is still committing, however long the checks before it took.
     app, agent, _agent_dir, state = recovering
-    monkeypatch.setattr(recovery, "HANDSHAKE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(recovery, "HANDSHAKE_WAIT_SECONDS", 1)
     monkeypatch.setattr(lifecycle.agent_manager, "start_container", start_fresh)
     gate = asyncio.Event()
     begin = lifecycle.start_store.begin
 
-    async def slow_begin(agent_id):
-        await gate.wait()
-        return await begin(agent_id)
-
-    monkeypatch.setattr(lifecycle.start_store, "begin", slow_begin)
     # When the route answers 503 and the begin then commits.
-    response = await post(app, agent)
+    with monkeypatch.context() as patch:
+        clock = freeze_loop_clock(patch)
+
+        async def slow_begin(agent_id):
+            clock.jump(recovery.HANDSHAKE_WAIT_SECONDS)
+            await gate.wait()
+            return await begin(agent_id)
+
+        monkeypatch.setattr(lifecycle.start_store, "begin", slow_begin)
+        response = await post(app, agent)
     gate.set()
     await lifecycle_http.settle()
     # Then the operation goes on without the request and publishes.

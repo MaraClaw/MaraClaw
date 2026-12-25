@@ -75,11 +75,13 @@ a tick costs the same however much is queued behind the last head: such a page c
 head and still moves its cursor past the rows it read. The delivered page walks the partial
 `ix_gateway_messages_delivered_order` index from its cursor, whatever the number of reply
 bindings. On a large existing `gateway_messages`, build those two indexes,
-`ix_gateway_messages_agent_created`
-(the newest-first agent listing) and `ix_gateway_messages_completed_at` (the retention reclaim, see
+`ix_gateway_messages_agent_created` (the newest-first agent listing), `ix_gateway_messages_lane`
+(the newest message of a lane) and `ix_gateway_messages_completed_at` (the retention reclaim, see
 [`gateway-report-delivery.md`](gateway-report-delivery.md)) with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and the
 baseline definitions before rerunning bootstrap: the baseline's plain `CREATE INDEX`
-blocks writes to the table while it builds. A second, independent delivered-page cursor completes a
+blocks writes to the table until the bootstrap transaction commits. A concurrent build that fails leaves an invalid index
+under the same name. Drop it and build it again, because bootstrap skips any name that exists.
+A second, independent delivered-page cursor completes a
 delivered turn with an interruption notice (through `settle_native_report`, so the
 next queue head wakes) only on exact guest evidence, read by
 `openclaw_interrupted_inputs` for the session key of the claim's reply binding, which

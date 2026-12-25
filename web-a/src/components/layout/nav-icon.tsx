@@ -7,20 +7,31 @@ const ICON_NAMES = [
   'notifications',
   'companies',
   'search',
+  'updates',
+  'upgrade-signals',
   'users',
   'clawbook',
   'kanban',
+  'invitations',
+  'activity',
+  'admissions',
+  'agent-deletions',
+  'payments',
+  'billing',
+  'broadcast',
   'models',
   'tools',
-  'account',
   'settings',
+  'transfers',
+  'capacity',
+  'organization-admissions',
+  'renewals',
+  'payment-settings',
   'keys',
   'analytics',
 ] as const
 
 export type NavIconName = (typeof ICON_NAMES)[number]
-
-export { ICON_NAMES }
 
 export function NavIcon({
   name,

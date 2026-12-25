@@ -1,6 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="#B14A16" stroke="#E2D3BE" stroke-width="3"/>
-  <rect x="30" y="12" width="4" height="7" rx="2" fill="#F3E8D6"/>
-  <path d="M21 27a11 11 0 0 1 22 0v8c0 4 2 6 5 9H16c3-3 5-5 5-9v-8Z" fill="#F3E8D6"/>
-  <path d="M27 48a5 5 0 0 0 10 0H27Z" fill="#F3E8D6"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <linearGradient id="t" x1="14" y1="3" x2="50" y2="62" gradientUnits="userSpaceOnUse"><stop stop-color="#F08A45"/><stop offset=".48" stop-color="#C64F18"/><stop offset="1" stop-color="#8A2B08"/></linearGradient>
+    <linearGradient id="s" x1="32" y1="3" x2="32" y2="34" gradientUnits="userSpaceOnUse"><stop stop-color="#fff" stop-opacity=".34"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="e" x1="32" y1="3" x2="32" y2="61" gradientUnits="userSpaceOnUse"><stop stop-color="#FFE3C4" stop-opacity=".85"/><stop offset=".5" stop-color="#FFD0A3" stop-opacity=".18"/><stop offset="1" stop-color="#FFB77E" stop-opacity=".4"/></linearGradient>
+    <linearGradient id="c" x1="32" y1="10" x2="32" y2="54" gradientUnits="userSpaceOnUse"><stop stop-color="#FFFCF7"/><stop offset="1" stop-color="#FFDDBB"/></linearGradient>
+    <linearGradient id="g" x1="32" y1="8" x2="32" y2="54" gradientUnits="userSpaceOnUse"><stop stop-color="#FFE08A"/><stop offset="1" stop-color="#FFB02E"/></linearGradient>
+  </defs>
+  <path fill="url(#t)" d="M32 2.5C54.5 2.5 61.5 9.5 61.5 32S54.5 61.5 32 61.5 2.5 54.5 2.5 32 9.5 2.5 32 2.5z"/>
+  <path fill="url(#s)" d="M32 2.5C54.5 2.5 61.5 9.5 61.5 32c-14 5.5-45 5.5-59 0C2.5 9.5 9.5 2.5 32 2.5z"/>
+  <path stroke="url(#e)" stroke-width="1.5" d="M32 3.25C54 3.25 60.75 10 60.75 32S54 60.75 32 60.75 3.25 54 3.25 32 10 3.25 32 3.25z"/>
+  <g transform="rotate(-9 32 32)"><g stroke="url(#c)" stroke-width="3.6"><path d="M32 11.5v3"/></g><g fill="url(#c)" stroke="url(#c)"><path d="M32 15c-7.6 0-12.2 5.4-12.2 12.6 0 8.2-2 10.4-4 13.2-.9 1.2 0 2.7 1.4 2.7h29.6c1.4 0 2.3-1.5 1.4-2.7-2-2.8-4-5-4-13.2C44.2 20.4 39.6 15 32 15z"/></g><g stroke="url(#g)" stroke-width="4"><path d="M27.5 49.8a5.2 5.2 0 0 0 9 0"/></g></g><g stroke="#FFE6CC" opacity=".55"><path d="M10.5 27.5a18 18 0 0 1 4.2-10M53.5 24.5a18 18 0 0 0-5.6-9"/></g>
 </svg>
