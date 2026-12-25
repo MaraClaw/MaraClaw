@@ -275,10 +275,15 @@ async def _delete_workspace_file(
         return workspace.WorkspaceWriteResult(False, normalized, f"File not found: {normalized}")
     before = await workspace.read_revision_text(storage, storage_key) if storage_is_file else workspace.RevisionText()
     failure: workspace.WorkspaceWriteResult | None = None
+    error: Exception | None = None
     async with workspace.workspace_locks(agent.id, [normalized]):
         if storage_is_dir:
             tree = await workspace.delete_storage_tree(storage, storage_key)
-            failure = workspace.tree_failure(agent.id, "deleting", normalized, tree)
+            failure, error = workspace.tree_failure(agent.id, "deleting", normalized, tree), tree.error
+            if error is not None and not tree.done:
+                # Nothing is confirmed as deleted, so there is no history to write, but the batch may have landed.
+                _forget_workspace_context(agent.id, normalized)
+                raise error
             if failure is not None and not tree.done:
                 return failure
         else:
@@ -297,6 +302,8 @@ async def _delete_workspace_file(
         after_content=None,
         content_omitted=before.omitted,
     )
+    if error is not None:
+        raise error
     if failure is not None:
         return failure
     return workspace.WorkspaceWriteResult(
