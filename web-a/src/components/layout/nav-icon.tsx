@@ -8,6 +8,7 @@ const ICON_NAMES = [
   'companies',
   'search',
   'updates',
+  'upgrade-signals',
   'users',
   'clawbook',
   'kanban',

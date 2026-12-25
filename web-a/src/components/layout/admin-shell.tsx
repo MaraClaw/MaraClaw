@@ -40,7 +40,7 @@ const navItems: NavItem[] = [
   { to: '/companies', label: 'Companies', icon: 'companies', platformAdminOnly: true },
   { to: '/search-engine', label: 'Search', icon: 'search', platformAdminOnly: true },
   { to: '/openclaw-updates', label: 'Updates', icon: 'updates', platformAdminOnly: true },
-  { to: '/upgrade-signals', label: 'Upgrade signals', icon: 'analytics', platformAdminOnly: true },
+  { to: '/upgrade-signals', label: 'Upgrade signals', icon: 'upgrade-signals', platformAdminOnly: true },
   { to: '/users', label: 'Users', icon: 'users' },
   { to: '/clawbook', label: 'Clawbook', icon: 'clawbook', clawbookOnly: true },
   { to: '/boards', label: 'Boards', icon: 'kanban', boardsOnly: true },
