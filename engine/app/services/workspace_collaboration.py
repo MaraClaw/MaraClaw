@@ -448,11 +448,12 @@ async def move_workspace_path(
         outcome = await (_move_folder(storage, move) if source_is_dir else _move_file(storage, move))
 
     failure: WorkspaceWriteResult | None = None
+    error: Exception | None = None
     touched = (source_normalized, destination_normalized)
     match outcome:
         case WorkspaceWriteResult():
             return outcome
-        case TreeOutcome() as tree:
+        case TreeOutcome(error=error) as tree:
             failure = tree_failure(agent_id, "moving", source_normalized, tree)
             source_prefix = f"{agent_id}/{source_normalized}/"
             entries: list[tuple[str, str]] = []
@@ -529,6 +530,8 @@ async def move_workspace_path(
     from app.services.agent_context_cache import invalidate_for_workspace_paths
 
     await invalidate_for_workspace_paths(agent_id, *touched)
+    if error is not None:
+        raise error
     if failure is not None:
         return failure
     return WorkspaceWriteResult(
@@ -634,10 +637,10 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
     if (destination_exists or destination_is_dir) and not move.overwrite:
         return _destination_exists(move.destination)
     versions = await _collect_tree_versions(storage, move.source_key)
-    if destination_exists or destination_is_dir:
+    try:
         if destination_is_dir:
             await storage.delete_tree(move.destination_key)
-        else:
+        elif destination_exists:
             deleted = await storage.delete_if_match(
                 move.destination_key,
                 condition=WriteCondition(version_token=move.expected_destination_token)
@@ -650,6 +653,8 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
                 await invalidate_for_workspace_paths(move.agent_id, move.destination)
             if not deleted.ok:
                 return _replace_conflict(move.destination)
+    except Exception as error:
+        return _stopped("replacing", move.destination_key, TreeOutcome([], [], error=error))
     return await _move_storage_tree(storage, versions, move)
 
 
@@ -736,9 +741,14 @@ async def _move_storage_tree(
             )
             for version in chunk
         ]
-        copies = await storage.copy_batch_if_match(requests)
-        landed = [version for version in chunk if copies[version.key].ok]
-        deletes = await storage.delete_batch_if_match(landed) if landed else {}
+        landed: list[StorageVersion] = []
+        try:
+            copies = await storage.copy_batch_if_match(requests)
+            landed = [version for version in chunk if copies[version.key].ok]
+            deletes = await storage.delete_batch_if_match(landed) if landed else {}
+        except Exception as error:
+            outcome.copied.extend(version.key for version in landed)
+            return _stopped("moving", move.source_key, replace(outcome, error=error))
         outcome.rejected.extend(version.key for version in chunk if not copies[version.key].ok)
         _settle_deletes(outcome, deletes)
         outcome.copied.extend(key for key, deleted in deletes.items() if not deleted.ok and not deleted.copy_stayed)
