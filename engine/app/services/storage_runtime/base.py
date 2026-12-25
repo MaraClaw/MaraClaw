@@ -469,6 +469,14 @@ class StorageBackend:
         current = await self.get_version(key)
         if condition and condition.version_token is not None and current.token != condition.version_token:
             return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
+        return await self._put_bytes(key, data, content_type)
+
+    async def _put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> ConditionalWriteResult:
+        """Write whatever the key holds, and answer with the version written; a byte ledger is not asked.
+
+        A backend whose write names that version overrides this: a read that fails after the write landed would report
+        it as failed.
+        """
         await self.write_bytes(key, data, content_type=content_type)
         return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
 
