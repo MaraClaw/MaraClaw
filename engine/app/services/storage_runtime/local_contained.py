@@ -23,6 +23,7 @@ from app.services.storage_runtime.base import (
     content_hash_bytes,
 )
 from app.services.storage_runtime.bounded import read_bounded
+from app.services.storage_runtime.utils import normalize_storage_key
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _ENTRY = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -243,13 +244,23 @@ def _open_listing(root: Path, relative: str) -> int | None:
     return fd
 
 
-def _listed_names(directory: int) -> list[tuple[str, bool]]:
-    """Each child name with whether it is a directory; symlinks and `.gitkeep` are never listed."""
+def _child_key(relative: str, name: str) -> str:
+    return f"{relative}/{name}" if relative else name
+
+
+def _listed_names(directory: int, relative: str) -> list[tuple[str, bool]]:
+    """Each child name with whether it is a directory; symlinks and `.gitkeep` are never listed.
+
+    Nor is a name its storage key cannot say. The guest may name a file `..\\..\\<other agent>`, and whoever is handed
+    that key normalizes it again, so a delete, a move or a read would reach the other agent's files.
+    """
     with os.scandir(directory) as scanner:
         return [
             (entry.name, entry.is_dir(follow_symlinks=False))
             for entry in scanner
-            if entry.name != ".gitkeep" and not entry.is_symlink()
+            if entry.name != ".gitkeep"
+            and not entry.is_symlink()
+            and normalize_storage_key(key := _child_key(relative, entry.name)) == key
         ]
 
 
@@ -263,7 +274,7 @@ def _storage_entry(directory: int, name: str, prefix: str) -> StorageEntry | Non
         return None
     return StorageEntry(
         name=name,
-        key=f"{prefix}/{name}" if prefix else name,
+        key=_child_key(prefix, name),
         is_dir=stat.S_ISDIR(info.st_mode),
         size=info.st_size if stat.S_ISREG(info.st_mode) else 0,
         modified_at=str(info.st_mtime),
@@ -276,7 +287,7 @@ def scan_directory(root: Path, relative: str) -> list[StorageEntry]:
     if directory is None:
         return []
     try:
-        names = _listed_names(directory)
+        names = _listed_names(directory, relative)
         return [entry for name, _is_dir in names if (entry := _storage_entry(directory, name, relative))]
     finally:
         os.close(directory)
@@ -288,7 +299,7 @@ def scan_page(root: Path, relative: str, limit: int, after: str) -> StoragePage:
     if directory is None:
         return StoragePage([], False)
     try:
-        ordered = sorted((f"{name}/" if is_dir else name, name) for name, is_dir in _listed_names(directory))
+        ordered = sorted((f"{name}/" if is_dir else name, name) for name, is_dir in _listed_names(directory, relative))
         later = [name for order, name in ordered if order > after]
         entries = [entry for name in later[:limit] if (entry := _storage_entry(directory, name, relative))]
         return StoragePage(entries, len(later) > limit)
