@@ -25,6 +25,12 @@ from app.core.logging import logger
 from app.services import agent_tools
 from app.services.agent_tool_exec.registry import ToolArguments, ToolArgumentValue
 from app.services.file_storage_paths import is_member_visible_path
+from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.bounded import read_bounded
+from app.services.storage_runtime.local_contained import open_regular_file
+
+MAX_DEPLOY_FILE_BYTES = 100 * 1024 * 1024  # read whole into memory, one file at a time
+_IGNORED_DIRS = frozenset({".git", "node_modules", ".next", "dist", ".vercel", "out", "build"})
 
 
 def _httpx_module():
@@ -48,6 +54,22 @@ def _nested_mapping(value: object) -> Mapping[object, object]:
 def _string_argument(arguments: ToolArguments, name: str, default: str = "") -> str:
     value = arguments.get(name)
     return value if isinstance(value, str) else default
+
+
+def _project_files(source_dir: Path) -> list[Path]:
+    """Every file of the project but those of its build output and dependencies; blocking."""
+    found: list[Path] = []
+    for root, dirs, files in os.walk(source_dir):
+        dirs[:] = [name for name in dirs if name not in _IGNORED_DIRS]
+        found.extend(Path(root) / name for name in files)
+    return found
+
+
+def _read_project_file(agent_root: Path, path: Path) -> tuple[bytes, str]:
+    """A file's bytes and SHA-1, read through no link the guest planted; blocking."""
+    with open_regular_file(agent_root, path.relative_to(agent_root).as_posix()) as stream:
+        data = read_bounded(stream, MAX_DEPLOY_FILE_BYTES)
+    return data, hashlib.sha1(data, usedforsecurity=False).hexdigest()
 
 
 async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments) -> str:
@@ -127,31 +149,29 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 dep_url = json_as_str(dep_data.get("url"))
             else:
                 files_payload: list[ToolArgumentValue] = []
-                ignored_dirs = {".git", "node_modules", ".next", "dist", ".vercel", "out", "build"}
-                for root, dirs, files in os.walk(source_dir_path):
-                    dirs[:] = [d for d in dirs if d not in ignored_dirs]
-                    for file in files:
-                        file_path = Path(root) / file
-                        rel_path = file_path.relative_to(source_dir_path)
-                        try:
-                            file_bytes = file_path.read_bytes()
-                        except Exception as e:
-                            logger.warning(f"Could not read file {file_path}: {e}")
-                            continue
-                        sha1 = hashlib.sha1(file_bytes, usedforsecurity=False).hexdigest()
-                        file_size = len(file_bytes)
-                        file_headers = {
-                            **headers,
-                            "Content-Type": "application/octet-stream",
-                            "x-vercel-digest": sha1,
-                            "x-vercel-size": str(file_size),
-                        }
-                        upload_res = await client.post(
-                            "https://api.vercel.com/v2/files", headers=file_headers, content=file_bytes
-                        )
-                        if upload_res.status_code not in (200, 201):
-                            logger.error(f"Failed to upload file {rel_path}: {upload_res.text}")
-                        files_payload.append({"file": str(rel_path), "sha": sha1, "size": file_size})
+                for file_path in await anyio.to_thread.run_sync(_project_files, source_dir_path):
+                    rel_path = file_path.relative_to(source_dir_path)
+                    try:
+                        file_bytes, sha1 = await anyio.to_thread.run_sync(_read_project_file, agent_root, file_path)
+                    except StorageReadLimitExceededError as too_large:
+                        limit = too_large.max_bytes // (1024 * 1024)
+                        return f"❌ '{rel_path}' is larger than the {limit} MB a deployed file may have. Nothing was deployed."
+                    except Exception as e:
+                        logger.warning(f"Could not read file {file_path}: {e}")
+                        continue
+                    file_size = len(file_bytes)
+                    file_headers = {
+                        **headers,
+                        "Content-Type": "application/octet-stream",
+                        "x-vercel-digest": sha1,
+                        "x-vercel-size": str(file_size),
+                    }
+                    upload_res = await client.post(
+                        "https://api.vercel.com/v2/files", headers=file_headers, content=file_bytes
+                    )
+                    if upload_res.status_code not in (200, 201):
+                        logger.error(f"Failed to upload file {rel_path}: {upload_res.text}")
+                    files_payload.append({"file": str(rel_path), "sha": sha1, "size": file_size})
 
                 deploy_payload = {"name": project_name, "files": files_payload}
                 if framework:
