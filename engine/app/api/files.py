@@ -445,15 +445,14 @@ async def _require_agent_file_delete_access(
 
 
 async def _require_listable_directory(storage: StorageBackend, storage_key: str, *, lenient: bool) -> bool:
-    """Return whether ``storage_key`` can be listed; 404/400 for a missing path or a file, unless ``lenient``."""
-    path_exists = await storage.exists(storage_key)
-    path_is_dir = await storage.is_dir(storage_key)
-    if not path_exists and not path_is_dir:
-        if not lenient:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Path not found")
-    elif path_exists and not path_is_dir:
+    """Return whether ``storage_key`` can be listed; 400 for a file, and 404 for a missing path unless ``lenient``."""
+    if await storage.is_dir(storage_key):
+        return True
+    if await storage.exists(storage_key):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path is not a directory")
-    return path_exists or path_is_dir
+    if not lenient:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Path not found")
+    return False
 
 
 def _enterprise_info_row() -> FileInfo:

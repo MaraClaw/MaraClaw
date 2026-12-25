@@ -873,6 +873,30 @@ async def test_preview_and_knowledge_base_reads_ask_once_whether_the_file_is_the
 
 
 @pytest.mark.parametrize(
+    ("path", "lenient", "outcome", "asked"),
+    [
+        ("dir", False, True, ["is_dir"]),
+        ("log.txt", True, 400, ["is_dir", "exists"]),
+        ("gone", False, 404, ["is_dir", "exists"]),
+        ("gone", True, False, ["is_dir", "exists"]),
+    ],
+)
+async def test_a_listing_asks_exists_only_for_what_is_no_folder(monkeypatch, tmp_path, path, lenient, outcome, asked):
+    storage = LocalStorageBackend(str(tmp_path))
+    await storage.write_bytes("dir/inner.txt", b"y")
+    await storage.write_bytes("log.txt", b"x")
+    questions = record_existence_questions(monkeypatch, storage)
+
+    try:
+        answer = await files_api._require_listable_directory(storage, path, lenient=lenient)
+    except HTTPException as refusal:
+        answer = refusal.status_code
+
+    assert answer == outcome
+    assert [name for name, _ in questions] == asked
+
+
+@pytest.mark.parametrize(
     ("revision", "restorable"),
     [
         (
