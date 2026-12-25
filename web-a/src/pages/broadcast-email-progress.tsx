@@ -93,7 +93,7 @@ export function BroadcastEmailProgress({ receipt }: { readonly receipt: Broadcas
             </dl>
           ) : data ? <p className="text-sm">{t('Email progress is unavailable.')}</p> : status.isPending ? <p role="status" className="text-sm">{t('Loading email progress...')}</p> : null}
           <div ref={feedback} tabIndex={-1} role={cancellation.isError || status.isError ? 'alert' : 'status'} className="flex flex-col gap-2 text-sm focus-visible:outline-2 focus-visible:outline-ring">
-            {cancellation.isError ? <ErrorToast error={cancellation.error} message={t('Could not confirm cancellation. Refreshed counts may show that some targets were cancelled. Review the current status before trying again.')} /> : cancellation.data ? (
+            {cancellation.isError ? <><ErrorToast error={cancellation.error} message={t('Could not confirm cancellation. Refreshed counts may show that some targets were cancelled. Review the current status before trying again.')} /><p>{t('The cancellation was not confirmed. Review the counts above before trying again.')}</p></> : cancellation.data ? (
               <p>{cancellation.data.available ? t('Cancelled {count} queued email targets in this request. Any remaining queued targets can be reviewed again; claimed work cannot be stopped.', { count: number(cancellation.data.cancelled_now) }) : t('Email progress is unavailable.')}</p>
             ) : null}
             {status.isError ? <ErrorToast error={status.error} message={t('Could not refresh email progress. Counts may be out of date. Refresh to try again.')} /> : null}
