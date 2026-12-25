@@ -21,7 +21,8 @@ from test_organization_billing_settlement_postgres import DAY, enrolled
 
 __all__ = ["organization_scenario"]
 
-_IMAGE = "sha256:fab9b7afa6c7429cf90a636de3a6ca35f95a486375e32aa715da568339a8a0bc"
+# The guests only need a shell. This is the image of scripts/pg-throwaway.sh, so it is already there and nothing is pulled.
+_IMAGE = "postgres:18.6-alpine"
 _QA_LABEL = "maraclaw.qa.billing-stop"
 
 
@@ -30,9 +31,6 @@ def isolated_guests(client: DockerClient, run_id: UUID, agent: UUID) -> Generato
     run_label = {_QA_LABEL: run_id.hex}
     base = f"billing-stop-{run_id.hex}"
     owned_name, foreign_name = f"{base}-owned", f"{base}-foreign"
-    image = client.image.inspect(_IMAGE)
-    assert image.id == _IMAGE
-    assert image.architecture == "arm64"
     network = client.network.create(f"{base}-net", labels=run_label, internal=True)
     try:
         ids: list[str] = []
