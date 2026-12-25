@@ -44,7 +44,7 @@ const navItems: NavItem[] = [
   { to: '/users', label: 'Users', icon: 'users' },
   { to: '/clawbook', label: 'Clawbook', icon: 'clawbook', clawbookOnly: true },
   { to: '/boards', label: 'Boards', icon: 'kanban', boardsOnly: true },
-  { to: '/invitations', label: 'Invitations', icon: 'users', invitationsOnly: true },
+  { to: '/invitations', label: 'Invitations', icon: 'invitations', invitationsOnly: true },
   { to: '/activity', label: 'Activity', icon: 'analytics' },
   { to: '/admission-approvals', label: 'Admissions', icon: 'users', admissionReviewOnly: true },
   { to: '/agent-deletion-requests', label: 'Agent deletions', icon: 'tools', agentDeletionReviewOnly: true },
