@@ -29,6 +29,7 @@ _UNCONFIRMED_PREFIXES = (
     "❌ Agent file send error:",
     "❌ Execution error:",
     "❌ E2B execution error:",
+    "❌ Storage failed while finalizing move for ",
 )
 
 

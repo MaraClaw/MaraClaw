@@ -41,6 +41,7 @@ def _recording(monkeypatch: pytest.MonkeyPatch, *, written: bool = True) -> Asyn
         ("✅ Code executed successfully (no output)", Outcome.SUCCEEDED),
         ("❌ Missing required argument 'path' for write_file", Outcome.FAILED),
         ("Error executing write_file: disk full", None),
+        ("❌ Storage failed while finalizing move for a.md: b.md now holds the copy", None),
         ("Tool write_file does not support post-approval execution", Outcome.NOT_DISPATCHED),
         ("Tool other does not support post-approval execution", None),
         ("written", None),
