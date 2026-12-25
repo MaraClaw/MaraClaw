@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createServer } from 'vite'
+import { profileArgs } from './owned-chromium.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const output = process.env.AGENT_TOOLS_ARTIFACTS
@@ -77,7 +78,7 @@ try {
   overrides = { ...fixtures.tools.tool.agent_config }
   await server.listen()
   const origin = new URL(server.resolvedUrls.local[0]).origin
-  browser = await omowright.connectPipe({ browserPath: process.env.CHROMIUM_EXECUTABLE, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', `--user-data-dir=${profile}`], storageRoot: profile })
+  browser = await omowright.connectPipe({ browserPath: process.env.CHROMIUM_EXECUTABLE, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', ...profileArgs(profile)], storageRoot: profile })
   const page = await browser.newTab('about:blank')
   const session = await page.resolveSessionId()
   await page.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('maraclaw-enduser-token',${JSON.stringify(fixtures.session.originalToken)});` }, session)
