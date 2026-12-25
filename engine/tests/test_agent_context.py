@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from tests.bounded_read_fakes import RecordingStorage
+from tests.bounded_read_fakes import RecordingStorage, record_existence_questions
 from tests.test_redis_cache import FakeRedis
 
 from app.core import permissions, redis_cache
@@ -318,9 +318,11 @@ async def test_read_file_safe_drops_a_character_cut_at_the_end_of_the_head(monke
 
 async def test_read_file_safe_is_empty_for_a_missing_file_a_folder_and_a_failed_read(monkeypatch: pytest.MonkeyPatch):
     storage = _workspace(monkeypatch, {"a/dir/inner.md": b"x"})
+    asked = record_existence_questions(monkeypatch, storage)
 
     assert await agent_context._read_file_safe("a/missing.md") == ""
     assert await agent_context._read_file_safe("a/dir") == ""
+    assert asked == [("is_file", "a/missing.md"), ("is_file", "a/dir")]
     monkeypatch.setattr(storage, "read_bytes_bounded", AsyncMock(side_effect=OSError("down")))
     assert await agent_context._read_file_safe("a/dir/inner.md") == ""
 

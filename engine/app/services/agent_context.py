@@ -25,7 +25,7 @@ without a closing `---`: the name stays the file's own and the description is it
 async def _read_file_safe(key: str, max_chars: int = 3000) -> str:
     """Read the start of a storage-backed text file, cut to max_chars; empty string if missing."""
     storage = get_storage_backend()
-    if not await storage.exists(key) or not await storage.is_file(key):
+    if not await storage.is_file(key):
         return ""
     try:
         return await read_text_capped(storage, key, max_chars)
