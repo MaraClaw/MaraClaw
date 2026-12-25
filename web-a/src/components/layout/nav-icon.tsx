@@ -21,7 +21,6 @@ const ICON_NAMES = [
   'broadcast',
   'models',
   'tools',
-  'account',
   'settings',
   'transfers',
   'capacity',
