@@ -2047,6 +2047,103 @@ async def test_session_page_indexes_replace_the_old_one_and_keep_rows(
     assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == upgraded
 
 
+_RETIRED_INDEXES = {
+    "ix_chat_messages_agent_id": "CREATE INDEX ix_chat_messages_agent_id ON chat_messages (agent_id)",
+    "ix_chat_messages_conversation_id": (
+        "CREATE INDEX ix_chat_messages_conversation_id ON chat_messages (conversation_id)"
+    ),
+    "ix_chat_sessions_agent_id": "CREATE INDEX ix_chat_sessions_agent_id ON chat_sessions (agent_id)",
+    "ix_chat_sessions_is_primary": "CREATE INDEX ix_chat_sessions_is_primary ON chat_sessions (is_primary)",
+    "ix_whatsapp_personal_agent": "CREATE INDEX ix_whatsapp_personal_agent ON whatsapp_personal_connections (agent_id)",
+}
+_KEPT_ROWS = (
+    "SELECT 'chat_messages' AS tbl, id::text AS key, xmin::text AS version FROM chat_messages "
+    "UNION ALL SELECT 'chat_sessions', id::text, xmin::text FROM chat_sessions "
+    "UNION ALL SELECT 'whatsapp_personal_connections', config_id::text, xmin::text FROM whatsapp_personal_connections "
+    "ORDER BY tbl, key"
+)
+_KEPT_INDEXES = (
+    "SELECT i.relname AS name, i.oid::text AS oid, pg_get_indexdef(i.oid) AS definition FROM pg_class i "
+    "JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid "
+    "WHERE i.relnamespace = current_schema()::regnamespace AND i.relname <> ALL(%(names)s) "
+    "AND t.relname IN ('chat_messages', 'chat_sessions', 'whatsapp_personal_connections') ORDER BY i.relname"
+)
+_UNINDEXED_CHAT_KEYS = (
+    "SELECT c.conname FROM pg_constraint AS c WHERE c.contype = 'f' "
+    "AND c.conrelid IN ('chat_messages'::regclass, 'chat_sessions'::regclass) AND NOT EXISTS "
+    "(SELECT 1 FROM pg_index AS x WHERE x.indrelid = c.conrelid AND x.indpred IS NULL AND x.indkey[0] = c.conkey[1])"
+)
+_WHATSAPP_INDEXES = (
+    "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
+    "AND tablename = 'whatsapp_personal_connections' ORDER BY indexname"
+)
+
+
+async def test_retired_indexes_are_dropped_and_rows_are_kept(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a database from before the indexes were retired: rows in the three tables and all five indexes.
+    await bootstrap_db.main()
+    retired = {"names": list(_RETIRED_INDEXES)}
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, retired) == []
+    agent = {"agent": await _approval_agent(schema_db)}
+    await schema_db.execute(
+        "INSERT INTO chat_sessions (id, agent_id, user_id, title) "
+        "SELECT gen_random_uuid(), id, creator_id, 'Kept' FROM agents WHERE id = %(agent)s",
+        agent,
+    )
+    await schema_db.execute(
+        "INSERT INTO chat_messages (id, agent_id, user_id, role, content, conversation_id) "
+        "SELECT gen_random_uuid(), id, creator_id, 'user', 'Kept', 'kept' FROM agents WHERE id = %(agent)s",
+        agent,
+    )
+    await schema_db.execute(
+        "INSERT INTO whatsapp_personal_connections "
+        "(config_id, agent_id, tenant_id, owner_id, auth_epoch, generation, attempt_id) "
+        "SELECT gen_random_uuid(), id, tenant_id, creator_id, gen_random_uuid(), gen_random_uuid(), "
+        "gen_random_uuid() FROM agents WHERE id = %(agent)s",
+        agent,
+    )
+    for statement in _RETIRED_INDEXES.values():
+        await schema_db.execute(statement)
+    rows = await schema_db.fetchall(_KEPT_ROWS)
+    others = await schema_db.fetchall(_KEPT_INDEXES, retired)
+    assert [row["tbl"] for row in rows] == ["chat_messages", "chat_sessions", "whatsapp_personal_connections"]
+    _bounded_lock_waits(monkeypatch, 200)
+    # When the runner meets an open read of a table it has to change, Then it gives up with all five in place.
+    async with _peer(schema_db) as reader:
+        await reader.fetchval("SELECT count(*) FROM chat_messages")
+        with fail_after(10), pytest.raises(LockNotAvailableError):
+            await bootstrap_db.main()
+    present = await schema_db.fetchall(_DELETION_INDEX_ROWS, retired)
+    assert [row["name"] for row in present] == list(_RETIRED_INDEXES)
+    # And when the read has ended, Then the five are gone and every row and every other index is the one from before.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_DELETION_INDEX_ROWS, retired) == []
+    assert await schema_db.fetchall(_KEPT_ROWS) == rows
+    assert await schema_db.fetchall(_KEPT_INDEXES, retired) == others
+    # And one more run drops nothing: it completes while an open read holds all three tables.
+    async with _peer(schema_db) as reader:
+        await reader.fetchval(
+            "SELECT (SELECT count(*) FROM chat_messages) + (SELECT count(*) FROM chat_sessions) "
+            "+ (SELECT count(*) FROM whatsapp_personal_connections)"
+        )
+        with fail_after(10):
+            await bootstrap_db.main()
+
+
+async def test_retired_indexes_leave_every_key_served(schema_db: DbConnection) -> None:
+    # Given a fresh database.
+    await bootstrap_db.main()
+    # Then every foreign key of the chat tables still leads a full index, so deleting a parent never scans them.
+    assert await schema_db.fetchall(_UNINDEXED_CHAT_KEYS) == []
+    # And one index alone, the unique constraint, finds an agent's WhatsApp connection.
+    definitions = [str(row["indexdef"]) for row in await schema_db.fetchall(_WHATSAPP_INDEXES)]
+    by_agent = [definition for definition in definitions if definition.endswith("(agent_id)")]
+    assert len(by_agent) == 1, definitions
+    assert by_agent[0].startswith("CREATE UNIQUE INDEX "), by_agent
+
+
 _LIVE_CLAIM_INDEX_ROWS = (
     "SELECT i.relname AS name, i.oid::text AS oid, pg_relation_filenode(i.oid)::bigint AS node, "
     "x.indisvalid AS valid, pg_get_indexdef(i.oid) AS definition "

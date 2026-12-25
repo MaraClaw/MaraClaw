@@ -115,6 +115,21 @@ def test_hot_path_indexes_are_declared() -> None:
         assert name in sql, name
 
 
+def test_retired_indexes_are_dropped_and_never_declared() -> None:
+    # Given the baseline, which every start reruns against databases of every age.
+    sql = BASELINE.read_text(encoding="utf-8")
+    # Then each retired index is removed from an older database and no statement brings it back.
+    for name in (
+        "ix_chat_messages_conversation_id",
+        "ix_chat_messages_agent_id",
+        "ix_chat_sessions_agent_id",
+        "ix_chat_sessions_is_primary",
+        "ix_whatsapp_personal_agent",
+    ):
+        assert f"SELECT pg_temp.baseline_drop_index('{name}');" in sql, name
+        assert not re.search(rf"INDEX IF NOT EXISTS {name}\b", sql), name
+
+
 def test_statement_bodies_keeps_semicolon_inside_comment() -> None:
     sql = (
         "-- Do not rely on Alembic; this file is the source of truth.\n"
