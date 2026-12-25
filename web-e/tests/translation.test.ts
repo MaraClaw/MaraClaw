@@ -74,6 +74,11 @@ test('Given the chat connection notices, Vietnamese renders its own copy for eac
   }
 })
 
+test('A message that opens with a capital letter in English opens with one in Vietnamese', () => {
+  const lowered = Object.entries(vietnamese).filter(([key, value]) => /^\p{Lu}/u.test(key) && /^\p{Ll}/u.test(value))
+  assert.deepEqual(lowered, [])
+})
+
 test('Every Vietnamese message is nonempty and preserves exactly the English interpolation slots', () => {
   const slots = (text: string) => [...new Set(Array.from(text.matchAll(/\{(\w+)\}/g), (match) => match[1]))].sort()
   for (const [key, value] of Object.entries(vietnamese)) {
