@@ -539,9 +539,11 @@ class AgentManager:
 
         A profile that is not a JSON object is not a stored login.
         """
-        db_uri = (agent_dir / _STATE_DATABASE).absolute().as_uri()
         try:
-            with closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
+            database = guest_database(agent_dir, _STATE_DATABASE)
+            if database is None:
+                return {}
+            with closing(sqlite3.connect(f"{database.absolute().as_uri()}?mode=ro", uri=True)) as conn:
                 _ = conn.execute("PRAGMA query_only=ON")
                 _ = conn.execute("PRAGMA trusted_schema=OFF")
                 cursor = conn.execute(
@@ -563,7 +565,7 @@ class AgentManager:
                     }
                 case _:
                     return {}
-        except sqlite3.Error, ValueError, RecursionError:
+        except OSError, sqlite3.Error, ValueError, RecursionError:
             return {}
 
     @staticmethod

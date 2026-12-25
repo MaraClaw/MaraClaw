@@ -26,7 +26,7 @@ from app.services import agent_manager as manager_module, enterprise_llm
 from app.services.agent_manager import AgentManager
 
 LANE_THREAD_PREFIX = "guest-config-lane"
-BLOCKING_CALLS = frozenset({"_atomic_write_json", "sqlite3.connect"})
+BLOCKING_CALLS = frozenset({"_atomic_write_json", "guest_database"})
 STATE_DATABASE = "state/openclaw.sqlite"
 HAND_OFF_FILES = ("agents/main/agent/auth-profiles.json", "credentials/oauth.json")
 ROW_ACCESS = "engine-test-access"
@@ -74,7 +74,7 @@ class BlockingCalls:
         assert all(thread.startswith(LANE_THREAD_PREFIX) for _, thread in self.threads)
 
     def assert_only_on_the_lane(self) -> None:
-        """Also fails when `_atomic_write_json` or `sqlite3.connect` never ran."""
+        """Also fails when no config was written or the guest's state database was never looked for."""
         self.assert_off_the_loop()
         assert {call for call, _ in self.threads} == BLOCKING_CALLS
 
@@ -83,18 +83,18 @@ class BlockingCalls:
 def blocking(monkeypatch: pytest.MonkeyPatch) -> BlockingCalls:
     calls = BlockingCalls()
     write = AgentManager._atomic_write_json
-    connect = sqlite3.connect
+    find = manager_module.guest_database
 
     def watched_write(self: AgentManager, agent_dir: Path, relative: str, data: JsonObject) -> bool:
         calls.note("_atomic_write_json", agent_dir / relative)
         return write(self, agent_dir, relative, data)
 
-    def watched_connect(database: str, *, uri: bool = False) -> sqlite3.Connection:
-        calls.note("sqlite3.connect")
-        return connect(database, uri=uri)
+    def watched_find(agent_dir: Path, relative: str) -> Path | None:
+        calls.note("guest_database")
+        return find(agent_dir, relative)
 
     monkeypatch.setattr(AgentManager, "_atomic_write_json", watched_write)
-    monkeypatch.setattr(sqlite3, "connect", watched_connect)
+    monkeypatch.setattr(manager_module, "guest_database", watched_find)
     return calls
 
 
