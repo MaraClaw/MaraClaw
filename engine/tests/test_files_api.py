@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from tests.bounded_read_fakes import record_existence_questions
 from tests.membership_generation_fixtures import pin_membership_generation
 
 from app.api import files as files_api
@@ -28,9 +29,12 @@ from app.records.workspace import WorkspaceFileRevisionRecord
 from app.services import file_download_tickets, workspace_collaboration
 from app.services.storage_runtime.base import StorageReadChangedError, StorageVersion
 from app.services.storage_runtime.disposition import content_disposition
+from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.s3 import S3StorageBackend
 from document_input_fixtures import owned_input
 from materialize_fixtures import GatedObject, temp_files, temp_root
+from s3_wire_server import S3Server
 
 __all__ = ["temp_root"]
 
@@ -464,6 +468,26 @@ async def test_download_presigned_branch_redirects(monkeypatch, download, auth):
     assert storage.presign_calls == [(storage.key, "report.pdf", True)]
 
 
+async def test_a_download_through_the_fallback_sends_two_heads_and_no_listing(monkeypatch, tmp_path, download):
+    key = f"{download.agent_id}/workspace/report.pdf"
+    wire = S3Server()
+    wire.start()
+    try:
+        wire.state.objects[key] = b"report-bytes"
+        primary = S3StorageBackend(
+            bucket="bucket", endpoint_url=wire.endpoint, access_key_id="key", secret_access_key="secret"
+        )
+        storage = FallbackStorageBackend(primary, LocalStorageBackend(str(tmp_path)), promote=False)
+        monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
+
+        response = await _download(download, "ticket")
+
+        assert response.status_code == 302
+        assert wire.state.calls == [("HEAD", key), ("HEAD", key)]
+    finally:
+        wire.stop()
+
+
 @pytest.mark.parametrize("auth", ["bearer", "ticket"])
 async def test_download_local_branch_streams_the_contained_file(monkeypatch, tmp_path, download, auth):
     local = tmp_path / "report.pdf"
@@ -833,6 +857,19 @@ async def test_member_write_and_delete_capture_previous_text_only_within_the_rev
     [revision] = captured
     assert revision["content_omitted"] is omitted
     assert revision["before_content"] == (None if omitted else "x" * size)
+
+
+async def test_preview_and_knowledge_base_reads_ask_once_whether_the_file_is_there(monkeypatch, workspace_storage):
+    user, agent, storage = workspace_storage.user, workspace_storage.agent, workspace_storage.storage
+    own, shared = f"{agent.id}/workspace/notes.txt", f"enterprise_info_{user.tenant_id}/notes.txt"
+    await storage.write_bytes(own, b"notes")
+    await storage.write_bytes(shared, b"notes")
+    asked = record_existence_questions(monkeypatch, storage)
+
+    _ = await files_api.preview_file(agent.id, "workspace/notes.txt", current_user=user)
+    _ = await files_api.read_enterprise_file("notes.txt", current_user=user)
+
+    assert asked == [("is_file", own), ("is_file", shared)]
 
 
 @pytest.mark.parametrize(

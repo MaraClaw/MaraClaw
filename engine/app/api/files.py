@@ -582,7 +582,7 @@ async def read_file(
         )
     storage = get_storage_backend()
     key, _ = _visible_storage_key(agent_id, path, current_user.tenant_id)
-    if not await storage.exists(key) or not await storage.is_file(key):
+    if not await storage.is_file(key):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
     try:
         version = await storage.get_version_bounded(key, settings.WORKSPACE_FILE_CONTENT_MAX_BYTES)
@@ -852,7 +852,7 @@ async def preview_file(
     _ = await check_agent_access(current_user, agent_id)
     storage = get_storage_backend()
     key, _ = _visible_storage_key(agent_id, path, current_user.tenant_id)
-    if not await storage.exists(key) or not await storage.is_file(key):
+    if not await storage.is_file(key):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
 
     kind = _file_kind(path)
@@ -980,7 +980,7 @@ async def preview_file(
 async def _downloadable_storage_key(agent_id: uuid.UUID, path: str, tenant_id: uuid.UUID | None) -> str:
     storage = get_storage_backend()
     key, _ = _visible_storage_key(agent_id, path, tenant_id)
-    if not await storage.exists(key) or not await storage.is_file(key):
+    if not await storage.is_file(key):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
     return key
 
@@ -1533,7 +1533,7 @@ async def read_enterprise_file(
         raise HTTPException(status_code=400, detail="No tenant associated")
     storage = get_storage_backend()
     storage_key = _enterprise_storage_key(str(current_user.tenant_id), path)
-    if not await storage.exists(storage_key) or not await storage.is_file(storage_key):
+    if not await storage.is_file(storage_key):
         raise HTTPException(status_code=404, detail="File not found")
 
     data = await _read_bytes_within_limit(storage, storage_key)

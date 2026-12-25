@@ -991,6 +991,28 @@ async def test_a_skills_file_is_refused_as_the_listing_refuses_it(
     assert response.status_code == 400
 
 
+async def test_read_file_through_the_fallback_sends_two_heads_one_get_and_no_listing(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, tmp_path: Path
+):
+    # Given: the primary, on S3, holds the file
+    key = f"{agent_id}/workspace/notes.md"
+    server = S3Server()
+    server.start()
+    try:
+        server.state.objects[key] = b"# notes\n"
+        primary = S3StorageBackend(
+            bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+        )
+        use_storage(monkeypatch, FallbackStorageBackend(primary, LocalStorageBackend(str(tmp_path)), promote=False))
+        # When
+        answer = await files.read_file(agent_id, "workspace/notes.md", current_user=make_user())
+        # Then: one HEAD says it is a file and one reads its version
+        assert answer.content == "# notes\n"
+        assert server.state.calls == [("HEAD", key), ("HEAD", key), ("GET", key)]
+    finally:
+        server.stop()
+
+
 class FailingCheck(PrefixOnlyStorage):
     def __init__(self, objects: dict[str, bytes], failing: str) -> None:
         super().__init__(objects)
