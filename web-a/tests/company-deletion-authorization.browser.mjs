@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
+import { deletionCounts } from './company-deletion-browser-evidence.mjs'
 
 async function directMount(page, detail = false) {
   await page.route('**/src/main.tsx', (route) => route.fulfill({
@@ -21,7 +22,7 @@ async function assertHidden(page) {
   await expect(page.getByRole('heading', { name: 'Delete company', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Preview deletion|Retry preview|Delete company permanently/ })).toHaveCount(0)
   await expect(page.getByLabel('Enter Alpha Labs to confirm')).toHaveCount(0)
-  await expect(page.locator('dl')).toHaveCount(0)
+  await expect(deletionCounts(page)).toHaveCount(0)
 }
 
 export async function companyDeletionAuthorizationScenarios(scenario) {
