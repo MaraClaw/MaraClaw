@@ -15,6 +15,7 @@ from app.dao import agent_dao, skill_dao, system_setting_dao
 from app.dao.skill_dao import BuiltinSkillPackage
 from app.db.session import connection_ctx
 from app.records.skill import SkillRecord
+from app.services.storage_runtime.agent_files import agent_storage_key
 from app.services.storage_runtime.base import StorageBackend, StorageReadLimitExceededError, WriteCondition
 
 
@@ -922,16 +923,13 @@ class _Sweep:
 
 async def _push_to_agent(agent_id: UUID, sweep: _Sweep) -> None:
     """Sync every default skill file of one agent; a storage failure is logged and counted, never raised."""
-    from app.services.agent_manager import agent_manager
-
-    agent_prefix = agent_manager._agent_storage_prefix(agent_id)
     try:
         for skill in sweep.default_skills:
             for skill_file in skill.files:
                 path = f"{skill.folder_name}/{skill_file.path}"
                 outcome = await _sync_default_skill_file(
                     sweep.storage,
-                    f"{agent_prefix}/skills/{path}",
+                    agent_storage_key(agent_id, f"skills/{path}"),
                     skill_file.content,
                     sweep.previous_checksums.get(path),
                 )
