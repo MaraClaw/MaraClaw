@@ -180,6 +180,24 @@ async def test_fallback_conditional_delete_claims_the_key_before_checking_its_ve
     assert (world.stored(key), await world.usage(agent)) == (None, 0)
 
 
+async def test_a_conditional_delete_settles_its_claim_and_asks_storage_nothing_once_it_landed(
+    quota_world: StorageWorld,
+):
+    world = quota_world
+    agent = await world.agent()
+    key = world.key(agent)
+    await world.backend.write_bytes(key, b"old")
+    seen = await world.backend.get_version(key)
+
+    result = await world.backend.delete_if_match(key, condition=WriteCondition(version_token=seen.token))
+
+    assert result.ok
+    assert result.current_version is not None
+    assert not result.current_version.exists
+    assert world.s3.state.calls[-1] == ("DELETE", key)
+    assert (world.stored(key), await world.usage(agent), await world.row(agent)) == (None, 0, None)
+
+
 @pytest.mark.parametrize("deleting", [False, True])
 async def test_the_returned_version_is_read_before_another_writer_can_claim_the_key(
     quota_world: StorageWorld, monkeypatch: pytest.MonkeyPatch, deleting: bool

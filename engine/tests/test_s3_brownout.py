@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import botocore.endpoint
@@ -13,6 +14,8 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.thread_slots import SlotsBusyError
 from app.services.storage_runtime.base import WriteCondition
+from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.s3_connection import LANE_WAITERS_PER_THREAD, READ_RETRIES
@@ -154,6 +157,26 @@ async def test_get_version_is_never_retried_and_a_conditional_write_stops_before
     assert server.state.count("HEAD", "plain/a.txt") == 2
     assert server.state.count("PUT", "plain/a.txt") == 0
     assert backoffs == []
+
+
+@pytest.mark.parametrize("held_by", ["primary", "legacy"])
+async def test_a_conditional_delete_asks_storage_nothing_once_it_landed(server: S3Server, tmp_path: Path, held_by: str):
+    # A request sent after the delete could be throttled, and the caller would take a file that is gone for a failure.
+    legacy = LocalStorageBackend(str(tmp_path))
+    if held_by == "primary":
+        server.state.objects["plain/a.txt"] = b"before"
+    else:
+        await legacy.write_bytes("plain/a.txt", b"before")
+    storage = FallbackStorageBackend(managed(server), legacy, promote=False)
+    seen = await storage.get_version("plain/a.txt")
+
+    result = await storage.delete_if_match("plain/a.txt", condition=WriteCondition(version_token=seen.token))
+
+    assert result.ok
+    assert result.current_version is not None
+    assert not result.current_version.exists
+    assert server.state.calls[-1] == ("DELETE", "plain/a.txt")
+    assert not await storage.exists("plain/a.txt")
 
 
 async def test_environment_retry_settings_change_neither_clients_attempts(

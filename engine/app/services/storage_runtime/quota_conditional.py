@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol, assert_never, runtime_checkable
 
-from app.services.storage_runtime.base import ConditionalWriteResult, StorageVersion, WriteCondition
+from app.services.storage_runtime.base import ConditionalWriteResult, StorageVersion, WriteCondition, deleted_result
 from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.storage_runtime.quota_keys import ManagedKey
 from app.services.storage_runtime.quota_ledger import Admission, Blocked, Reservation, shielded
@@ -123,11 +123,8 @@ async def conditional_delete(
                     return ConditionalWriteResult(ok=not conflict, conflict=conflict, current_version=current)
                 if not await _deleted(storage, claim, key, condition):
                     return await _changed(storage, claim, key)
-                try:
-                    remaining = await storage.get_version(key)
-                finally:
-                    await storage._finish(claim, Outcome.LANDED)
-                return ConditionalWriteResult(ok=True, current_version=remaining)
+                await storage._finish(claim, Outcome.LANDED)
+                return deleted_result(key)
             case _:
                 assert_never(admission)
 
