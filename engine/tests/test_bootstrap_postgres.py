@@ -1923,6 +1923,17 @@ _DELETION_INDEXES = {
     "ix_audit_logs_agent_id": "audit_logs",
     "ix_audit_logs_user_id": "audit_logs",
     "ix_approval_requests_agent_id": "approval_requests",
+    "ix_personal_burst_inputs_chat_message_id": "personal_burst_inputs",
+    "ix_personal_burst_inputs_notice_id": "personal_burst_inputs",
+    "ix_personal_burst_batches_agent_id": "personal_burst_batches",
+    "ix_personal_busy_notices_agent_id": "personal_busy_notices",
+    "ix_agent_schedule_manual_runs_agent_id": "agent_schedule_manual_runs",
+    "ix_agent_agent_relationships_target_agent_id": "agent_agent_relationships",
+    "ix_agent_tools_tool_id": "agent_tools",
+    "ix_tasks_origin_session_id": "tasks",
+    "ix_user_tenant_onboardings_personal_assistant_agent_id": "user_tenant_onboardings",
+    "ix_company_admission_applicant": "company_admission_requests",
+    "ix_company_transfer_applicant": "company_transfer_requests",
 }
 _DELETION_INDEX_ROWS = (
     "SELECT i.relname AS name, t.relname AS tbl, i.oid::text AS oid, i.relfilenode::text AS filenode, "
@@ -1937,10 +1948,17 @@ async def test_deletion_indexes_exist_and_a_rerun_leaves_them_alone(schema_db: D
     await bootstrap_db.main()
     names = {"names": list(_DELETION_INDEXES)}
     first = await schema_db.fetchall(_DELETION_INDEX_ROWS, names)
-    # Then every deletion index is a plain btree on its table and its one column.
+    # Then every deletion index is a non-unique btree on its table, and only those on a nullable column are partial.
     assert {row["name"]: row["tbl"] for row in first} == _DELETION_INDEXES
     assert all(str(row["definition"]).startswith("CREATE INDEX ") for row in first)
     assert all(" USING btree (" in str(row["definition"]) for row in first)
+    predicates = {row["name"]: str(row["definition"]).partition(" WHERE ")[2] for row in first}
+    assert {name: predicate for name, predicate in predicates.items() if predicate} == {
+        "ix_personal_burst_inputs_chat_message_id": "(chat_message_id IS NOT NULL)",
+        "ix_personal_burst_inputs_notice_id": "(notice_id IS NOT NULL)",
+        "ix_tasks_origin_session_id": "(origin_session_id IS NOT NULL)",
+        "ix_user_tenant_onboardings_personal_assistant_agent_id": "(personal_assistant_agent_id IS NOT NULL)",
+    }
     # When the baseline reruns, Then no index was dropped, rebuilt or replaced.
     await bootstrap_db.main()
     assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == first
