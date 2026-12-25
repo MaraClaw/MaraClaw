@@ -8,6 +8,8 @@ import { createServer } from 'vite'
 import { bounded, paymentFixture, responseBarrier } from './transfer-payment-fixture.browser.mjs'
 import { profileArgs } from './owned-chromium.mjs'
 
+export { errorToast } from './admission-harness.browser.mjs'
+
 export const visible = (locator) => locator.waitFor({ state: 'visible', timeout: 15_000 })
 export const button = (page, text) => text === 'Refresh payments' ? page.locator('main button[aria-label="Refresh payments"]').last() : page.locator('main button').filter({ hasText: new RegExp(`^${text}$`, 'u') }).last()
 export const matrix = [390, 1440, 1920].flatMap((width) => ['light', 'dark'].map((theme) => ({ width, theme })))
