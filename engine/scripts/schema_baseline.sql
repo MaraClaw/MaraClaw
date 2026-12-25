@@ -2119,7 +2119,6 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_w
     ON whatsapp_personal_connections(pn_jid) WHERE pn_jid IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_whatsapp_personal_lid
     ON whatsapp_personal_connections(lid_jid) WHERE lid_jid IS NOT NULL$ddl$);
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_agent ON whatsapp_personal_connections(agent_id)$ddl$);
 -- The fleet ceiling counts unexpired leases under an advisory lock (app/dao/personal_bridge_fleet.py).
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_live_leases
     ON whatsapp_personal_connections(lease_until) WHERE claim_token IS NOT NULL$ddl$);
@@ -4514,5 +4513,6 @@ SELECT pg_temp.baseline_drop_index('ix_chat_messages_conversation_id');
 SELECT pg_temp.baseline_drop_index('ix_chat_messages_agent_id');
 SELECT pg_temp.baseline_drop_index('ix_chat_sessions_agent_id');
 SELECT pg_temp.baseline_drop_index('ix_chat_sessions_is_primary');
+SELECT pg_temp.baseline_drop_index('ix_whatsapp_personal_agent');
 
 COMMIT;
