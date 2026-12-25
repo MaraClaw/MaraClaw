@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { chromium, devices, expect } from '@playwright/test'
 import { createServer } from 'vite'
+import { runtimePage } from './company-operations-fixtures.ts'
 import { devToolsPort, profileArgs } from './owned-chromium.mjs'
 
 export const company = {
@@ -124,6 +125,8 @@ export async function companyHarness() {
         else if (path.endsWith('/stats')) body = state.company
         else if (path.endsWith('/email-domains')) body = []
         else if (path.endsWith('/agent-sections')) body = { sections: ['chat', 'files'], hidden_sections: [] }
+        else if (path.endsWith('/runtime')) body = { ...runtimePage, items: [] }
+        else if (path.endsWith('/boards')) body = { enabled: false }
         else if (path === '/api/organization-plans') body = { plans: [] }
         else throw new Error(`Unexpected synthetic API ${path}`)
         await route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) })
