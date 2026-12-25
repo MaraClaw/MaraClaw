@@ -30,6 +30,7 @@ from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.local_contained import open_regular_file
 
 MAX_DEPLOY_FILE_BYTES = 100 * 1024 * 1024  # read whole into memory, one file at a time
+_MAX_NAMED_FILES = 20
 _IGNORED_DIRS = frozenset({".git", "node_modules", ".next", "dist", ".vercel", "out", "build"})
 
 
@@ -63,6 +64,11 @@ def _project_files(source_dir: Path) -> list[Path]:
         dirs[:] = [name for name in dirs if name not in _IGNORED_DIRS]
         found.extend(Path(root) / name for name in files)
     return found
+
+
+def _named(paths: list[str]) -> str:
+    more = f" and {len(paths) - _MAX_NAMED_FILES} more" if len(paths) > _MAX_NAMED_FILES else ""
+    return ", ".join(paths[:_MAX_NAMED_FILES]) + more
 
 
 def _read_project_file(agent_root: Path, path: Path) -> tuple[bytes, str]:
@@ -124,6 +130,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
 
             dep_id = None
             dep_url = None
+            left_out: list[str] = []
             if deploy_method == "github":
                 if not github_repo:
                     return "❌ Argument 'github_repo' (format 'owner/repo') is required when deploy_method='github'."
@@ -158,6 +165,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                         return f"❌ '{rel_path}' is larger than the {limit} MB a deployed file may have. Nothing was deployed."
                     except Exception as e:
                         logger.warning(f"Could not read file {file_path}: {e}")
+                        left_out.append(str(rel_path))
                         continue
                     file_size = len(file_bytes)
                     file_headers = {
@@ -200,6 +208,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 await asyncio.sleep(2.0)
 
             quota_summary = await agent_tools._get_vercel_quota_summary(token)
+            missing = f"- **Left out** (a link, or not readable): {_named(left_out)}\n" if left_out else ""
             if status == "READY":
                 return (
                     "✅ **Deployment triggered successfully!**\n\n"
@@ -207,6 +216,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                     "- **Status**: READY (Active)\n"
                     f"- **Project Name**: {project_name}\n"
                     f"- **Deployment ID**: {dep_id}\n"
+                    f"{missing}"
                     "- **Protection Bypass**: Disabled (Automatically turned off for automated debugging)\n\n"
                     f"{quota_summary}"
                 )
@@ -214,6 +224,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 f"⚠️ **Deployment state**: {status}\n"
                 f"- **URL**: https://{dep_url}\n"
                 f"- **Deployment ID**: {dep_id}\n"
+                f"{missing}"
                 "- **Note**: Check build logs using `vercel_get_deploy_logs` to diagnose errors.\n\n"
                 f"{quota_summary}"
             )
