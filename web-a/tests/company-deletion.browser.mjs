@@ -5,6 +5,7 @@ import { chromium, expect } from '@playwright/test'
 import { createServer } from 'vite'
 import { assertReducedPress, captureCompanyDeletionEvidence, captureCompanyNameStress } from './company-deletion-browser-evidence.mjs'
 import { companyDeletionAuthorizationScenarios } from './company-deletion-authorization.browser.mjs'
+import { runtimePage } from './company-operations-fixtures.ts'
 
 const output = process.env.COMPANY_PREVIEW_ARTIFACTS ?? join(process.env.TMPDIR, 'company-preview-artifacts')
 await mkdir(output, { recursive: true })
@@ -53,7 +54,12 @@ async function scenario(name, exercise) {
         body = state.companies.find((item) => item.id === decodeURIComponent(path.split('/').at(-2)))
         if (!body) { status = 404; body = { detail: 'Company not found' } }
       }
+      else if (path === '/api/notifications/unread-count') body = { unread_count: 0 }
+      else if (path === '/api/organization-plans') body = { plans: [] }
       else if (path.endsWith('/email-domains')) body = []
+      else if (path.endsWith('/runtime')) body = { ...runtimePage, items: [] }
+      else if (path.endsWith('/agent-sections')) body = { sections: ['chat', 'files'], hidden_sections: [] }
+      else if (path.endsWith('/boards')) body = { enabled: false }
       else if (path.endsWith('/deletion-preview')) {
         state.previewCalls++
         state.previewStarted.resolve()
