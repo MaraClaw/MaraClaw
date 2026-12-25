@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { chromium } from '@playwright/test'
+import { devToolsPort, profileArgs } from './owned-chromium.mjs'
 
 export async function launchDepartmentBrowser() {
   const root = process.env.BROWSER_SKILL_ROOT ?? join(homedir(), '.config/oh-my-openagent/dist/skills/browser')
@@ -14,14 +15,14 @@ export async function launchDepartmentBrowser() {
   try {
     owned = await omowright.connectPipe({
       browserPath: process.env.CHROMIUM_EXECUTABLE ?? chromium.executablePath(),
-      browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', `--user-data-dir=${profile}`],
+      browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', ...profileArgs(profile)],
       storageRoot: profile,
     })
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')
+    const port = await devToolsPort(owned)
     browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`)
     return {
       browser,
-      resources: { profile, cdpPort: Number(port) },
+      resources: { profile, cdpPort: port },
       async close() {
         try { await browser.close() }
         finally {
