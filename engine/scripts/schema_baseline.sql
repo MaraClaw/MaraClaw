@@ -631,6 +631,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_c
     ON company_admission_requests(applicant_user_id) WHERE status='pending'$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_admission_review
     ON company_admission_requests(target_tenant_id,status,created_at DESC)$ddl$);
+-- Serves a member's own pages (list_mine_page) and ON DELETE CASCADE when the member is deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_admission_applicant
+    ON company_admission_requests (applicant_user_id, created_at DESC, id DESC)$ddl$);
 
 CREATE TABLE IF NOT EXISTS organization_admission_requests (
     id UUID PRIMARY KEY,
