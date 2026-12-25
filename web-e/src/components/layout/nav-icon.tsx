@@ -9,7 +9,6 @@ const ICON_NAMES = [
   'okr',
   'directory',
   'inbox',
-  'account',
   'settings',
   'chat',
   'files',
