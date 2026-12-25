@@ -63,6 +63,7 @@ This package abstracts local, S3-compatible, native Google Cloud Storage, Cloudf
 
 - `presign_download_url` returns a complete signed URL on the R2 origin. The `/minio` rewrite `S3StorageBackend` applies to a custom endpoint does not belong here: it makes the URL relative, and every download would stream through the engine.
 - R2 takes a copy's destination condition in its own `cf-copy-destination-if-*` headers (beta at Cloudflare), not through the S3 `IfNoneMatch` / `IfMatch` on `CopyObject`; the source condition stays `x-amz-copy-source-if-match`. For guarded deletes, compare ETags under exclusive ledger claims before sending only matching keys in `DeleteObjects`, without ETags. Refuse an unmetered conditional batch: there is no claim to exclude a concurrent writer. Unconditional tree cleanup needs no version check.
+- R2 names a version id when it stores an object, but keeps no versions and no `HEAD` reports that id. `R2StorageBackend` drops it from every answer (`_drop_version_id`), so an object's token is its ETag whichever call reports it. Do not remove the hook: a caller that keeps a write's token would find every later read changed.
 - No lifecycle script exists for R2 (the S3 and GCS ones exit 2 there), and no rule may expire current objects or lock the bucket.
 
 ## Key And Write Safety
