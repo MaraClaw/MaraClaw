@@ -402,6 +402,10 @@ async def move_workspace_path(
         return WorkspaceWriteResult(False, source_normalized, "Source and destination are the same")
     if source_is_dir and destination_key.startswith(source_key + "/"):
         return WorkspaceWriteResult(False, source_normalized, "Cannot move a folder into itself")
+    if source_is_dir and source_key.startswith(destination_key + "/"):
+        return WorkspaceWriteResult(
+            False, source_normalized, f"Cannot replace {destination_normalized} with a folder inside it"
+        )
 
     if enforce_human_lock and actor_type != "user":
         for locked_path in (source_normalized, destination_normalized):
