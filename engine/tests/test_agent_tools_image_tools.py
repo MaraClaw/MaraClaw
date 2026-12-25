@@ -488,6 +488,33 @@ async def test_generate_image_rejects_sibling_prefix_output_path(monkeypatch, tm
 
 
 @pytest.mark.asyncio
+async def test_generate_image_follows_no_link_the_guest_plants_while_the_provider_works(monkeypatch, tmp_path):
+    agent, theirs = tmp_path / "agent", tmp_path / "other"
+    (agent / "workspace").mkdir(parents=True)
+    theirs.mkdir()
+    monkeypatch.setattr(
+        agent_tools,
+        "_get_tool_config",
+        AsyncMock(return_value={"api_key": "key", "model": "configured", "base_url": "https://provider.test"}),
+    )
+
+    async def slow_provider(*_args, **_kwargs):
+        if (agent / "workspace/images").exists():
+            (agent / "workspace/images").rename(agent / "aside")
+        (agent / "workspace/images").symlink_to("../../other")
+        return b"image"
+
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", slow_provider)
+
+    result = await images._generate_image(
+        uuid.uuid4(), agent, {"prompt": "paint a tree", "save_path": "workspace/images/tree.png"}, "openai"
+    )
+
+    assert result.startswith("❌")
+    assert list(theirs.iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_generate_image_writes_allowed_nested_output_path(monkeypatch, tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
