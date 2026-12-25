@@ -3740,6 +3740,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_user_ten
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_user_tenant_onboardings_tenant_id ON user_tenant_onboardings (tenant_id)$ddl$);
 
+-- Serves ON DELETE SET NULL when an agent is deleted.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_user_tenant_onboardings_personal_assistant_agent_id
+    ON user_tenant_onboardings (personal_assistant_agent_id) WHERE personal_assistant_agent_id IS NOT NULL$ddl$);
+
 CREATE TABLE IF NOT EXISTS workspace_edit_locks (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 

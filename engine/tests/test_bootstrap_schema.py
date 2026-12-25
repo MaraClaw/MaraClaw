@@ -118,6 +118,7 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_agent_agent_relationships_target_agent_id",
         "ix_agent_tools_tool_id",
         "ix_tasks_origin_session_id",
+        "ix_user_tenant_onboardings_personal_assistant_agent_id",
         "ix_company_admission_applicant",
         "ix_company_transfer_applicant",
     ):
