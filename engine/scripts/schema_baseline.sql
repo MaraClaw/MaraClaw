@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS sso_scan_sessions (
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	PRIMARY KEY (id)
 );
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_sso_scan_sessions_expires_at ON sso_scan_sessions (expires_at)$ddl$);
 
 CREATE TABLE IF NOT EXISTS system_settings (
 	key VARCHAR(100) NOT NULL, 
