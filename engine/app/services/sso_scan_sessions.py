@@ -1,9 +1,10 @@
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
 
+from app.core.logging import logger
 from app.core.security import create_access_token, load_user_principal
 from app.dao.identity_provider_dao import identity_provider_dao
 from app.dao.sso_scan_session_dao import sso_scan_session_dao
@@ -13,6 +14,10 @@ from app.records.sso_scan_session import SSOScanSessionRecord
 from app.records.user import UserRecord
 from app.services.auth_provider import ExternalUserInfo
 from app.services.sso_scan_authority import ScanLoginAuthority, ScanLoginAuthorityError
+
+# A session is good for five minutes. It is kept an hour past that, so a browser still polling reads "expired".
+EXPIRED_SCAN_RETENTION = timedelta(hours=1)
+EXPIRED_SCAN_PURGE_LIMIT = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,3 +107,16 @@ async def redeem_scan_session(session_id: uuid.UUID) -> RedeemedScanLogin | None
     if user.identity is None or not user.identity.is_active:
         raise ScanLoginUnavailableError
     return RedeemedScanLogin(access_token=await create_access_token(str(user.id), user.role), user=user)
+
+
+async def purge_expired_scan_sessions() -> None:
+    """Remove a few long-expired sessions; a failure is logged and never reaches the caller."""
+    try:
+        # Inside the caller's transaction this is a savepoint: a failed delete is undone alone, and the session the
+        # caller has just inserted still commits.
+        async with connection_ctx() as db, db.raw.transaction():
+            _ = await sso_scan_session_dao.purge_expired_before(
+                expired_before=datetime.now(UTC) - EXPIRED_SCAN_RETENTION, limit=EXPIRED_SCAN_PURGE_LIMIT
+            )
+    except Exception:
+        logger.exception("[SSO] Could not purge expired scan sessions")
