@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createServer } from 'vite'
+import { profileArgs } from './owned-chromium.mjs'
 
 if (process.env.OMO_BROWSER_ENGINE) throw new Error('Owned synthetic QA requires an unset OMO_BROWSER_ENGINE; do not bypass the session guard.')
 const skillRoot = process.env.BROWSER_SKILL_ROOT ?? join(homedir(), '.config/oh-my-openagent/dist/skills/browser')
@@ -263,7 +264,7 @@ try {
     }) },
   }], server: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': csp }, watch: { ignored: (path) => path.startsWith(output) } } })
   await server.listen()
-  browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', `--user-data-dir=${profile}`], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
+  browser = await omowright.connectPipe({ browserPath: executable, browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', ...profileArgs(profile)], storageRoot: profile, commandTimeoutMs: 12_000, dialogPolicy: { accept: false } })
   for (const width of [1440, 390, 1920]) for (const theme of ['light', 'dark']) await scenario({ name: `waiting-${width}-${theme}`, width, theme, statuses: ['pending', 'pending', 'authorized'] }, async (page, state) => {
     // Given: a fresh attempt whose first check answered pending, with the next check scheduled.
     await begin(page, state)
