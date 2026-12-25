@@ -33,8 +33,6 @@ const ICON_NAMES = [
 
 export type NavIconName = (typeof ICON_NAMES)[number]
 
-export { ICON_NAMES }
-
 export function NavIcon({
   name,
   active = false,
