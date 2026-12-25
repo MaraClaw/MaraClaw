@@ -7,6 +7,7 @@ const ICON_NAMES = [
   'notifications',
   'companies',
   'search',
+  'updates',
   'users',
   'clawbook',
   'kanban',
