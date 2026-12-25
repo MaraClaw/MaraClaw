@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -7,6 +7,7 @@ import { chromium, devices, expect as playwrightExpect } from '@playwright/test'
 import { createServer } from 'vite'
 import { adminUser } from './helpers.ts'
 import { agentId, csvBody, episodeCursor, episodeRow, quietSummaryRow, summaryRow, tenantId } from './resource-pressure-fixtures.ts'
+import { devToolsPort, profileArgs } from './owned-chromium.mjs'
 
 export const expect = playwrightExpect.configure({ timeout: 10_000 })
 export const originalSearch = '?since=2026-11-01&until=2026-11-15&tier=pro&resource=memory'
@@ -62,13 +63,13 @@ export async function createHarness({ match } = {}) {
     const skillRoot = process.env.BROWSER_SKILL_ROOT ?? join(homedir(), '.config/oh-my-openagent/dist/skills/browser')
     const { loadOmowright } = await import(pathToFileURL(join(skillRoot, 'scripts/omowright.mjs')).href)
     ;({ omowright } = await loadOmowright())
-    owned = await omowright.connectPipe({ browserPath: process.env.CHROMIUM_EXECUTABLE ?? chromium.executablePath(), browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', `--user-data-dir=${profile}`], storageRoot: profile })
+    owned = await omowright.connectPipe({ browserPath: process.env.CHROMIUM_EXECUTABLE ?? chromium.executablePath(), browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0', ...profileArgs(profile)], storageRoot: profile })
     owned.browserProcess.once('exit', (code, signal) => { receipt.browserExit = { code, signal, at: new Date().toISOString() } })
     owned.browserProcess.stderr.on('data', (chunk) => { receipt.browserStderr = `${receipt.browserStderr ?? ''}${chunk}`.slice(-4000) })
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')
+    const port = await devToolsPort(owned)
     browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`)
     browser.on('disconnected', () => { receipt.disconnectedAt = new Date().toISOString() })
-    receipt.ports = { vite: server.httpServer.address().port, browser: Number(port) }
+    receipt.ports = { vite: server.httpServer.address().port, browser: port }
   } catch (error) { await close(false); throw error }
 
   async function scenario(options, exercise) {
