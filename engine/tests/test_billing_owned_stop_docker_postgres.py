@@ -1,4 +1,8 @@
-"""Opt-in stop proof for two labelled, isolated throwaway guests and real PostgreSQL."""
+"""Opt-in stop proof for two labelled, isolated throwaway guests and real PostgreSQL.
+
+Set ``BILLING_STOP_TEST_DOCKER_HOST`` to a local Docker socket (``unix://...``) and ``BILLING_STOP_TEST_RUN_ID`` to a new
+UUID, beside the database variable of ``organization_scenario``.
+"""
 
 import os
 from collections.abc import Callable, Generator
@@ -71,7 +75,7 @@ async def test_paid_checkpoint_stops_only_owned_guest_and_observes_absence(
     host = os.environ.get("BILLING_STOP_TEST_DOCKER_HOST")
     raw_run_id = os.environ.get("BILLING_STOP_TEST_RUN_ID")
     if host is None or raw_run_id is None:
-        pytest.skip("requires an explicitly designated local Docker socket and new run UUID")
+        pytest.skip("BILLING_STOP_TEST_DOCKER_HOST and BILLING_STOP_TEST_RUN_ID are required for Docker stop QA")
     assert host.startswith("unix://")
     run_id = UUID(raw_run_id)
     client = DockerClient(host=host, default_timeout=45)
