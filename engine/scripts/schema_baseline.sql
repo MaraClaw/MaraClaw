@@ -3100,6 +3100,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal
     ON personal_burst_batches (agent_id, transcript_session_id) WHERE state IN ('pending','sealed')$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_batches_due
     ON personal_burst_batches (ready_at, gateway_id) WHERE state IN ('pending','sealed')$ddl$);
+-- Serves ON DELETE CASCADE from agents, which the two partial indexes above cannot.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_personal_burst_batches_agent_id
+    ON personal_burst_batches (agent_id)$ddl$);
 
 CREATE OR REPLACE FUNCTION protect_personal_burst_batch() RETURNS trigger AS $$
 BEGIN
