@@ -53,7 +53,9 @@ export function SearchEnginePage() {
   const tab: SearchEngineTab = searchParams.get('tab') === 'analytics' ? 'analytics' : 'keys'
 
   function setTab(next: SearchEngineTab) {
-    const copy = new URLSearchParams(searchParams)
+    // The address changes before the page renders it, so a second press in between must start from the address: the
+    // rendered parameters would bring back what the first press dropped.
+    const copy = new URLSearchParams(window.location.search)
     if (next === 'analytics') copy.set('tab', 'analytics')
     else {
       copy.delete('tab')
