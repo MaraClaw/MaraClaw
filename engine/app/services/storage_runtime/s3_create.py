@@ -21,7 +21,8 @@ CONFLICT_ATTEMPTS: Final = 3
 """How many times a conditional write that met a 409 ``ConditionalRequestConflict`` is sent before it gives up."""
 
 
-def _created(key: str, size: int, response: Mapping[str, object]) -> ConditionalWriteResult:
+def written_result(key: str, size: int, response: Mapping[str, object]) -> ConditionalWriteResult:
+    """The version a PUT stored, as its own answer names it; nothing reads the object back."""
     return ConditionalWriteResult(
         ok=True,
         current_version=StorageVersion(
@@ -66,7 +67,7 @@ class S3CreateBackend(S3Connection):
                 if result is None:
                     continue
                 return result
-            return _created(key, len(data), response)
+            return written_result(key, len(data), response)
         raise StorageConditionalRaceError(key, CONFLICT_ATTEMPTS)
 
     @override
@@ -163,7 +164,7 @@ class S3CreateBackend(S3Connection):
                 if result is None:
                     continue
                 return result
-            return _created(key, source.size, response)
+            return written_result(key, source.size, response)
         raise StorageConditionalRaceError(key, CONFLICT_ATTEMPTS)
 
     def _put_file(
