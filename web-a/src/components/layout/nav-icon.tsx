@@ -25,6 +25,7 @@ const ICON_NAMES = [
   'settings',
   'transfers',
   'capacity',
+  'organization-admissions',
   'keys',
   'analytics',
 ] as const
