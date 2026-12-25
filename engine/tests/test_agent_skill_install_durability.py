@@ -115,6 +115,22 @@ async def test_install_survives_storage_rehydration(
     assert "skills/reporting/SKILL.md" in index
 
 
+async def test_a_skills_folder_linked_to_another_agents_is_refused(
+    storage: LocalStorageBackend, tmp_path: Path
+) -> None:
+    agent_id, other_id = uuid.uuid4(), uuid.uuid4()
+    ws, theirs = tmp_path / "live" / str(agent_id), tmp_path / "live" / str(other_id)
+    await _seed(storage, other_id, theirs)
+    ws.mkdir()
+    (ws / "skills").symlink_to(f"../{other_id}/skills")
+    before = _tree(theirs), _tree(Path(storage.root))
+
+    result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
+
+    assert result.startswith("❌")
+    assert (_tree(theirs), _tree(Path(storage.root))) == before
+
+
 async def test_storage_failure_preserves_old_skill(
     monkeypatch: pytest.MonkeyPatch, storage: LocalStorageBackend, tmp_path: Path
 ) -> None:
