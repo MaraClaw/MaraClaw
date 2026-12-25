@@ -13,7 +13,7 @@ async function review(page, state, base) {
   seed(state)
   await page.goto(`${base}users?company=${tenant}`)
   await page.getByRole('button', { name: 'Merge Operations', exact: true }).click()
-  await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+  await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
   await expect(panel(page).locator('dd')).toHaveText(['2', '2', '1', '3', '4', '2'])
   await checkbox(page).check()
 }
@@ -28,7 +28,7 @@ export async function runMergeConfirmationCases(harness) {
     // Deliver Query's window event before selection; intercepted routes can fulfill while offline.
     await page.evaluate(() => window.dispatchEvent(new Event('offline')))
     // When
-    await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+    await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
     // Then
     await expect(panel(page).getByRole('status').filter({ hasText: /waiting for connection.*merge preview/i })).toBeVisible()
     await expect(apply(page)).toBeDisabled()
@@ -84,6 +84,7 @@ export async function runMergeConfirmationCases(harness) {
       state.mergeStatus = 200
       await page.keyboard.press('Tab')
       await page.keyboard.press('Tab')
+      await page.keyboard.press('Tab')
       await expect(checkbox(page)).toBeFocused()
       await page.keyboard.press('Space')
       await page.keyboard.press('Tab')
@@ -136,12 +137,12 @@ export async function runMergeConfirmationCases(harness) {
       state.mergeToken = freshToken
       // When
       if (transition === 'destination') {
-        await panel(page).getByLabel('Destination department').selectOption('')
-        await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+        await panel(page).getByLabel('Destination department', { exact: true }).selectOption('')
+        await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
       } else if (transition === 'tenant') {
         await page.getByRole('combobox').first().selectOption(otherTenant)
         await page.getByRole('button', { name: 'Merge Beta operations', exact: true }).click()
-        await panel(page, 'Beta operations').getByLabel('Destination department').selectOption(mergeDestinationId)
+        await panel(page, 'Beta operations').getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
       } else {
         await page.getByRole('button', { name: 'Sign out', exact: true }).click()
         await page.getByLabel('Email', { exact: true }).fill('replacement@example.test')
@@ -150,7 +151,7 @@ export async function runMergeConfirmationCases(harness) {
         await page.getByRole('link', { name: 'Users', exact: true }).click()
         await page.getByRole('combobox').first().selectOption(tenant)
         await page.getByRole('button', { name: 'Merge Operations', exact: true }).click()
-        await panel(page).getByLabel('Destination department').selectOption(mergeDestinationId)
+        await panel(page).getByLabel('Destination department', { exact: true }).selectOption(mergeDestinationId)
       }
       // Then
       const current = panel(page, transition === 'tenant' ? 'Beta operations' : 'Operations')
