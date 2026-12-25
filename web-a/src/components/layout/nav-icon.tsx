@@ -16,6 +16,7 @@ const ICON_NAMES = [
   'activity',
   'admissions',
   'agent-deletions',
+  'payments',
   'models',
   'tools',
   'account',
