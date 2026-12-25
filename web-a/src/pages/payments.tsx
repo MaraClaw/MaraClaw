@@ -107,7 +107,6 @@ export function PaymentsPage() {
           'aria-selected': isActive,
           'aria-controls': `payments-panel-${item.id}`,
           tabIndex: isActive ? 0 : -1,
-          className: 'w-20 md:w-full',
         })}
       />
       <div className="min-h-0 overflow-y-auto overscroll-y-contain p-6 md:col-start-2 md:row-start-2">
