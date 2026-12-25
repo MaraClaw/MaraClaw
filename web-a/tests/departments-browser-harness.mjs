@@ -98,7 +98,11 @@ export async function createHarness() {
           body = { ...current.departments[index], ...payload }
           current.departments[index] = body
         }
-        else if (path === '/api/departments') body = { departments: state.directories[selected].departments }
+        else if (path === '/api/departments/page') {
+          assert.equal(url.searchParams.get('limit'), '20')
+          const search = (url.searchParams.get('search') ?? '').toLowerCase()
+          body = { items: state.directories[selected].departments.filter(({ name }) => name.toLowerCase().includes(search)).toSorted((a, b) => a.name.localeCompare(b.name)), next_cursor: null }
+        }
         else if (path === '/api/departments/assignments') {
           assert.ok(call.userIds.length > 0 && call.userIds.length <= 100)
           body = state.directories[selected].assignments.filter(({ user_id }) => call.userIds.includes(user_id))

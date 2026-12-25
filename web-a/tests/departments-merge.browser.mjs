@@ -130,7 +130,7 @@ export async function runMergeCases(harness) {
       }
       const name = transition === 'tenant' ? 'Beta operations' : 'Operations'
       await expect(page.getByRole('button', { name: `Merge ${name}`, exact: true })).toBeVisible()
-      const before = state.calls.filter((call) => call.path === '/api/departments' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length
+      const before = state.calls.filter((call) => call.path === '/api/departments/page' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length
       const previewsBefore = state.mergePreviews.length
       state.mergeGate.resolve()
       await state.merges[0].delivered.promise
@@ -138,7 +138,7 @@ export async function runMergeCases(harness) {
       await expect(page.getByRole('button', { name: `Merge ${name}`, exact: true })).toBeVisible()
       await expect(page.getByText('Synthetic merge denied', { exact: true })).toHaveCount(0)
       await expect(page.getByText('Merged “Operations” into “Engineering”', { exact: true })).toHaveCount(0)
-      assert.equal(state.calls.filter((call) => call.path === '/api/departments' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length, before)
+      assert.equal(state.calls.filter((call) => call.path === '/api/departments/page' && call.params.tenant_id === (transition === 'tenant' ? otherTenant : tenant)).length, before)
       assert.equal(state.mergePreviews.length, previewsBefore)
     })
   }

@@ -194,14 +194,14 @@ try {
       // Then
       const name = transition === 'tenant' ? 'Beta operations' : 'Replacement operations'
       await expect(page.getByRole('button', { name: `Delete ${name}`, exact: true })).toBeVisible()
-      const before = state.calls.filter((call) => call.path === '/api/departments').length
+      const before = state.calls.filter((call) => call.path === '/api/departments/page').length
       state.gate.resolve()
       await state.exchanges[0].delivered.promise
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       await expect(page.getByRole('button', { name: `Delete ${name}`, exact: true })).toBeVisible()
       await expect(page.getByText('Synthetic department deletion denied', { exact: true })).toHaveCount(0)
       await expect(page.getByText('Deleted department “Operations”', { exact: true })).toHaveCount(0)
-      assert.equal(state.calls.filter((call) => call.path === '/api/departments').length, before)
+      assert.equal(state.calls.filter((call) => call.path === '/api/departments/page').length, before)
     })
   }
 
