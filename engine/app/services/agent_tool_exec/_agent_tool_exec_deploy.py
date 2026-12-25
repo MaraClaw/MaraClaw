@@ -24,6 +24,7 @@ from app.core.json_types import (
 from app.core.logging import logger
 from app.services import agent_tools
 from app.services.agent_tool_exec.registry import ToolArguments, ToolArgumentValue
+from app.services.file_storage_paths import is_member_visible_path
 
 
 def _httpx_module():
@@ -71,6 +72,11 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
         return "❌ Access denied: source directory is outside the workspace"
     if not await anyio.Path(source_dir_path).is_dir():
         return f"❌ Source directory '{source_dir_arg}' does not exist in workspace."
+    # A deployment is public, and the agent's own folder holds its keys and settings beside the workspace.
+    if deploy_method != "github" and (
+        source_dir_path == agent_root or not is_member_visible_path(source_dir_path.relative_to(agent_root).as_posix())
+    ):
+        return f"❌ '{source_dir_arg}' holds the agent's own keys and settings. Name the project's folder, e.g. 'workspace/my-app'."
 
     async with _httpx_client(timeout=60.0) as client:
         try:
