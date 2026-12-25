@@ -166,9 +166,13 @@ class FallbackStorageBackend(StorageBackend):
 
     @override
     async def stat(self, key: str) -> StorageEntry:
-        if await self._primary_serves(key):
+        if self.promote:
+            side = self.primary if await self._promote_file(key) else self.fallback
+            return await side.stat(key)
+        try:
             return await self.primary.stat(key)
-        return await self.fallback.stat(key)
+        except FileNotFoundError:
+            return await self.fallback.stat(key)
 
     @override
     async def get_version_bounded(self, key: str, max_bytes: int) -> StorageVersion:
@@ -183,15 +187,14 @@ class FallbackStorageBackend(StorageBackend):
 
     @override
     async def get_version(self, key: str) -> StorageVersion:
-        if await self._primary_serves(key):
-            return await self.primary.get_version(key)
-        return await self.fallback.get_version(key)
+        version = await self._primary_version(key)
+        return version if version is not None else await self.fallback.get_version(key)
 
     @override
     async def get_move_source(self, key: str) -> StorageVersion:
-        if not await self._primary_serves(key):
+        primary = await self._primary_version(key)
+        if primary is None:
             return await self.fallback.get_version(key)
-        primary = await self.primary.get_version(key)
         return replace(primary, legacy_version=await self.fallback.get_version(key))
 
     @override
@@ -312,6 +315,13 @@ class FallbackStorageBackend(StorageBackend):
     async def _primary_serves(self, key: str) -> bool:
         """Whether the primary holds the key, after copying a legacy file into it unless promotion is off."""
         return await self._promote_file(key) if self.promote else await self.primary.exists(key)
+
+    async def _primary_version(self, key: str) -> StorageVersion | None:
+        """The primary's version, or None when the fallback must answer; promotion still runs first."""
+        if self.promote and not await self._promote_file(key):
+            return None
+        version = await self.primary.get_version(key)
+        return version if version.exists or self.promote else None
 
     async def _local_only(self, key: str) -> bool:
         """Whether the fallback holds the key as a file and the primary does not."""

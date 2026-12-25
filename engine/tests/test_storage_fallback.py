@@ -1,6 +1,6 @@
 import io
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from tempfile import mkstemp
 from typing import override
@@ -26,6 +26,7 @@ from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from materialize_fixtures import temp_files, temp_root
+from s3_wire_server import S3Server
 from storage_walk_fixtures import (
     FILE_SIZE,
     ListOnlyBackend,
@@ -569,6 +570,7 @@ SURFACES = [
     "stat",
     "get_version",
     "get_version_bounded",
+    "get_move_source",
     "open_local_file",
     "materialize",
     "presign_download_url",
@@ -610,6 +612,10 @@ async def observe(storage: StorageBackend, surface: str, key: str = KEY) -> obje
         case "get_version_bounded":
             version = await storage.get_version_bounded(key, 100)
             return (version.exists, version.size)
+        case "get_move_source":
+            source = await storage.get_move_source(key)
+            # A move also removes the legacy copy, so its version travels with a key the primary holds.
+            return (source.size, source.legacy_version.size if source.legacy_version else None)
         case "open_local_file":
             opened = await storage.open_local_file(key)
             assert opened is not None
@@ -655,6 +661,7 @@ async def test_unpromoted_fallback_serves_a_local_only_key_read_only(surface: st
         "stat": 6,
         "get_version": (True, 6),
         "get_version_bounded": (True, 6),
+        "get_move_source": (6, None),
         "open_local_file": (b"legacy", 6),
         "materialize": (b"legacy", True),
         "presign_download_url": None,
@@ -678,6 +685,7 @@ async def test_unpromoted_fallback_still_serves_a_primary_key_from_the_primary(s
         "stat": 8,
         "get_version": (True, 8),
         "get_version_bounded": (True, 8),
+        "get_move_source": (8, 6),
         "open_local_file": (b"primary!", 8),
         "materialize": (b"primary!", True),
         "presign_download_url": "https://signed.test/report.txt?expires=None",
@@ -701,6 +709,38 @@ async def test_unpromoted_fallback_reports_a_key_missing_everywhere_as_not_found
 
     with pytest.raises(FileNotFoundError):
         _ = await observe(storage, surface, "missing.txt")
+
+
+@pytest.fixture
+def wire() -> Iterator[S3Server]:
+    server = S3Server()
+    server.start()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize(
+    ("surface", "from_primary", "from_legacy"),
+    [("get_version", (True, 8), (True, 6)), ("stat", 8, 6), ("get_move_source", (8, 6), (6, None))],
+)
+@pytest.mark.parametrize("held_by", ["primary", "legacy"])
+async def test_unpromoted_fallback_asks_an_s3_primary_once(
+    surface: str, from_primary: object, from_legacy: object, held_by: str, tmp_path: Path, wire: S3Server
+):
+    legacy = LocalStorageBackend(str(tmp_path))
+    await legacy.write_bytes(KEY, b"legacy")
+    if held_by == "primary":
+        wire.state.objects[KEY] = b"primary!"
+    primary = S3StorageBackend(
+        bucket="bucket", endpoint_url=wire.endpoint, access_key_id="key", secret_access_key="secret"
+    )
+
+    answer = await observe(FallbackStorageBackend(primary, legacy, promote=False), surface)
+
+    assert answer == (from_primary if held_by == "primary" else from_legacy)
+    assert wire.state.calls == [("HEAD", KEY)]
 
 
 async def test_unpromoted_conditional_write_creates_the_primary_object_when_the_legacy_token_matches(tmp_path: Path):
