@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import BinaryIO, ClassVar, override
+from typing import BinaryIO, ClassVar, Final, override
 
 from botocore.exceptions import ClientError
 
@@ -54,6 +54,7 @@ from app.services.storage_runtime.s3_types import client_error_response, mapping
 from app.services.storage_runtime.utils import normalize_storage_key
 
 _LAST_CODE_POINT = "\U0010ffff"
+_MISSING_OBJECT_CODES: Final = frozenset({"404", "NoSuchKey", "NotFound"})
 
 
 class S3StorageBackend(S3CopyBackend):
@@ -392,7 +393,7 @@ class S3StorageBackend(S3CopyBackend):
         try:
             response = await self.lane.run(partial(client.head_object, Bucket=self.bucket, Key=object_key))
         except ClientError as exc:
-            if client_error_response(exc).get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+            if client_error_response(exc).get("Error", {}).get("Code") in _MISSING_OBJECT_CODES:
                 return StorageVersion(key=normalize_storage_key(key), exists=False, is_dir=False)
             raise
         return StorageVersion(
