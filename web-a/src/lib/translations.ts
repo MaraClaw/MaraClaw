@@ -688,6 +688,7 @@ export const vietnamese = {
   'Organization email is disabled or not configured. Configure organization SMTP in Settings, then try again.': 'Email tổ chức bị tắt hoặc chưa cấu hình. Cấu hình SMTP trong Cài đặt rồi thử lại.',
   'Organization email is disabled or not configured. Ask your organization’s genesis administrator to configure SMTP in Settings, then try again.': 'Email tổ chức bị tắt hoặc chưa cấu hình. Nhờ quản trị viên khởi tạo cấu hình SMTP trong Cài đặt rồi thử lại.',
   'Could not confirm the invitation was created. Check the history before trying again.': 'Không thể xác nhận lời mời đã được tạo. Kiểm tra lịch sử trước khi thử lại.',
+  'The invitations were not confirmed as sent. Your entries are kept above.': 'Chưa xác nhận được lời mời đã được gửi. Nội dung bạn nhập vẫn được giữ ở trên.',
   'Placeholder': 'Nội dung tạm',
   'API reference:': 'Tham chiếu API:',
   'Loading console…': 'Đang tải bảng quản trị…',
