@@ -8,7 +8,7 @@ import { companyDeletionAuthorizationScenarios } from './company-deletion-author
 
 const output = process.env.COMPANY_PREVIEW_ARTIFACTS ?? join(process.env.TMPDIR, 'company-preview-artifacts')
 await mkdir(output, { recursive: true })
-const server = await createServer({ server: { host: '127.0.0.1', port: 0, watch: { ignored: (path) => path.startsWith(output) } } })
+const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false, watch: { ignored: (path) => path.startsWith(output) } } })
 await server.listen()
 const base = server.resolvedUrls.local[0]
 const browser = await chromium.launch({ headless: true, args: ['--remote-debugging-port=0', '--enable-automation'] })
