@@ -12,6 +12,7 @@ from tests.channel_submission_fixtures import ChannelDatabase, channel_db, recei
 from tests.relationship_postgres_fixtures import statements
 
 from app.config import get_settings
+from app.core.json_types import int_from_row
 from app.dao import (
     personal_bridge_fleet,
     whatsapp_personal_dao,
@@ -52,6 +53,8 @@ class Bridge:
     start: Callable[[UUID, UUID], Awaitable[object]]
     lock_row: str
     expire_lease: str
+    renew: Callable[[UUID], Awaitable[bool]]
+    writes: str
 
 
 async def _start_whatsapp(agent_id: UUID, actor_id: UUID) -> object:
@@ -60,6 +63,18 @@ async def _start_whatsapp(agent_id: UUID, actor_id: UUID) -> object:
 
 async def _start_zalo(agent_id: UUID, actor_id: UUID) -> object:
     return await zalo_personal_control.start(agent_id, actor_id, None)
+
+
+async def _renew_whatsapp(agent_id: UUID) -> bool:
+    connection = await whatsapp_personal_dao.get_personal(agent_id)
+    assert connection is not None
+    return await whatsapp_personal_dao.renew(connection)
+
+
+async def _renew_zalo(agent_id: UUID) -> bool:
+    connection = await zalo_personal_dao.get_personal(agent_id)
+    assert connection is not None
+    return await zalo_personal_dao.renew(connection)
 
 
 BRIDGES = [
@@ -79,6 +94,9 @@ BRIDGES = [
             _start_whatsapp,
             "SELECT TRUE FROM whatsapp_personal_connections WHERE config_id=%(id)s FOR UPDATE",
             "UPDATE whatsapp_personal_connections SET lease_until=now()-interval '1 second' WHERE config_id=%(id)s",
+            _renew_whatsapp,
+            "SELECT n_tup_upd AS updated, n_tup_hot_upd AS heap_only FROM pg_stat_xact_user_tables "
+            "WHERE relid = 'whatsapp_personal_connections'::regclass",
         ),
         id="whatsapp",
     ),
@@ -99,6 +117,9 @@ BRIDGES = [
             _start_zalo,
             "SELECT TRUE FROM zalo_personal_connections WHERE config_id=%(id)s FOR UPDATE",
             "UPDATE zalo_personal_connections SET lease_until=now()-interval '1 second' WHERE config_id=%(id)s",
+            _renew_zalo,
+            "SELECT n_tup_upd AS updated, n_tup_hot_upd AS heap_only FROM pg_stat_xact_user_tables "
+            "WHERE relid = 'zalo_personal_connections'::regclass",
         ),
         id="zalo_personal",
     ),
@@ -281,6 +302,26 @@ async def test_claim_rechecks_the_retry_gate_after_a_connection_was_listed_as_du
         assert await bridge.claim(listed.config_id) is None
         await set_gate(datetime.now(UTC) - timedelta(seconds=1))
         assert await bridge.claim(listed.config_id) is not None
+
+
+@pytest.mark.parametrize("bridge", BRIDGES)
+async def test_a_lease_renewal_is_a_heap_only_update(channel_db, bridge):
+    # Given a claim that has committed, so the renewal really moves lease_until: now() stands still in a transaction.
+    f = channel_db
+    async with transaction(f.db.first):
+        await bridge.start(f.db.agent.id, f.db.user.id)
+        (listed,) = await bridge.candidates()
+        assert await bridge.claim(listed.config_id) is not None
+    async with transaction(f.db.first):
+        before = await f.db.first.fetchone(bridge.writes)
+        # When the bridge renews its lease.
+        assert await bridge.renew(f.db.agent.id) is True
+        after = await f.db.first.fetchone(bridge.writes)
+    # Then one row was updated, in place: the renewal added no index entry.
+    assert before is not None
+    assert after is not None
+    grown = {name: int_from_row(after[name]) - int_from_row(before[name]) for name in ("updated", "heap_only")}
+    assert grown == {"updated": 1, "heap_only": 1}
 
 
 def fleet_ceiling(monkeypatch: pytest.MonkeyPatch, bridge: Bridge, ceiling: int) -> None:

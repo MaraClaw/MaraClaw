@@ -114,6 +114,8 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_whatsapp_personal_sends_in_flight",
         "ix_zalo_personal_sends_in_flight",
         "ix_zalo_personal_media_sends_in_flight",
+        "ix_whatsapp_personal_claimed",
+        "ix_zalo_personal_claimed",
         "ix_personal_burst_inputs_chat_message_id",
         "ix_personal_burst_inputs_notice_id",
         "ix_personal_burst_batches_agent_id",
@@ -142,6 +144,22 @@ def test_retired_indexes_are_dropped_and_never_declared() -> None:
     ):
         assert f"SELECT pg_temp.baseline_drop_index('{name}');" in sql, name
         assert not re.search(rf"INDEX IF NOT EXISTS {name}\b", sql), name
+
+
+def test_old_lease_indexes_are_dropped_before_the_new_ones_are_built() -> None:
+    # Given the baseline, whose statements run in order inside one transaction.
+    sql = BASELINE.read_text(encoding="utf-8")
+    # Then both drops come first: a bridge tick reads its row before it updates it, so a run that blocked writers
+    # to build an index and then asked for the drop lock could deadlock with that tick.
+    last_drop = max(
+        sql.index(f"SELECT pg_temp.baseline_drop_index('{name}');")
+        for name in ("ix_whatsapp_personal_live_leases", "ix_zalo_personal_live_leases")
+    )
+    first_build = min(
+        sql.index(f"INDEX IF NOT EXISTS {name}")
+        for name in ("ix_whatsapp_personal_claimed", "ix_zalo_personal_claimed")
+    )
+    assert last_drop < first_build
 
 
 def test_statement_bodies_keeps_semicolon_inside_comment() -> None:

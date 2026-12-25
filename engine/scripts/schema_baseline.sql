@@ -2134,9 +2134,15 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_w
     ON whatsapp_personal_connections(pn_jid) WHERE pn_jid IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_whatsapp_personal_lid
     ON whatsapp_personal_connections(lid_jid) WHERE lid_jid IS NOT NULL$ddl$);
--- The fleet ceiling counts unexpired leases under an advisory lock (app/dao/personal_bridge_fleet.py).
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_live_leases
-    ON whatsapp_personal_connections(lease_until) WHERE claim_token IS NOT NULL$ddl$);
+-- Explicit legacy upgrade: lease_until was an index key, so no lease renewal could be a heap-only update. Both drops
+-- stay above the new indexes: a bridge tick reads its row before it updates it, so the other order can deadlock.
+SELECT pg_temp.baseline_drop_index('ix_whatsapp_personal_live_leases');
+SELECT pg_temp.baseline_drop_index('ix_zalo_personal_live_leases');
+-- The fleet ceiling counts unexpired leases under an advisory lock (app/dao/personal_bridge_fleet.py). This index
+-- finds the claimed rows; the lease time is checked on the row. Keep lease_until out of every index on this table:
+-- it changes once a second for each live bridge.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_claimed
+    ON whatsapp_personal_connections(config_id) WHERE claim_token IS NOT NULL$ddl$);
 
 CREATE TABLE IF NOT EXISTS whatsapp_personal_auth (
     config_id UUID NOT NULL REFERENCES whatsapp_personal_connections(config_id) ON DELETE CASCADE,
@@ -2203,8 +2209,8 @@ CREATE TABLE IF NOT EXISTS zalo_personal_connections (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_account ON zalo_personal_connections(account_id)
     WHERE account_id IS NOT NULL$ddl$);
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_live_leases
-    ON zalo_personal_connections(lease_until) WHERE claim_token IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_claimed
+    ON zalo_personal_connections(config_id) WHERE claim_token IS NOT NULL$ddl$);
 
 CREATE TABLE IF NOT EXISTS zalo_personal_auth (
     config_id UUID NOT NULL REFERENCES zalo_personal_connections(config_id) ON DELETE CASCADE,

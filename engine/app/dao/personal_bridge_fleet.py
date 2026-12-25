@@ -7,8 +7,9 @@ counting when it expires, even though its row stays claimed until its teardown.
 ``admit`` runs inside the claim's transaction behind one transaction-scoped advisory lock per bridge (``LOCK_KEYS``,
 hashed with ``hashtextextended`` like the engine's other advisory locks and sharing no prefix with theirs), so concurrent
 claimers on any number of connections count and commit one at a time and the ceiling holds with no process-local
-counter. The count is served by the partial indexes ``ix_whatsapp_personal_live_leases`` and
-``ix_zalo_personal_live_leases``.
+counter. The count is served by the partial indexes ``ix_whatsapp_personal_claimed`` and
+``ix_zalo_personal_claimed``, which find the claimed rows. The lease time is checked on the row itself, so that a
+renewal changes no indexed column.
 """
 
 from collections.abc import Mapping
