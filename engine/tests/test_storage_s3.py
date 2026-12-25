@@ -595,6 +595,20 @@ async def test_s3_walk_is_one_flat_listing_in_key_order_with_synthesized_directo
     assert "Delimiter" not in client.list_calls[0]
 
 
+async def test_s3_lists_no_folder_that_its_key_cannot_say(monkeypatch):
+    # The key "w/ " read again is "w", so whoever lists the folders it is given would list "w" without end.
+    backend = s3_backend(PagedS3Client({"w/a.txt": 1, "w/ /x.txt": 1, "w/b /y.txt": 1, "w/c/z.txt": 1}), monkeypatch)
+    # When
+    listed = await backend.list_dir("w")
+    page = await backend.list_dir_page("w", limit=10)
+    walked = [entry async for entry in backend.walk("w")]
+    # Then every folder shown can be opened, and the walk still finds the files of the others.
+    assert [entry.key for entry in listed] == ["w/c", "w/a.txt"]
+    assert [entry.key for entry in page.entries] == ["w/a.txt", "w/c"]
+    assert [entry.key for entry in walked if entry.is_dir] == ["w/c"]
+    assert [entry.key for entry in walked if not entry.is_dir] == ["w/ /x.txt", "w/a.txt", "w/b /y.txt", "w/c/z.txt"]
+
+
 async def test_s3_listing_and_walk_follow_every_page_past_one_thousand_entries(monkeypatch):
     # Given
     keys = {f"big/f{index:04d}.txt": 1 for index in range(2500)} | {"big/sub/x.txt": 1}

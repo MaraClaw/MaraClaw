@@ -126,6 +126,7 @@ class S3StorageBackend(S3CopyBackend):
         return f"{prefix}/" if prefix else ""
 
     def _listing_entries(self, page: Mapping[str, object], prefix: str) -> list[StorageEntry]:
+        """The children on one page, but for a name its key cannot say: the key ``skills/ `` read again is ``skills``."""
         entries: list[StorageEntry] = []
         for item in mapping_items(page.get("CommonPrefixes")):
             rel = _strip_prefix(str(item.get("Prefix", "")).rstrip("/"), self.prefix)
@@ -134,7 +135,7 @@ class S3StorageBackend(S3CopyBackend):
             raw = str(item.get("Key", ""))
             if raw and raw != prefix:
                 entries.append(self._file_entry(item, _strip_prefix(raw, self.prefix)))
-        return entries
+        return [entry for entry in entries if normalize_storage_key(entry.key) == entry.key]
 
     @override
     def walk(self, key: str) -> AsyncGenerator[StorageEntry]:
@@ -169,7 +170,8 @@ class S3StorageBackend(S3CopyBackend):
                     shared += 1
                 for depth in range(shared, len(directories)):
                     directory_key = _strip_prefix(f"{prefix}{'/'.join(directories[: depth + 1])}", self.prefix)
-                    yield StorageEntry(name=directories[depth], key=directory_key, is_dir=True)
+                    if normalize_storage_key(directory_key) == directory_key:
+                        yield StorageEntry(name=directories[depth], key=directory_key, is_dir=True)
                 open_dirs = directories
                 if hidden is not None:
                     if is_marker or hidden < len(names) - 1:
