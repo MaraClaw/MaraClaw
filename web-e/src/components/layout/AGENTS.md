@@ -17,7 +17,7 @@ Workspace + marketing chrome.
 | `section-rail.tsx` | Shared icon rail. Route `to` (agent tabs) or `onSelect` (directory `?tab=`). Smaller than the workspace rail — do not merge. |
 | `onboarding-gate.tsx` | First-run: no agents + status not `completed` + not skipped → `/app/onboarding`. Skip key `maraclaw-onboarding-skipped` (`wasOnboardingSkipped` in workspace-api). |
 | `site-header.tsx` / `site-footer.tsx` | Marketing chrome only. Header `navItems` omit `#enterprise`; footer has it. Known hash mismatch — do not fix one side only. The optional `linksToLanding` prop prefixes the hash links with `/` for public pages other than landing (`/organization-payment`). |
-| `nav-icon.tsx` | Rail icons from `public/nav-icons/{name}.svg` + `{name}-inactive.svg`. Add both when extending `NavIconName`. |
+| `nav-icon.tsx` | Rail icons from `public/nav-icons/{name}.svg` + `{name}-inactive.svg`. Add both when extending `NavIconName`, and draw what the feature does. Both files share one drawing: active is a copper tile with a cream glyph and a gold accent, inactive a translucent tile with a `#8D7566` line glyph and a `#C75A22` accent. An `<img>` cannot see the `.dark` class, so keep the inactive colors readable (3:1) on both themes. `clawbook`, `boards` (`kanban`), `people` (`users`), `activity`, `tools` and `settings` are the same drawings in `web-a`. |
 
 ## CONVENTIONS
 
