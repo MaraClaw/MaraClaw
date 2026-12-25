@@ -1013,6 +1013,18 @@ async def test_read_file_through_the_fallback_sends_two_heads_one_get_and_no_lis
         server.stop()
 
 
+async def test_the_knowledge_base_lists_a_stored_folder(monkeypatch: pytest.MonkeyPatch, skills_backend: SkillsBackend):
+    # Given: on object storage, nothing is stored at the folder's own key
+    await skills_backend.storage.write_bytes(f"enterprise_info_{TENANT_ID}/docs/handbook.md", b"# Handbook\n")
+    use_storage(monkeypatch, skills_backend.storage)
+    # When
+    listing = await files.list_enterprise_kb_files(path="docs", current_user=make_tenant_user())
+    # Then
+    assert [(item["name"], item["path"], item["is_dir"]) for item in listing] == [
+        ("handbook.md", "docs/handbook.md", False)
+    ]
+
+
 class FailingCheck(PrefixOnlyStorage):
     def __init__(self, objects: dict[str, bytes], failing: str) -> None:
         super().__init__(objects)

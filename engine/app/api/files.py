@@ -1451,7 +1451,7 @@ async def list_enterprise_kb_files(
         return []
     storage = get_storage_backend()
     storage_key = _enterprise_storage_key(str(current_user.tenant_id), path)
-    if not await storage.exists(storage_key) or not await storage.is_dir(storage_key):
+    if not await storage.is_dir(storage_key):
         return []
 
     items: list[EnterpriseFileEntry] = []
