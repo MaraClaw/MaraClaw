@@ -1,4 +1,5 @@
 import json
+import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -639,10 +640,10 @@ async def test_a_collection_without_an_execution_lease_fails_so_it_is_retried(ok
     assert okr_run.calls == []
 
 
-async def _daily_source(
+async def _submit_dailies(
     monkeypatch: pytest.MonkeyPatch, store: ReportStore, reports: dict[str, str], missing: Sequence[str] = ()
-) -> str:
-    """Generate the daily report for this roster and return the source data that reached the model."""
+) -> None:
+    """Track these members and store the reports of those who submitted."""
     roster = {name: uuid4() for name in [*reports, *missing]}
     members = [reporting.CompanyMember(MemberType.USER, roster[name], name, None, "People") for name in roster]
     monkeypatch.setattr(reporting, "list_tracked_okr_members", AsyncMock(return_value=members))
@@ -656,21 +657,10 @@ async def _daily_source(
                 "content": content,
             }
         )
-    monkeypatch.setattr(
-        reporting,
-        "_resolve_report_models",
-        AsyncMock(return_value=reporting.ResolvedReportModels(health_model("primary"), None, None)),
-    )
-    sent: list[object] = []
 
-    async def complete(**kwargs: object) -> dict[str, object]:
-        sent.append(kwargs["messages"])
-        return {"choices": [{"message": {"content": "short answer"}}]}
 
-    monkeypatch.setattr(reporting, "chat_complete", complete)
-    await generation.generate_company_report(TENANT, "daily", DAY)
-
-    [messages] = sent
+def _source_of(messages: object) -> str:
+    """The source data in the user message of one provider request."""
     assert is_json_value(messages)
     assert isinstance(messages, list)
     user = messages[-1]
@@ -678,6 +668,44 @@ async def _daily_source(
     content = user["content"]
     assert isinstance(content, str)
     return content.split("Source data (JSON):\n", 1)[1]
+
+
+def _limited_models(monkeypatch: pytest.MonkeyPatch, **limits: int | Exception) -> list[tuple[str, str]]:
+    """Configure these models, primary first, and return the ``(model, source data)`` pairs they are sent.
+
+    A model answers source data up to its limit and rejects anything longer; one with an exception always raises it.
+    """
+    primary, fallback = (*(health_model(name) for name in limits), None)[:2]
+    monkeypatch.setattr(
+        reporting,
+        "_resolve_report_models",
+        AsyncMock(return_value=reporting.ResolvedReportModels(primary, fallback, None)),
+    )
+    sent: list[tuple[str, str]] = []
+
+    async def complete(**kwargs: object) -> dict[str, object]:
+        name, source = str(kwargs["model"]), _source_of(kwargs["messages"])
+        sent.append((name, source))
+        limit = limits[name]
+        if isinstance(limit, Exception):
+            raise limit
+        if len(source) > limit:
+            raise LLMHTTPError(400, '{"error": {"code": "context_length_exceeded"}}')
+        return {"choices": [{"message": {"content": f"written by {name}"}}]}
+
+    monkeypatch.setattr(reporting, "chat_complete", complete)
+    return sent
+
+
+async def _daily_source(
+    monkeypatch: pytest.MonkeyPatch, store: ReportStore, reports: dict[str, str], missing: Sequence[str] = ()
+) -> str:
+    """Generate the daily report for this roster and return the source data that reached the model."""
+    await _submit_dailies(monkeypatch, store, reports, missing)
+    sent = _limited_models(monkeypatch, primary=sys.maxsize)
+    await generation.generate_company_report(TENANT, "daily", DAY)
+    [(_, source)] = sent
+    return source
 
 
 def _quotes(lines: list[str]) -> list[list[str]]:
