@@ -1006,6 +1006,35 @@ async def seeded_copy(root: Path, *, destination: bytes | None) -> tuple[LocalSt
     return backend, CopyRequest(draft, "t/report", report)
 
 
+@pytest.mark.parametrize("payload", ["bytes", "source"])
+async def test_a_file_the_guest_swaps_for_a_link_after_it_was_written_is_not_read_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str
+):
+    root = tmp_path / "root"
+    storage = LocalStorageBackend(str(root))
+    await storage.write_bytes("a/report.txt", b"before")
+    condition = WriteCondition(version_token=(await storage.get_version("a/report.txt")).token)
+    rewrite, written = local.write_contained_file, []
+
+    def then_swap(root_path: Path, relative: str, data: bytes | UploadSource) -> object:
+        answer = rewrite(root_path, relative, data)
+        written.append(local_contained.read_version(root_path, relative, None))
+        (root_path / relative).unlink()
+        (root_path / relative).symlink_to(tmp_path / "elsewhere")
+        return answer
+
+    monkeypatch.setattr(local, "write_contained_file", then_swap)
+    if payload == "bytes":
+        result = await storage.write_bytes_if_match("a/report.txt", b"after", condition=condition)
+    else:
+        _ = (tmp_path / "after").write_bytes(b"after")
+        with open_upload_source(tmp_path / "after", with_md5=False) as source:
+            result = await storage.write_source_if_match("a/report.txt", source, condition=condition)
+
+    assert result.ok
+    assert result.current_version == written[0]
+
+
 def left_in(folder: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in folder.iterdir()}
 
