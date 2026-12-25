@@ -50,7 +50,7 @@ const navItems: NavItem[] = [
   { to: '/agent-deletion-requests', label: 'Agent deletions', icon: 'agent-deletions', agentDeletionReviewOnly: true },
   { to: '/payments', label: 'Payments', icon: 'payments', aliases: ['/transfer-payments', '/capacity-payments', '/organization-billing/review'], paymentReviewOnly: true },
   { to: '/organization-billing/invoices', label: 'Organization billing', icon: 'billing', renewalPayerOnly: true },
-  { to: '/broadcast', label: 'Broadcast', icon: 'overview', broadcastOnly: true },
+  { to: '/broadcast', label: 'Broadcast', icon: 'broadcast', broadcastOnly: true },
   { to: '/models', label: 'Models', icon: 'models' },
   { to: '/tools', label: 'Tools', icon: 'tools' },
   { to: '/settings', label: 'Settings', icon: 'settings' },

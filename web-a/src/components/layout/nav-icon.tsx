@@ -18,6 +18,7 @@ const ICON_NAMES = [
   'agent-deletions',
   'payments',
   'billing',
+  'broadcast',
   'models',
   'tools',
   'account',
