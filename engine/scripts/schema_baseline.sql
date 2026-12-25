@@ -5,7 +5,7 @@ BEGIN;
 
 -- Every start reruns this file against a live database. CREATE INDEX IF NOT EXISTS takes SHARE on its table and
 -- CREATE OR REPLACE TRIGGER takes SHARE ROW EXCLUSIVE before either finds there is nothing to do, and both locks
--- block writers until the run commits. Indexes and triggers therefore go through these two helpers, which run the
+-- block writers until the run commits. Indexes and triggers therefore go through these three helpers, which run the
 -- DDL only when it would change something, so a rerun on a current schema takes no lock a writer waits on. They are
 -- session-temporary (pg_temp): nothing is added to the schema, and a rolled-back run takes them with it.
 CREATE OR REPLACE FUNCTION pg_temp.baseline_ensure_index(ddl TEXT) RETURNS VOID LANGUAGE plpgsql AS $fn$
@@ -18,6 +18,14 @@ BEGIN
     -- IF NOT EXISTS skips any relation of that name in the table's schema; so does this check, without the lock.
     IF to_regclass(format('%I.%I', current_schema(), index_name)) IS NULL THEN
         EXECUTE ddl;
+    END IF;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION pg_temp.baseline_drop_index(index_name TEXT) RETURNS VOID LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF to_regclass(format('%I.%I', current_schema(), index_name)) IS NOT NULL THEN
+        EXECUTE format('DROP INDEX %I.%I', current_schema(), index_name);
     END IF;
 END;
 $fn$;
