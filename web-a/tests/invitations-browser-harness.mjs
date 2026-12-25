@@ -44,7 +44,7 @@ export async function createInvitationsHarness() {
     let skillBrowser
     const state = {
       user: { ...admin, ...options.user }, token: 'synthetic-token', items: options.items ?? [], total: options.total ?? options.items?.length ?? 0,
-      listStatus: options.listStatus ?? 200, listGate: options.listGate ?? null, sendStatus: 200, sendGate: null, revokeStatus: 204,
+      listStatus: options.listStatus ?? 200, listGate: options.listGate ?? null, sendStatus: 200, sendGate: null, failureDetail: 'Organization email is disabled. Configure SMTP in Settings.', revokeStatus: 204,
       exchanges: [], lists: [], barriers: [],
     }
     const errors = []
@@ -99,7 +99,7 @@ export async function createInvitationsHarness() {
           state.items = [...created, ...state.items]
           state.total += created.length
         }
-        await route.fulfill({ status, contentType: 'application/json', body: status === 204 ? '' : JSON.stringify(status < 400 ? body : { detail: 'Organization email is disabled. Configure SMTP in Settings.' }) }).catch((error) => {
+        await route.fulfill({ status, contentType: 'application/json', body: status === 204 ? '' : JSON.stringify(status < 400 ? body : { detail: state.failureDetail }) }).catch((error) => {
           if (!String(error).includes('closed') && !String(error).includes('cancel')) throw error
         })
       })

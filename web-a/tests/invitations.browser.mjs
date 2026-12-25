@@ -96,6 +96,8 @@ try {
       await email.fill('other@example.test')
       await send.click()
       await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveAttribute('href', '/settings')
+      await expect(page.getByRole('alert')).toContainText('The invitations were not confirmed as sent. Your entries are kept above.')
+      await expect(page.getByRole('alert')).toBeFocused()
       await harness.capture(page, `smtp-error-${suffix}`)
       const revoke = page.getByRole('button', { name: 'Revoke invitation for recipient@example.test', exact: true })
       await revoke.click()
@@ -175,7 +177,21 @@ try {
     await page.getByRole('button', { name: 'Send invitation emails' }).click()
     await expect(page.getByText(/Ask your organization’s genesis administrator/)).toBeVisible()
     await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveCount(0)
+    await expect(page.getByRole('alert')).toHaveText('The invitations were not confirmed as sent. Your entries are kept above.')
+    await expect(page.getByRole('alert')).toBeFocused()
     await harness.capture(page, 'smtp-additional-admin-1440-light')
+  })
+  await harness.scenario({ name: 'a failed send keeps the draft and says so where the focus goes' }, async (page, state) => {
+    state.sendStatus = 503
+    state.failureDetail = 'Service unavailable'
+    const email = page.getByRole('textbox', { name: 'Recipient emails' })
+    await email.fill('other@example.test')
+    await page.getByRole('button', { name: 'Send invitation emails' }).click()
+    await expect(page.getByRole('alert')).toHaveText('The invitations were not confirmed as sent. Your entries are kept above.')
+    await expect(page.getByRole('alert')).toBeFocused()
+    await expect(email).toHaveValue('other@example.test')
+    assert.equal(state.exchanges.length, 1)
+    await harness.capture(page, 'send-error-1440-light')
   })
   await harness.scenario({ name: 'tenantless organization admin cannot access invitations', path: 'invitations', user: { tenant_id: null } }, async (page, state) => {
     await expect(page.getByRole('link', { name: 'Invitations', exact: true })).toHaveCount(0)
