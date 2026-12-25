@@ -58,7 +58,8 @@ function PlatformAdminCompanyDeletion({ company }: { readonly company: CompanySt
     },
     onSuccess: () => {
       if (!active.current) return
-      void queryClient.invalidateQueries({ queryKey: ['admin-companies'] })
+      // Only marked stale: this page still shows the deleted company, and fetching it again would end in a "not found" error.
+      void queryClient.invalidateQueries({ queryKey: ['admin-companies'], refetchType: 'none' })
       toast.success(t('Company deleted'))
       navigate('/companies', { replace: true })
     },
