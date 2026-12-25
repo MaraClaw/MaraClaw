@@ -102,7 +102,10 @@ async function scenario(name, exercise, options = {}) {
       }
       else if (path === '/api/admin/platform-admins') body = [row('Hidden supervisor', null, { role: 'platform_admin' })]
       else if (path === '/api/capacity/overview') body = { ...uncappedOverview, tenant_id: url.searchParams.get('tenant_id') ?? admin.tenant_id }
-      else if (path === '/api/departments') body = { departments: options.departments ?? [] }
+      else if (path === '/api/departments/page') {
+        assert.equal(url.searchParams.get('limit'), '20')
+        body = { items: options.departments ?? [], next_cursor: null }
+      }
       else if (path === '/api/departments/assignments') {
         const tenant = url.searchParams.get('tenant_id')
         const userIds = url.searchParams.getAll('user_id')
