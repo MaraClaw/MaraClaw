@@ -85,9 +85,9 @@ def blocking(monkeypatch: pytest.MonkeyPatch) -> BlockingCalls:
     write = AgentManager._atomic_write_json
     connect = sqlite3.connect
 
-    def watched_write(self: AgentManager, path: Path, data: JsonObject) -> bool:
-        calls.note("_atomic_write_json", path)
-        return write(self, path, data)
+    def watched_write(self: AgentManager, agent_dir: Path, relative: str, data: JsonObject) -> bool:
+        calls.note("_atomic_write_json", agent_dir / relative)
+        return write(self, agent_dir, relative, data)
 
     def watched_connect(database: str, *, uri: bool = False) -> sqlite3.Connection:
         calls.note("sqlite3.connect")

@@ -67,8 +67,8 @@ async def test_a_write_that_fails_after_replacing_the_file_does_not_leave_a_fing
     _ = await agent_manager.write_guest_config_async(guest, primary=original)
     write = AgentManager._atomic_write_json
 
-    def replace_then_fail(self: AgentManager, target: Path, data: JsonObject) -> bool:
-        _ = write(self, target, data)
+    def replace_then_fail(self: AgentManager, agent_dir: Path, relative: str, data: JsonObject) -> bool:
+        _ = write(self, agent_dir, relative, data)
         raise OSError("write failed after the replace")
 
     monkeypatch.setattr(AgentManager, "_atomic_write_json", replace_then_fail)
@@ -91,10 +91,10 @@ async def test_overlapping_writes_for_one_agent_run_one_after_the_other_on_the_l
     overlapped: list[Path] = []
     write = AgentManager._atomic_write_json
 
-    def watched_write(self: AgentManager, target: Path, data: JsonObject) -> bool:
+    def watched_write(self: AgentManager, agent_dir: Path, relative: str, data: JsonObject) -> bool:
         if in_first_write.is_set() and not first_may_finish.is_set():
-            overlapped.append(target)
-        wrote = write(self, target, data)
+            overlapped.append(agent_dir / relative)
+        wrote = write(self, agent_dir, relative, data)
         if not in_first_write.is_set():
             in_first_write.set()
             assert first_may_finish.wait(10)
@@ -130,11 +130,11 @@ async def test_a_write_cancelled_in_the_queue_never_starts_and_one_cancelled_in_
     in_flight, may_finish, started = Event(), Event(), list[Path]()
     write = AgentManager._atomic_write_json
 
-    def held_write(self: AgentManager, target: Path, data: JsonObject) -> bool:
-        started.append(target)
+    def held_write(self: AgentManager, agent_dir: Path, relative: str, data: JsonObject) -> bool:
+        started.append(agent_dir / relative)
         in_flight.set()
         assert may_finish.wait(10)
-        return write(self, target, data)
+        return write(self, agent_dir, relative, data)
 
     monkeypatch.setattr(AgentManager, "_atomic_write_json", held_write)
     running_write = asyncio.create_task(agent_manager.write_guest_config_async(running, primary=model))

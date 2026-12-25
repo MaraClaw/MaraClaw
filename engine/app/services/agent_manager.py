@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -90,6 +90,8 @@ from app.services.openclaw_gateway_config import (
 )
 from app.services.service_contracts import GatewayResourceProfile
 from app.services.storage import get_storage_backend, normalize_storage_key
+from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.channel_files import lstat_guest_path, open_guest_stage, read_guest_file
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
 __all__ = [
@@ -119,8 +121,8 @@ OPENAI_OAUTH_PROFILE_ID = "openai:default"
 # The provider id a subscription row signs in to, with the auth profile that carries its token. The config's auth block and
 # the guest endpoints both read it, so a provider that gets a profile also keeps its default endpoint.
 _OAUTH_PROFILE_IDS = {"xai": XAI_OAUTH_PROFILE_ID, "openai": OPENAI_OAUTH_PROFILE_ID}
-_LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
-_LEGACY_OAUTH_PATH = Path("credentials/oauth.json")
+_LEGACY_AUTH_PROFILES_PATH = "agents/main/agent/auth-profiles.json"
+_LEGACY_OAUTH_PATH = "credentials/oauth.json"
 _STATE_DATABASE = "state/openclaw.sqlite"
 # A stopped guest's state database has no other writer, so a wait this long means something else holds it.
 _AUTH_STORE_LOCK_SECONDS = 5.0
@@ -510,20 +512,26 @@ class AgentManager:
             catalog=catalog,
         )
 
-    def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
-        """Write JSON. False when the file already has the same bytes."""
-        text = json.dumps(data, indent=2)
-        if path.is_file() and path.read_text(encoding="utf-8") == text:
-            return False
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.tmp")
-        owner = path.stat() if path.exists() else None
-        with tmp.open("w", encoding="utf-8") as out:
-            if owner is not None:
-                os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
-                os.fchmod(out.fileno(), owner.st_mode & 0o777)
-            _ = out.write(text)
-        _ = tmp.replace(path)
+    def _atomic_write_json(self, agent_dir: Path, relative: str, data: JsonObject) -> bool:
+        """Write JSON below the agent's folder. False when the file already has the same bytes.
+
+        The guest writes in that folder too, so a link it planted at the file or at a folder above it is refused with
+        ``OSError``: followed, it would put this agent's keys into another agent's files.
+        """
+        body = json.dumps(data, indent=2).encode()
+        try:
+            current = lstat_guest_path(agent_dir, relative)
+        except FileNotFoundError:
+            current = None
+        if current is not None and current.st_size == len(body):
+            with suppress(StorageReadLimitExceededError):
+                if read_guest_file(agent_dir, relative, len(body)) == body:
+                    return False
+        with open_guest_stage(agent_dir, relative) as stage:
+            if current is not None:
+                os.fchown(stage.stream.fileno(), current.st_uid, current.st_gid)
+            _ = stage.stream.write(body)
+            _ = stage.publish()
         return True
 
     @staticmethod
@@ -579,8 +587,8 @@ class AgentManager:
         if not profiles:
             return
         store: JsonObject = {"version": 1, "profiles": profiles}
-        wrote_legacy = self._atomic_write_json(agent_dir / _LEGACY_OAUTH_PATH, legacy)
-        wrote_store = self._atomic_write_json(agent_dir / _LEGACY_AUTH_PROFILES_PATH, store)
+        wrote_legacy = self._atomic_write_json(agent_dir, _LEGACY_OAUTH_PATH, legacy)
+        wrote_store = self._atomic_write_json(agent_dir, _LEGACY_AUTH_PROFILES_PATH, store)
         if wrote_legacy or wrote_store:
             logger.info("[OpenClaw] wrote OAuth profiles for guest {}", agent_dir.name)
 
@@ -706,7 +714,7 @@ class AgentManager:
             config = self._generate_openclaw_config(agent, primary, fallback=fallback, catalog=catalog)
             # A write that fails part-way can leave a new file behind. Never let the previous fingerprint hide it.
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
-            wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
+            wrote = self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
             _guest_config_fingerprints[str(agent.id)] = fingerprint
             if not wrote:
                 logger.info("[OpenClaw] skip guest config write; file already current for {}", agent.id)
@@ -1411,7 +1419,7 @@ class AgentManager:
                 catalog=models.catalog,
                 gateway_token=ensure_gateway_token(stage),
             )
-            self._atomic_write_json(stage / "openclaw.json", preserve_guest_resources(stage / "openclaw.json", config))
+            self._atomic_write_json(stage, "openclaw.json", preserve_guest_resources(stage / "openclaw.json", config))
             _ = prepare_native_gateway_files(stage)
 
     async def _apply_guest_state(
@@ -1461,7 +1469,7 @@ class AgentManager:
             (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             self._atomic_write_json(
-                agent_dir / "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
+                agent_dir, "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
             )
 
     def _prepare_guest_state(
