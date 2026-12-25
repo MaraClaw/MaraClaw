@@ -2,7 +2,12 @@
 
 from collections.abc import Sequence
 
-from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, StorageVersion, kept_result
+from app.services.storage_runtime.base import (
+    ConditionalWriteResult,
+    StorageBackend,
+    StorageVersion,
+    copy_stayed_result,
+)
 
 
 async def legacy_files(legacy: StorageBackend, keys: Sequence[str]) -> dict[str, StorageVersion]:
@@ -23,7 +28,7 @@ async def remove_legacy_files(
     if not copies:
         return {}
     removed = await legacy.delete_batch_if_match(copies)
-    return {key: result for key, result in removed.items() if result.conflict and not result.key_gone}
+    return {key: copy_stayed_result(key) for key, result in removed.items() if result.conflict and not result.key_gone}
 
 
 async def delete_batch(
@@ -51,7 +56,7 @@ async def delete_batch(
         if guest.exists and not guest.is_dir:
             landed.append(guest)
         elif await legacy.exists(version.key):
-            results[version.key] = kept_result(version.key, exists=True)
+            results[version.key] = copy_stayed_result(version.key)
     if legacy_only:
         results.update(await legacy.delete_batch_if_match(legacy_only))
     results.update(await remove_legacy_files(legacy, landed))

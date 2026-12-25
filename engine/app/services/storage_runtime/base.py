@@ -83,12 +83,17 @@ class WriteCondition:
 
 @dataclass
 class ConditionalWriteResult:
-    """The answer to a conditional change; ``destination_conflict`` is a copy's: its destination was the one left alone."""
+    """The answer to a conditional change.
+
+    ``destination_conflict`` is a copy's: its destination was the one left alone. ``copy_stayed`` is a fallback
+    delete's: the primary deleted the file, so the caller records that, and only the legacy side's copy is left.
+    """
 
     ok: bool
     conflict: bool = False
     current_version: StorageVersion | None = None
     destination_conflict: bool = False
+    copy_stayed: bool = False
 
     @property
     def key_gone(self) -> bool:
@@ -113,6 +118,13 @@ def kept_result(key: str, *, exists: bool) -> ConditionalWriteResult:
     """A batch answer for a key left as it was: its version changed (``exists``), or nothing was there to change."""
     return ConditionalWriteResult(
         ok=False, conflict=True, current_version=StorageVersion(key=key, exists=exists, is_dir=False)
+    )
+
+
+def copy_stayed_result(key: str) -> ConditionalWriteResult:
+    """A fallback delete's answer for a key the primary no longer holds while the legacy side kept its own copy."""
+    return ConditionalWriteResult(
+        ok=False, conflict=True, current_version=StorageVersion(key=key, exists=True, is_dir=False), copy_stayed=True
     )
 
 
