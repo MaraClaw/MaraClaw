@@ -195,6 +195,7 @@ class Journal:
     """The files of one replacement. Every method blocks, so callers run them on a worker thread."""
 
     def __init__(self, agent_dir: Path, folder: str) -> None:
+        self.agent_dir: Path = _canonical(agent_dir)
         self.root: Path = journal_dir(agent_dir, folder)
         self.staged: Path = self.root / "new"
         self.aside: Path = self.root / "aside"

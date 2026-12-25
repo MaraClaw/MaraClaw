@@ -184,21 +184,24 @@ class KillableStorage(LocalStorageBackend):
 
 def count_renames(monkeypatch: pytest.MonkeyPatch, killer: Killer, skill_dir: Path) -> None:
     """Make the move of the skill folder aside and the move of the new one into place events of the killer."""
-    original = Path.rename
-    folder = skill_dir.resolve()
+    original = os.rename
 
-    def rename(self: Path, target: str | Path) -> Path:
-        label = "rename aside" if self.resolve() == folder else "publish" if Path(target).resolve() == folder else None
+    def rename(
+        src: str | Path, dst: str | Path, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
+    ) -> None:
+        # The swap names the guest's folder inside the open skills folder; no other rename works on a descriptor.
+        aside = src_dir_fd is not None and src == skill_dir.name
+        label = "rename aside" if aside else "publish" if dst_dir_fd is not None and dst == skill_dir.name else None
         if label is None or not killer.counting:
-            return original(self, target)
+            original(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            return
         index = len(killer.events)
         killer.boundary(index, "before", label)
-        moved = original(self, target)
+        original(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
         killer.events.append(label)
         killer.boundary(index, "after", label)
-        return moved
 
-    monkeypatch.setattr(Path, "rename", rename)
+    monkeypatch.setattr(os, "rename", rename)
 
 
 def tree(path: Path) -> dict[str, bytes]:

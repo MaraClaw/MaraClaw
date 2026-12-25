@@ -131,6 +131,45 @@ async def test_a_skills_folder_linked_to_another_agents_is_refused(
     assert (_tree(theirs), _tree(Path(storage.root))) == before
 
 
+async def test_a_link_put_at_the_skills_folder_during_an_install_leads_into_no_other_agent(
+    monkeypatch: pytest.MonkeyPatch, storage: LocalStorageBackend, tmp_path: Path
+) -> None:
+    agent_id, other_id = uuid.uuid4(), uuid.uuid4()
+    ws, theirs = tmp_path / "live" / str(agent_id), tmp_path / "live" / str(other_id)
+    (ws / "skills").mkdir(parents=True)
+    (theirs / "skills").mkdir(parents=True)
+    create = storage.create_bytes_if_absent
+
+    async def create_while_the_guest_swaps(key: str, data: bytes, **kwargs: Any) -> ConditionalWriteResult:
+        if not (ws / "skills").is_symlink():
+            (ws / "skills").rename(ws / "moved")
+            (ws / "skills").symlink_to(f"../{other_id}/skills")
+        return await create(key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "create_bytes_if_absent", create_while_the_guest_swaps)
+
+    result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
+
+    assert (ws / "skills").is_symlink()
+    assert _tree(theirs) == {}
+    assert result.startswith("❌")
+    assert _tree(Path(storage.root)) == {}
+
+
+async def test_a_skills_folder_the_guest_moved_within_its_own_tree_still_takes_an_install(
+    storage: LocalStorageBackend, tmp_path: Path
+) -> None:
+    agent_id = uuid.uuid4()
+    ws = tmp_path / "live" / str(agent_id)
+    (ws / "workspace" / "skills").mkdir(parents=True)
+    (ws / "skills").symlink_to("workspace/skills")
+
+    result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
+
+    assert result.startswith("✅")
+    assert _tree(ws / "workspace/skills/reporting") == {file["path"]: file["content"].encode() for file in FILES}
+
+
 async def test_storage_failure_preserves_old_skill(
     monkeypatch: pytest.MonkeyPatch, storage: LocalStorageBackend, tmp_path: Path
 ) -> None:
