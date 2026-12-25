@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { notificationFixture, inspectNotifications, captureNotifications, visible } from './notifications-browser-evidence.mjs'
+import { assertNoError, captureNotifications, errorToast, inspectNotifications, notificationFixture, visible } from './notifications-browser-evidence.mjs'
 import { exerciseSelectedMoves } from './selected-notifications-browser.mjs'
 import { exerciseSelectedUnread } from './selected-unread-notifications-browser.mjs'
 
@@ -20,7 +20,7 @@ export async function exerciseNotifications(page, { active, receipt, output, rel
   // Given an unread notification, when archive fails, then the row and active badge remain retryable.
   active.failNextAction = 'archive'
   await page.snapshot(); await page.locator('button[aria-label="Archive notification: Operations update"]').click()
-  await visible(page.locator('[role="alert"]').filter({ hasText: 'Unable to archive' }))
+  await visible(errorToast(page, 'Unable to archive'))
   await inspect(original, 2); await capture('archive-error')
 
   // Given the same unread row, when archived by keyboard, then it moves without a read request.
@@ -80,7 +80,7 @@ export async function exerciseNotifications(page, { active, receipt, output, rel
   await visible(button('Mark selected as read \\(1\\)'))
   active.failSelected = 503
   await page.snapshot(); await button('Mark selected as read \\(1\\)').click()
-  await visible(page.locator('[role="alert"]').filter({ hasText: 'Unable to mark selected' }))
+  await visible(errorToast(page, 'Unable to mark selected'))
   assert.equal(await choose('Paged notice 1').evaluate((element) => element.checked), true)
   await capture('selected-error')
 
@@ -110,6 +110,7 @@ export async function exerciseNotifications(page, { active, receipt, output, rel
   await visible(button('Mark selected as read \\(0\\)')); await count(0)
   await capture('selected-archived-read')
 
+  await errorToast(page, 'Unable to mark selected').waitFor({ state: 'detached', timeout: 15_000 })
   await view('Active'); await visible(choose('Paged notice 1'))
   await page.snapshot(); await choose('Paged notice 1').click()
   active.hold = { started: Promise.withResolvers(), released: Promise.withResolvers() }
@@ -122,7 +123,7 @@ export async function exerciseNotifications(page, { active, receipt, output, rel
     await page.snapshot(); await choose('Saved: Operations update').click()
     active.hold.released.resolve()
     await visible(button('Mark selected as read \\(1\\)'))
-    assert.equal(await page.locator('main [role="alert"]').count(), 0)
+    await assertNoError(page)
     assert.equal(await choose('Saved: Operations update').evaluate((element) => element.checked), true)
     await capture('selected-navigation-failure')
   } finally { active.hold.released.resolve(); active.hold = undefined }
@@ -177,7 +178,7 @@ export async function exerciseNotifications(page, { active, receipt, output, rel
   assert.equal(await button('Next').evaluate((element) => element.disabled), true)
   await capture('cursor-empty-final')
   active.pageOverride = { items: [], next_cursor: 7 }
-  await reload(); await visible(page.locator('[role="alert"]').filter({ hasText: 'Unable to load notifications' }))
+  await reload(); await visible(errorToast(page, 'Unable to load notifications'))
   await capture('cursor-malformed')
   active.pageOverride = undefined
   await page.snapshot(); await button('Retry').click(); await visible(choose('Paged notice 1'))
@@ -187,7 +188,7 @@ export async function exerciseNotifications(page, { active, receipt, output, rel
   assert.ok(!receipt.requests.some((call) => call.scenario === active.name && call.query.includes('view=archived&cursor=')))
   await view('Active'); await visible(page.locator('button[aria-label="Archive notification: Paged notice 1"]'))
   active.listFailure = true
-  await reload(); await visible(page.locator('[role="alert"]').filter({ hasText: 'Unable to load notifications' })); await capture('list-error')
+  await reload(); await visible(errorToast(page, 'Unable to load notifications')); await capture('list-error')
   active.listFailure = false
   await page.snapshot(); await button('Retry').click(); await visible(page.locator('button[aria-label="Archive notification: Paged notice 1"]'))
   await exerciseSelectedMoves(page, { active, receipt, output, reload })
