@@ -8,6 +8,7 @@ import { createServer } from 'vite'
 
 import { notificationFixture } from './notifications-browser-evidence.mjs'
 import { exerciseNotifications } from './notifications-browser-scenarios.mjs'
+import { profileArgs } from './owned-chromium.mjs'
 
 const matrix = [390, 1440, 1920].flatMap((width) => ['light', 'dark'].map((theme) => ({ width, theme })))
 const admin = {
@@ -104,7 +105,7 @@ try {
   receipt.url = server.resolvedUrls.local[0]
   assert.notEqual(new URL(receipt.url).port, '4173')
   browser = await omowright.connectPipe({ browserPath: executable, storageRoot: profile, commandTimeoutMs: 15_000,
-    browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', `--user-data-dir=${profile}`], dialogPolicy: { accept: false } })
+    browserArgs: ['--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update', '--disable-sync', ...profileArgs(profile)], dialogPolicy: { accept: false } })
   for (const options of matrix) {
     active = { ...options, name: `${options.width}-${options.theme}`, items: [...notificationFixture(), ...notificationFixture(true)] }
     const viewport = { width: active.width, height: active.width === 390 ? 844 : 1000 }
