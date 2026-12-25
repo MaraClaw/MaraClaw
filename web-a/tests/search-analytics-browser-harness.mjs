@@ -103,7 +103,7 @@ export async function createHarness() {
           else { status = 404; body = { detail: 'Tenant not found' } }
         }
         else if (path === '/api/admin/tavily-keys') body = []
-        else if (path === '/api/admin/search-analytics/export-status') body = { capture_enabled: true, export_enabled: false, include_raw: false, bucket: null, prefix: 'search/', pending: 3, exporting: 0, exported: 0, skipped: 0, last_exported_at: null }
+        else if (path === '/api/admin/search-analytics/export-status') body = { capture_enabled: true, export_enabled: false, include_raw: false, bucket: null, prefix: 'search/', pending: 3, exporting: 0 }
         else if (path.startsWith('/api/admin/search-analytics/')) {
           const envelope = dashboard(params, state.count)
           const metric = path.split('/').at(-1)
