@@ -1,12 +1,18 @@
 """A workspace folder change that storage or the request itself stops: nothing is lost, and what was done is recorded."""
 
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import override
 
 import pytest
+from fastapi import HTTPException
 
 from app.api import background_tasks, files
+from app.core.domain.agents import PermissionAccessLevel
+from app.dao.workspace_dao import workspace_file_revision_dao
+from app.records.agent import AgentRecord
+from app.records.user import UserRecord
 from app.services import workspace_collaboration
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
@@ -197,35 +203,46 @@ async def test_a_folder_deleted_over_http_is_recorded_when_storage_stops_partway
 FEW = [f"{SOURCE}/{name}" for name in ("a.md", "b.md", "deep/c.md", "deep/d.md")]
 
 
+type StoppedDelete = Callable[[uuid.UUID, str], Awaitable[None]]
+
+
+@pytest.fixture
+def stopped_delete(monkeypatch: pytest.MonkeyPatch) -> StoppedDelete:
+    """Deletes ``SOURCE`` through the service or over HTTP, expects storage's own error, and ends what was scheduled."""
+    scheduled: list[Coroutine[object, None, object]] = []
+    monkeypatch.setattr(background_tasks, "schedule_background_task", lambda work, _name: scheduled.append(work))
+
+    async def delete(agent_id: uuid.UUID, through: str) -> None:
+        user = make_user()
+        with pytest.raises(OSError, match="stopped answering: delete"):
+            _ = await (
+                workspace_collaboration.delete_workspace_file(
+                    agent_id=agent_id, path=SOURCE, actor_type="user", actor_id=agent_id, enforce_human_lock=False
+                )
+                if through == "service"
+                else files._delete_workspace_file(user, make_agent(agent_id, user.id), SOURCE, None)
+            )
+        for work in scheduled:
+            _ = await work
+
+    return delete
+
+
 @pytest.mark.parametrize(
     ("lands", "through", "recorded"), [(3, "service", None), (3, "http", [SOURCE]), (0, "http", [])]
 )
 async def test_the_files_a_failed_batch_did_delete_are_recorded(
     workspace: Build,
     effects: Effects,
-    monkeypatch: pytest.MonkeyPatch,
+    stopped_delete: StoppedDelete,
     lands: int,
     through: str,
     recorded: list[str] | None,
 ):
-    scheduled: list[Coroutine[object, None, object]] = []
-    monkeypatch.setattr(background_tasks, "schedule_background_task", lambda work, _name: scheduled.append(work))
     agent_id, storage = workspace(dict.fromkeys(FEW, b"x"), ("delete", 1))
     storage.lands = lands
 
-    user = make_user()
-    delete = (
-        workspace_collaboration.delete_workspace_file(
-            agent_id=agent_id, path=SOURCE, actor_type="user", actor_id=agent_id, enforce_human_lock=False
-        )
-        if through == "service"
-        else files._delete_workspace_file(user, make_agent(agent_id, user.id), SOURCE, None)
-    )
-
-    with pytest.raises(OSError, match="stopped answering: delete"):
-        _ = await delete
-    for work in scheduled:
-        _ = await work
+    await stopped_delete(agent_id, through)
 
     gone = [path for path in FEW if f"{agent_id}/{path}" not in storage.files]
     assert len(gone) == lands
@@ -265,3 +282,62 @@ async def test_storage_that_cannot_say_what_landed_still_fails_with_the_first_er
     sources = [(path, "move_source_unconfirmed") for path in FEW] if call == "delete" else []
     assert sorted(effects.operations) == [(path.replace(SOURCE, DESTINATION), copies) for path in FEW] + sources
     assert effects.invalidated == [(SOURCE, DESTINATION)]
+
+
+@pytest.mark.parametrize("through", ["service", "http"])
+@pytest.mark.parametrize(("batch", "deleted"), [(1, 0), (2, BATCH_KEY_LIMIT)])
+async def test_a_deleted_batch_storage_cannot_speak_for_is_recorded_as_unconfirmed(
+    workspace: Build, effects: Effects, stopped_delete: StoppedDelete, through: str, batch: int, deleted: int
+):
+    paths = [f"{SOURCE}/{name}" for name in sorted(MANY)]
+    agent_id, storage = workspace(dict.fromkeys(paths, b"x"), ("delete", batch))
+    storage.stays_down = True
+
+    await stopped_delete(agent_id, through)
+
+    each_file = [(path, "delete") for path in paths[:deleted]]
+    each_file += [(path, "delete_unconfirmed") for path in paths[deleted : deleted + BATCH_KEY_LIMIT]]
+    whole_folder = [(SOURCE, "delete" if deleted else "delete_unconfirmed")]
+    assert effects.operations == (each_file if through == "service" else whole_folder)
+    assert effects.invalidated == [(SOURCE,)]
+
+
+@pytest.mark.parametrize(
+    ("level", "raised", "stored"),
+    [
+        (PermissionAccessLevel.MANAGE, OSError, [(SOURCE, "delete_unconfirmed")]),
+        (PermissionAccessLevel.USE, HTTPException, []),
+    ],
+)
+async def test_an_unconfirmed_folder_delete_reaches_the_table_for_an_agent_manager_only(
+    workspace: Build,
+    monkeypatch: pytest.MonkeyPatch,
+    level: PermissionAccessLevel,
+    raised: type[Exception],
+    stored: list[tuple[str, str]],
+):
+    agent_id, storage = workspace(dict.fromkeys(FEW, b"x"), ("delete", 1))
+    storage.stays_down = True
+    user = make_user()
+    agent = make_agent(agent_id, user.id)
+    rows: list[tuple[object, object]] = []
+
+    @asynccontextmanager
+    async def connection() -> AsyncGenerator[object]:
+        yield object()
+
+    async def authority(*_: object) -> tuple[UserRecord, AgentRecord, PermissionAccessLevel]:
+        return user, agent, level
+
+    async def create(*, obj_in: Mapping[str, object]) -> None:
+        rows.append((obj_in["path"], obj_in["operation"]))
+
+    monkeypatch.setattr(files, "optional_connection_ctx", connection)
+    monkeypatch.setattr(files, "_fresh_agent_authority", authority)
+    monkeypatch.setattr(files, "_forget_workspace_context", lambda *_: None)
+    monkeypatch.setattr(workspace_file_revision_dao, "create", create)
+
+    with pytest.raises(raised):
+        _ = await files._delete_workspace_file(user, agent, SOURCE, None)
+
+    assert rows == stored

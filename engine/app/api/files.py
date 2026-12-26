@@ -178,7 +178,7 @@ async def _persist_workspace_revision(
         if conn is not None:
             actor, _, level = await _fresh_agent_authority(current_user, agent)
             if (
-                operation == "delete"
+                operation in {"delete", "delete_unconfirmed"}
                 and level != PermissionAccessLevel.MANAGE
                 and actor.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN, "super_admin")
             ):
@@ -276,16 +276,20 @@ async def _delete_workspace_file(
     before = await workspace.read_revision_text(storage, storage_key) if storage_is_file else workspace.RevisionText()
     failure: workspace.WorkspaceWriteResult | None = None
     error: Exception | None = None
+    operation = "delete"
     async with workspace.workspace_locks(agent.id, [normalized]):
         if storage_is_dir:
             tree = await workspace.delete_storage_tree(storage, storage_key)
             failure, error = workspace.tree_failure(agent.id, "deleting", normalized, tree), tree.error
-            if error is not None and not tree.done:
-                # Nothing is confirmed as deleted, so there is no history to write, but the batch may have landed.
-                _forget_workspace_context(agent.id, normalized)
-                raise error
-            if failure is not None and not tree.done:
-                return failure
+            if not tree.done:
+                if tree.unconfirmed:
+                    operation = "delete_unconfirmed"
+                elif error is not None:
+                    # Storage says every file of the failed batch is still there, so there is no history to write.
+                    _forget_workspace_context(agent.id, normalized)
+                    raise error
+                elif failure is not None:
+                    return failure
         else:
             deleted = await storage.delete_if_match(
                 storage_key, condition=WriteCondition(version_token=token) if token is not None else None
@@ -297,7 +301,7 @@ async def _delete_workspace_file(
         current_user,
         agent,
         path=normalized,
-        operation="delete",
+        operation=operation,
         before_content=before.text,
         after_content=None,
         content_omitted=before.omitted,
