@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import closing, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -43,7 +43,6 @@ from app.services.chatgpt_subscription import (
     AUTH_KIND_CHATGPT_SUBSCRIPTION,
     ensure_fresh_access_token as ensure_chatgpt_token,
 )
-from app.services.company_transfer_credentials import guest_database
 from app.services.docker_capacity import DockerBusyError, run_docker
 from app.services.gogcli_persistence import restore_gogcli_state
 from app.services.grok_oauth import XAI_OAUTH_CLIENT_ID
@@ -97,6 +96,7 @@ from app.services.storage_runtime.channel_files import (
     open_guest_stage,
     read_guest_file,
 )
+from app.services.storage_runtime.guest_sqlite import open_guest_database
 from app.services.storage_runtime.local_contained import contained_parent
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
@@ -553,12 +553,7 @@ class AgentManager:
         A profile that is not a JSON object is not a stored login.
         """
         try:
-            database = guest_database(agent_dir, _STATE_DATABASE)
-            if database is None:
-                return {}
-            with closing(sqlite3.connect(f"{database.absolute().as_uri()}?mode=ro", uri=True)) as conn:
-                _ = conn.execute("PRAGMA query_only=ON")
-                _ = conn.execute("PRAGMA trusted_schema=OFF")
+            with open_guest_database(agent_dir, _STATE_DATABASE) as database, database.connect(timeout=5) as conn:
                 cursor = conn.execute(
                     "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
                 )
@@ -1339,17 +1334,17 @@ class AgentManager:
     def _edit_stored_profiles(agent_dir: Path, edit: Callable[[dict[str, object]], bool]) -> None:
         """Rewrite a stopped guest's stored auth profiles in one write transaction of its state database.
 
-        The database is opened with the refusals of the credential scrub (a symlinked database or sidecar) and without
-        trusting its schema. ``edit`` changes the profiles in place and answers whether it did; only then is the row
-        written back, with a new ``updated_at_ms``. A store that is not a JSON object with a ``profiles`` object is
-        left untouched and raises ``ValueError`` (``RecursionError`` for one nested too deeply to parse). No database,
-        no auth store table in it, or no store row, leaves nothing to edit.
+        A symlinked database or sidecar raises ``OSError`` (`open_guest_database`). ``edit`` changes the profiles in
+        place and answers whether it did; only then is the row written back, with a new ``updated_at_ms``. A store that
+        is not a JSON object with a ``profiles`` object is left untouched and raises ``ValueError`` (``RecursionError``
+        for one nested too deeply to parse). No database, no auth store table in it, or no store row, leaves nothing to
+        edit.
         """
-        database = guest_database(agent_dir, _STATE_DATABASE)
-        if database is None:
-            return
-        with closing(sqlite3.connect(database, timeout=_AUTH_STORE_LOCK_SECONDS)) as conn:
-            _ = conn.execute("PRAGMA trusted_schema=OFF")
+        with (
+            suppress(FileNotFoundError),
+            open_guest_database(agent_dir, _STATE_DATABASE) as database,
+            database.connect(writable=True, timeout=_AUTH_STORE_LOCK_SECONDS) as conn,
+        ):
             _ = conn.execute("BEGIN IMMEDIATE")
             with conn:
                 has_table = object_call(

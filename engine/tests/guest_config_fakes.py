@@ -9,7 +9,7 @@ import sqlite3
 import struct
 import threading
 from collections.abc import Callable, Mapping
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,9 +29,10 @@ from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.services import agent_manager as manager_module, enterprise_llm
 from app.services.agent_manager import AgentManager
+from app.services.storage_runtime.guest_sqlite import GuestDatabase
 
 LANE_THREAD_PREFIX = "guest-config-lane"
-BLOCKING_CALLS = frozenset({"_atomic_write_json", "guest_database"})
+BLOCKING_CALLS = frozenset({"_atomic_write_json", "open_guest_database"})
 STATE_DATABASE = "state/openclaw.sqlite"
 HAND_OFF_FILES = ("agents/main/agent/auth-profiles.json", "credentials/oauth.json")
 ROW_ACCESS = "engine-test-access"
@@ -88,18 +89,18 @@ class BlockingCalls:
 def blocking(monkeypatch: pytest.MonkeyPatch) -> BlockingCalls:
     calls = BlockingCalls()
     write = AgentManager._atomic_write_json
-    find = manager_module.guest_database
+    find = manager_module.open_guest_database
 
     def watched_write(self: AgentManager, agent_dir: Path, relative: str, data: JsonObject) -> bool:
         calls.note("_atomic_write_json", agent_dir / relative)
         return write(self, agent_dir, relative, data)
 
-    def watched_find(agent_dir: Path, relative: str) -> Path | None:
-        calls.note("guest_database")
+    def watched_find(agent_dir: Path, relative: str) -> AbstractContextManager[GuestDatabase]:
+        calls.note("open_guest_database")
         return find(agent_dir, relative)
 
     monkeypatch.setattr(AgentManager, "_atomic_write_json", watched_write)
-    monkeypatch.setattr(manager_module, "guest_database", watched_find)
+    monkeypatch.setattr(manager_module, "open_guest_database", watched_find)
     return calls
 
 

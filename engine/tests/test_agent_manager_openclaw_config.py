@@ -36,6 +36,7 @@ from app.services.guest_identity import (
     oauth_doctor_container_name,
 )
 from app.services.guest_limits import GuestLimits
+from app.services.storage_runtime import guest_sqlite
 from app.services.tavily.tokens import parse_proxy_token
 from guest_config_fakes import (
     HAND_OFF_FILES,
@@ -857,7 +858,6 @@ def test_the_edit_of_the_stored_profiles_distrusts_the_guests_schema(tmp_path, m
     # Given a store, and a spy on the connection the edit opens.
     write_auth_store(tmp_path, {"version": 1, "profiles": {"xai:default": STALE_XAI}})
     seen: list[int] = []
-    connect = sqlite3.connect
 
     class Spy(sqlite3.Connection):
         @override
@@ -866,7 +866,7 @@ def test_the_edit_of_the_stored_profiles_distrusts_the_guests_schema(tmp_path, m
                 seen.append(int(super().execute("PRAGMA trusted_schema").fetchone()[0]))
             return super().execute(sql, parameters)
 
-    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=Spy, **kwargs))
+    monkeypatch.setattr(guest_sqlite, "_Connection", Spy)
     # When the stored profiles are edited.
     AgentManager._edit_stored_profiles(tmp_path, lambda _profiles: False)
     # Then the schema was not trusted for either read: the check that the table exists, and the row.
