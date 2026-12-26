@@ -1,6 +1,7 @@
 """The engine writes and reads an agent's folder beside its guest, so a link the guest plants there leads nowhere."""
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -122,6 +123,27 @@ def test_a_rehearsal_reads_no_config_through_a_link_and_leaves_it(mine: Path):
 
     assert (mine / "openclaw.json").is_symlink()
     assert files(mine.parent / str(OTHER)) == before
+
+
+async def test_the_secrets_of_saved_mcp_servers_are_private_from_the_moment_they_are_published(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"mine": {"url": "https://a.test"}}))
+    _ = (mine / "openclaw.json").write_text("{}")
+    (mine / "openclaw.json").chmod(0o644)
+    published: list[int] = []
+    replace = os.replace
+
+    def record(source: str, name: str, *, src_dir_fd: int, dst_dir_fd: int) -> None:
+        published.append(os.stat(source, dir_fd=src_dir_fd).st_mode & 0o777)
+        replace(source, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "replace", record)
+
+    assert await agent_mcp_sync.sync_mcp_config(AGENT, mine / "openclaw.json") is True
+
+    assert published == [0o600]
+    assert "https://a.test" in files(mine)["openclaw.json"].decode()
 
 
 async def test_a_link_put_at_the_config_after_it_was_checked_copies_no_servers_of_another_agent(
