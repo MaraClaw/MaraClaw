@@ -19,7 +19,7 @@ NOT_AUTHENTICATED_DETAIL: Final = "Not authenticated"
 _SECRET_ROOT_NAME = "_gogcli_secrets"  # noqa: S105 - directory name, not a secret value
 _SECRET_FILE_NAME = "keyring_password"  # noqa: S105 - file name, not a password
 _GOOGLE_OAUTH_URL_RE: Final[re.Pattern[str]] = re.compile(
-    r"https://accounts\.google\.com/o/oauth2/v2/auth\?[^\s\])>'\"]+"
+    r"https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?[^\s\])>'\"]+"
 )
 _EMAIL_RE: Final[re.Pattern[str]] = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
