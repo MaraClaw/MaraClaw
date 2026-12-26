@@ -11,18 +11,8 @@ from app.services.storage_runtime.base import (
     copy_stayed_result,
     deleted_result,
     kept_result,
+    listed_files,
 )
-
-
-async def legacy_files(legacy: StorageBackend, keys: Sequence[str]) -> dict[str, StorageVersion]:
-    """The regular files the legacy side holds at `keys` now, as a listing reports them: a stamp, no hash."""
-    listed = {
-        entry.key: entry.version()
-        for parent in {key.rpartition("/")[0] for key in keys}
-        for entry in await legacy.list_dir(parent)
-        if not entry.is_dir
-    }
-    return {key: listed[key] for key in keys if key in listed}
 
 
 async def remove_legacy_files(
@@ -77,7 +67,7 @@ async def delete_batch(
     # A single-file move already pinned the guest copy before publication. Listing
     # it again here would authorize deletion of a newer edit or a newly created file.
     listed = [version for version in versions if version.legacy_version is None]
-    copies = await legacy_files(legacy, [version.key for version in listed])
+    copies = await listed_files(legacy, [version.key for version in listed])
     results = await primary.delete_batch_if_match(versions)
     legacy_only = [version for version in listed if results[version.key].key_gone]
     landed = [copies[version.key] for version in listed if results[version.key].ok and version.key in copies]

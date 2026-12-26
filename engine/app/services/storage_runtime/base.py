@@ -618,5 +618,16 @@ class StorageBackend:
         return None
 
 
+async def listed_files(storage: StorageBackend, keys: Sequence[str]) -> dict[str, StorageVersion]:
+    """The files ``storage`` holds at ``keys`` now, as one listing of each of their folders reports them."""
+    listed = {
+        entry.key: entry.version()
+        for parent in {key.rpartition("/")[0] for key in keys}
+        for entry in await storage.list_dir(parent)
+        if not entry.is_dir
+    }
+    return {key: listed[key] for key in keys if key in listed}
+
+
 def content_hash_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
