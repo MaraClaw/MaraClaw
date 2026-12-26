@@ -6,10 +6,11 @@ import tempfile
 from pathlib import Path
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter
 
 from app.core.json_types import JsonObject, is_json_object
 from app.schemas.agent_mcp import MCPServerDefinition, MCPServerSummary
+from app.services.guest_resource_config import stored_guest_config
 
 _CONFIG = TypeAdapter(JsonObject, config=ConfigDict(allow_inf_nan=False))
 _TIMEOUT_KEYS = {"connection_timeout_ms": "connectionTimeoutMs", "request_timeout_ms": "requestTimeoutMs"}
@@ -48,9 +49,10 @@ def server_summary(name: str, server: JsonObject) -> MCPServerSummary:
 
 def read_config(path: Path) -> JsonObject:
     try:
-        if path.is_symlink():
-            raise HTTPException(409, detail="mcp_config_invalid")
-        config = _CONFIG.validate_json(path.read_bytes())
+        stored = stored_guest_config(path)
+        if stored is None:
+            raise HTTPException(409, detail="mcp_config_unavailable")
+        config = _CONFIG.validate_json(stored)
         mcp = config.get("mcp", {})
         if not is_json_object(mcp) or not is_json_object(servers := mcp.get("servers", {})):
             raise HTTPException(409, detail="mcp_config_invalid")
@@ -59,9 +61,7 @@ def read_config(path: Path) -> JsonObject:
                 raise HTTPException(409, detail="mcp_config_invalid")
             _ = parse_server(entry)
         return config
-    except FileNotFoundError:
-        raise HTTPException(409, detail="mcp_config_unavailable") from None
-    except ValidationError:
+    except ValueError:
         raise HTTPException(409, detail="mcp_config_invalid") from None
     except OSError:
         raise HTTPException(503, detail="mcp_config_io_error") from None

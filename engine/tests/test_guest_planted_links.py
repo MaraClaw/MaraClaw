@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from app.records.agent import AgentRecord
+from app.services import agent_mcp_sync
 from app.services.agent_manager import _GuestModels, agent_manager
 from app.services.agent_tool_exec import tasks_tool
 from app.services.openclaw_gateway_config import ensure_gateway_token, prepare_native_gateway_files
@@ -17,6 +19,7 @@ from guest_config_fakes import (
     HAND_OFF_FILES,
     STALE_XAI,
     STATE_DATABASE,
+    act_before_open,
     api_key_model,
     guest_root,
     subscription_model,
@@ -119,6 +122,25 @@ def test_a_rehearsal_reads_no_config_through_a_link_and_leaves_it(mine: Path):
 
     assert (mine / "openclaw.json").is_symlink()
     assert files(mine.parent / str(OTHER)) == before
+
+
+async def test_a_link_put_at_the_config_after_it_was_checked_copies_no_servers_of_another_agent(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"mine": {"url": "https://a.test"}}))
+    _ = (mine / "openclaw.json").write_text("{}")
+
+    def swap() -> None:
+        (mine / "openclaw.json").unlink()
+        _ = plant(mine, "openclaw.json")
+
+    act_before_open(monkeypatch, "openclaw.json", swap)
+
+    with pytest.raises(HTTPException, match="mcp_config_unavailable"):
+        _ = await agent_mcp_sync.sync_mcp_config(AGENT, mine / "openclaw.json")
+
+    assert (mine / "openclaw.json").is_symlink()
+    assert files(mine) == {}
 
 
 @pytest.mark.parametrize("name", ["credentials", "agents", "agents/main/agent"])
