@@ -31,8 +31,8 @@ replace. A single owned running guest is reused without rewriting its workspace,
 configuration or credentials. An owned `exited` or `created` guest is started in
 place, after its limits are brought to the current [target](#guest-limits), unless its
 container layer alone blocks the [workspace disk quota](#workspace-disk-quota) or it
-is missing an engine-managed [environment variable](#guest-environment). In those
-cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
+is missing an engine-managed [environment variable](#guest-environment) or holds a gateway
+key that was replaced. In those cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
 two consecutive successful [bootstrap-aware probes](#bootstrap-handshake) within
 a 240-second bound. Conflicting ownership, multiple owned guests or an
 unresumable state fail rather than replacing a guest. A guest in Docker state `restarting` is on its
@@ -111,8 +111,9 @@ If a stopped guest is missing a managed key and has the expected writable host s
 bind, the engine recreates it with the current environment and reuses that directory.
 An environment-only recreation does not restore files from storage, so it keeps local
 edits and still applies the saved MCP configuration. Quota recovery remains unchanged.
-Values that changed, variables that were removed, and image-only defaults do not trigger
-replacement. Files outside the mounted state directory are not carried over. A running
+A replaced gateway key does the same, so a key a manager regenerated reaches the guest at its
+next Stop and Start. Other values that changed, variables that were removed, and image-only
+defaults do not trigger replacement. Files outside the mounted state directory are not carried over. A running
 guest is never replaced by Start, and a Docker restart outside the engine does not apply
 this check. A legacy guest whose state mount masks skills still requires an explicit update.
 
@@ -238,7 +239,7 @@ begins a start operation, stops only the container (the agent
 row keeps `running`; `stop_agent_guest` is not used, so personal WhatsApp and Zalo
 connections stay), releases the lock and runs the start at background priority; its resume
 performs the import, on the same container unless that start has to recreate the guest
-(a writable-layer quota block or a missing engine-managed key), which gives it a new
+(a writable-layer quota block, a missing engine-managed key or a replaced gateway key), which gives it a new
 container id. While the container is stopped a
 claim gets `guest_unavailable` and is released to `pending` with its backoff, and the
 pending start operation keeps the runtime-loss notice away. A busy guest (a turn, claim,
