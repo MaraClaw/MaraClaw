@@ -941,6 +941,28 @@ async def test_local_remove_empty_directory_removes_only_an_empty_directory(tmp_
     assert (tmp_path / "A" / "full" / "keep.md").read_bytes() == b"keep"
 
 
+async def test_local_remove_empty_directory_takes_what_no_listing_shows_only_when_it_shows_nothing(linked_root: Path):
+    # Given
+    hidden, shown = linked_root / "A" / "hidden", linked_root / "A" / "shown"
+    for folder in (hidden, shown):
+        folder.mkdir()
+        _ = (folder / ".gitkeep").write_bytes(b"")
+        (folder / "link").symlink_to("../../B", target_is_directory=True)
+        (folder / "..\\up").mkdir()
+        _ = (folder / "..\\up" / "x").write_bytes(b"in a folder no key can name")
+    _ = (shown / "keep.md").write_bytes(b"keep")
+    backend = LocalStorageBackend(str(linked_root))
+    # When
+    await backend.remove_empty_directory("A/hidden")
+    assert len(list(hidden.iterdir())) == 3
+    for key in ("A/hidden", "A/shown", "A/missing", ""):
+        await backend.remove_empty_directory(key, unlisted=True)
+    # Then
+    assert not hidden.exists()
+    assert sorted(path.name for path in shown.iterdir()) == ["..\\up", ".gitkeep", "keep.md", "link"]
+    assert (linked_root / "B" / "secret.txt").read_bytes() == b"other agent"
+
+
 async def test_local_batch_delete_leaves_a_file_edited_since_the_listing(tmp_path: Path):
     backend = LocalStorageBackend(str(tmp_path))
     for name in ("a", "b", "sub/c"):

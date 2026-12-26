@@ -14,6 +14,7 @@ import os
 import stat
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Final, override
 
@@ -138,8 +139,8 @@ class LocalStorageBackend(StorageBackend):
         await self._in_thread(delete_contained_tree, key, abandon=False)
 
     @override
-    async def remove_empty_directory(self, key: str) -> None:
-        await self._in_thread(remove_empty_contained_directory, key, abandon=False)
+    async def remove_empty_directory(self, key: str, *, unlisted: bool = False) -> None:
+        await self._in_thread(partial(remove_empty_contained_directory, unlisted=unlisted), key, abandon=False)
 
     @override
     async def stat(self, key: str) -> StorageEntry:

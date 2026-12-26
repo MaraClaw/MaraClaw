@@ -15,10 +15,12 @@ from uuid import uuid4
 
 from app.services.storage_runtime.base import StorageLinkRefusedError
 from app.services.storage_runtime.local_contained import (
+    _listed_names,
     contained_parent,
     entry_identity,
     entry_unchanged,
     local_version_stamp,
+    open_directory,
     refuse_if_link,
     token_digest,
     token_stamp,
@@ -213,8 +215,29 @@ def delete_contained_entry(root: Path, relative: str) -> None:
             os.unlink(name, dir_fd=directory)
 
 
-def remove_empty_contained_directory(root: Path, relative: str) -> None:
-    """`rmdir` the directory at `relative` while it is empty; a missing, non-empty or plain-file entry stays."""
+def _drop_unlisted(parent: int, name: str, relative: str) -> None:
+    """Empty the directory `name` of what `list_dir` never shows, unless it shows something in it."""
+    directory = open_directory(parent, name)
+    try:
+        with os.scandir(directory) as scanner:
+            held = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in scanner]
+        if _listed_names(directory, relative):
+            return
+        for entry, is_dir in held:
+            if is_dir:
+                shutil.rmtree(entry, dir_fd=directory)
+            else:
+                os.unlink(entry, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def remove_empty_contained_directory(root: Path, relative: str, *, unlisted: bool = False) -> None:
+    """`rmdir` the directory at `relative` while it is empty; a missing, non-empty or plain-file entry stays.
+
+    With `unlisted`, a directory `list_dir` shows nothing in is emptied first. A file that appears meanwhile stays, and
+    so does the directory then.
+    """
     with suppress(FileNotFoundError, NotADirectoryError), contained_parent(root, relative) as (directory, name):
         if name == ".":
             return  # the storage root itself is never removed
@@ -223,6 +246,8 @@ def remove_empty_contained_directory(root: Path, relative: str) -> None:
             raise StorageLinkRefusedError
         if not stat.S_ISDIR(mode):
             return
+        if unlisted:
+            _drop_unlisted(directory, name, relative)
         try:
             os.rmdir(name, dir_fd=directory)
         except OSError as error:
