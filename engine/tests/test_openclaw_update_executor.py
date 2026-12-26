@@ -7,7 +7,7 @@ import fcntl
 import threading
 import uuid
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,9 +28,12 @@ from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
 from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority
+from app.services.guest_environment import GATEWAY_AUTH_ENV, GATEWAY_KEY_ENV, GATEWAY_KEY_FILENAME
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_convergence import remove_convergence_copies
+from app.services.openclaw_gateway_config import GATEWAY_AUTH_FILENAME
+from app.services.openclaw_keys import mint_openclaw_gateway_key
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_executor import (
     DOWNGRADE_REFUSED,
@@ -158,6 +161,32 @@ async def test_success_publishes_new_container_pins_target_and_cleans_old_artifa
     assert "old-id" not in h.docker.containers
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
     assert (h.agent_dir / "workspace" / "written-by-new-writer.txt").is_file()
+
+
+@pytest.mark.parametrize("starts", [True, False], ids=["upgraded", "rolled back"])
+async def test_an_upgrade_keeps_the_key_and_the_token_only_the_old_container_still_holds(h: Harness, starts: bool):
+    # Given a guest that lost both files, but not the environment its container was made with.
+    key, key_hash = mint_openclaw_gateway_key()
+    h.store.agents[h.agent.id] = replace(h.agent, api_key_hash=key_hash)
+    h.docker.containers["old-id"].env = (f"{GATEWAY_KEY_ENV}={key}", f"{GATEWAY_AUTH_ENV}=the-token")
+    (h.agent_dir / GATEWAY_KEY_FILENAME).mkdir()
+    held: list[str] = []
+
+    def look() -> None:
+        held.extend(
+            (h.agent_dir / name).read_text(encoding="utf-8") for name in (GATEWAY_KEY_FILENAME, GATEWAY_AUTH_FILENAME)
+        )
+
+    async def started() -> None:
+        look()
+
+    h.manager.after_start, h.manager.on_start_failure, h.manager.fail_start = started, look, not starts
+    # When it is upgraded.
+    await h.executor.process(h.run.id)
+    # Then the replacement is made with both, and the key a manager was given goes on working either way.
+    assert h.stored_run.state == ("succeeded" if starts else "failed")
+    assert held == [key, "the-token"]
+    assert h.stored_agent.api_key_hash == key_hash
 
 
 async def test_an_upgrade_puts_a_folder_the_guest_linked_back_before_the_target_reads_it(h: Harness):
@@ -1536,6 +1565,29 @@ async def test_a_few_refusals_delay_a_rollback_file_step_without_skipping_or_rep
     assert (h.agent_dir / "workspace" / "memory.md").read_text(encoding="utf-8") == "before"
     assert not (h.agent_dir / "workspace" / "written-by-new-writer.txt").exists()
     assert (h.stored_agent.status, h.stored_agent.openclaw_image_id) == ("running", OLD_IMAGE)
+
+
+@pytest.mark.parametrize("refusals", [3, 100], ids=["for a moment", "for good"])
+async def test_a_full_config_lane_delays_the_secrets_of_an_upgrade_and_is_no_verdict(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, refusals: int
+) -> None:
+    # Given the lane that writes a guest's secrets turns the upgrade away.
+    delays = record_backoff(monkeypatch, h.docker)
+    asked: list[bool] = []
+
+    async def refused(*_: object) -> None:
+        asked.append(len(asked) < refusals)
+        if asked[-1]:
+            raise SlotsBusyError
+
+    monkeypatch.setattr(executor_module, "restore_gateway_secrets", refused)
+    # When the pass runs, then it waits and goes on, or leaves the run in cutover for the next pass to roll back.
+    with pytest.raises(SlotsBusyError) if refusals == 100 else nullcontext():
+        await h.executor.process(h.run.id)
+    tries = min(refusals + 1, executor_module.BUSY_RETRY_ATTEMPTS)
+    assert len(asked) == tries
+    assert [delay for delay in delays if delay > 0] == _backoff_steps(tries)
+    assert h.stored_run.state == ("cutover" if refusals == 100 else "succeeded")
 
 
 async def test_a_refusal_before_the_cutover_is_journaled_skips_the_pass_for_the_guest_lane_too(
