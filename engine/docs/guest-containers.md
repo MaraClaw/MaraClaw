@@ -1225,6 +1225,16 @@ write while that marker stays, so the gateway never adds the entry again (lab, 2
 write `dispatch_action` answered `Unknown tool id: skill_library`; after it, and after a stop and start, `tool_search`
 found the tool and `dispatch_action` reached its argument validation. A 2026.12.5 guest has the tool in every phase).
 
+`intent` is in `tools.deny` because its reminders cross users. OpenClaw 2026.12.21 loads its memory-core plugin beside
+Knowledge (2026.12.20 kept it off when Knowledge held the memory slot), and that plugin adds the tool: the model saves a
+reminder with trigger words, and OpenClaw puts it into a later turn that contains one of them. A reminder belongs to the
+agent and a sender, and OpenClaw sees every platform user as the same sender. In a lab guest on 2026.12.21 without the
+entry (2026-12-26, mock provider) the tool refused to save in an ordinary chat turn (`authenticated channel and sender
+identity is unavailable for this turn`), but a reminder saved in one user's goal turn was put into another user's goal
+turn that named its trigger word, and `intent({ action: "list" })` showed it in another user's ordinary chat turn. With
+the entry the model does not have the tool. 2026.12.20 does not have it either, so the entry does nothing on a guest that
+has not been upgraded.
+
 On a running guest these keys, like `gateway.controlUi.enabled`, hot-apply when the engine replaces
 `openclaw.json`: no gateway restart (lab: same process, `RestartCount` 0). While a turn is in flight OpenClaw
 defers the whole batch (the plugin entry waits for retained work) and applies it by itself once the guest is idle,
