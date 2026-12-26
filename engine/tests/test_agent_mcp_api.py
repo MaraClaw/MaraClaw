@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -177,11 +178,30 @@ async def test_invalid_native_config_is_never_overwritten(mcp: MCPHarness, clien
     assert mcp.path.read_text(encoding="utf-8") == content
 
 
-async def test_missing_and_unreadable_config_never_creates_or_replaces_it(mcp: MCPHarness, client: httpx.AsyncClient):
+async def test_saving_a_server_never_creates_a_config_that_is_not_there(mcp: MCPHarness, client: httpx.AsyncClient):
     mcp.path.unlink()
     assert (await client.get(mcp.url)).json() == {"servers": []}
     assert not mcp.path.exists()
-    mcp.path.mkdir()
+    response = await client.post(mcp.url, json={"name": "early", "transport": "sse", "url": "http://mcp"})
+    assert (response.status_code, response.headers["X-MCP-Sync"]) == (201, "pending"), response.text
+    assert not mcp.path.exists()
+
+
+@pytest.mark.parametrize("what", ["folder", "link"])
+async def test_saving_a_server_gives_a_guest_back_the_config_it_replaced(
+    mcp: MCPHarness, client: httpx.AsyncClient, tmp_path: Path, what: str
+):
+    mcp.path.unlink()
+    outside = tmp_path / "outside.json"
+    _ = outside.write_text("{}", encoding="utf-8")
+    if what == "folder":
+        mcp.path.mkdir()
+    else:
+        mcp.path.symlink_to(outside)
+
     response = await client.post(mcp.url, json={"name": "test", "transport": "sse", "url": "http://mcp"})
-    assert response.status_code == 503
-    assert mcp.path.is_dir()
+
+    assert (response.status_code, response.headers["X-MCP-Sync"]) == (201, "applied"), response.text
+    assert json_object_from(mcp.servers()["test"])["url"] == "http://mcp"
+    assert not mcp.path.is_symlink()
+    assert outside.read_text(encoding="utf-8") == "{}"

@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from functools import partial
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -17,10 +18,12 @@ from app.records.agent import AgentRecord
 from app.schemas.agent_mcp import MCPServerCreate, MCPServerInventory, MCPServerPatch, MCPServerSummary
 from app.services import agent_mcp_config as native
 from app.services.agent_manager import agent_manager
-from app.services.agent_mcp_sync import desired_servers, encrypted_record, sync_mcp_config
+from app.services.agent_mcp_sync import desired_servers, encrypted_record, restore_existing_guest, sync_mcp_config
 from app.services.company_transfer_runtime_gate import assert_transfer_ready
+from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.openclaw_update_exclusion import locked_fresh_agent
 from app.services.openclaw_update_gate import assert_no_active_run
+from app.services.storage_runtime.channel_files import guest_file_blocked
 
 _JSON = TypeAdapter(JsonObject)
 
@@ -59,10 +62,12 @@ async def _publish(agent: AgentRecord, name: str, entry: JsonObject | None) -> b
     await agent_mcp_server_dao.save(encrypted_record(agent.id, name, entry))
     # The router deliberately has no request-wide CRUD binding. Desired state commits before filesystem I/O.
     await flush_request_transaction()
+    path, running = agent_manager._agent_dir(agent.id) / "openclaw.json", agent.status == AgentStatus.RUNNING
     try:
-        return await sync_mcp_config(
-            agent.id, agent_manager._agent_dir(agent.id) / "openclaw.json", running=agent.status == AgentStatus.RUNNING
-        )
+        if await GUEST_CONFIG_LANE.run(partial(guest_file_blocked, path.parent, path.name)):
+            await restore_existing_guest(agent_manager, agent, running=running)
+            return True
+        return await sync_mcp_config(agent.id, path, running=running)
     except HTTPException as exc:
         raise HTTPException(
             503, detail={"code": "mcp_saved_sync_pending", "saved": True, "sync_error": exc.detail}
