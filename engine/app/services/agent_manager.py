@@ -1056,6 +1056,7 @@ class AgentManager:
                     agent_dir, container_envs, gogcli_volumes = await self._apply_guest_state(
                         agent,
                         models,
+                        container_env=[entry for guest in guests if guest.config for entry in guest.config.env or []],
                         rehydrate=rehydrate,
                         reconcile_mcp=reconcile_mcp,
                         client=client,
@@ -1460,9 +1461,13 @@ class AgentManager:
         rehydrate: bool,
         client: DockerClient,
         guest_image: str,
+        container_env: Collection[str] = (),
         reconcile_mcp: bool = False,
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         """Write the guest's mounted state; every old owned writer must already be stopped.
+
+        A gateway token or key the old guest lost is put back first (`restore_gateway_secrets`, which reads the old
+        container's ``container_env``).
 
         Rehydrating restores the agent's state snapshot first when the host has no OpenClaw state, with
         ``guest_image``, the image the guest will run. A start that keeps the state as it is writes none of it from
@@ -1483,6 +1488,9 @@ class AgentManager:
 
             agent_dir = self._agent_dir(agent.id)
             await GUEST_CONFIG_LANE.run(partial(refuse_half_replaced_skills, agent_dir))
+        from app.services.openclaw_keys import restore_gateway_secrets
+
+        await restore_gateway_secrets(agent, agent_dir, container_env)
         # Each blocking step is its own lane call: none holds a thread or the agent scope across the database await.
         replaced = await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
         if rehydrate or reconcile_mcp or replaced:

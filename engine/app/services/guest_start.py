@@ -42,6 +42,7 @@ from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_
 from app.services.guest_readiness import guest_ready
 from app.services.llm.router import load_agent_model_bundle
 from app.services.openclaw_convergence import remove_convergence_copies
+from app.services.openclaw_keys import restore_gateway_secrets
 from app.services.openclaw_update_floor import image_version, newest_stamp, schema_versions, version_text
 from app.services.openclaw_update_preflight import schema_targets
 
@@ -80,6 +81,15 @@ def _restart_image(inspected: GuestSnapshot, agent: AgentRecord, agent_dir: Path
     if image is None or image == "":
         raise GuestStartPreflightError("Guest image is missing from inspection", code="runtime_failed")
     return image
+
+
+async def _put_state_right(agent: AgentRecord, agent_dir: Path, inspected: GuestSnapshot) -> None:
+    """Give a stopped guest back the secrets it put something else in place of, before it is resumed."""
+    config = inspected.config
+    try:
+        await restore_gateway_secrets(agent, agent_dir, config.env or [] if config is not None else [])
+    except OSError as exc:
+        raise GuestStartPreflightError("Guest secrets could not be restored", code="runtime_failed") from exc
 
 
 async def _require_state_floor(client: DockerClient, agent: AgentRecord, agent_dir: Path, image: str) -> None:
@@ -269,6 +279,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                 raise GuestStartPreflightError("Guest is not in a resumable state")
             resume = state.status in ("exited", "created")
             if resume and any(mount.destination == GUEST_STATE_PATH for mount in guest.mounts or []):
+                await _put_state_right(agent, manager._agent_dir(agent.id), guest)
                 layer_blocked = await layer_caused_block(agent)
                 image = await run_docker(
                     partial(_restart_image, guest, agent, manager._agent_dir(agent.id), layer_blocked=layer_blocked),

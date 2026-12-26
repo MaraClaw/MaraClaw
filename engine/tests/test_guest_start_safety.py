@@ -85,7 +85,7 @@ class Docker:
         guest = SimpleNamespace(
             id=agent.container_id or f"created-{len(self.runs)}",
             name=guest_container_name(agent.id),
-            config=SimpleNamespace(labels={AGENT_LABEL: str(agent.id)}),
+            config=SimpleNamespace(labels={AGENT_LABEL: str(agent.id)}, env=None),
             host_config=SimpleNamespace(
                 memory=memory,
                 memory_swap=memory,

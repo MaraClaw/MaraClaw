@@ -86,6 +86,7 @@ class _Env:
             creator_id=uuid.uuid4(),
             primary_model_id=None,
             gogcli_enabled=True,
+            api_key_hash=None,
             setup_pending=False,
             tenant_id=None,
             is_system=False,

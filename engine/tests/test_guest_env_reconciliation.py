@@ -14,7 +14,7 @@ from app.core.json_types import JsonObject
 from app.dao.agent_dao import agent_dao
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
-from app.services import agent_manager as module, agent_materialize, agent_mcp_config
+from app.services import agent_manager as module, agent_materialize, agent_mcp_config, openclaw_keys
 from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
@@ -188,6 +188,24 @@ KEY = "oc-the-key-of-this-agent"
 TOKEN = "old-test-token"
 
 
+def lose(path: Path, how: str, outside: Path) -> None:
+    """Leave a guest without the file at ``path``, in one of the ways it can bring that about itself."""
+    path.unlink(missing_ok=True)
+    match how:
+        case "link":
+            _ = outside.write_text("theirs", encoding="utf-8")
+            path.symlink_to(outside)
+        case "folder":
+            path.mkdir()
+        case "other-content":
+            _ = path.write_text("oc-something-else", encoding="utf-8")
+        case "unreadable":
+            _ = path.write_text("oc-something-else", encoding="utf-8")
+            path.chmod(0)
+        case _:
+            assert how == "missing"
+
+
 @pytest.fixture
 def keyed_guest(
     stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch
@@ -209,6 +227,59 @@ def keyed_guest(
     return manager, docker, agent, writes
 
 
+@pytest.mark.parametrize("recreated", [False, True])
+@pytest.mark.parametrize("how", ["link", "folder", "other-content", "unreadable", "missing"])
+async def test_a_guest_that_lost_its_key_gets_it_back_at_its_next_start(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+    tmp_path: Path,
+    how: str,
+    recreated: bool,
+) -> None:
+    manager, docker, agent, writes = keyed_guest
+    key = manager._agent_dir(agent.id) / ".maraclaw-gateway-key"
+    lose(key, how, tmp_path / "outside")
+    if recreated:
+        docker.guests["old"].config.env = [f"MARACLAW_GATEWAY_API_KEY={KEY}"]
+
+    assert await manager.start_container(agent) == ("created-1" if recreated else "old")
+
+    assert (key.read_text(encoding="utf-8"), key.lstat().st_mode & 0o777) == (KEY, 0o600)
+    assert writes == []
+    if recreated:
+        envs = docker.runs[0]["envs"]
+        assert isinstance(envs, dict)
+        assert envs["MARACLAW_GATEWAY_API_KEY"] == KEY
+
+
+@pytest.mark.parametrize("container", ["stopped", "gone"])
+async def test_a_key_that_is_nowhere_left_is_replaced_by_a_new_one(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    container: str,
+) -> None:
+    manager, docker, agent, writes = keyed_guest
+    dropped: list[UUID] = []
+    monkeypatch.setattr(openclaw_keys, "drop_cached_agent", dropped.append)
+    key = manager._agent_dir(agent.id) / ".maraclaw-gateway-key"
+    lose(key, "link", tmp_path / "outside")
+    _ = docker.guests["old"].config.env.pop()
+    if container == "gone":
+        docker.guests.clear()
+
+    _ = await manager.start_container(agent)
+
+    new = key.read_text(encoding="utf-8")
+    assert new.startswith("oc-")
+    assert new != KEY
+    assert writes == [{"api_key_hash": hashlib.sha256(new.encode()).hexdigest()}]
+    assert dropped == [agent.id]
+    ((envs),) = [run["envs"] for run in docker.runs]
+    assert isinstance(envs, dict)
+    assert envs["MARACLAW_GATEWAY_API_KEY"] == new
+    assert (tmp_path / "outside").read_text(encoding="utf-8") == "theirs"
+
+
 async def test_a_regenerated_key_reaches_a_guest_that_is_stopped_and_started(
     keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
 ) -> None:
@@ -222,3 +293,31 @@ async def test_a_regenerated_key_reaches_a_guest_that_is_stopped_and_started(
     assert isinstance(envs, dict)
     assert envs["MARACLAW_GATEWAY_API_KEY"] == "oc-regenerated"
     assert writes == []
+
+
+async def test_an_agent_without_a_key_gets_none(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+) -> None:
+    """A company transfer takes the key away; only a manager gives the agent another."""
+    manager, docker, agent, writes = keyed_guest
+    agent.api_key_hash = None
+    key = manager._agent_dir(agent.id) / ".maraclaw-gateway-key"
+    key.unlink()
+
+    assert await manager.start_container(agent) == "old"
+
+    assert not key.exists()
+    assert writes == docker.runs == []
+
+
+@pytest.mark.parametrize("how", ["link", "folder", "missing"])
+async def test_a_resumed_guest_gets_back_the_token_its_gateway_runs_with(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]], tmp_path: Path, how: str
+) -> None:
+    manager, _docker, agent, _writes = keyed_guest
+    token = manager._agent_dir(agent.id) / ".openclaw-gateway-token"
+    lose(token, how, tmp_path / "outside")
+
+    assert await manager.start_container(agent) == "old"
+
+    assert (token.read_text(encoding="utf-8"), token.lstat().st_mode & 0o777) == (TOKEN, 0o600)
