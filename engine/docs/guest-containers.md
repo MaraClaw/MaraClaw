@@ -1284,7 +1284,11 @@ loses. The pin does not touch the fallback for an unavailable model or a provide
 150,000 prompt tokens and whose prompt cache has expired sends the model a shortened view of its history (at most
 64,000 bytes or 8% of the context window, whichever is smaller) with a pointer to `sessions_history` and
 `sessions_search`. The transcript keeps everything. 2026.12.17 did this only on a model switch (both read from the
-packages, not run). `false` would turn it off, and the idle summaries with it.
+packages, not run). `false` would turn it off, and the idle summaries with it. Since 2026.12.21 the view may fill 8% of
+the window (320,000 bytes for 1,000,000 tokens), after an expired cache and after a model switch alike, but older tool
+calls and results are added only while it stays within 64,000 bytes, and a history above 64,000 bytes that holds them is
+still shortened (read from the source, not run). The engine does not set `agents.defaults.contextHandoff`, whose
+`maxBytes` would lower the 8% again.
 
 Swarm is not pinned. The engine generates no `tools.swarm`, so `sessions_spawn` with `collect: true` works (lab,
 2026.12.1: accepted; with `tools.swarm` set to `false` the same call is refused with `sessions_spawn parameter "collect"
