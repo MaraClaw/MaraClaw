@@ -281,6 +281,12 @@ agent's directory, and it does not let one block the agent:
   removes a link. A folder there is moved aside to `.maraclaw-displaced-<id>-<name>` in the
   same directory, where the agent can still read or delete it. A replaced `openclaw.json` also
   gets the saved MCP servers back.
+- **An `openclaw.json` the engine cannot read**: broken or empty JSON, comments, a section of
+  another shape than OpenClaw's, or more than 16 MiB. Every start reads that file, so at the next
+  start or upgrade it is moved aside like the folder above, and the guest gets a new one with the
+  saved MCP servers. What else the agent had set there waits in the moved file. A company transfer
+  removes it, since it can hold keys. A file the disk fails to read stays, and the start is tried
+  again.
 - **Folders** (`workspace`, `.openclaw`, `credentials`, `agents`, `agents/main`,
   `agents/main/agent`, `state`, `gogcli`, `gogcli/data`). They are put back only at the next
   start, resume or company transfer, while no guest runs. A folder the agent had moved elsewhere
