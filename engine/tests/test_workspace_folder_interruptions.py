@@ -20,6 +20,7 @@ from app.services.storage_runtime.base import (
     CopyRequest,
     StorageEntry,
     StorageVersion,
+    WriteCondition,
 )
 from app.services.workspace_collaboration import WorkspaceWriteResult
 from app.services.workspace_locking import WorkspaceLockLostError
@@ -74,6 +75,13 @@ class StoppingStorage(MemoryStorageBackend):
             _ = await super().delete_batch_if_match(versions[: self.lands])
         self._answer("delete")
         return await super().delete_batch_if_match(versions)
+
+    @override
+    async def delete_if_match(self, key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
+        if self._stops_next("delete_file") and self.lands:
+            _ = await super().delete_if_match(key, condition=condition)
+        self._answer("delete_file")
+        return await super().delete_if_match(key, condition=condition)
 
 
 type Build = Callable[[dict[str, bytes], tuple[str, int]], tuple[uuid.UUID, StoppingStorage]]
@@ -262,7 +270,7 @@ def stopped_delete(monkeypatch: pytest.MonkeyPatch) -> StoppedDelete:
 
     async def delete(agent_id: uuid.UUID, through: str) -> None:
         user = make_user()
-        with pytest.raises(OSError, match="stopped answering: delete"):
+        with pytest.raises(OSError, match="storage stopped answering"):
             _ = await (
                 workspace_collaboration.delete_workspace_file(
                     agent_id=agent_id, path=SOURCE, actor_type="user", actor_id=agent_id, enforce_human_lock=False
@@ -389,3 +397,26 @@ async def test_an_unconfirmed_folder_delete_reaches_the_table_for_an_agent_manag
         _ = await files._delete_workspace_file(user, agent, SOURCE, None)
 
     assert rows == stored
+
+
+@pytest.mark.parametrize("through", ["service", "http"])
+@pytest.mark.parametrize(
+    ("lands", "stays_down", "recorded"), [(1, False, ["delete"]), (1, True, ["delete_unconfirmed"]), (0, False, [])]
+)
+async def test_a_file_storage_stops_deleting_keeps_its_text_in_the_history(
+    workspace: Build,
+    effects: Effects,
+    stopped_delete: StoppedDelete,
+    through: str,
+    lands: int,
+    stays_down: bool,
+    recorded: list[str],
+):
+    agent_id, storage = workspace({SOURCE: b"last words"}, ("delete_file", 1))
+    storage.lands, storage.stays_down = lands, stays_down
+
+    await stopped_delete(agent_id, through)
+
+    assert effects.operations == [(SOURCE, operation) for operation in recorded]
+    assert [row["before_content"] for row in effects.revisions] == ["last words" for _ in recorded]
+    assert effects.invalidated == [(SOURCE,)]

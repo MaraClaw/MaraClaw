@@ -274,28 +274,22 @@ async def _delete_workspace_file(
     if not storage_is_file and not storage_is_dir and not await storage.exists(storage_key):
         return workspace.WorkspaceWriteResult(False, normalized, f"File not found: {normalized}")
     before = await workspace.read_revision_text(storage, storage_key) if storage_is_file else workspace.RevisionText()
-    failure: workspace.WorkspaceWriteResult | None = None
-    error: Exception | None = None
     operation = "delete"
     async with workspace.workspace_locks(agent.id, [normalized]):
         if storage_is_dir:
-            tree = await workspace.delete_storage_tree(storage, storage_key)
-            failure, error = workspace.tree_failure(agent.id, "deleting", normalized, tree), tree.error
-            if not tree.done:
-                if tree.unconfirmed:
-                    operation = "delete_unconfirmed"
-                elif error is not None:
-                    # Storage says every file of the failed batch is still there, so there is no history to write.
-                    _forget_workspace_context(agent.id, normalized)
-                    raise error
-                elif failure is not None:
-                    return failure
+            outcome = await workspace.delete_storage_tree(storage, storage_key)
+            failure = workspace.tree_failure(agent.id, "deleting", normalized, outcome)
         else:
-            deleted = await storage.delete_if_match(
-                storage_key, condition=WriteCondition(version_token=token) if token is not None else None
-            )
-            failure = workspace.delete_failure(normalized, deleted)
-            if failure is not None and not deleted.copy_stayed:
+            outcome = await workspace.delete_storage_file(storage, storage_key, token)
+            failure = workspace.delete_failure(normalized, outcome)
+        if not outcome.done:
+            if outcome.unconfirmed:
+                operation = "delete_unconfirmed"
+            elif outcome.error is not None:
+                # Storage says every file of the failed call is still there, so there is no history to write.
+                _forget_workspace_context(agent.id, normalized)
+                raise outcome.error
+            elif failure is not None:
                 return failure
     revision = await _persist_workspace_revision(
         current_user,
@@ -306,8 +300,8 @@ async def _delete_workspace_file(
         after_content=None,
         content_omitted=before.omitted,
     )
-    if error is not None:
-        raise error
+    if outcome.error is not None:
+        raise outcome.error
     if failure is not None:
         return failure
     return workspace.WorkspaceWriteResult(

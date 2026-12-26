@@ -203,6 +203,33 @@ async def test_a_file_only_the_guest_holds_is_not_recorded_as_replaced_while_it_
     assert effects.operations == []
 
 
+@pytest.mark.parametrize("through", ["service", "http"])
+@pytest.mark.parametrize(("stored", "recorded"), [(True, ["delete"]), (False, [])], ids=["both", "only the guest"])
+async def test_a_delete_storage_stopped_is_recorded_for_what_storage_held_not_for_the_guest_copy(
+    build: Callable[..., Awaitable[World]],
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: bool,
+    recorded: list[str],
+    through: str,
+):
+    world = await build(*([NOTES] if stored else []))
+    (world.guest / NOTES).parent.mkdir(parents=True, exist_ok=True)
+    _ = (world.guest / NOTES).write_bytes(b"words")
+
+    async def stop(key: str) -> None:
+        _ = world.primary.files.pop(key, None)
+        raise OSError("storage stopped answering")
+
+    monkeypatch.setattr(world.primary, "delete", stop)
+
+    with pytest.raises(OSError, match="storage stopped answering"):
+        _ = await world.delete(NOTES, through)
+
+    assert ((world.guest / NOTES).is_file(), world.stored) == (True, [])
+    assert effects.operations == [(NOTES, operation) for operation in recorded]
+
+
 async def test_a_file_a_tool_deletes_leaves_the_caches_when_only_its_guest_copy_stays(
     build: Callable[..., Awaitable[World]], effects: Effects
 ):

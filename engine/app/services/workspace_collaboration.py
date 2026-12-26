@@ -329,47 +329,29 @@ async def delete_workspace_file(
     if not storage_is_file and not storage_is_dir and not await storage.exists(storage_key):
         return WorkspaceWriteResult(False, normalized, f"File not found: {normalized}")
     before = await read_revision_text(storage, storage_key) if storage_is_file else RevisionText()
-    failure: WorkspaceWriteResult | None = None
-    tree: TreeOutcome | None = None
     async with workspace_locks(agent_id, [normalized]):
         if storage_is_dir:
-            tree = await delete_storage_tree(storage, storage_key)
-            failure = tree_failure(agent_id, "deleting", normalized, tree)
+            before = RevisionText(omitted=True)
+            outcome = await delete_storage_tree(storage, storage_key)
+            failure = tree_failure(agent_id, "deleting", normalized, outcome)
         else:
-            delete_result = await storage.delete_if_match(
-                storage_key,
-                condition=WriteCondition(version_token=expected_version_token)
-                if expected_version_token is not None
-                else None,
-            )
-            failure = delete_failure(normalized, delete_result)
-            if failure is not None and not delete_result.copy_stayed:
+            outcome = await delete_storage_file(storage, storage_key, expected_version_token)
+            failure = delete_failure(normalized, outcome)
+            if failure is not None and not outcome.done:
                 return failure
-    if tree is not None:
-        revision = await _record_each_file(
-            agent_id,
-            _delete_entries(agent_id, tree),
-            actor_type=actor_type,
-            actor_id=actor_id,
-            session_id=session_id,
-        )
-    else:
-        revision = await record_revision(
-            agent_id=agent_id,
-            path=normalized,
-            operation="delete",
-            actor_type=actor_type,
-            actor_id=actor_id,
-            before_content=before.text,
-            after_content=None,
-            session_id=session_id,
-            content_omitted=before.omitted,
-        )
+    revision = await _record_each_file(
+        agent_id,
+        _delete_entries(agent_id, outcome),
+        actor_type=actor_type,
+        actor_id=actor_id,
+        session_id=session_id,
+        before=before,
+    )
     from app.services.agent_context_cache import invalidate_for_workspace_paths
 
     await invalidate_for_workspace_paths(agent_id, normalized)
-    if tree is not None and tree.error is not None:
-        raise tree.error
+    if outcome.error is not None:
+        raise outcome.error
     if failure is not None:
         return failure
     return WorkspaceWriteResult(
@@ -380,11 +362,11 @@ async def delete_workspace_file(
     )
 
 
-def delete_failure(path: str, result: ConditionalWriteResult) -> WorkspaceWriteResult | None:
-    """The failed result for a file that is still there, else ``None``; with ``copy_stayed`` the caller records it too."""
-    if result.ok:
+def delete_failure(path: str, outcome: TreeOutcome) -> WorkspaceWriteResult | None:
+    """The failed result for one file that is still there, else ``None``; the caller also records one that is ``done``."""
+    if not outcome.rejected:
         return None
-    stayed = f": storage no longer holds it, but {_COPY_STAYED}" if result.copy_stayed else ""
+    stayed = f": storage no longer holds it, but {_COPY_STAYED}" if outcome.done else ""
     return WorkspaceWriteResult(False, path, f"Conflict detected while deleting {path}{stayed}")
 
 
@@ -794,6 +776,27 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
     return await _delete_files(storage, root_key, await _collect_tree_versions(storage, root_key))
 
 
+async def delete_storage_file(storage: StorageBackend, key: str, expected_token: str | None) -> TreeOutcome:
+    """Delete one file, still at ``expected_token`` when that is given, and report it as a folder's files are."""
+    listed = await _listed_file(storage, key)
+    condition = WriteCondition(version_token=expected_token) if expected_token is not None else None
+    outcome = TreeOutcome([], [])
+    try:
+        deleted = await storage.delete_if_match(key, condition=condition)
+    except Exception as error:
+        return await _delete_stopped(storage, key, [listed], replace(outcome, error=error))
+    _settle_deletes(outcome, {key: deleted})
+    return outcome
+
+
+async def _listed_file(storage: StorageBackend, key: str) -> StorageVersion:
+    """One file as its folder's listing reports it: ``gone_among`` tells a file only the guest holds by that version.
+
+    What no listing shows (``.gitkeep``) is on local disk, where the key is enough.
+    """
+    return (await listed_files(storage, [key])).get(key, StorageVersion(key=key, exists=True, is_dir=False))
+
+
 async def _delete_files(storage: StorageBackend, root_key: str, versions: Sequence[StorageVersion]) -> TreeOutcome:
     outcome = TreeOutcome([], [])
     for start in range(0, len(versions), BATCH_KEY_LIMIT):
@@ -803,14 +806,21 @@ async def _delete_files(storage: StorageBackend, root_key: str, versions: Sequen
         try:
             results = await storage.delete_batch_if_match(chunk)
         except Exception as error:
-            gone = await _learnt_after_failure(root_key, storage.gone_among(chunk))
-            if gone is None:
-                outcome.unconfirmed.extend(version.key for version in chunk)
-            else:
-                outcome.done.extend(version.key for version in chunk if version.key in gone)
-            return _stopped("deleting", root_key, replace(outcome, error=error))
+            return await _delete_stopped(storage, root_key, chunk, replace(outcome, error=error))
         _settle_deletes(outcome, results)
     return outcome
+
+
+async def _delete_stopped(
+    storage: StorageBackend, root_key: str, versions: Sequence[StorageVersion], outcome: TreeOutcome
+) -> TreeOutcome:
+    """``outcome`` with what became of ``versions``, whose delete ended in its ``error``."""
+    gone = await _learnt_after_failure(root_key, storage.gone_among(versions))
+    if gone is None:
+        outcome.unconfirmed.extend(version.key for version in versions)
+    else:
+        outcome.done.extend(version.key for version in versions if version.key in gone)
+    return _stopped("deleting", root_key, outcome)
 
 
 async def _move_storage_tree(
