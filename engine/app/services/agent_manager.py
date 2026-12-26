@@ -92,6 +92,7 @@ from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageReadLimitExceededError
 from app.services.storage_runtime.channel_files import (
     delete_guest_file,
+    drop_guest_link,
     lstat_guest_path,
     open_guest_stage,
     read_guest_file,
@@ -519,10 +520,11 @@ class AgentManager:
     def _atomic_write_json(self, agent_dir: Path, relative: str, data: JsonObject) -> bool:
         """Write JSON below the agent's folder. False when the file already has the same bytes.
 
-        The guest writes in that folder too, so a link it planted at the file or at a folder above it is refused with
-        ``OSError``: followed, it would put this agent's keys into another agent's files.
+        The guest writes in that folder too, and a link it planted there would put this agent's keys into another
+        agent's files. One at the file is replaced by the file, one at a folder above is refused with ``OSError``.
         """
         body = json.dumps(data, indent=2).encode()
+        planted = drop_guest_link(agent_dir, relative)
         try:
             current = lstat_guest_path(agent_dir, relative)
         except FileNotFoundError:
@@ -532,8 +534,8 @@ class AgentManager:
                 if read_guest_file(agent_dir, relative, len(body)) == body:
                     return False
         with open_guest_stage(agent_dir, relative) as stage:
-            if current is not None:
-                os.fchown(stage.stream.fileno(), current.st_uid, current.st_gid)
+            if (previous := current or planted) is not None:
+                os.fchown(stage.stream.fileno(), previous.st_uid, previous.st_gid)
             _ = stage.stream.write(body)
             _ = stage.publish()
         return True

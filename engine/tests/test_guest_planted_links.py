@@ -91,13 +91,24 @@ def test_a_config_linked_to_another_agents_is_neither_read_nor_replaced(mine: Pa
     assert files(mine.parent / str(OTHER)) == before
 
 
-@pytest.mark.parametrize("name", ["credentials", "agents", "agents/main/agent", *HAND_OFF_FILES])
+@pytest.mark.parametrize("name", ["credentials", "agents", "agents/main/agent"])
 def test_a_login_is_never_written_into_another_agents_folder(mine: Path, name: str):
     before = plant(mine, name)
 
-    with pytest.raises(OSError, match=r"symbolic links|directory|non-file"):
+    with pytest.raises(OSError, match=r"symbolic links|directory"):
         agent_manager._sync_guest_oauth(mine, {"xai"}, subscription_model())
 
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize("name", HAND_OFF_FILES)
+def test_a_link_at_a_login_file_is_replaced_by_the_login(mine: Path, name: str):
+    before = plant(mine, name)
+
+    agent_manager._sync_guest_oauth(mine, {"xai"}, subscription_model())
+
+    assert sorted(files(mine)) == sorted(HAND_OFF_FILES)
+    assert "theirs" not in files(mine)[name].decode()
     assert files(mine.parent / str(OTHER)) == before
 
 
