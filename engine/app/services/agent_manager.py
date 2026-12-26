@@ -91,6 +91,7 @@ from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageLinkRefusedError, StorageReadLimitExceededError
 from app.services.storage_runtime.channel_files import (
     delete_guest_file,
+    guest_file_blocked,
     lstat_guest_path,
     make_way,
     open_guest_stage,
@@ -742,7 +743,7 @@ class AgentManager:
         """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop.
 
         The company catalog is read here, fresh, because the lane threads have no database access. So are the MCP
-        servers, which are only written again when the guest had put a link in the config's place.
+        servers, which are only written again when the guest had put a link or a folder in the config's place.
         """
         from app.services.agent_mcp_sync import sync_mcp_config
         from app.services.enterprise_llm import company_provider_catalog
@@ -750,13 +751,13 @@ class AgentManager:
         catalog = await company_provider_catalog(agent.tenant_id)
 
         def write() -> tuple[bool, Path | None]:
-            linked = (self._agent_dir(agent.id) / "openclaw.json").is_symlink()
-            return linked, self.write_guest_config(
+            blocked = guest_file_blocked(self._agent_dir(agent.id), "openclaw.json")
+            return blocked, self.write_guest_config(
                 agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
             )
 
-        linked, path = await GUEST_CONFIG_LANE.run(write)
-        if linked and path is not None:
+        blocked, path = await GUEST_CONFIG_LANE.run(write)
+        if blocked and path is not None:
             _ = await sync_mcp_config(agent.id, path)
         return path
 
@@ -1483,15 +1484,16 @@ class AgentManager:
             agent_dir = self._agent_dir(agent.id)
             await GUEST_CONFIG_LANE.run(partial(refuse_half_replaced_skills, agent_dir))
         # Each blocking step is its own lane call: none holds a thread or the agent scope across the database await.
-        linked = await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
-        if rehydrate or reconcile_mcp or linked:
+        replaced = await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
+        if rehydrate or reconcile_mcp or replaced:
             from app.services.agent_mcp_sync import sync_mcp_config
 
             _ = await sync_mcp_config(agent.id, agent_dir / "openclaw.json")
         return await GUEST_CONFIG_LANE.run(partial(self._prepare_guest_state, agent, models, agent_dir))
 
     def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> bool:
-        """Write the config of a guest about to start. True when it replaced a link, so it lacks the MCP servers."""
+        """Write the config of a guest about to start. True when it replaced a link or a folder, so it lacks the
+        MCP servers."""
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             config = self._generate_openclaw_config(
@@ -1499,9 +1501,9 @@ class AgentManager:
             )
             agent_dir.mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
-            linked = path.is_symlink()
+            blocked = guest_file_blocked(agent_dir, path.name)
             self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
-            return linked
+            return blocked
 
     def _prepare_guest_state(
         self, agent: AgentRecord, models: _GuestModels, agent_dir: Path

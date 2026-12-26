@@ -165,12 +165,14 @@ def test_a_rehearsal_reads_no_config_through_a_link_and_leaves_it(mine: Path):
 
 
 @pytest.mark.parametrize("through", ["push", "recovery"])
-async def test_replacing_a_link_at_the_config_brings_the_saved_mcp_servers_back(
-    mine: Path, monkeypatch: pytest.MonkeyPatch, through: str
+@pytest.mark.parametrize("what", ["link", "folder"])
+async def test_replacing_what_is_at_the_config_brings_the_saved_mcp_servers_back(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, what: str, through: str
 ):
     saved = {"url": "https://saved.test/sse", "transport": "sse"}
     monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"saved": saved}))
-    before = plant(mine, "openclaw.json")
+    before = files(mine.parent / str(OTHER))
+    _ = plant(mine, "openclaw.json") if what == "link" else put_folder(mine, "openclaw.json")
 
     if through == "push":
         _ = await agent_manager.write_guest_config_async(GUEST, primary=api_key_model("opus"))
