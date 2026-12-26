@@ -290,6 +290,9 @@ agent's directory, and it does not let one block the agent:
   above. When a file or a link out of the directory had taken the place of `workspace` in S3
   mode, the [mirror](workspace-mirror.md) restores the files from storage instead of deleting
   them there.
+- **Rights.** The guest runs as the engine's user, so it can take the engine's rights on its own
+  files away. At the next start, upgrade or company transfer the engine gets them back on the
+  folders above, on `openclaw.json` and on both databases.
 - **The gateway key.** The database holds only its hash, so a lost key comes back from the
   environment of the stopped container. When that container is gone or holds another key, the
   start mints a new one and the old one stops working, as after
