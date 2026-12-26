@@ -729,7 +729,10 @@ def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutco
 
 async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOutcome:
     """Delete every file under ``root_key`` with batch deletes of at most 1000 files, each still at its listed version."""
-    versions = await _collect_tree_versions(storage, root_key)
+    return await _delete_files(storage, root_key, await _collect_tree_versions(storage, root_key))
+
+
+async def _delete_files(storage: StorageBackend, root_key: str, versions: Sequence[StorageVersion]) -> TreeOutcome:
     outcome = TreeOutcome([], [])
     for start in range(0, len(versions), BATCH_KEY_LIMIT):
         chunk = versions[start : start + BATCH_KEY_LIMIT]
