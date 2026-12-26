@@ -284,23 +284,6 @@ def set_aside(root: int, parent: int, path: PurePosixPath) -> None:
         logger.warning("[GuestFiles] Moved what a guest had put at {} aside to {}", path, aside)
 
 
-def drop_guest_link(root: Path, relative: str) -> os.stat_result | None:
-    """Remove a symlink the guest planted at a file only the engine writes; its `lstat`, or None when there is none.
-
-    Refusing the link there would fail every later write until somebody cleaned the folder. Only the link goes: what it
-    points at is neither read nor touched. A symlink at a folder on the way still raises `OSError`.
-    """
-    path = _relative(relative)
-    with suppress(FileNotFoundError), ExitStack() as stack:
-        directory = _enter_parent(stack, root, path, create=False)
-        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-        if stat.S_ISLNK(info.st_mode):
-            os.unlink(path.name, dir_fd=directory)
-            logger.warning("[GuestFiles] Removed a link guest {} had put at {}", root.name, relative)
-            return info
-    return None
-
-
 def make_way(root: Path, relative: str) -> os.stat_result | None:
     """Clear the place of a file only the engine writes; the `lstat` of what was there, None for a file or nothing.
 
