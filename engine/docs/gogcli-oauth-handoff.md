@@ -146,14 +146,16 @@ This is run through Docker exec via pywhales. It is not a shell string.
 gogcli prints output. The backend extracts only a Google OAuth consent URL shaped like:
 
 ```text
-https://accounts.google.com/o/oauth2/v2/auth?...
+https://accounts.google.com/o/oauth2/auth?...
 ```
+
+The backend also accepts Google's `/o/oauth2/v2/auth` path.
 
 The successful API response is:
 
 ```json
 {
-  "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?...",
+  "auth_url": "https://accounts.google.com/o/oauth2/auth?...",
   "detail": "Authentication started"
 }
 ```
