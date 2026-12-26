@@ -201,6 +201,21 @@ async def test_a_resumed_guest_without_saved_mcp_servers_gets_its_config_back(
     assert (mine / "openclaw.json").is_file() is (what != "nothing")
 
 
+@pytest.mark.parametrize(
+    "entry", [{"transport": "websocket"}, {"command": "npx", "url": "https://both.test"}, {"command": ["npx"]}]
+)
+async def test_a_server_of_the_guests_own_that_the_engine_does_not_know_stops_no_start(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, entry: dict[str, object]
+):
+    saved = {"url": "https://saved.test/sse", "transport": "sse"}
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"saved": saved}))
+    _ = (mine / "openclaw.json").write_text(json.dumps({"mcp": {"servers": {"own": entry, "__proto__": {}}}}))
+
+    await agent_mcp_sync.restore_existing_guest(agent_manager, GUEST)
+
+    assert json.loads(files(mine)["openclaw.json"])["mcp"]["servers"] == {"own": entry, "__proto__": {}, "saved": saved}
+
+
 async def test_the_secrets_of_saved_mcp_servers_are_private_from_the_moment_they_are_published(
     mine: Path, monkeypatch: pytest.MonkeyPatch
 ):
