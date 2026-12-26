@@ -147,18 +147,35 @@ async def test_start_keeps_container_when_env_recreation_is_unneeded_or_unsafe(
     assert docker.runs == docker.removed == []
 
 
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_a_link_at_the_key_file_neither_stops_a_start_nor_gives_the_guest_what_it_leads_to(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], recreated: bool, tmp_path: Path
+) -> None:
+    manager, docker, agent = stopped_guest
+    if recreated:
+        del docker.guests["old"].config.env[-2]
+    outside, key = tmp_path / "outside-the-agent", manager._agent_dir(agent.id) / ".maraclaw-gateway-key"
+    _ = outside.write_text("not a guest credential", encoding="utf-8")
+    key.symlink_to(outside)
+
+    assert await manager.start_container(agent) == ("created-1" if recreated else "old")
+
+    assert agent.status == AgentStatus.RUNNING
+    assert not key.is_symlink()
+    assert "not a guest credential" not in str(docker.runs)
+    assert outside.read_text(encoding="utf-8") == "not a guest credential"
+
+
 @pytest.mark.parametrize("refusal", ["missing-image", "unsafe-key-file"])
 async def test_missing_environment_preserves_original_when_preflight_fails(
-    stopped_guest: tuple[AgentManager, Docker, AgentRecord], refusal: str, tmp_path: Path
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], refusal: str
 ) -> None:
     manager, docker, agent = stopped_guest
     del docker.guests["old"].config.env[-2]
     if refusal == "missing-image":
         docker.image_present = False
     else:
-        outside = tmp_path / "outside-the-agent"
-        _ = outside.write_text("not a guest credential", encoding="utf-8")
-        (manager._agent_dir(agent.id) / ".maraclaw-gateway-key").symlink_to(outside)
+        (manager._agent_dir(agent.id) / ".maraclaw-gateway-key").mkdir()
 
     with pytest.raises(GuestStartPreflightError) as failure:
         await manager.start_container(agent)
