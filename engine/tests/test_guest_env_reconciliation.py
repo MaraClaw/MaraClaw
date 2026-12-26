@@ -1,8 +1,8 @@
 """Starts reconcile missing managed variables without replacing current or unverified guests."""
 
 import hashlib
-from collections.abc import AsyncGenerator
-from pathlib import Path
+from collections.abc import AsyncGenerator, Sequence
+from pathlib import Path, PurePosixPath
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -14,7 +14,14 @@ from app.core.json_types import JsonObject
 from app.dao.agent_dao import agent_dao
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
-from app.services import agent_manager as module, agent_materialize, agent_mcp_config, guest_start, openclaw_keys
+from app.services import (
+    agent_manager as module,
+    agent_materialize,
+    agent_mcp_config,
+    guest_folder_copies,
+    guest_start,
+    openclaw_keys,
+)
 from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
@@ -189,6 +196,31 @@ async def test_a_guest_whose_config_the_engine_cannot_read_starts_with_a_new_one
     assert agent_mcp_config.config_servers(config) == {"saved": saved}
     (aside,) = directory.glob(".maraclaw-displaced-*-openclaw.json")
     assert "my own note" in aside.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_a_start_brings_back_what_the_guest_moved_into_its_container(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], recreated: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent = stopped_guest
+    if recreated:
+        del docker.guests["old"].config.env[-2]
+    directory = manager._agent_dir(agent.id)
+    (directory / "state").symlink_to("/home/node/state")
+
+    def copy(_client: object, container: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+        assert docker.removed == docker.runs == []
+        assert (container, agent_dir, path) == ("old", directory, PurePosixPath("state"))
+        (directory / "state").unlink()
+        (directory / "state").mkdir()
+        _ = (directory / "state/note").write_text("history", encoding="utf-8")
+        return ()
+
+    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", copy)
+
+    assert await manager.start_container(agent) == ("created-1" if recreated else "old")
+
+    assert (directory / "state/note").read_text(encoding="utf-8") == "history"
 
 
 async def test_missing_environment_preserves_original_when_preflight_fails(
@@ -370,9 +402,17 @@ async def test_a_start_puts_the_folders_of_the_engine_back(
         seen.append((directory / "state/openclaw.sqlite").is_file())
 
     monkeypatch.setattr(guest_start, "_require_state_floor", floor)
+    asked: list[PurePosixPath] = []
+
+    def fail(_client: object, _container: str, _agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+        asked.append(path)
+        return [path]
+
+    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", fail)
 
     assert await manager.start_container(agent) == ("old" if container == "resumed" else "created-1")
 
+    assert set(asked) == (set() if container == "gone" else {PurePosixPath("workspace")})
     assert (directory / "state/openclaw.sqlite").is_file()
     assert not (directory / "state").is_symlink()
     assert (directory / "workspace").is_symlink() is (container == "resumed")

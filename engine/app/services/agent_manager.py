@@ -55,6 +55,7 @@ from app.services.guest_environment import (
     guest_environment,
     tavily_proxy_environment,
 )
+from app.services.guest_folder_copies import put_back_with_container
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
@@ -1067,6 +1068,7 @@ class AgentManager:
             try:
                 for guest in guests:
                     await run_docker(partial(client.container.stop, guest.id, time=GUEST_STOP_TIMEOUT_SECONDS))
+                    await put_back_with_container(client, guest.id, self._agent_dir(agent.id))
                     _ = await run_docker(type(client.container).remove, client.container, [guest.id])
                 guest_resolutions.drop(agent.id)
                 agent.container_id = None

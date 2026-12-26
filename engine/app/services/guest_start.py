@@ -31,6 +31,7 @@ from app.services.guest_admission import (
 )
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
+from app.services.guest_folder_copies import put_back_with_container
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
@@ -85,11 +86,11 @@ def _restart_image(inspected: GuestSnapshot, agent: AgentRecord, agent_dir: Path
     return image
 
 
-async def _put_state_right(agent: AgentRecord, agent_dir: Path, inspected: GuestSnapshot) -> None:
+async def _put_state_right(client: DockerClient, agent: AgentRecord, agent_dir: Path, inspected: GuestSnapshot) -> None:
     """Give a stopped guest back the folders and secrets it put something else in place of, before it is resumed."""
     config = inspected.config
     try:
-        await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, agent_dir, container_kept=True))
+        await put_back_with_container(client, inspected.id, agent_dir)
         await restore_gateway_secrets(agent, agent_dir, config.env or [] if config is not None else [])
     except OSError as exc:
         raise GuestStartPreflightError("Guest secrets could not be restored", code="runtime_failed") from exc
@@ -282,7 +283,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                 raise GuestStartPreflightError("Guest is not in a resumable state")
             resume = state.status in ("exited", "created")
             if resume and any(mount.destination == GUEST_STATE_PATH for mount in guest.mounts or []):
-                await _put_state_right(agent, manager._agent_dir(agent.id), guest)
+                await _put_state_right(client, agent, manager._agent_dir(agent.id), guest)
                 layer_blocked = await layer_caused_block(agent)
                 image = await run_docker(
                     partial(_restart_image, guest, agent, manager._agent_dir(agent.id), layer_blocked=layer_blocked),
