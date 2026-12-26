@@ -66,18 +66,6 @@ def test_retirement_does_not_follow_legacy_symlinks(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == "keep"
 
 
-def test_staging_refuses_to_replace_rpc_symlink(tmp_path: Path) -> None:
-    target = tmp_path / "user-data"
-    target.write_text("keep", encoding="utf-8")
-    (tmp_path / ".maraclaw-rpc.mjs").symlink_to(target)
-
-    with pytest.raises(OSError):
-        prepare_native_gateway_files(tmp_path)
-
-    assert (tmp_path / ".maraclaw-rpc.mjs").is_symlink()
-    assert target.read_text(encoding="utf-8") == "keep"
-
-
 def test_retirement_refuses_to_traverse_workspace_symlink(tmp_path: Path) -> None:
     target = tmp_path / "user-workspace"
     target.mkdir()

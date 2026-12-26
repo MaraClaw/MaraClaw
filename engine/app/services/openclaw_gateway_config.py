@@ -166,6 +166,7 @@ def prepare_native_gateway_files(agent_dir: Path) -> Path:
     directory = _open_directory(agent_dir)
     try:
         if not _has_exact_contents(directory, ".maraclaw-rpc.mjs", source):
+            _ = drop_guest_link(agent_dir, ".maraclaw-rpc.mjs")
             _atomic_write(directory, ".maraclaw-rpc.mjs", source, 0o600)
         if str(agent_dir) in _retired_dirs:
             return agent_dir / ".maraclaw-rpc.mjs"
