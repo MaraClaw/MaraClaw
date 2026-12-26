@@ -373,7 +373,7 @@ async def test_start_gogcli_auth_reports_unavailable_when_the_exec_times_out() -
 async def test_gogcli_auth_status_executes_status_with_argv_sequence() -> None:
     # Given
     docker_client = RecordingDockerClient()
-    docker_client.execute_output = "Logged in as maraclaw@example.com"
+    docker_client.execute_output = '{"accounts": [{"email": "maraclaw@example.com", "auth": "oauth", "valid": true}]}'
     agent: Any = SimpleNamespace(id=uuid.uuid4(), name="Gog Agent", creator_id=uuid.uuid4(), primary_model_id=None)
     agent.container_id = "container-oauth"
 

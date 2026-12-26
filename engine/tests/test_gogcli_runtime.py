@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_IMODE
@@ -152,14 +153,17 @@ def test_extract_auth_url_refuses_anything_but_googles_consent_page(stdout: str)
     assert gogcli_runtime.extract_gogcli_auth_url(stdout) is None
 
 
+def _listed(email: str, **checked: object) -> dict[str, object]:
+    return {"email": email, "client": "default", "services": ["gmail"], "auth": "oauth", **checked}
+
+
 def test_parse_auth_status_sanitizes_raw_gog_output() -> None:
     # Given
-    stdout = "Logged in as maraclaw@example.com\nraw diagnostic line: should-not-leak\n"
+    stdout = json.dumps({"accounts": [_listed("maraclaw@example.com", valid=True, note="should-not-leak")]}, indent=2)
     stderr = "debug trace: should-not-leak"
-    parse_auth_status = gogcli_runtime.parse_gogcli_auth_status
 
     # When
-    status = parse_auth_status(stdout=stdout, stderr=stderr, exit_code=0)
+    status = gogcli_runtime.parse_gogcli_auth_status(stdout=stdout, stderr=stderr, exit_code=0)
 
     # Then
     assert status.authenticated is True
@@ -169,6 +173,41 @@ def test_parse_auth_status_sanitizes_raw_gog_output() -> None:
     assert "stdout" not in serialized
     assert "stderr" not in serialized
     assert "should-not-leak" not in repr(serialized)
+
+
+def test_parse_auth_status_names_the_account_whose_token_works() -> None:
+    stdout = json.dumps(
+        {
+            "accounts": [
+                _listed("revoked@example.com", valid=False, error="invalid_grant"),
+                _listed("works@example.com", valid=True),
+            ]
+        }
+    )
+
+    status = gogcli_runtime.parse_gogcli_auth_status(stdout=stdout, stderr="", exit_code=0)
+
+    assert status.authenticated is True
+    assert status.account_hint == "works@example.com"
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        json.dumps({"accounts": [_listed("user@example.com", valid=False, error="invalid_grant")]}),
+        json.dumps({"accounts": [_listed("user@example.com")]}),
+        json.dumps({"accounts": []}),
+        "Logged in as user@example.com",
+    ],
+    ids=["refused-token", "unchecked", "no-account", "not-json"],
+)
+def test_parse_auth_status_needs_a_token_that_gog_checked(stdout: str) -> None:
+    """`gog auth list --check` exits 0 and still names the account when its token or keyring entry is refused."""
+    status = gogcli_runtime.parse_gogcli_auth_status(stdout=stdout, stderr="", exit_code=0)
+
+    assert status.authenticated is False
+    assert status.account_hint is None
+    assert status.detail == "Not authenticated"
 
 
 def test_parse_auth_status_handles_unauthenticated_output_safely() -> None:
