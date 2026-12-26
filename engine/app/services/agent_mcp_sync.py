@@ -17,6 +17,8 @@ from app.records.agent import AgentRecord
 from app.records.agent_mcp import AgentMCPServerRecord
 from app.services import agent_mcp_config as native
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
+from app.services.guest_resource_config import has_guest_config
+from app.services.storage_runtime.channel_files import lstat_guest_path
 
 if TYPE_CHECKING:
     from app.services.agent_manager import AgentManager
@@ -60,7 +62,7 @@ def reconcile_config(config: JsonObject, desired: dict[str, JsonObject | None]) 
 
 
 def _reconcile_file(path: Path, desired: dict[str, JsonObject | None], running: bool) -> bool:
-    if not path.exists():
+    if not has_guest_config(path):
         return False
     if not desired:
         return True
@@ -69,7 +71,7 @@ def _reconcile_file(path: Path, desired: dict[str, JsonObject | None], running: 
     if updated != config and running:
         native.require_hot_reload(config)
     try:
-        mode = path.stat().st_mode & 0o777
+        mode = lstat_guest_path(path.parent, path.name).st_mode & 0o777
     except OSError:
         raise HTTPException(503, detail="mcp_config_io_error") from None
     if updated != config or mode != 0o600:
@@ -88,7 +90,7 @@ async def restore_existing_guest(manager: AgentManager, agent: AgentRecord, *, r
     desired = await desired_servers(agent.id)
     if not desired:
         return
-    if not await GUEST_CONFIG_LANE.run(path.exists):
+    if not await GUEST_CONFIG_LANE.run(partial(has_guest_config, path)):
         from app.dao.llm_dao import llm_model_dao
         from app.services.enterprise_llm import owned_model_or_none
 

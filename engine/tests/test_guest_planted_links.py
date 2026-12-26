@@ -146,6 +146,18 @@ async def test_the_secrets_of_saved_mcp_servers_are_private_from_the_moment_they
     assert "https://a.test" in files(mine)["openclaw.json"].decode()
 
 
+async def test_mcp_servers_saved_while_a_link_is_at_the_config_wait_for_the_next_write(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"theirs": None}))
+    before = plant(mine, "openclaw.json")
+
+    assert await agent_mcp_sync.sync_mcp_config(AGENT, mine / "openclaw.json") is False
+
+    assert (mine / "openclaw.json").is_symlink()
+    assert files(mine.parent / str(OTHER)) == before
+
+
 async def test_a_link_put_at_the_config_after_it_was_checked_copies_no_servers_of_another_agent(
     mine: Path, monkeypatch: pytest.MonkeyPatch
 ):
