@@ -270,6 +270,17 @@ class FallbackStorageBackend(StorageBackend):
         return await delete_batch(self.primary, self.fallback, versions)
 
     @override
+    async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
+        """What the primary no longer holds, whatever copy the legacy side kept.
+
+        A file only the legacy side held is listed without an etag, and is gone when it is gone there.
+        """
+        gone = await self.primary.gone_among(versions)
+        legacy_only = [version for version in versions if version.key in gone and not version.etag]
+        kept = {version.key for version in legacy_only} - await self.fallback.gone_among(legacy_only)
+        return gone - kept
+
+    @override
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
         return await copy_batch(self.primary, self.fallback, copies)
 

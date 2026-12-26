@@ -1276,3 +1276,26 @@ async def test_a_link_planted_in_a_folder_being_deleted_leaves_only_its_own_file
     assert not results["w/b/two.md"].key_gone
     assert left_in(outside) == {"two.md": b"theirs"}
     assert (root / linked).is_symlink()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root looks into any folder")
+async def test_files_that_cannot_be_looked_at_are_never_said_to_be_gone(tmp_path: Path):
+    backend = LocalStorageBackend(str(tmp_path / "root"))
+    written = [
+        (await backend.write_bytes_if_match(f"w/{name}", b"mine")).current_version
+        for name in ("kept.md", "gone.md", "linked.md", "locked/file.md")
+    ]
+    versions = [version for version in written if version is not None]
+    folder = tmp_path / "root/w"
+    (folder / "gone.md").unlink()
+    (folder / "linked.md").rename(tmp_path / "moved")
+    (folder / "linked.md").symlink_to(tmp_path / "moved")
+
+    assert await backend.gone_among(versions) == {"w/gone.md"}
+
+    (folder / "locked").chmod(0o444)
+    try:
+        with pytest.raises(PermissionError):
+            _ = await backend.gone_among(versions)
+    finally:
+        (folder / "locked").chmod(0o755)

@@ -34,7 +34,7 @@ from app.services.storage_runtime.base import (
     content_hash_bytes,
 )
 from app.services.storage_runtime.bounded import read_bounded
-from app.services.storage_runtime.local_batch import copy_batch, delete_batch
+from app.services.storage_runtime.local_batch import copy_batch, delete_batch, gone_keys
 from app.services.storage_runtime.local_contained import (
     local_publication_id,
     local_version_token,
@@ -199,6 +199,11 @@ class LocalStorageBackend(StorageBackend):
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
         root = self.root
         return await anyio.to_thread.run_sync(lambda: delete_batch(root.resolve(), versions))
+
+    @override
+    async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
+        root = self.root
+        return await anyio.to_thread.run_sync(lambda: gone_keys(root.resolve(), versions))
 
     @override
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:

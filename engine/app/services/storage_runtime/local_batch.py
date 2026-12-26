@@ -27,6 +27,7 @@ from app.services.storage_runtime.local_contained import (
     contained_parent,
     entry_unchanged,
     local_version_stamp,
+    lstat_entry,
     open_regular_entry,
     token_digest,
     token_stamp,
@@ -44,6 +45,18 @@ def delete_batch(root: Path, versions: Sequence[StorageVersion]) -> dict[str, Co
 def copy_batch(root: Path, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
     """Copy each file that still has its listed stamp, streaming from the descriptor that was checked."""
     return {copy.source.key: _copy_if_unchanged(root, copy) for copy in copies}
+
+
+def gone_keys(root: Path, versions: Sequence[StorageVersion]) -> frozenset[str]:
+    """The keys nothing sits at now. An entry that cannot be looked at raises, where a listing would leave it out."""
+    return frozenset(version.key for version in versions if not _holds_entry(root, version.key))
+
+
+def _holds_entry(root: Path, key: str) -> bool:
+    try:
+        return lstat_entry(root, normalize_storage_key(key)) is not None
+    except StorageLinkRefusedError:
+        return True
 
 
 def _delete_if_unchanged(root: Path, version: StorageVersion) -> ConditionalWriteResult:
