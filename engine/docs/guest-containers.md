@@ -299,6 +299,12 @@ agent's directory, and it does not let one block the agent:
 - **Rights.** The guest runs as the engine's user, so it can take the engine's rights on its own
   files away. At the next start, upgrade or company transfer the engine gets them back on the
   folders above, on `openclaw.json` and on both databases.
+- **Databases.** A company transfer has to delete the logins in the agent's two databases. When a
+  database is damaged or altered so that they cannot be deleted, or its pages lead to each other
+  without end, the engine writes it anew with everything that can still be read, except the
+  logins. The log names the database and how many of its tables lost rows. One with nothing
+  readable in it is removed. Everywhere else the engine waits at most 30 seconds for an answer
+  and then takes the database for unreadable.
 - **The gateway key.** The database holds only its hash, so a lost key comes back from the
   environment of the stopped container. When that container is gone or holds another key, the
   start mints a new one and the old one stops working, as after
