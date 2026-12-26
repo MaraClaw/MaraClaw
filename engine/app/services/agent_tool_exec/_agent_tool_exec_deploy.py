@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -27,7 +26,7 @@ from app.services.agent_tool_exec.registry import ToolArguments, ToolArgumentVal
 from app.services.file_storage_paths import is_member_visible_path
 from app.services.storage_runtime.base import StorageReadLimitExceededError
 from app.services.storage_runtime.bounded import read_bounded
-from app.services.storage_runtime.local_contained import open_regular_file
+from app.services.storage_runtime.local_contained import open_regular_file, walk_contained
 
 MAX_DEPLOY_FILE_BYTES = 100 * 1024 * 1024  # read whole into memory, one file at a time
 _MAX_NAMED_FILES = 20
@@ -57,12 +56,12 @@ def _string_argument(arguments: ToolArguments, name: str, default: str = "") -> 
     return value if isinstance(value, str) else default
 
 
-def _project_files(source_dir: Path) -> list[Path]:
+def _project_files(agent_root: Path, source_dir: Path) -> list[Path]:
     """Every file of the project but those of its build output and dependencies; blocking."""
     found: list[Path] = []
-    for root, dirs, files in os.walk(source_dir):
+    for folder, dirs, files in walk_contained(agent_root, source_dir.relative_to(agent_root).as_posix()):
         dirs[:] = [name for name in dirs if name not in _IGNORED_DIRS]
-        found.extend(Path(root) / name for name in files)
+        found.extend(source_dir / folder / name for name in files)
     return found
 
 
@@ -156,7 +155,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 dep_url = json_as_str(dep_data.get("url"))
             else:
                 files_payload: list[ToolArgumentValue] = []
-                for file_path in await anyio.to_thread.run_sync(_project_files, source_dir_path):
+                for file_path in await anyio.to_thread.run_sync(_project_files, agent_root, source_dir_path):
                     rel_path = file_path.relative_to(source_dir_path)
                     try:
                         file_bytes, sha1 = await anyio.to_thread.run_sync(_read_project_file, agent_root, file_path)
