@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from app.services.guest_environment import AGENT_DB
 from app.services.guest_folders import OWN_FOLDERS, put_back_guest_folders
 from app.services.workspace_mirror_local import MARKER
 
@@ -156,3 +157,27 @@ def test_a_folder_that_cannot_be_moved_back_keeps_its_link(mine: Path, monkeypat
 
     assert (mine / "workspace").readlink() == Path("elsewhere")
     assert not (mine / "state").is_symlink()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root needs no rights")
+@pytest.mark.parametrize("container_kept", [True, False])
+def test_the_engine_gets_back_the_rights_a_guest_took_from_it(mine: Path, container_kept: bool):
+    engine = ("openclaw.json", "state/openclaw.sqlite", "state/openclaw.sqlite-wal", AGENT_DB)
+    for name in OWN_FOLDERS:
+        (mine / name).mkdir(parents=True)
+    for name in (*engine, "workspace/private"):
+        _ = (mine / name).write_text("mine")
+        (mine / name).chmod(0)
+    (mine / "credentials").chmod(0o2750)
+    for name in ("agents/main/agent", "agents/main", "agents", "state", "workspace"):
+        (mine / name).chmod(0)
+    mine.chmod(0)
+
+    put_back_guest_folders(mine, container_kept=container_kept)
+
+    for name in engine:
+        with (mine / name).open("r+") as file:
+            assert file.read() == "mine"
+    _ = (mine / "agents/main/agent/new").write_text("written")
+    assert (mine / "credentials").stat().st_mode & 0o7777 == 0o2750
+    assert (mine / "workspace/private").stat().st_mode & 0o7777 == 0

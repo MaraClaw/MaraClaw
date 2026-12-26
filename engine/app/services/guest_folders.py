@@ -3,6 +3,7 @@
 The engine follows no link there, since one may lead into another agent's folder. A link at ``credentials`` or
 ``agents`` would so cost the guest its subscription login at every start, one at ``state`` would hide what it stores,
 and one at ``workspace`` would fail the start. Only the engine can clear it: the guest that made it is stopped by then.
+The guest runs as the same user, so it can take the engine's rights on these folders away as well.
 """
 
 import os
@@ -12,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Final
 
 from app.core.logging import logger
-from app.services.guest_environment import GUEST_STATE_PATH
+from app.services.guest_environment import AGENT_DB, GUEST_STATE_PATH, STATE_DB
 from app.services.storage_runtime.channel_files import (
     _DIRECTORY,
     _enter_parent,
@@ -20,6 +21,7 @@ from app.services.storage_runtime.channel_files import (
     make_way,
     set_aside,
 )
+from app.services.storage_runtime.guest_sqlite import SIDECARS
 from app.services.workspace_mirror_local import MARKER
 
 OWN_FOLDERS: Final = (
@@ -32,6 +34,11 @@ OWN_FOLDERS: Final = (
     "state",
     "gogcli",
     "gogcli/data",
+)
+# What the engine itself has to read, and can only replace whole or not at all.
+_OWN_FILES: Final = (
+    "openclaw.json",
+    *(f"{name}{suffix}" for name in (AGENT_DB, STATE_DB) for suffix in ("", *SIDECARS)),
 )
 # Folders with a place of their own, so none of them is moved to where a link to it stands.
 _PLACED: Final = tuple(PurePosixPath(name) for name in (*OWN_FOLDERS, "skills", "media"))
@@ -70,12 +77,27 @@ def _move_back(agent_dir: Path, parent: int, path: PurePosixPath, link: str, tar
     return True
 
 
+def _regain(name: str | Path, info: os.stat_result, rights: int, parent: int | None = None) -> None:
+    """Give the owner, which both the engine and the guest run as, the ``rights`` the guest took away."""
+    if info.st_mode & rights != rights:
+        os.chmod(name, stat.S_IMODE(info.st_mode) | rights, dir_fd=parent)
+
+
+def _regain_file(agent_dir: Path, path: PurePosixPath) -> None:
+    with ExitStack() as stack:
+        parent = _enter_parent(stack, agent_dir, path, create=False)
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode):
+            _regain(path.name, info, 0o600, parent)
+
+
 def _put_back(agent_dir: Path, path: PurePosixPath, *, container_kept: bool) -> bool:
     """Make ``path`` a folder, or nothing at all. False when a link stays there."""
     with ExitStack() as stack:
         parent = _enter_parent(stack, agent_dir, path, create=False)
         info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
+            _regain(path.name, info, 0o700, parent)
             return True
         link = os.readlink(path.name, dir_fd=parent) if stat.S_ISLNK(info.st_mode) else None
         target = None if link is None else _target(link, path)
@@ -107,9 +129,12 @@ def put_back_guest_folders(agent_dir: Path, *, container_kept: bool = False) -> 
     A folder the guest moved elsewhere in its own folder is moved back. Any other link is removed, but one that leads
     out only with the container it was made in: what it leads to can be in that container (``container_kept``), which
     then goes on using it. A file is moved aside. A folder that cannot be cleared is logged and stays as it is, and the
-    caller goes on without it as it does for one that is missing.
+    caller goes on without it as it does for one that is missing. The engine gets the rights back that the guest took
+    from it on these folders, on the config and on the databases.
     """
     left: set[PurePosixPath] = set()
+    with suppress(OSError):
+        _regain(agent_dir, agent_dir.lstat(), 0o700)
     for path in map(PurePosixPath, OWN_FOLDERS):
         if path.parent in left:
             left.add(path)
@@ -125,3 +150,6 @@ def put_back_guest_folders(agent_dir: Path, *, container_kept: bool = False) -> 
             cleared = False
         if not cleared:
             left.add(path)
+    for path in map(PurePosixPath, _OWN_FILES):
+        with suppress(OSError):  # not there, or in a folder that stays as it is
+            _regain_file(agent_dir, path)
