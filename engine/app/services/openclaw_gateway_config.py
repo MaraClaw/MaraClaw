@@ -10,7 +10,7 @@ from uuid import uuid4
 from app.config import get_settings
 from app.core.json_types import JsonObject
 from app.services.service_contracts import GatewayResourceProfile, OpenClawGateway
-from app.services.storage_runtime.channel_files import drop_guest_link
+from app.services.storage_runtime.channel_files import drop_guest_link, make_way
 
 _ADAPTER = Path(__file__).resolve().parents[2] / "connectors" / "openclaw-dispatcher" / "gateway-rpc.mjs"
 _LEGACY_BOOTSTRAP = b"""# Bootstrap
@@ -166,7 +166,7 @@ def prepare_native_gateway_files(agent_dir: Path) -> Path:
     directory = _open_directory(agent_dir)
     try:
         if not _has_exact_contents(directory, ".maraclaw-rpc.mjs", source):
-            _ = drop_guest_link(agent_dir, ".maraclaw-rpc.mjs")
+            _ = make_way(agent_dir, ".maraclaw-rpc.mjs")
             _atomic_write(directory, ".maraclaw-rpc.mjs", source, 0o600)
         if str(agent_dir) in _retired_dirs:
             return agent_dir / ".maraclaw-rpc.mjs"
