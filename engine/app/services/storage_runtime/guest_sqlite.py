@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from itertools import batched
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Final, final, override
 from weakref import WeakSet
 
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from sqlite3 import _Parameters
 
 SIDECARS: Final = ("-wal", "-shm", "-journal")
+_ANSWER_SECONDS: Final = 30.0  # for all that is asked of one connection; an answer takes milliseconds
 _OPEN_FOLDERS: Final = Path("/proc/self/fd")
 _LAYER_NAME: Final = "maraclaw-guest"
 _CANNOT_OPEN: Final = 14  # SQLITE_CANTOPEN
@@ -438,6 +440,10 @@ class GuestDatabase:
         A writer waits until nobody else has the database open and then keeps everybody out, so it is for a guest that
         is stopped.
 
+        After `_ANSWER_SECONDS` SQLite gives up with ``SQLITE_INTERRUPT``. The guest can write a small file whose pages
+        lead to each other so often that no search of a table in it ends, and the thread would never come back. A caller
+        with another limit sets its own progress handler in place of this one.
+
         ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema (views, triggers, generated columns,
         CHECK constraints) calls from running unless SQLite marks them safe.
         """
@@ -456,6 +462,8 @@ class GuestDatabase:
             # and lead to another agent's folder.
             _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON")
             _ = db.execute("PRAGMA trusted_schema=OFF")
+            end = monotonic() + _ANSWER_SECONDS
+            db.set_progress_handler(lambda: monotonic() >= end, 1000)
             yield db
 
     @contextmanager

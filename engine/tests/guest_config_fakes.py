@@ -297,3 +297,27 @@ def subscription_model(tenant_id: UUID | None = None) -> LLMModelRecord:
         token_expires_at=datetime.now(UTC) + timedelta(hours=2),
         auth_kind="grok_subscription",
     )
+
+
+def repeat_rows(database: Path, table: str, levels: int = 1) -> None:
+    """Make each row of ``table`` come up over a hundred times at each level, in a file that hardly grows.
+
+    The guest can write such a file: every place for a child on the table's first page then leads to one page, a copy of
+    what the first page was. The table must have more than one page.
+    """
+    with closing(sqlite3.connect(database)) as db:
+        (root,) = db.execute("SELECT rootpage FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+    raw = bytearray(database.read_bytes())
+    size = int.from_bytes(raw[16:18])
+    start = (root - 1) * size
+    assert raw[start] == 5  # a table's inner page
+    cells = [
+        int.from_bytes(raw[at : at + 2])
+        for at in range(start + 12, start + 12 + 2 * int.from_bytes(raw[start + 3 : start + 5]), 2)
+    ]
+    for _ in range(levels):
+        raw += raw[start : start + size]
+        for at in (8, *cells):
+            raw[start + at : start + at + 4] = (len(raw) // size).to_bytes(4)
+    raw[28:32] = (len(raw) // size).to_bytes(4)
+    _ = database.write_bytes(raw)

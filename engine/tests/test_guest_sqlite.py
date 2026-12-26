@@ -28,6 +28,7 @@ from guest_config_fakes import (
     plant_database_that_is_its_journal,
     plant_journal,
     plant_journal_with_nothing_to_roll_back,
+    repeat_rows,
     store_profiles,
 )
 
@@ -554,6 +555,28 @@ def test_a_reader_never_waits_at_a_pipe(
 
     assert (mine / database).is_fifo()
     assert not waits
+
+
+@pytest.mark.parametrize("writable", [False, True])
+def test_a_table_without_end_is_given_up(
+    agents: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, writable: bool
+) -> None:
+    """A guest can have pages lead to each other so often that no search of a small file comes to its end."""
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.execute("CREATE TABLE messages(content TEXT)")
+        _ = db.executemany("INSERT INTO messages VALUES (?)", [("x" * 200,)] * 3000)
+    repeat_rows(mine / STATE_DATABASE, "messages")
+    monkeypatch.setattr(guest_sqlite, "_ANSWER_SECONDS", 0, raising=False)
+
+    with (
+        open_guest_database(mine, STATE_DATABASE) as database,
+        database.connect(writable=writable) as db,
+        pytest.raises(sqlite3.OperationalError) as given_up,
+    ):
+        _ = db.execute("SELECT 1 FROM messages WHERE content = 'missing'").fetchone()
+
+    assert given_up.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
 
 
 @pytest.mark.skipif(guest_sqlite._layer is None, reason="SQLite offers no file layer here, so names are real paths")
