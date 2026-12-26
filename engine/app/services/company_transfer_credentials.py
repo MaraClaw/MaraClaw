@@ -36,18 +36,25 @@ def remove_artifact(root: Path, relative: str) -> None:
 
 
 def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, vacuum: bool = False) -> None:
-    with (
-        suppress(FileNotFoundError),
-        open_guest_database(agent_dir, relative) as database,
-        database.connect(writable=True, timeout=5) as db,
-    ):
-        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # they are the guest's, and could refuse
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
-            with db:
-                _ = db.execute(statement)
-            if vacuum:
-                # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
-                _ = db.execute("VACUUM")
+    try:
+        with (
+            suppress(FileNotFoundError),
+            open_guest_database(agent_dir, relative) as database,
+            database.connect(writable=True, timeout=5) as db,
+        ):
+            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # they are the guest's, and could refuse
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                with db:
+                    _ = db.execute(statement)
+                if vacuum:
+                    # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
+                    _ = db.execute("VACUUM")
+    except sqlite3.DatabaseError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
+            raise
+        # The guest wrote something else there. Nobody can open it as a database, and it may still hold a login.
+        for suffix in ("", *SIDECARS):
+            remove_artifact(agent_dir, f"{relative}{suffix}")
 
 
 def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:

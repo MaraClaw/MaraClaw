@@ -400,6 +400,22 @@ def test_what_is_no_file_at_a_database_does_not_stop_the_scrub(
 
 
 @pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("kind", ["agent", "state"])
+def test_the_scrub_removes_a_database_that_is_none(guest: Path, kind: str, free: bool) -> None:
+    # Given a guest that wrote something else where one of its databases belongs, which no OpenClaw can open either.
+    database = guest_database(guest, kind)
+    database.write_bytes(b"a login, but no database " * 400)
+    database.with_name(f"{database.name}-wal").write_bytes(b"a login")
+    other = guest_database(guest, "agent" if kind == "state" else "state")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then nothing of it is left, and the scrub went on to the other database.
+    assert list(database.parent.glob(f"{database.name}*")) == []
+    with closing(sqlite3.connect(other)) as db:
+        assert db.execute(PROFILE_ROWS["agent" if kind == "state" else "state"]).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("free", [True, False])
 def test_the_scrub_removes_what_was_moved_out_of_the_way(guest: Path, free: bool) -> None:
     # Given a folder a guest had put at its config, which a config write moved aside, and one that is still there.
     (guest / ".maraclaw-displaced-0123-openclaw.json").mkdir()
