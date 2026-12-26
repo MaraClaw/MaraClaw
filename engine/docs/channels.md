@@ -403,6 +403,8 @@ keeps neither, so the running turn and later turns do not see them. The mechanis
 - A member has one open question per agent. A question has 300 seconds, the wait for a free
   slot included. It is asked once and never repeated by the engine: a timeout, a refusal or
   an engine restart is answered with a fixed text that says to ask again.
+- From OpenClaw 2026.12.21 a chat can be too long for a side question. The answer then says to
+  send the question as a normal message, because asking again would be refused too.
 - The agent must run OpenClaw 2026.12.18 or newer. An older one answers that it needs an
   update first.
 - web-e shows the question and its answer in the chat history. A provider chat's history has

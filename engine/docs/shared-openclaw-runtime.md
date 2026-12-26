@@ -920,6 +920,11 @@ After the commit the accepting process runs `answer_side_question`:
 A guest below OpenClaw 2026.12.18 is sent nothing (`gateway_outdated`): 2026.12.17 answers a side question without the
 agent's instructions and ignores its timeout. OpenClaw's own words for a failure go to the log, never to the chat.
 
+OpenClaw 2026.12.21 refuses a side question when the chat's history leaves no room for it, and its words ask for
+`/compact`, which no chat member can run. The adapter recognises them (`side_chat_too_large`), and the chat gets "This
+chat is too long for a side question. Send your question as a normal message." In a lab (2026-12-26, mock provider,
+six messages of 65,000 characters each) the side question was refused and the next ordinary turn was answered.
+
 A process that shuts down hands its open question to the recovery pass by setting `expires_at` to now; one that dies
 leaves it to expire after 420 seconds (`EXPIRY_SECONDS`). The `chat_side_question` worker loop answers expired rows with
 "ask again" once and never asks the guest a second time.
