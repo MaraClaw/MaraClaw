@@ -266,6 +266,24 @@ def write_guest_file(
         return stage.publish(expected=expected, require_absent=require_absent, mode=mode)
 
 
+def guest_file_blocked(root: Path, relative: str) -> bool:
+    """Whether the guest put something that is no regular file, a link or a folder, where the engine keeps a file."""
+    try:
+        return not stat.S_ISREG(lstat_guest_path(root, relative).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def set_aside(root: int, parent: int, path: PurePosixPath) -> None:
+    """Move what is at ``path``, in its open folder ``parent``, to a name of its own in the agent's folder ``root``."""
+    try:
+        os.rmdir(path.name, dir_fd=parent)  # an empty folder holds nothing to keep
+    except OSError:
+        aside = f".maraclaw-displaced-{uuid4().hex}-{'-'.join(path.parts).lstrip('.')}"
+        os.rename(path.name, aside, src_dir_fd=parent, dst_dir_fd=root)
+        logger.warning("[GuestFiles] Moved what a guest had put at {} aside to {}", path, aside)
+
+
 def drop_guest_link(root: Path, relative: str) -> os.stat_result | None:
     """Remove a symlink the guest planted at a file only the engine writes; its `lstat`, or None when there is none.
 
@@ -280,6 +298,30 @@ def drop_guest_link(root: Path, relative: str) -> os.stat_result | None:
             os.unlink(path.name, dir_fd=directory)
             logger.warning("[GuestFiles] Removed a link guest {} had put at {}", root.name, relative)
             return info
+    return None
+
+
+def make_way(root: Path, relative: str) -> os.stat_result | None:
+    """Clear the place of a file only the engine writes; the `lstat` of what was there, None for a file or nothing.
+
+    Refusing what the guest put there would fail every later write until somebody cleaned the folder. A link goes, and
+    what it points at is neither read nor touched. Anything else, such as a folder, is moved aside with what the guest
+    has in it. A symlink at a folder on the way still raises `OSError`.
+    """
+    path = _relative(relative)
+    with suppress(FileNotFoundError), ExitStack() as stack:
+        parent = _enter_parent(stack, root, path, create=False)
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode):
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            os.unlink(path.name, dir_fd=parent)
+            logger.warning("[GuestFiles] Removed a link guest {} had put at {}", root.name, relative)
+        else:
+            directory = os.open(root, _DIRECTORY)
+            stack.callback(os.close, directory)
+            set_aside(directory, parent, path)
+        return info
     return None
 
 
