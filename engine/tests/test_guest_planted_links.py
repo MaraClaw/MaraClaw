@@ -185,6 +185,22 @@ async def test_replacing_what_is_at_the_config_brings_the_saved_mcp_servers_back
     assert files(mine.parent / str(OTHER)) == before
 
 
+@pytest.mark.parametrize("what", ["link", "folder", "nothing"])
+async def test_a_resumed_guest_without_saved_mcp_servers_gets_its_config_back(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, what: str
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={}))
+    if what == "folder":
+        put_folder(mine, "openclaw.json")
+    elif what == "link":
+        _ = plant(mine, "openclaw.json")
+
+    await agent_mcp_sync.restore_existing_guest(agent_manager, GUEST)
+
+    assert (mine / "openclaw.json").is_symlink() is False
+    assert (mine / "openclaw.json").is_file() is (what != "nothing")
+
+
 async def test_the_secrets_of_saved_mcp_servers_are_private_from_the_moment_they_are_published(
     mine: Path, monkeypatch: pytest.MonkeyPatch
 ):

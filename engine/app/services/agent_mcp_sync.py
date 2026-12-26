@@ -18,7 +18,7 @@ from app.records.agent_mcp import AgentMCPServerRecord
 from app.services import agent_mcp_config as native
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_resource_config import has_guest_config
-from app.services.storage_runtime.channel_files import lstat_guest_path
+from app.services.storage_runtime.channel_files import guest_file_blocked, lstat_guest_path
 
 if TYPE_CHECKING:
     from app.services.agent_manager import AgentManager
@@ -85,12 +85,16 @@ async def sync_mcp_config(agent_id: UUID, path: Path, *, running: bool = False) 
 
 
 async def restore_existing_guest(manager: AgentManager, agent: AgentRecord, *, running: bool = False) -> None:
-    """Resume/running recovery must reconcile even when model generation would be skipped."""
+    """Resume/running recovery must reconcile even when model generation would be skipped.
+
+    A guest that has a link or a folder in its config's place cannot run, so it gets its config back in any case.
+    """
     path = manager._agent_dir(agent.id) / "openclaw.json"
     desired = await desired_servers(agent.id)
-    if not desired:
+    usable = await GUEST_CONFIG_LANE.run(partial(has_guest_config, path))
+    if not desired and (usable or not await GUEST_CONFIG_LANE.run(partial(guest_file_blocked, path.parent, path.name))):
         return
-    if not await GUEST_CONFIG_LANE.run(partial(has_guest_config, path)):
+    if not usable:
         from app.dao.llm_dao import llm_model_dao
         from app.services.enterprise_llm import owned_model_or_none
 
