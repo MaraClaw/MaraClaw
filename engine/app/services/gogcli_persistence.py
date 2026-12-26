@@ -6,9 +6,10 @@ import io
 import os
 import shutil
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import override
 from uuid import UUID
 
@@ -20,8 +21,13 @@ from app.core.security import decrypt_data, encrypt_data
 from app.dao.gogcli_credential_dao import gogcli_credential_state_dao
 from app.records.gogcli_credential import GogcliCredentialStateRecord
 from app.services.gogcli_runtime import GogcliAuthStatus, write_gogcli_keyring_secret
+from app.services.storage_runtime.base import StorageLinkRefusedError, StorageReadLimitExceededError
+from app.services.storage_runtime.bounded import ReadBudget
+from app.services.storage_runtime.local_contained import FolderTooDeepError, open_regular_file, walk_contained
 
 settings = get_settings()
+_DATA_PATH = "gogcli/data"
+_MAX_DATA_BYTES = 64 * 1024 * 1024  # a login is a few small files, and the archive is built in memory and kept in a row
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +127,8 @@ async def capture_authenticated_gogcli_state(
     try:
         archive_b64 = await run_sync(build_gogcli_data_archive, agent_dir)
     except GogcliArchivePathError as error:
-        logger.warning(f"gogcli data archive skipped for agent {agent_id}: {type(error).__name__}")
+        reason = type(error.__cause__ or error).__name__
+        logger.warning(f"gogcli data archive skipped for agent {agent_id}: {reason}")
         return None
     if archive_b64 is None:
         return None
@@ -153,26 +160,37 @@ async def mark_gogcli_needs_reauth_if_snapshot_exists(agent_id: UUID) -> bool:
 
 
 def build_gogcli_data_archive(agent_dir: Path) -> str | None:
-    """Build a base64 zip archive of the local gogcli data directory."""
-    data_dir = _gogcli_data_dir(agent_dir)
-    if not data_dir.is_dir():
-        return None
-    data_root = data_dir.resolve()
-    files: list[Path] = []
-    for path in sorted(data_dir.rglob("*")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        if not _path_is_within(data_root, path.resolve()):
-            raise GogcliArchivePathError(path.relative_to(data_dir).as_posix())
-        files.append(path)
-    if not files:
-        return None
+    """Build a base64 zip archive of the local gogcli data directory.
 
+    The guest runs meanwhile, so nothing is read through a link: one it swaps in for a file is left out, and one at
+    the directory itself, like more folders or bytes than a login takes, raises ``GogcliArchivePathError``.
+    """
+    _ = _gogcli_data_dir(agent_dir)
     archive_buffer = io.BytesIO()
-    with zipfile.ZipFile(archive_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in list[Path](files):
-            archive.write(path, path.relative_to(data_dir).as_posix())
+    budget = ReadBudget(_MAX_DATA_BYTES)
+    try:
+        with zipfile.ZipFile(archive_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for folder, _folders, files in walk_contained(agent_dir, _DATA_PATH):
+                for name in files:
+                    _add_file(archive, agent_dir, (PurePosixPath(folder) / name).as_posix(), budget)
+            if not archive.namelist():
+                return None
+    except FileNotFoundError, NotADirectoryError:
+        return None
+    except (FolderTooDeepError, StorageLinkRefusedError, StorageReadLimitExceededError) as refused:
+        raise GogcliArchivePathError(_DATA_PATH) from refused
     return base64.b64encode(archive_buffer.getvalue()).decode("ascii")
+
+
+def _add_file(archive: zipfile.ZipFile, agent_dir: Path, relative: str, budget: ReadBudget) -> None:
+    """Add one file of the data directory; a link, or anything else that is not a regular file by now, is left out."""
+    with (
+        suppress(FileNotFoundError, StorageLinkRefusedError),
+        open_regular_file(agent_dir, f"{_DATA_PATH}/{relative}") as source,
+        archive.open(relative, "w") as member,
+    ):
+        for chunk in budget.chunks(source):
+            _ = member.write(chunk)
 
 
 def restore_gogcli_data_archive(agent_dir: Path, archive_b64: str) -> None:
