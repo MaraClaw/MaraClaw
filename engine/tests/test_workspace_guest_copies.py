@@ -15,6 +15,7 @@ from app.services.storage_runtime.base import ConditionalWriteResult, CopyReques
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_collaboration import WorkspaceWriteResult
+from app.services.workspace_locking import WorkspaceLockLostError
 from test_agent_tools_storage_workspace import MemoryStorageBackend
 from test_files_api_storage import make_agent, make_user
 from test_workspace_move_conflicts import Effects, _free_workspace_locks, effects
@@ -246,6 +247,136 @@ async def test_a_moved_file_only_the_guest_holds_is_not_recorded_as_gone_while_i
     assert (result.ok, "it is still there" in result.message) == (False, True)
     assert ((world.guest / NOTES).is_file(), world.stored) == (True, [ELSEWHERE])
     assert effects.operations == [(ELSEWHERE, "move_destination")]
+
+
+type Change = Callable[[World], Awaitable[WorkspaceWriteResult]]
+CHANGES: dict[str, Change] = {
+    "service delete": lambda world: world.delete(FOLDER, "service"),
+    "http delete": lambda world: world.delete(FOLDER, "http"),
+    "move": lambda world: world.move(FOLDER, ELSEWHERE),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
+@pytest.mark.parametrize("remote", [False, True], ids=["local storage", "the guest's own disk"])
+async def test_a_folder_that_was_deleted_or_moved_leaves_no_folder_on_disk(
+    build: Callable[..., Awaitable[World]],
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    change: Change,
+    remote: bool,
+):
+    world = await build(f"{FOLDER}/deep/a.md", NOTES)
+    world.primary.after_delete = None
+    if not remote:
+        disk = LocalStorageBackend(str(tmp_path))
+        monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: disk)
+    (world.guest / FOLDER / "empty/deeper").mkdir(parents=True)
+
+    result = await change(world)
+
+    assert result.ok is True
+    left = {path.name for path in (world.guest / "workspace").iterdir()}
+    assert left == {"notes.md"} | ({"other"} if change is CHANGES["move"] and not remote else set())
+    assert effects.operations[0][0] in {FOLDER, f"{FOLDER}/deep/a.md"}
+
+
+@pytest.mark.usefixtures("effects")
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
+async def test_what_no_listing_shows_goes_with_a_deleted_folder_and_stays_when_a_folder_moves(
+    build: Callable[..., Awaitable[World]], tmp_path: Path, change: Change
+):
+    world = await build(f"{FOLDER}/deep/a.md")
+    world.primary.after_delete = None
+    other = tmp_path / "of another agent"
+    other.mkdir()
+    _ = (other / "notes.md").write_bytes(b"theirs")
+    (world.guest / FOLDER / "empty").mkdir()
+    _ = (world.guest / FOLDER / "empty/.gitkeep").write_bytes(b"")
+    (world.guest / FOLDER / "deep/link").symlink_to(other)
+
+    result = await change(world)
+
+    # A move copies neither to the destination, so here is the only place where they are.
+    moved = change is CHANGES["move"]
+    assert result.ok is True
+    assert (world.guest / FOLDER / "empty/.gitkeep").exists() is moved
+    assert (world.guest / FOLDER / "deep/link").is_symlink() is moved
+    assert (world.guest / FOLDER).exists() is moved
+    assert (other / "notes.md").read_bytes() == b"theirs"
+
+
+@pytest.mark.usefixtures("effects")
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
+async def test_only_the_folders_of_a_file_that_stayed_or_came_meanwhile_are_left(
+    build: Callable[..., Awaitable[World]], change: Change
+):
+    kept, gone, late = f"{FOLDER}/kept/a.md", f"{FOLDER}/gone/b.md", f"{FOLDER}/late/c.md"
+    world = await build(kept, gone)
+
+    def act(key: str) -> None:
+        if key.endswith(kept):
+            _ = (world.guest / kept).write_bytes(b"words the guest added meanwhile")
+            (world.guest / late).parent.mkdir()
+            _ = (world.guest / late).write_bytes(b"written while the change ran")
+
+    world.primary.after_delete = act
+
+    result = await change(world)
+
+    assert (result.ok, result.rejected_paths) == (False, [kept])
+    left = [str(path.relative_to(world.guest)) for path in (world.guest / FOLDER).rglob("*")]
+    assert sorted(left) == [f"{FOLDER}/kept", kept, f"{FOLDER}/late", late]
+
+
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
+async def test_no_folder_is_removed_once_the_lock_is_lost(
+    build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch, change: Change
+):
+    world = await build(f"{FOLDER}/deep/a.md")
+    world.primary.after_delete = None
+
+    def check_lock() -> None:
+        if not any(path.startswith(FOLDER) for path in world.stored):
+            raise WorkspaceLockLostError(FOLDER)
+
+    monkeypatch.setattr(workspace_collaboration, "check_workspace_lock", check_lock)
+
+    _ = await change(world)
+
+    assert [str(path.relative_to(world.guest)) for path in (world.guest / FOLDER).rglob("*")] == [f"{FOLDER}/deep"]
+    assert effects.operations[0][1] in {"delete", "move_source"}
+
+
+@pytest.mark.usefixtures("effects")
+@pytest.mark.parametrize(("folder", "left"), [("workspace", ["workspace"]), ("skills", [])])
+@pytest.mark.parametrize("change", ["delete", "move"])
+async def test_a_folder_the_engine_makes_only_with_a_guest_stays_when_it_is_emptied(
+    build: Callable[..., Awaitable[World]], folder: str, left: list[str], change: str
+):
+    world = await build(f"{folder}/deep/a.md")
+    world.primary.after_delete = None
+
+    result = await (world.delete(folder, "service") if change == "delete" else world.move(folder, "backup"))
+
+    assert result.ok is True
+    assert [str(path.relative_to(world.guest)) for path in world.guest.rglob("*")] == left
+
+
+@pytest.mark.usefixtures("effects")
+async def test_a_moved_folder_with_no_file_in_it_is_not_lost(
+    build: Callable[..., Awaitable[World]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    # Storage has no call that makes a folder, so none would stand at the destination.
+    world = await build(NOTES)
+    disk = LocalStorageBackend(str(tmp_path))
+    monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: disk)
+    (world.guest / FOLDER / "deep").mkdir(parents=True)
+
+    _ = await world.move(FOLDER, ELSEWHERE)
+
+    assert (world.guest / FOLDER / "deep").is_dir()
 
 
 async def test_a_file_a_tool_deletes_leaves_the_caches_when_only_its_guest_copy_stays(

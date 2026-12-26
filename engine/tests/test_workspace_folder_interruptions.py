@@ -546,3 +546,32 @@ async def test_an_empty_file_storage_cannot_speak_for_reaches_the_table(
         _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
 
     assert [row for row in rows if row[1] != "move_destination"] == stored
+
+
+@pytest.mark.parametrize("through", ["service", "http"])
+async def test_a_folder_whose_empty_folders_cannot_be_removed_is_still_recorded_as_deleted(
+    workspace: Build, effects: Effects, stopped_delete: StoppedDelete, through: str
+):
+    # The third listing looks for the folders the deleted files left empty; the first two found the files.
+    agent_id, storage = workspace(dict.fromkeys(FEW, b"x"), ("list", 3))
+
+    await stopped_delete(agent_id, through)
+
+    assert storage.files == {}
+    assert sorted(effects.operations) == [(path, "delete") for path in (FEW if through == "service" else [SOURCE])]
+    assert effects.invalidated == [(SOURCE,)]
+
+
+async def test_a_folder_whose_empty_folders_cannot_be_removed_is_still_recorded_as_moved(
+    workspace: Build, effects: Effects
+):
+    agent_id, _ = workspace(dict.fromkeys(FEW, b"x"), ("list", 3))
+
+    with pytest.raises(OSError, match="stopped answering: list"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
+
+    assert sorted(effects.operations) == sorted(
+        [(path, "move_source") for path in FEW]
+        + [(path.replace(SOURCE, DESTINATION), "move_destination") for path in FEW]
+    )
+    assert effects.invalidated == [(SOURCE, DESTINATION)]

@@ -18,6 +18,7 @@ from typing import assert_never
 from app.core.logging import logger
 from app.dao.workspace_dao import workspace_edit_lock_dao, workspace_file_revision_dao
 from app.records.workspace import WorkspaceEditLockRecord, WorkspaceFileRevisionRecord
+from app.services.guest_folders import OWN_FOLDERS
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
@@ -713,30 +714,47 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
         replaced = await _delete_files(storage, move.destination_key, list(listed.values()))
     if replaced.rejected or replaced.unreached is not None or replaced.error is not None:
         return FolderMove(replaced, replaced_text, None)
-    if destination_is_dir:
+    moved = await _move_storage_tree(storage, versions, move)
+    if versions:
+        moved = await _without_empty_folders(storage, move.source_key, moved, unlisted=False)
+    # No storage call makes a folder, so one without a file is not at the destination, and this is the only one there is.
+    return FolderMove(replaced, replaced_text, moved)
+
+
+async def _without_empty_folders(
+    storage: StorageBackend, root_key: str, outcome: TreeOutcome, *, unlisted: bool
+) -> TreeOutcome:
+    """``outcome`` of a delete or move, once the folders it emptied at and under ``root_key`` are removed as well.
+
+    One that did not finish leaves them as they are. A failure here ends it like one of a batch, so that the caller
+    still records the files.
+    """
+    if outcome.unreached is None and outcome.error is None:
         try:
-            await _remove_empty_folders(storage, move.destination_key)
+            await _remove_empty_folders(storage, root_key, unlisted=unlisted)
         except Exception as error:
-            stopped = _stopped("replacing", move.destination_key, replace(replaced, error=error))
-            return FolderMove(stopped, replaced_text, None)
-    return FolderMove(replaced, replaced_text, await _move_storage_tree(storage, versions, move))
+            return _stopped("removing the empty folders of", root_key, replace(outcome, error=error))
+    return outcome
 
 
-async def _remove_empty_folders(storage: StorageBackend, key: str) -> None:
-    """Remove every folder at and under ``key`` that lists nothing, deepest first.
+async def _remove_empty_folders(storage: StorageBackend, key: str, *, unlisted: bool) -> None:
+    """Remove every empty folder at and under ``key``, deepest first, while the workspace lock holds.
 
-    A batch delete takes listed files only. On disk their folders stay, with the ``.gitkeep`` and the links no listing
-    shows, and one of them would refuse a moved file of the same name. A fallback removes its primary's folders only,
-    so the guest's own disk is asked by itself.
+    A batch delete takes listed files only. On disk their folders stay, and one of them would refuse a moved file of
+    the same name. So do the ``.gitkeep`` and the links no listing shows, which go with a deleted folder (``unlisted``)
+    but not with one that was moved: they are not at its destination. A fallback removes its primary's folders only, so
+    the guest's own disk is asked by itself. The engine's own folders stay: it makes them with a container, so a guest
+    that is running would go without.
     """
     if isinstance(storage, FallbackStorageBackend):
-        await _remove_empty_folders(storage.primary, key)
-        await _remove_empty_folders(storage.fallback, key)
+        await _remove_empty_folders(storage.primary, key, unlisted=unlisted)
+        await _remove_empty_folders(storage.fallback, key, unlisted=unlisted)
         return
     for entry in await storage.list_dir(key):
         if entry.is_dir:
-            await _remove_empty_folders(storage, entry.key)
-    await storage.remove_empty_directory(key, unlisted=True)
+            await _remove_empty_folders(storage, entry.key, unlisted=unlisted)
+    if key.partition("/")[2] not in OWN_FOLDERS and not _lock_lost():
+        await storage.remove_empty_directory(key, unlisted=unlisted)
 
 
 @dataclass(frozen=True, slots=True)
@@ -829,8 +847,12 @@ def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutco
 
 
 async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOutcome:
-    """Delete every file under ``root_key`` with batch deletes of at most 1000 files, each still at its listed version."""
-    return await _delete_files(storage, root_key, await _collect_tree_versions(storage, root_key))
+    """Delete every file under ``root_key`` with batch deletes of at most 1000 files, each still at its listed version.
+
+    The folders this leaves empty go too, on local disk and in the guest's own copy.
+    """
+    outcome = await _delete_files(storage, root_key, await _collect_tree_versions(storage, root_key))
+    return await _without_empty_folders(storage, root_key, outcome, unlisted=True)
 
 
 async def delete_storage_file(storage: StorageBackend, key: str, expected_token: str | None) -> TreeOutcome:
