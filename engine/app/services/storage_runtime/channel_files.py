@@ -166,14 +166,20 @@ class GuestStage:
         self.discard()
 
     def publish(
-        self, *, expected: GuestStamp | None = None, require_absent: bool = False, mode: int | None = None
+        self,
+        *,
+        expected: GuestStamp | None = None,
+        require_absent: bool = False,
+        mode: int | None = None,
+        keep_mode: bool = True,
     ) -> GuestStamp:
         """Atomically replace or create the destination with the staged bytes; return the stamp of what was written.
 
-        An existing destination keeps its permission bits; a new file gets exactly `mode` when one is given (set on the
-        descriptor, so the umask does not mask it), else 0o644 less the umask. With `expected`, the destination must
-        still be that file; with `require_absent`, nothing may sit there yet. Either check runs once the data is on
-        disk, immediately before the replace, and raises `GuestFileChangedError` without replacing anything.
+        An existing destination keeps its permission bits unless `keep_mode` is off; otherwise the file gets exactly
+        `mode` when one is given (set on the descriptor, so the umask does not mask it), else 0o644 less the umask.
+        With `expected`, the destination must still be that file; with `require_absent`, nothing may sit there yet.
+        Either check runs once the data is on disk, immediately before the replace, and raises `GuestFileChangedError`
+        without replacing anything.
         """
         stream = self.stream
         stream.flush()
@@ -188,7 +194,7 @@ class GuestStage:
             raise GuestFileChangedError(f"Guest file changed before it was replaced: {self._relative}")
         if require_absent and current is not None:
             raise GuestFileChangedError(f"Guest file appeared before it was created: {self._relative}")
-        if current is not None:
+        if current is not None and keep_mode:
             os.fchmod(stream.fileno(), stat.S_IMODE(current.st_mode))
         elif mode is not None:
             os.fchmod(stream.fileno(), mode)
