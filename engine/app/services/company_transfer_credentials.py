@@ -3,10 +3,16 @@ import sqlite3
 from contextlib import closing
 from json import dumps
 from pathlib import Path
+from typing import Final
 
 from app.core.json_types import json_loads_object, json_object_from
 from app.services.gogcli_runtime import gogcli_secret_file
+from app.services.guest_folders import put_back_guest_folders
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
+from app.services.storage_runtime.channel_files import guest_file_blocked
+from app.services.storage_runtime.guest_sqlite import SIDECARS
+
+_DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -23,13 +29,10 @@ def credential_path(root: Path, relative: str) -> Path:
 
 def remove_artifact(root: Path, relative: str) -> None:
     path = credential_path(root, relative)
-    if path.is_symlink() or path.is_file():
-        path.unlink(missing_ok=True)
-    elif path.is_dir():
+    if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
-
-
-_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+    else:
+        path.unlink(missing_ok=True)
 
 
 def guest_database(agent_dir: Path, relative: str) -> Path | None:
@@ -39,7 +42,7 @@ def guest_database(agent_dir: Path, relative: str) -> Path | None:
         return None
     if database.is_symlink():
         raise OSError("Credential cleanup refuses symlinked guest database")
-    for suffix in _SQLITE_SIDECARS:
+    for suffix in SIDECARS:
         # SQLite writes through a sidecar symlink the guest planted, so it is refused like the database itself.
         if database.with_name(f"{database.name}{suffix}").is_symlink():
             raise OSError("Credential cleanup refuses symlinked guest database sidecar")
@@ -62,6 +65,11 @@ def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, 
 def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")
+    # The guest is gone, so nothing it left in the way may keep the engine from the logins it has to remove.
+    put_back_guest_folders(agent_dir)
+    for relative in ("openclaw.json", *(f"{name}{suffix}" for name in _DATABASES for suffix in ("", *SIDECARS))):
+        if guest_file_blocked(agent_dir, relative):
+            remove_artifact(agent_dir, relative)
     for relative in (
         ".maraclaw-gateway-key",
         ".openclaw-hooks-token",
@@ -72,6 +80,7 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         remove_artifact(agent_dir, relative)
     for pattern in (
         "openclaw.json.*",
+        ".maraclaw-displaced-*",
         "agents/main/agent/auth-profiles.json.*",
         "credentials/oauth.json.*",
         # The staged copy of the three files above, left by an engine that stopped before it replaced one.
@@ -85,20 +94,18 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
     ):
         for path in list(agent_dir.glob(pattern)):
             remove_artifact(agent_dir, path.relative_to(agent_dir).as_posix())
-    _delete_rows(
-        agent_dir, "agents/main/agent/openclaw-agent.sqlite", "auth_profile_store", "DELETE FROM auth_profile_store"
-    )
+    agent_database, state_database = _DATABASES
+    _delete_rows(agent_dir, agent_database, "auth_profile_store", "DELETE FROM auth_profile_store")
     _delete_rows(
         agent_dir,
-        "state/openclaw.sqlite",
+        state_database,
         "config_machine_state",
         "DELETE FROM config_machine_state WHERE state_key = 'authProfiles.store'",
         vacuum=True,
     )
     config_path = agent_dir / "openclaw.json"
-    if free or config_path.is_symlink():  # a link is never the guest's config, and the next config write needs no file
-        remove_artifact(agent_dir, "openclaw.json")
     if free:
+        remove_artifact(agent_dir, "openclaw.json")
         remove_artifact(agent_dir, "credentials")
         remove_artifact(agent_dir, "gogcli/data")
         secret = gogcli_secret_file(agent_dir.name)
