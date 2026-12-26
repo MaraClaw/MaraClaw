@@ -1,5 +1,6 @@
 import sqlite3
 from pathlib import Path
+from typing import Final
 
 import anyio
 
@@ -12,6 +13,14 @@ from app.services.channels.channel_media import materialize_for_guest
 from app.services.openclaw_transcript import open_transcript
 from app.services.openclaw_turns import runtime_session_key
 
+# The engine finds a generated file only by such a line. Since 2026.12.21 OpenClaw explains it only in a turn that has a
+# chat channel, and an `agent` request names none.
+_RETURN_FILES: Final = (
+    "Return generated files using standalone lines of the exact form "
+    "MEDIA:/home/node/custom-state/workspace/<path>, as plain text outside Markdown. "
+    "Use real files within this workspace."
+)
+
 
 async def channel_input(agent: AgentRecord, message: GatewayMessageRecord, turn: TurnInput) -> tuple[str, str]:
     refs = tuple([await materialize_for_guest(agent, file) for file in turn.media])
@@ -19,14 +28,11 @@ async def channel_input(agent: AgentRecord, message: GatewayMessageRecord, turn:
     content = (
         f"{message.content}\n\nAttached files available to ordinary file tools:\n{paths}" if refs else message.content
     )
-    instruction = (
-        "For this Zalo turn, return generated files using standalone lines of the exact form "
-        "MEDIA:/home/node/custom-state/workspace/<path>. Use real files within this workspace. "
-        "The attached files are available to ordinary file tools; no automatic image analysis is implied."
-        if turn.zalo_reply
-        else ""
+    if not turn.zalo_reply:
+        return content, _RETURN_FILES
+    return content, (
+        f"{_RETURN_FILES} The attached files are available to ordinary file tools; no automatic image analysis is implied."
     )
-    return content, instruction
 
 
 def _terminal_text(root: Path, message: GatewayMessageRecord) -> str:
