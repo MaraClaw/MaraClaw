@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import anyio
@@ -26,6 +26,7 @@ from app.services.agent_manager import guest_container_name
 from app.services.agent_resource_pressure_docker import GuestInspection, _inspection
 from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_floor import CONFIG, STATE_DB, Version
@@ -198,6 +199,7 @@ class FakeDocker:
     states_read: list[str] = field(default_factory=list[str])
     # What the target image's preflight prints: both databases current unless a test scripts otherwise or a failure.
     preflight_output: str | None = None
+    moved_out: Path = Path("nowhere")
     preflight_error: Exception | None = None
     on_preflight: Callable[[Staged], None] | None = None
     preflighted: list[str] = field(default_factory=list[str])
@@ -239,6 +241,13 @@ class FakeDocker:
         if found is None:
             raise DockerException(["docker", "start", reference], 1)
         found.running = True
+
+    def bring_back(self, reference: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+        """Copies what ``moved_out`` holds for a link, as the stopped container would."""
+        self.calls.append(("bring_back", f"{reference}:{path}"))
+        (agent_dir / path).unlink()
+        _ = (self.moved_out / path).copy(agent_dir / path)
+        return put_back_guest_folders(agent_dir, container_kept=True)
 
     def set_restart(self, reference: str, policy: str) -> None:
         self.calls.append(("restart", f"{reference}={policy}"))

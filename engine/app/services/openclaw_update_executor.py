@@ -22,12 +22,12 @@ leaves the run in ``cutover`` the same way, and a refusal never marks a run publ
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Protocol
 from uuid import UUID
@@ -51,6 +51,7 @@ from app.services.agent_setup_lock import (
     setup_workspace_lock,
 )
 from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
+from app.services.guest_folder_copies import bring_back_folders
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.guest_image import is_local_reference
@@ -100,6 +101,7 @@ class UpgradeDockerAdapter(Protocol):
     def rename(self, reference: str, name: str) -> None: ...
     def remove(self, reference: str) -> None: ...
     def start(self, reference: str) -> None: ...
+    def bring_back(self, reference: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]: ...
     def ready(self, reference: str, timeout: float) -> bool: ...
     def openclaw_version(self, image: str, agent_id: UUID) -> Version: ...
     def preflight(self, image: str, agent_id: UUID, staged: Staged) -> str: ...
@@ -307,7 +309,10 @@ class UpgradeExecutor:
         await self._docker(self.docker.stop, plan.old_id, journaled=True)
         await self._docker(self.docker.rename, plan.old_id, plan.parked, journaled=True)
         # The replacement is made from the agent's folder alone, and a rollback starts the old container again.
-        await self._files(partial(put_back_guest_folders, plan.agent_dir, container_kept=True), journaled=True)
+        links = await self._files(partial(put_back_guest_folders, plan.agent_dir, container_kept=True), journaled=True)
+        await bring_back_folders(
+            lambda path: self._docker(self.docker.bring_back, plan.old_id, plan.agent_dir, path, journaled=True), links
+        )
         await _until_admitted(
             lambda: restore_gateway_secrets(agent, plan.agent_dir, plan.old_env), SlotsBusyError, journaled=True
         )

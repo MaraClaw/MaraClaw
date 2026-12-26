@@ -9,9 +9,10 @@ and never borrows anyio's default worker threads.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 from pywhales import DockerClient
@@ -19,6 +20,7 @@ from pywhales.exceptions import NoSuchContainer, NoSuchImage
 
 from app.config import get_settings
 from app.services.agent_resource_pressure_docker import GuestInspection, inspect_guests
+from app.services.guest_folder_copies import bring_back_folder
 from app.services.guest_identity import AGENT_LABEL, GUEST_STOP_TIMEOUT_SECONDS
 from app.services.guest_image import image_repository, is_local_reference
 from app.services.guest_probe import probe_guest
@@ -132,6 +134,9 @@ class UpgradeDocker:
 
     def start(self, reference: str) -> None:
         _ = self.client.container.start(reference)
+
+    def bring_back(self, reference: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+        return bring_back_folder(self.client, reference, agent_dir, path)
 
     def set_restart(self, reference: str, policy: str) -> None:
         self.client.container.update(reference, restart=policy)

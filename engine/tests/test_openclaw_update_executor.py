@@ -203,6 +203,24 @@ async def test_an_upgrade_puts_a_folder_the_guest_linked_back_before_the_target_
     assert newest_stamp(h.agent_dir) is not None
 
 
+async def test_an_upgrade_brings_a_folder_the_guest_moved_into_its_container_back_first(h: Harness, tmp_path: Path):
+    # Given a guest whose state lives in its container, where a link leads to it.
+    write_databases(h)
+    h.docker.moved_out = tmp_path / "container"
+    h.docker.moved_out.mkdir()
+    (h.agent_dir / "state").rename(h.docker.moved_out / "state")
+    (h.agent_dir / "state").symlink_to("/home/node/state")
+    # When it is upgraded.
+    await h.executor.process(h.run.id)
+    # Then it came back from the stopped container before the target image was asked about the databases.
+    assert h.stored_run.state == "succeeded"
+    calls = [name for name, _ in h.docker.calls]
+    assert calls.index("stop") < calls.index("bring_back")
+    assert ("bring_back", "old-id:state") in h.docker.calls
+    assert h.docker.preflighted == [NEW_IMAGE]
+    assert newest_stamp(h.agent_dir) is not None
+
+
 @pytest.mark.parametrize("initial_status", ["running", "stopped"])
 async def test_success_removes_the_convergence_copies_the_new_guest_wrote(h: Harness, initial_status: str):
     # Given a replacement guest whose first start writes OpenClaw's convergence copies, and a file beside them.
