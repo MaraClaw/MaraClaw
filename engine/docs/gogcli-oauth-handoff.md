@@ -143,7 +143,7 @@ This is run through Docker exec via pywhales. It is not a shell string.
 
 ### 5. Return only the Google OAuth URL
 
-gogcli prints output. The backend extracts only a Google OAuth consent URL shaped like:
+gogcli prints `auth_url`, a tab and the consent URL, then `state_reused`. The backend extracts only a Google OAuth consent URL shaped like:
 
 ```text
 https://accounts.google.com/o/oauth2/auth?...
@@ -208,7 +208,7 @@ The backend executes this inside the running container:
 gog auth list --check --json --no-input
 ```
 
-If gogcli reports an authenticated account, the API returns safe status fields:
+The command exits 0 and lists an account even when Google refuses its refresh token, Google cannot be reached or the keyring password is wrong. The backend therefore reads `valid` on each account, and `account_hint` is the first account whose `valid` is true. gogcli does not test service accounts and lists them as valid. If one account is valid, the API returns safe status fields:
 
 ```json
 {
@@ -220,7 +220,7 @@ If gogcli reports an authenticated account, the API returns safe status fields:
 
 When this authenticated response is observed, the backend captures the encrypted gogcli data snapshot described above.
 
-If not authenticated, the response is:
+If no account is valid, the response is:
 
 ```json
 {
@@ -230,7 +230,7 @@ If not authenticated, the response is:
 }
 ```
 
-If the backend already has a stored gogcli snapshot for the agent and gogcli now reports unauthenticated, the backend marks the DB row `needs_reauth` and returns:
+If the backend already has a stored gogcli snapshot for the agent and no account is valid now, the backend marks the DB row `needs_reauth` and returns:
 
 ```json
 {
