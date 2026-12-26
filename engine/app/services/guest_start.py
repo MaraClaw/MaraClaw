@@ -41,6 +41,7 @@ from app.services.guest_identity import (
 from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
+from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.llm.router import load_agent_model_bundle
 from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_keys import restore_gateway_secrets
@@ -327,6 +328,10 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     )
                     if limits_differ(host_config, target):
                         await _apply_limits(client, agent, guest.id, target)
+                if resume:
+                    await GUEST_CONFIG_LANE.run(
+                        partial(set_unreadable_config_aside, manager._agent_dir(agent.id) / "openclaw.json")
+                    )
                 await restore_existing_guest(manager, agent, running=not resume)
                 agent.container_id = guest.id
                 port = next(

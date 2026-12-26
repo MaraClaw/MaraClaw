@@ -1,8 +1,7 @@
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Literal, assert_never
+from typing import Literal
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -15,8 +14,7 @@ from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
 from app.services import agent_manager as module
-from app.services.agent_manager import AgentManager, guest_container_name
-from app.services.guest_admission import GuestStartPreflightError
+from app.services.agent_manager import AgentManager
 from app.services.guest_resource_config import preserve_guest_resources
 from test_agent_manager_openclaw_config import SKILL_WORKSHOP_PINNED, RecordingDockerClient
 
@@ -480,39 +478,35 @@ async def test_skill_workshop_is_pinned_off_beside_the_knowledge_selection(
     assert stored["meta"] == {"lastTouchedVersion": "2026.12.1", "migrations": {"skillWorkshopPlugin": True}}
 
 
-@pytest.mark.parametrize("writer", ["refresh", "recreate"])
-@pytest.mark.parametrize(
-    "text", ["{broken", "[]", '{"skills":{"entries":[]}}', '{"agents":[]}', '{"agents":{"entries":{"main":[]}}}']
-)
-async def test_corrupt_guest_resource_config_is_not_overwritten(guest: Guest, writer: Writer, text: str) -> None:
+CORRUPT = ["{broken", "[]", '{"skills":{"entries":[]}}', '{"agents":[]}', '{"agents":{"entries":{"main":[]}}}']
+
+
+@pytest.mark.parametrize("text", CORRUPT)
+def test_the_corrupt_config_of_a_running_guest_is_not_overwritten(guest: Guest, text: str) -> None:
     # Given
     guest.path.write_text(text, encoding="utf-8")
     guest.agent.status = AgentStatus.RUNNING
     guest.agent.container_id = "old-guest"
-    guest.agent.container_port = 19876
-    old_guest = SimpleNamespace(
-        id="old-guest",
-        name=guest_container_name(guest.agent.id),
-        config=SimpleNamespace(labels={"maraclaw.agent_id": str(guest.agent.id)}),
-        host_config=SimpleNamespace(port_bindings={}),
-    )
-    guest.docker.container.inspect_result = old_guest
-    match writer:
-        case "refresh":
-            expected_error = ValidationError
-        case "recreate":
-            expected_error = GuestStartPreflightError
-        case unreachable:
-            assert_never(unreachable)
 
     # When
-    with pytest.raises(expected_error):
-        await rewrite(guest, writer)
+    with pytest.raises(ValidationError):
+        _ = guest.manager.write_guest_config(guest.agent, primary=None)
 
     # Then
+    assert list(guest.path.parent.glob(".maraclaw-displaced-*")) == []
     assert guest.path.read_text(encoding="utf-8") == text
-    assert (guest.agent.status, guest.agent.container_id, guest.agent.container_port) == ("running", "old-guest", 19876)
-    assert guest.docker.container.stop_calls == []
-    assert guest.docker.container.remove_calls == []
-    assert guest.docker.run_args is None
-    assert guest.docker.container.inspect_result is old_guest
+
+
+@pytest.mark.parametrize("text", CORRUPT)
+async def test_a_new_guest_keeps_its_corrupt_config_beside_a_new_one(guest: Guest, text: str) -> None:
+    # Given
+    guest.path.write_text(text, encoding="utf-8")
+
+    # When
+    await rewrite(guest, "recreate")
+
+    # Then
+    assert guest.docker.run_args is not None
+    assert "agents" in json_loads_object(guest.path.read_text(encoding="utf-8"))
+    (aside,) = guest.path.parent.glob(".maraclaw-displaced-*-openclaw.json")
+    assert aside.read_text(encoding="utf-8") == text

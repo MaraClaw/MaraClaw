@@ -77,7 +77,12 @@ from app.services.guest_providers import (
     guest_provider_placeholder,
     resolve_guest_endpoints,
 )
-from app.services.guest_resource_config import has_guest_config, preserve_guest_resources, stored_guest_config
+from app.services.guest_resource_config import (
+    has_guest_config,
+    preserve_guest_resources,
+    set_unreadable_config_aside,
+    stored_guest_config,
+)
 from app.services.llm import get_model_api_key
 from app.services.llm.reasoning import guest_thinking_level
 from app.services.openclaw_gateway_config import (
@@ -1451,11 +1456,14 @@ class AgentManager:
 
     def _rehearse_guest_state(self, agent: AgentRecord, models: _GuestModels) -> None:
         """Run the failure-prone state steps in a scratch tree so preparation errors never reach the live one."""
-        live_config = stored_guest_config(self._agent_dir(agent.id) / "openclaw.json")
+        live_config = None
+        with suppress(StorageReadLimitExceededError):  # the start begins a new one in place of it
+            live_config = stored_guest_config(self._agent_dir(agent.id) / "openclaw.json")
         with tempfile.TemporaryDirectory(prefix="maraclaw-guest-stage-") as scratch:
             stage = Path(scratch)
             if live_config is not None:
                 _ = (stage / "openclaw.json").write_bytes(live_config)
+                set_unreadable_config_aside(stage / "openclaw.json")
             config = self._generate_openclaw_config(
                 agent,
                 models.primary,
@@ -1514,8 +1522,8 @@ class AgentManager:
         return await GUEST_CONFIG_LANE.run(partial(self._prepare_guest_state, agent, models, agent_dir))
 
     def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> bool:
-        """Write the config of a guest about to start. True when it replaced a link or a folder, so it lacks the
-        MCP servers."""
+        """Write the config of a guest about to start. True when it had none the engine could read, so the new one lacks
+        the MCP servers."""
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             config = self._generate_openclaw_config(
@@ -1523,9 +1531,10 @@ class AgentManager:
             )
             agent_dir.mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
-            blocked = guest_file_blocked(agent_dir, path.name)
+            set_unreadable_config_aside(path)
+            is_new = not has_guest_config(path)
             self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
-            return blocked
+            return is_new
 
     def _prepare_guest_state(
         self, agent: AgentRecord, models: _GuestModels, agent_dir: Path

@@ -168,6 +168,29 @@ async def test_a_link_at_the_key_file_neither_stops_a_start_nor_gives_the_guest_
     assert outside.read_text(encoding="utf-8") == "not a guest credential"
 
 
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_a_guest_whose_config_the_engine_cannot_read_starts_with_a_new_one(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], recreated: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent = stopped_guest
+    if recreated:
+        del docker.guests["old"].config.env[-2]
+    saved: JsonObject = {"transport": "sse", "url": "https://mcp.invalid/sse"}
+    record = encrypted_record(agent.id, "saved", saved)
+    monkeypatch.setattr(agent_mcp_server_dao, "list_for_agent", AsyncMock(return_value=[record]))
+    directory = manager._agent_dir(agent.id)
+    _ = (directory / "openclaw.json").write_text('{"gateway": {}, // my own note\n}', encoding="utf-8")
+
+    assert await manager.start_container(agent) == ("created-1" if recreated else "old")
+
+    assert agent.status == AgentStatus.RUNNING
+    config = agent_mcp_config.read_config(directory / "openclaw.json")
+    assert "agents" in config
+    assert agent_mcp_config.config_servers(config) == {"saved": saved}
+    (aside,) = directory.glob(".maraclaw-displaced-*-openclaw.json")
+    assert "my own note" in aside.read_text(encoding="utf-8")
+
+
 async def test_missing_environment_preserves_original_when_preflight_fails(
     stopped_guest: tuple[AgentManager, Docker, AgentRecord],
 ) -> None:

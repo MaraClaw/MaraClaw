@@ -1,5 +1,6 @@
 """The engine writes and reads an agent's folder beside its guest, so a link the guest plants there leads nowhere."""
 
+import errno
 import json
 import os
 from collections.abc import Callable
@@ -11,7 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.records.agent import AgentRecord
-from app.services import agent_mcp_sync
+from app.services import agent_mcp_sync, guest_resource_config
 from app.services.agent_manager import _GuestModels, agent_manager
 from app.services.agent_tool_exec import tasks_tool
 from app.services.openclaw_gateway_config import ensure_gateway_token, prepare_native_gateway_files
@@ -199,6 +200,83 @@ async def test_a_resumed_guest_without_saved_mcp_servers_gets_its_config_back(
 
     assert (mine / "openclaw.json").is_symlink() is False
     assert (mine / "openclaw.json").is_file()
+
+
+UNREADABLE = {
+    "comment": b'{"gateway": {}, // OpenClaw reads this\n}',
+    "cut-short": b'{"mcp": {"servers": ',
+    "empty": b"",
+    "not-text": b"\xff\xfe{}",
+    "list": b"[]",
+    "server-that-is-no-object": b'{"mcp": {"servers": {"a": 3}}}',
+    "not-a-number": b'{"plugins": {"slots": {"x": NaN}}}',
+    "endless-number-the-platform-replaces": b'{"gateway": {"port": 1e999}}',
+    "too-large": b"{" + b" " * 65536 + b"}",
+}
+
+
+@pytest.fixture(params=UNREADABLE)
+def unreadable(mine: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> bytes:
+    """What the guest wrote at the config's place, which the engine cannot read."""
+    if request.param == "too-large":
+        monkeypatch.setattr(guest_resource_config, "_MAX_CONFIG_BYTES", 65536)
+    _ = (mine / "openclaw.json").write_bytes(UNREADABLE[request.param])
+    return UNREADABLE[request.param]
+
+
+def displaced(mine: Path) -> list[bytes]:
+    return [content for name, content in files(mine).items() if name.startswith(".maraclaw-displaced-")]
+
+
+def test_a_new_guest_gets_a_new_config_in_place_of_one_the_engine_cannot_read(mine: Path, unreadable: bytes):
+    agent_manager._rehearse_guest_state(GUEST, _GuestModels(OPUS, None))
+    assert files(mine) == {"openclaw.json": unreadable}
+
+    lacks_servers = agent_manager._install_guest_config(GUEST, _GuestModels(OPUS, None), mine)
+
+    assert lacks_servers
+    assert json.loads(files(mine)["openclaw.json"])["agents"]["defaults"]["model"]["primary"] == "anthropic/opus"
+    assert displaced(mine) == [unreadable]
+
+
+@pytest.mark.parametrize("saved", [{}, {"saved": {"url": "https://saved.test/sse", "transport": "sse"}}])
+async def test_a_resumed_guest_gets_a_new_config_in_place_of_one_the_engine_cannot_read(
+    mine: Path, unreadable: bytes, monkeypatch: pytest.MonkeyPatch, saved: dict[str, object]
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value=saved))
+
+    guest_resource_config.set_unreadable_config_aside(mine / "openclaw.json")
+    await agent_mcp_sync.restore_existing_guest(agent_manager, GUEST)
+
+    assert json.loads(files(mine)["openclaw.json"]).get("mcp", {}).get("servers", {}) == saved
+    assert displaced(mine) == [unreadable]
+
+
+@pytest.mark.parametrize("running", [True, False])
+async def test_a_config_is_not_taken_from_a_guest_that_may_be_writing_it(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, running: bool
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"mine": None}))
+    _ = (mine / "openclaw.json").write_bytes(UNREADABLE["cut-short"])
+
+    with pytest.raises(HTTPException, match="mcp_config_invalid"):
+        await agent_mcp_sync.restore_existing_guest(agent_manager, GUEST, running=running)
+
+    assert files(mine) == {"openclaw.json": UNREADABLE["cut-short"]}
+
+
+def test_a_config_the_disk_does_not_give_stays_where_it_is(mine: Path, monkeypatch: pytest.MonkeyPatch):
+    _ = (mine / "openclaw.json").write_text("{}")
+
+    def fail(_root: Path, _name: str, _limit: int) -> bytes:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(guest_resource_config, "read_guest_file", fail)
+
+    with pytest.raises(OSError, match="Input/output error"):
+        guest_resource_config.set_unreadable_config_aside(mine / "openclaw.json")
+
+    assert files(mine) == {"openclaw.json": b"{}"}
 
 
 @pytest.mark.parametrize(
