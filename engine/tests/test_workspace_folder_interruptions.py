@@ -420,3 +420,28 @@ async def test_a_file_storage_stops_deleting_keeps_its_text_in_the_history(
     assert effects.operations == [(SOURCE, operation) for operation in recorded]
     assert [row["before_content"] for row in effects.revisions] == ["last words" for _ in recorded]
     assert effects.invalidated == [(SOURCE,)]
+
+
+@pytest.mark.parametrize(
+    ("lands", "stays_down", "recorded", "said"),
+    [
+        (1, False, ["move_source"], "Moved"),
+        (0, False, [], "it is still there"),
+        (1, True, ["move_source_unconfirmed"], "Check both files before trying again"),
+    ],
+)
+async def test_what_became_of_a_moved_files_source_is_recorded_when_storage_stops_removing_it(
+    workspace: Build, effects: Effects, lands: int, stays_down: bool, recorded: list[str], said: str
+):
+    agent_id, storage = workspace({SOURCE: b"the draft"}, ("delete", 1))
+    storage.lands, storage.stays_down = lands, stays_down
+
+    result = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
+
+    assert (result.ok, said in result.message) == (recorded == ["move_source"], True)
+    assert effects.operations == [
+        *((SOURCE, operation) for operation in recorded),
+        (DESTINATION, "move_destination"),
+    ]
+    assert [row["before_content"] for row in effects.revisions] == [*("the draft" for _ in recorded), None]
+    assert effects.invalidated == [(SOURCE, DESTINATION)]

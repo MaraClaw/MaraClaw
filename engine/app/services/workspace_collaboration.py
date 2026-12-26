@@ -476,7 +476,7 @@ async def move_workspace_path(
                 await record_revision(
                     agent_id=agent_id,
                     path=source_normalized,
-                    operation="move_source",
+                    operation=published.source.operation,
                     actor_type=actor_type,
                     actor_id=actor_id,
                     before_content=published.source_before.text,
@@ -484,7 +484,7 @@ async def move_workspace_path(
                     session_id=session_id,
                     content_omitted=published.source_before.omitted,
                 )
-                if published.source in (SourceFate.REMOVED, SourceFate.COPY_STAYED)
+                if published.source.operation is not None
                 else None
             )
             destination_revision = await record_revision(
@@ -512,10 +512,13 @@ async def move_workspace_path(
                         f"storage did not confirm that {source_normalized} was removed. "
                         "Check both files before trying again"
                     )
+                case SourceFate.KEPT:
+                    left = f"storage did not confirm that {source_normalized} was removed, and it is still there"
                 case _:
                     assert_never(published.source)
             if left:
-                cause = "Storage failed" if published.source is SourceFate.UNCONFIRMED else "Conflict detected"
+                stopped = published.source in (SourceFate.UNCONFIRMED, SourceFate.KEPT)
+                cause = "Storage failed" if stopped else "Conflict detected"
                 failure = WorkspaceWriteResult(
                     False,
                     source_normalized,
@@ -556,12 +559,24 @@ class ResolvedMove:
 
 
 class SourceFate(Enum):
-    """What became of a moved file's source after its copy was published."""
+    """What became of a moved file's source after its copy was published: ``KEPT`` is one storage failed to remove."""
 
     REMOVED = auto()
     COPY_STAYED = auto()
     CHANGED = auto()
     UNCONFIRMED = auto()
+    KEPT = auto()
+
+    @property
+    def operation(self) -> str | None:
+        """The revision this leaves at the source; ``None`` when the move did not take the file away."""
+        match self:
+            case SourceFate.REMOVED | SourceFate.COPY_STAYED:
+                return "move_source"
+            case SourceFate.UNCONFIRMED:
+                return "move_source_unconfirmed"
+            case SourceFate.CHANGED | SourceFate.KEPT:
+                return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -610,6 +625,7 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     # The copy holds the source's bytes, so its text is taken here: a read that fails after the move would report a
     # finished move as failed, with nothing recorded.
     destination_after = await read_revision_text(storage, move.source_key, stored_as=move.destination_key)
+    listed = await _listed_file(storage, move.source_key)
     request = CopyRequest(source_version, move.destination_key, destination_version)
     copied = (await storage.copy_batch_if_match([request]))[move.source_key]
     if not copied.ok:
@@ -621,7 +637,11 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     except Exception as error:
         # The destination is published by now, so the caller still records what it held before.
         logger.error(f"Move left {move.source_key} unsettled: {type(error).__name__}: {error}")
-        source = SourceFate.UNCONFIRMED
+        gone = await _learnt_after_failure(move.source_key, storage.gone_among([listed]))
+        if gone is None:
+            source = SourceFate.UNCONFIRMED
+        else:
+            source = SourceFate.REMOVED if move.source_key in gone else SourceFate.KEPT
     else:
         source = (
             SourceFate.REMOVED if removed.ok else SourceFate.COPY_STAYED if removed.copy_stayed else SourceFate.CHANGED

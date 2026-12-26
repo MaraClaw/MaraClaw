@@ -230,6 +230,24 @@ async def test_a_delete_storage_stopped_is_recorded_for_what_storage_held_not_fo
     assert effects.operations == [(NOTES, operation) for operation in recorded]
 
 
+async def test_a_moved_file_only_the_guest_holds_is_not_recorded_as_gone_while_it_is_still_there(
+    build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch
+):
+    world = await build(NOTES, ELSEWHERE)
+    _ = world.primary.files.pop(f"{world.agent_id}/{NOTES}")
+
+    async def stop(_versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+        raise OSError("storage stopped answering")
+
+    monkeypatch.setattr(world.primary, "delete_batch_if_match", stop)
+
+    result = await world.move(NOTES, ELSEWHERE, overwrite=True)
+
+    assert (result.ok, "it is still there" in result.message) == (False, True)
+    assert ((world.guest / NOTES).is_file(), world.stored) == (True, [ELSEWHERE])
+    assert effects.operations == [(ELSEWHERE, "move_destination")]
+
+
 async def test_a_file_a_tool_deletes_leaves_the_caches_when_only_its_guest_copy_stays(
     build: Callable[..., Awaitable[World]], effects: Effects
 ):
