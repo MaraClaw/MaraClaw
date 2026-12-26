@@ -554,8 +554,11 @@ const result = early ?? await new Promise((resolve) => {
       const text = typeof body.text === "string" ? body.text.trim() : "";
       // The gateway ends a question at `timeoutMs` in the words of any other failure; only the time tells them apart.
       const expired = performance.now() - sideAt >= request.timeoutSeconds * 1000;
-      if (body.isError === true) finish(sideAnswer("failed", text, expired ? "total_timeout" : "side_failed"));
-      else finish(text ? sideAnswer("answered", text, null) : sideAnswer("failed", "", "side_empty"));
+      // Since OpenClaw 2026.12.21, for a chat that leaves no room for the question: asking again cannot help.
+      const tooLarge = text.includes("too large for the side question");
+      if (body.isError === true) {
+        finish(sideAnswer("failed", text, expired ? "total_timeout" : tooLarge ? "side_chat_too_large" : "side_failed"));
+      } else finish(text ? sideAnswer("answered", text, null) : sideAnswer("failed", "", "side_empty"));
     } else if (frame.event === "chat" && ["final", "error", "aborted"].includes(body.state)) {
       finish(sideAnswer("failed", String(body.errorMessage ?? ""), "side_unanswered"));
     }
