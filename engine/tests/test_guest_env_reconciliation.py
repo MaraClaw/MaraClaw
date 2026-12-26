@@ -1,5 +1,6 @@
 """Starts reconcile missing managed variables without replacing current or unverified guests."""
 
+import hashlib
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -10,6 +11,7 @@ from pywhales.components.container.models import ContainerConfig, Mount
 
 from app.core.domain.agents import AgentStatus
 from app.core.json_types import JsonObject
+from app.dao.agent_dao import agent_dao
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
 from app.services import agent_manager as module, agent_materialize, agent_mcp_config
@@ -180,3 +182,43 @@ async def test_missing_environment_preserves_original_when_preflight_fails(
     assert agent.container_id == "old"
     assert docker.guests["old"].state.status == "exited"
     assert docker.removed == docker.runs == []
+
+
+KEY = "oc-the-key-of-this-agent"
+TOKEN = "old-test-token"
+
+
+@pytest.fixture
+def keyed_guest(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch
+) -> tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]]:
+    """A stopped guest with its key, and the writes to its database row."""
+    manager, docker, agent = stopped_guest
+    agent.api_key_hash = hashlib.sha256(KEY.encode()).hexdigest()
+    docker.guests["old"].config.env.append(f"MARACLAW_GATEWAY_API_KEY={KEY}")
+    directory = manager._agent_dir(agent.id)
+    _ = (directory / ".maraclaw-gateway-key").write_text(KEY, encoding="utf-8")
+    _ = (directory / ".openclaw-gateway-token").write_text(TOKEN, encoding="utf-8")
+    writes: list[dict[str, object]] = []
+
+    async def update(*, db_obj: AgentRecord, obj_in: dict[str, object]) -> AgentRecord:
+        writes.append(obj_in)
+        return db_obj
+
+    monkeypatch.setattr(agent_dao, "update", update)
+    return manager, docker, agent, writes
+
+
+async def test_a_regenerated_key_reaches_a_guest_that_is_stopped_and_started(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+) -> None:
+    manager, docker, agent, writes = keyed_guest
+    agent.api_key_hash = hashlib.sha256(b"oc-regenerated").hexdigest()
+    _ = (manager._agent_dir(agent.id) / ".maraclaw-gateway-key").write_text("oc-regenerated", encoding="utf-8")
+
+    assert await manager.start_container(agent) == "created-1"
+
+    envs = docker.runs[0]["envs"]
+    assert isinstance(envs, dict)
+    assert envs["MARACLAW_GATEWAY_API_KEY"] == "oc-regenerated"
+    assert writes == []

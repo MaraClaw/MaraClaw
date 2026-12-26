@@ -1,5 +1,6 @@
 """Engine-managed Docker environment for OpenClaw guest creation and restart checks."""
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Final
 from uuid import UUID
@@ -49,7 +50,19 @@ def guest_environment(
     return env, gogcli_mounts
 
 
+def environment_values(configured: Iterable[str]) -> dict[str, str]:
+    """The variables a container was created with; a bare name in it is no variable."""
+    return {name: value for name, equals, value in (entry.partition("=") for entry in configured) if equals}
+
+
 def guest_environment_missing(desired: dict[str, str], configured: list[str] | None) -> bool:
-    """Detect absent keys, not changed values; credentials are never compared or logged."""
-    present = {entry.partition("=")[0] for entry in configured or [] if "=" in entry}
-    return GATEWAY_AUTH_ENV not in present or not desired.keys() <= present
+    """Whether a container lacks a variable, or holds a gateway key that has been replaced since it was created.
+
+    No other changed value counts, and none is logged.
+    """
+    present = environment_values(configured or [])
+    return (
+        GATEWAY_AUTH_ENV not in present
+        or not desired.keys() <= present.keys()
+        or (GATEWAY_KEY_ENV in desired and desired[GATEWAY_KEY_ENV] != present[GATEWAY_KEY_ENV])
+    )
