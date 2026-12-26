@@ -291,11 +291,15 @@ agent's directory, and it does not let one block the agent:
   `agents/main/agent`, `state`, `gogcli`, `gogcli/data`). They are put back only at the next
   start, resume or company transfer, while no guest runs. A folder the agent had moved elsewhere
   in its own directory, leaving a link to it, is moved back with its contents. Any other link is
-  removed, except when the same container is resumed: what the link leads to can be inside that
-  container, so it stays until the container is replaced. A file is moved aside like the folder
-  above. When a file or a link out of the directory had taken the place of `workspace` in S3
-  mode, the [mirror](workspace-mirror.md) restores the files from storage instead of deleting
-  them there.
+  removed. What a link leads to can be inside the guest's container, though, so while the stopped
+  container still exists (a resume, a recreation, an upgrade) the engine first copies that folder
+  back into the agent's directory with `docker cp`. The copy may take 3 GiB and 5 minutes and must
+  leave the host its [disk headroom](agent-state-snapshots.md#host-disk-headroom). When it fails, or
+  the link leads to the whole file system, the engine logs `[GuestFolders] could not bring` and the
+  link stays until the container is replaced; an upgrade then usually rolls back. A file is moved
+  aside like the folder above. When a file or a link out of the directory had taken the place of
+  `workspace` in S3 mode, the [mirror](workspace-mirror.md) restores the files from storage instead
+  of deleting them there.
 - **Rights.** The guest runs as the engine's user, so it can take the engine's rights on its own
   files away. At the next start, upgrade or company transfer the engine gets them back on the
   folders above, on `openclaw.json` and on both databases.
