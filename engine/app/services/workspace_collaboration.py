@@ -40,6 +40,8 @@ PROTECTED_WORKSPACE_FILES = frozenset({TASKS_SNAPSHOT_FILE, "soul.md"})
 MAX_REVISION_TEXT_BYTES = 512 * 1024
 _COPY_STAYED = "the agent's own copy changed or could not be removed, and is still there"
 MAX_NAMED_REJECTED_PATHS = 50
+# Operations that are recorded even when neither side of the change has any text.
+_RECORDED_WITHOUT_TEXT = frozenset({"delete", "delete_unconfirmed", "move_source", "move_destination"})
 BINARY_REVISION_EXTENSIONS = {
     ".7z",
     ".avif",
@@ -175,7 +177,7 @@ async def record_revision(
     after_content = after_content.replace("\x00", "") if after_content is not None else None
     before = before_content or ""
     after = after_content or ""
-    if before == after and operation not in {"delete", "move_source", "move_destination"} and not content_omitted:
+    if before == after and operation not in _RECORDED_WITHOUT_TEXT and not content_omitted:
         return None
 
     group_key = None
@@ -336,7 +338,7 @@ async def delete_workspace_file(
     if tree is not None:
         revision = await _record_each_file(
             agent_id,
-            [(key.removeprefix(f"{agent_id}/"), "delete") for key in tree.done],
+            _delete_entries(agent_id, tree),
             actor_type=actor_type,
             actor_id=actor_id,
             session_id=session_id,
@@ -456,19 +458,9 @@ async def move_workspace_path(
             return outcome
         case TreeOutcome(error=error) as tree:
             failure = tree_failure(agent_id, "moving", source_normalized, tree)
-            source_prefix = f"{agent_id}/{source_normalized}/"
-            entries: list[tuple[str, str]] = []
-            for key in tree.done:
-                rel = key.removeprefix(source_prefix)
-                entries.append((f"{source_normalized}/{rel}", "move_source"))
-                entries.append((f"{destination_normalized}/{rel}", "move_destination"))
-            entries.extend(
-                (f"{destination_normalized}/{key.removeprefix(source_prefix)}", "move_destination")
-                for key in tree.copied
-            )
             revision = await _record_each_file(
                 agent_id,
-                entries,
+                _move_entries(agent_id, source_normalized, destination_normalized, tree),
                 actor_type=actor_type,
                 actor_id=actor_id,
                 session_id=session_id,
@@ -668,15 +660,44 @@ class TreeOutcome:
     ``copied`` files are at a move's destination although their source is not in ``done``. ``unreached`` files were not
     attempted because the workspace lock was lost; it is ``None`` when the lock held to the end. ``error`` is the
     storage failure that ended the operation. The batch it hit may have landed in part, so storage is asked what
-    became of it; when it cannot say, that batch is in neither list. The caller records what is known, drops its
-    caches and then raises the error.
+    became of it. When it cannot say, a delete's files are in ``unconfirmed`` (a move's are in ``copied`` too) and a
+    copy's are in ``copies_unconfirmed``. The caller records all of these, drops its caches and then raises the error.
     """
 
     done: list[str]
     rejected: list[str]
     copied: list[str] = field(default_factory=list)
+    unconfirmed: list[str] = field(default_factory=list)
+    copies_unconfirmed: list[str] = field(default_factory=list)
     unreached: int | None = None
     error: Exception | None = None
+
+
+def _delete_entries(agent_id: uuid.UUID, tree: TreeOutcome) -> list[tuple[str, str]]:
+    """The (path, operation) of each file a delete removed, and of each it may have removed."""
+    prefix = f"{agent_id}/"
+    return [
+        (key.removeprefix(prefix), operation)
+        for keys, operation in ((tree.done, "delete"), (tree.unconfirmed, "delete_unconfirmed"))
+        for key in keys
+    ]
+
+
+def _move_entries(agent_id: uuid.UUID, source: str, destination: str, tree: TreeOutcome) -> list[tuple[str, str]]:
+    """The (path, operation) of each end of a moved file, and of each end storage could not vouch for."""
+    prefix = f"{agent_id}/{source}/"
+    both_ends = [(source, "move_source"), (destination, "move_destination")]
+    return [
+        (f"{folder}/{key.removeprefix(prefix)}", operation)
+        for keys, ends in (
+            (tree.done, both_ends),
+            (tree.copied, [(destination, "move_destination")]),
+            (tree.unconfirmed, [(source, "move_source_unconfirmed")]),
+            (tree.copies_unconfirmed, [(destination, "move_destination_unconfirmed")]),
+        )
+        for key in keys
+        for folder, operation in ends
+    ]
 
 
 def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutcome) -> WorkspaceWriteResult | None:
@@ -718,7 +739,10 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
             results = await storage.delete_batch_if_match(chunk)
         except Exception as error:
             gone = await _learnt_after_failure(root_key, storage.gone_among(chunk))
-            outcome.done.extend(version.key for version in chunk if version.key in gone)
+            if gone is None:
+                outcome.unconfirmed.extend(version.key for version in chunk)
+            else:
+                outcome.done.extend(version.key for version in chunk if version.key in gone)
             return _stopped("deleting", root_key, replace(outcome, error=error))
         _settle_deletes(outcome, results)
     return outcome
@@ -750,15 +774,21 @@ async def _move_storage_tree(
         except Exception as error:
             destinations = listed_files(storage, [request.destination_key for request in requests])
             held = await _learnt_after_failure(move.destination_key, destinations)
-            outcome.copied.extend(request.source.key for request in requests if request.destination_key in held)
+            if held is None:
+                outcome.copies_unconfirmed.extend(version.key for version in chunk)
+            else:
+                outcome.copied.extend(request.source.key for request in requests if request.destination_key in held)
             return _stopped("moving", move.source_key, replace(outcome, error=error))
         landed = [version for version in chunk if copies[version.key].ok]
         try:
             deletes = await storage.delete_batch_if_match(landed) if landed else {}
         except Exception as error:
             gone = await _learnt_after_failure(move.source_key, storage.gone_among(landed))
+            if gone is None:
+                outcome.unconfirmed.extend(version.key for version in landed)
             for version in landed:
-                (outcome.done if version.key in gone else outcome.copied).append(version.key)
+                deleted = gone is not None and version.key in gone
+                (outcome.done if deleted else outcome.copied).append(version.key)
             return _stopped("moving", move.source_key, replace(outcome, error=error))
         outcome.rejected.extend(version.key for version in chunk if not copies[version.key].ok)
         _settle_deletes(outcome, deletes)
@@ -774,13 +804,13 @@ def _settle_deletes(outcome: TreeOutcome, results: Mapping[str, ConditionalWrite
             outcome.rejected.append(key)
 
 
-async def _learnt_after_failure(key: str, question: Awaitable[Container[str]]) -> Container[str]:
-    """What storage says of a batch that raised, or nothing when it cannot answer: the first error is the one to raise."""
+async def _learnt_after_failure(key: str, question: Awaitable[Container[str]]) -> Container[str] | None:
+    """What storage says of a batch that raised, or ``None`` when it cannot answer: the first error is the one to raise."""
     try:
         return await question
     except Exception as error:
         logger.error(f"Storage could not say what the failed batch did to {key}: {type(error).__name__}: {error}")
-        return ()
+        return None
 
 
 def _stopped(action: str, key: str, outcome: TreeOutcome) -> TreeOutcome:

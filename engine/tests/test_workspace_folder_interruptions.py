@@ -260,6 +260,8 @@ async def test_storage_that_cannot_say_what_landed_still_fails_with_the_first_er
     with pytest.raises(OSError, match=f"stopped answering: {call}"):
         _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
 
-    copied = [(path.replace(SOURCE, DESTINATION), "move_destination") for path in FEW] if call == "delete" else []
-    assert sorted(effects.operations) == copied
+    # The copies landed before the delete failed, so only what became of their sources is open then.
+    copies = "move_destination" if call == "delete" else "move_destination_unconfirmed"
+    sources = [(path, "move_source_unconfirmed") for path in FEW] if call == "delete" else []
+    assert sorted(effects.operations) == [(path.replace(SOURCE, DESTINATION), copies) for path in FEW] + sources
     assert effects.invalidated == [(SOURCE, DESTINATION)]
