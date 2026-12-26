@@ -198,7 +198,7 @@ async def test_a_resumed_guest_without_saved_mcp_servers_gets_its_config_back(
     await agent_mcp_sync.restore_existing_guest(agent_manager, GUEST)
 
     assert (mine / "openclaw.json").is_symlink() is False
-    assert (mine / "openclaw.json").is_file() is (what != "nothing")
+    assert (mine / "openclaw.json").is_file()
 
 
 @pytest.mark.parametrize(
