@@ -10,6 +10,7 @@ from uuid import uuid4
 from app.config import get_settings
 from app.core.json_types import JsonObject
 from app.services.service_contracts import GatewayResourceProfile, OpenClawGateway
+from app.services.storage_runtime.channel_files import drop_guest_link
 
 _ADAPTER = Path(__file__).resolve().parents[2] / "connectors" / "openclaw-dispatcher" / "gateway-rpc.mjs"
 _LEGACY_BOOTSTRAP = b"""# Bootstrap
@@ -73,7 +74,8 @@ def forget_native_retirement(agent_dir: Path) -> None:
 
 
 def ensure_gateway_token(agent_dir: Path) -> str:
-    """Reuse the Gateway token; never follow an agent-controlled symlink."""
+    """Reuse the Gateway token; a link the guest planted there is replaced by a new token, never followed."""
+    _ = drop_guest_link(agent_dir, ".openclaw-gateway-token")
     directory = _open_directory(agent_dir)
     try:
         fd = os.open(".openclaw-gateway-token", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
