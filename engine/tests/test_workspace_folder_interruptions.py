@@ -2,7 +2,8 @@
 
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from typing import override
 
 import pytest
@@ -13,7 +14,7 @@ from app.core.domain.agents import PermissionAccessLevel
 from app.dao.workspace_dao import workspace_file_revision_dao
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
-from app.services import workspace_collaboration
+from app.services import agent_context_cache, workspace_collaboration
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
     ConditionalWriteResult,
@@ -21,6 +22,7 @@ from app.services.storage_runtime.base import (
     StorageEntry,
     StorageVersion,
     WriteCondition,
+    content_hash_bytes,
 )
 from app.services.workspace_collaboration import WorkspaceWriteResult
 from app.services.workspace_locking import WorkspaceLockLostError
@@ -42,6 +44,7 @@ class StoppingStorage(MemoryStorageBackend):
         self.stops = stops
         self.lands = 0
         self.stays_down = False
+        self.tags_by_content = False
         self.seen: list[str] = []
 
     def _answer(self, call: str) -> None:
@@ -82,6 +85,15 @@ class StoppingStorage(MemoryStorageBackend):
             _ = await super().delete_if_match(key, condition=condition)
         self._answer("delete_file")
         return await super().delete_if_match(key, condition=condition)
+
+    @override
+    async def get_version(self, key: str) -> StorageVersion:
+        self._answer("version")
+        version = await super().get_version(key)
+        if version.exists and self.tags_by_content:
+            # As S3 does without versioning: the same bytes written again carry the same tag.
+            return replace(version, version_id="", etag=content_hash_bytes(self.files[key]), content_hash="")
+        return version
 
 
 type Build = Callable[[dict[str, bytes], tuple[str, int]], tuple[uuid.UUID, StoppingStorage]]
@@ -423,6 +435,66 @@ async def test_a_file_storage_stops_deleting_keeps_its_text_in_the_history(
 
 
 @pytest.mark.parametrize(
+    ("old", "lands", "stays_down", "recorded"),
+    [
+        (None, 1, False, ["move_destination"]),
+        (None, 0, False, []),
+        (None, 1, True, ["move_destination_unconfirmed"]),
+        ("yesterday's", 1, False, ["move_destination"]),
+        ("yesterday's", 0, False, []),
+        # The very bytes the move writes: only the version tells whether it wrote them again.
+        ("the draft", 1, False, ["move_destination"]),
+        ("the draft", 0, False, []),
+    ],
+)
+async def test_a_file_storage_stops_copying_is_recorded_where_its_copy_landed(
+    workspace: Build, effects: Effects, old: str | None, lands: int, stays_down: bool, recorded: list[str]
+):
+    held = {SOURCE: b"the draft"} | ({} if old is None else {DESTINATION: old.encode()})
+    agent_id, storage = workspace(held, ("copy", 1))
+    storage.lands, storage.stays_down = lands, stays_down
+
+    with pytest.raises(OSError, match="stopped answering: copy"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=True)
+
+    assert storage.files[f"{agent_id}/{SOURCE}"] == b"the draft"
+    assert [
+        (row["path"], row["operation"], row["before_content"], row["after_content"]) for row in effects.revisions
+    ] == [(DESTINATION, operation, old, "the draft") for operation in recorded]
+    assert effects.invalidated == [(SOURCE, DESTINATION)]
+
+
+@pytest.mark.parametrize(
+    ("old", "rival", "name"),
+    [
+        ("our draft.", None, DESTINATION),
+        ("old", b"their own file", DESTINATION),
+        ("old", b"their note", DESTINATION),
+        ("old", b"their picture", f"{DESTINATION}.png"),
+    ],
+    ids=["same bytes", "another size", "same size", "binary"],
+)
+async def test_a_copy_that_cannot_be_told_from_another_file_is_recorded_as_unconfirmed(
+    workspace: Build, effects: Effects, monkeypatch: pytest.MonkeyPatch, old: str, rival: bytes | None, name: str
+):
+    agent_id, storage = workspace({SOURCE: b"our draft.", name: old.encode()}, ("", 0))
+    # Without a rival the old file holds the draft's own bytes, in a store whose version says no more than that.
+    storage.tags_by_content = rival is None
+
+    async def stop(copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
+        if rival is not None:
+            await storage.write_bytes(copies[0].destination_key, rival)
+        raise OSError("storage stopped answering: copy")
+
+    monkeypatch.setattr(storage, "copy_batch_if_match", stop)
+
+    with pytest.raises(OSError, match="stopped answering: copy"):
+        _ = await move(agent_id, SOURCE, name, overwrite=True)
+
+    assert effects.operations == [(name, "move_destination_unconfirmed")]
+
+
+@pytest.mark.parametrize(
     ("lands", "stays_down", "recorded", "said"),
     [
         (1, False, ["move_source"], "Moved"),
@@ -445,3 +517,32 @@ async def test_what_became_of_a_moved_files_source_is_recorded_when_storage_stop
     ]
     assert [row["before_content"] for row in effects.revisions] == [*("the draft" for _ in recorded), None]
     assert effects.invalidated == [(SOURCE, DESTINATION)]
+
+
+@pytest.mark.parametrize(
+    ("call", "stored"),
+    [
+        ("copy", [(DESTINATION, "move_destination_unconfirmed")]),
+        ("delete", [(SOURCE, "move_source_unconfirmed")]),
+    ],
+)
+async def test_an_empty_file_storage_cannot_speak_for_reaches_the_table(
+    workspace: Build, monkeypatch: pytest.MonkeyPatch, call: str, stored: list[tuple[str, str]]
+):
+    agent_id, storage = workspace({SOURCE: b""}, (call, 1))
+    storage.stays_down = True
+    rows: list[tuple[object, object]] = []
+
+    async def create(*, obj_in: Mapping[str, object]) -> None:
+        rows.append((obj_in["path"], obj_in["operation"]))
+
+    async def invalidate(*_: object) -> None:
+        return None
+
+    monkeypatch.setattr(workspace_file_revision_dao, "create", create)
+    monkeypatch.setattr(agent_context_cache, "invalidate_for_workspace_paths", invalidate)
+
+    with suppress(OSError):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
+
+    assert [row for row in rows if row[1] != "move_destination"] == stored

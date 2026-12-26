@@ -247,17 +247,30 @@ async def test_a_copy_that_may_have_landed_keeps_the_destination_charged_and_blo
     assert (again.ok, again.destination_conflict, world.s3.state.count("COPY", report)) == (False, True, 1)
 
 
-async def test_a_move_whose_copy_may_have_landed_reports_nothing_and_loses_nothing(quota_world: StorageWorld):
+@pytest.mark.parametrize(
+    ("fault", "old", "recorded"),
+    [
+        ("reject_500", b"r" * 100, []),
+        ("apply_then_500", b"r" * 100, [(REPORT, "move_destination")]),
+        # The ETag names the bytes, so nothing tells whether the report's own bytes were written over it again.
+        ("apply_then_500", b"d" * 300, [(REPORT, "move_destination_unconfirmed")]),
+    ],
+    ids=["not landed", "landed", "same bytes"],
+)
+async def test_a_move_whose_copy_may_have_landed_records_what_storage_holds_and_loses_nothing(
+    quota_world: StorageWorld, fault: PutFault, old: bytes, recorded: list[tuple[str, str]]
+):
     world = quota_world
     world.scale(LIMIT, CEILING)
-    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=b"r" * 100)
-    world.s3.state.put_faults[report] = "reject_500"
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=old)
+    world.s3.state.put_faults[report] = fault
 
     with pytest.raises(StorageKeyPendingError):
         _ = await world.move(agent, DRAFT, REPORT, overwrite=True)
 
-    assert (world.stored(report), world.stored(draft), await world.usage(agent)) == (b"r" * 100, b"d" * 300, 600)
-    assert (await world.revisions(agent), world.invalidated) == ([], [])
+    held = old if fault == "reject_500" else b"d" * 300
+    assert (world.stored(report), world.stored(draft), await world.usage(agent)) == (held, b"d" * 300, 600)
+    assert (await world.revisions(agent), world.invalidated) == (recorded, [(DRAFT, REPORT)])
 
 
 class ImpatientBackend(ManagedS3StorageBackend):

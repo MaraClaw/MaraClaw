@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Awaitable, Container, Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -487,18 +487,23 @@ async def move_workspace_path(
                 if published.source.operation is not None
                 else None
             )
-            destination_revision = await record_revision(
-                agent_id=agent_id,
-                path=destination_normalized,
-                operation="move_destination",
-                actor_type=actor_type,
-                actor_id=actor_id,
-                before_content=published.destination_before.text,
-                after_content=published.destination_after.text,
-                session_id=session_id,
-                content_omitted=published.destination_before.omitted or published.destination_after.omitted,
+            destination_revision = (
+                await record_revision(
+                    agent_id=agent_id,
+                    path=destination_normalized,
+                    operation="move_destination" if published.landed else "move_destination_unconfirmed",
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    before_content=published.destination_before.text,
+                    after_content=published.destination_after.text,
+                    session_id=session_id,
+                    content_omitted=published.destination_before.omitted or published.destination_after.omitted,
+                )
+                if published.landed is not False
+                else None
             )
             revision = destination_revision or source_revision
+            error = published.error
             match published.source:
                 case SourceFate.REMOVED:
                     left = ""
@@ -559,7 +564,7 @@ class ResolvedMove:
 
 
 class SourceFate(Enum):
-    """What became of a moved file's source after its copy was published: ``KEPT`` is one storage failed to remove."""
+    """What became of a moved file's source: ``KEPT`` is one storage failed to remove, or whose copy failed."""
 
     REMOVED = auto()
     COPY_STAYED = auto()
@@ -581,12 +586,18 @@ class SourceFate(Enum):
 
 @dataclass(frozen=True, slots=True)
 class FileMove:
-    """A file now published at its destination, and what is left of its source."""
+    """A file now published at its destination, and what is left of its source.
+
+    ``error`` is the storage failure that ended the copy. ``landed`` then says whether the destination holds it all the
+    same, or is ``None`` when that cannot be told. The caller records it, drops its caches and then raises the error.
+    """
 
     source_before: RevisionText
     destination_before: RevisionText
     destination_after: RevisionText
     source: SourceFate
+    landed: bool | None = True
+    error: Exception | None = None
 
 
 def _destination_exists(destination: str) -> WorkspaceWriteResult:
@@ -627,7 +638,15 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     destination_after = await read_revision_text(storage, move.source_key, stored_as=move.destination_key)
     listed = await _listed_file(storage, move.source_key)
     request = CopyRequest(source_version, move.destination_key, destination_version)
-    copied = (await storage.copy_batch_if_match([request]))[move.source_key]
+    try:
+        copied = (await storage.copy_batch_if_match([request]))[move.source_key]
+    except Exception as error:
+        logger.error(f"Storage failed while moving {move.source_key}: {error!r}")
+        landed = await _learnt_after_failure(
+            move.destination_key,
+            _holds_copy(storage, move.destination_key, source_version, destination_version, destination_after),
+        )
+        return FileMove(source_before, destination_before, destination_after, SourceFate.KEPT, landed, error)
     if not copied.ok:
         if not copied.destination_conflict:
             return WorkspaceWriteResult(False, move.source, f"Conflict detected while moving {move.source}")
@@ -647,6 +666,24 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
             SourceFate.REMOVED if removed.ok else SourceFate.COPY_STAYED if removed.copy_stayed else SourceFate.CHANGED
         )
     return FileMove(source_before, destination_before, destination_after, source)
+
+
+async def _holds_copy(
+    storage: StorageBackend, key: str, source: StorageVersion, replaced: StorageVersion, text: RevisionText
+) -> bool | None:
+    """Whether ``key`` holds the copy a failed call was to put over ``replaced``; ``None`` when that cannot be told.
+
+    A version id changes with every write. An ETag may only name the bytes, so the same bytes written again leave it as
+    it was. A new version is the copy when it has the source's size and ``text`` (a binary or large file has no text
+    here); one that has not may have been written over the copy.
+    """
+    now = await storage.get_version(key)
+    if not now.exists or now.is_dir:
+        return False
+    same = now.size == source.size and await read_revision_text(storage, key) == text
+    if now.token != replaced.token:
+        return True if same else None
+    return None if same and not now.version_id else False
 
 
 async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
@@ -899,12 +936,12 @@ def _settle_deletes(outcome: TreeOutcome, results: Mapping[str, ConditionalWrite
             outcome.rejected.append(key)
 
 
-async def _learnt_after_failure(key: str, question: Awaitable[Container[str]]) -> Container[str] | None:
-    """What storage says of a batch that raised, or ``None`` when it cannot answer: the first error is the one to raise."""
+async def _learnt_after_failure[Answer](key: str, question: Awaitable[Answer]) -> Answer | None:
+    """What storage says of a call that raised, or ``None`` when it cannot answer: the first error is the one to raise."""
     try:
         return await question
     except Exception as error:
-        logger.error(f"Storage could not say what the failed batch did to {key}: {type(error).__name__}: {error}")
+        logger.error(f"Storage could not say what the failed call did to {key}: {type(error).__name__}: {error}")
         return None
 
 
