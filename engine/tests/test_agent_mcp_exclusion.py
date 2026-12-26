@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -123,17 +124,17 @@ async def test_running_gateway_without_hot_reload_blocks_writes_but_allows_inven
 async def test_failed_atomic_replace_preserves_original_and_cleans_staging(
     mcp: MCPHarness, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    before = mcp.path.read_bytes()
+    before, folder = mcp.path.read_bytes(), sorted(mcp.path.parent.iterdir())
 
-    def fail_replace(path: Path, target: Path) -> Path:
+    def fail_replace(*_args: object, **_kwargs: object) -> None:
         raise OSError("private-path-secret")
 
-    monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr(os, "replace", fail_replace)
     response = await client.post(mcp.url, json={"name": "test", "transport": "sse", "url": "http://mcp"})
     assert response.status_code == 503
     assert "private-path-secret" not in response.text
     assert mcp.path.read_bytes() == before
-    assert list(mcp.path.parent.glob(".mcp-*")) == []
+    assert sorted(mcp.path.parent.iterdir()) == folder
 
 
 @pytest.mark.parametrize(
