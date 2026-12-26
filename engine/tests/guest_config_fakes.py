@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sqlite3
+import struct
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import closing
@@ -208,6 +209,43 @@ def stored_profiles(agent_dir: Path) -> dict[str, dict[str, Any]]:
         return json.loads(auth_store_row(agent_dir)[0])["profiles"]
     except sqlite3.OperationalError:
         return {}
+
+
+def _names(other: Path, page_size: int) -> bytes:
+    """How the journal of a transaction over several databases ends: with the path of the journal they share."""
+    name = os.fsencode(other)
+    end = struct.pack(">I", 0x40000000 // page_size + 1) + name + struct.pack(">II", len(name), sum(name))
+    return end + bytes.fromhex("d9d505f920a163d7")
+
+
+def plant_journal(database: Path, other: Path) -> None:
+    """A journal that SQLite rolls back at the next write of ``database``, and that has it delete ``other`` then.
+
+    SQLite 3.46, the one of the production image, does so; 3.54, the one of uv's Python, does not.
+    """
+    with closing(sqlite3.connect(database, isolation_level=None)) as db:
+        _ = db.execute("PRAGMA synchronous=OFF")
+        _ = db.execute("BEGIN IMMEDIATE")
+        _ = db.execute("PRAGMA user_version = 99")
+        journal = database.with_name(f"{database.name}-journal")
+        started = journal.read_bytes()
+        _ = db.execute("ROLLBACK")
+        (page_size,) = db.execute("PRAGMA page_size").fetchone()
+    _ = journal.write_bytes(started + _names(other, page_size))
+
+
+def plant_journal_with_nothing_to_roll_back(database: Path, other: Path) -> None:
+    """One that names ``other`` as well, after a header that no SQLite takes for one."""
+    _ = database.with_name(f"{database.name}-journal").write_bytes(b"x" * 512 + _names(other, 4096))
+
+
+def plant_database_that_is_its_journal(database: Path, other: Path) -> None:
+    """One file under both names that does the same, whatever is written after its end: SQLite cuts that off again."""
+    pages, page_size = 2, 4096
+    header = bytes.fromhex("d9d505f920a163d7") + struct.pack(">IIIII", 0xFFFFFFFF, 0, pages, 512, page_size)
+    end = _names(other, page_size)
+    _ = database.write_bytes(header.ljust(pages * page_size - len(end), b"\0") + end)
+    database.with_name(f"{database.name}-journal").hardlink_to(database)
 
 
 def archive_hand_off(agent_dir: Path) -> None:

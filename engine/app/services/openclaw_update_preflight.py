@@ -29,6 +29,7 @@ from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.openclaw_update_floor import STATE_DB
 from app.services.openclaw_update_snapshot import preflight_path, snapshot_path
 from app.services.storage_runtime.channel_files import open_guest_file
+from app.services.storage_runtime.guest_sqlite import open_guest_database
 
 STATE: Final = "state"
 AGENT: Final = "agent"
@@ -216,8 +217,15 @@ def _consolidate(copy: Path, target: Path) -> None:
 
 
 def _backup(copy: Path, target: Path) -> None:
-    """Rewrite `copy`, WAL included, as `target`: a rollback-journal database with no sidecar."""
-    with closing(sqlite3.connect(copy)) as source, closing(sqlite3.connect(target)) as consolidated:
+    """Rewrite `copy`, WAL included, as `target`: a rollback-journal database with no sidecar.
+
+    The copy is the guest's, so it is opened like the guest's own.
+    """
+    with (
+        open_guest_database(copy.parent, copy.name) as database,
+        database.connect(writable=True) as source,
+        closing(sqlite3.connect(target)) as consolidated,
+    ):
         source.backup(consolidated)
         # The backup copies the WAL flag of the source's header.
         _ = consolidated.execute("PRAGMA journal_mode=DELETE").fetchall()

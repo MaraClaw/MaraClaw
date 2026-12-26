@@ -37,6 +37,7 @@ from app.services.openclaw_update_preflight import (
     stage,
 )
 from app.services.openclaw_update_snapshot import drop_snapshot, preflight_path, snapshot_path
+from guest_config_fakes import plant_journal
 from host_disk_fakes import FLOOR, fake_disk, full_disk, room_left
 from openclaw_update_fakes import SCHEMA_PROBE_1205, SCHEMA_PROBE_1206, printed
 from state_snapshot_fakes import ScriptedDocker, agent_database, sqlite_file
@@ -245,6 +246,20 @@ def test_a_file_that_is_no_database_fails_after_one_retry_and_leaves_nothing(
         _ = stage(agent_dir, run_id)
     assert len(attempts) == 2
     assert not preflight_path(agent_dir, run_id).exists()
+
+
+def test_a_journal_in_the_snapshot_never_has_the_backup_delete_a_file_elsewhere(tmp_path: Path) -> None:
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    outside = sqlite_file(tmp_path / "outside.sqlite", "of another agent")
+    plant_journal(sqlite_file(_snapshot_file(agent_dir, run_id, STATE_DB), "kept"), outside)
+    before = _tree(snapshot_path(agent_dir, run_id))
+
+    staged = stage(agent_dir, run_id)
+
+    assert _tree(snapshot_path(agent_dir, run_id)) == before
+    assert staged is not None
+    assert _rows(staged.directory / "openclaw.sqlite") == ["kept"]
+    assert _rows(outside) == ["of another agent"]
 
 
 def test_a_symlinked_database_is_never_followed(tmp_path: Path) -> None:
