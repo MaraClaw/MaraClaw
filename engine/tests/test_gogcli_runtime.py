@@ -1,7 +1,10 @@
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_IMODE
 from uuid import uuid4
+
+import pytest
 
 from app.services import gogcli_runtime
 from app.services.gogcli_runtime import (
@@ -124,31 +127,43 @@ def test_write_keyring_secret_uses_backend_local_secret_root(monkeypatch, tmp_pa
     assert S_IMODE(written_file.stat().st_mode) == 0o600
 
 
-def test_extract_auth_url_returns_only_oauth_consent_url() -> None:
+@pytest.mark.parametrize("path", ["auth", "v2/auth"])
+def test_extract_auth_url_returns_only_oauth_consent_url(path: str) -> None:
+    """gogcli prints Google's unversioned endpoint after a label and a tab; other lines stay out of the result."""
     # Given
-    stdout = (
-        "gogcli login started\n"
-        "Visit https://accounts.google.com/o/oauth2/v2/auth?client_id=public-client&scope=email to continue.\n"
-        "raw diagnostic line: should-not-leak\n"
+    auth_url = (
+        f"https://accounts.google.com/o/oauth2/{path}?access_type=offline&client_id=public-client"
+        "&login_hint=user%40example.com&prompt=select_account&scope=email+openid&state=public-state"
     )
-    extract_auth_url = gogcli_runtime.extract_gogcli_auth_url
+    stdout = f"auth_url\t{auth_url}\nstate_reused\tfalse\nraw diagnostic line: should-not-leak\n"
 
-    # When
-    auth_url = extract_auth_url(stdout)
+    # When / Then
+    assert gogcli_runtime.extract_gogcli_auth_url(stdout) == auth_url
 
-    # Then
-    assert auth_url == "https://accounts.google.com/o/oauth2/v2/auth?client_id=public-client&scope=email"
-    assert "should-not-leak" not in auth_url
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "auth_url\thttps://accounts.google.com.example.test/o/oauth2/auth?client_id=x\n",
+        "auth_url\thttps://accounts.google.com/o/oauth2/token?client_id=x\n",
+        "auth_url\thttp://accounts.google.com/o/oauth2/auth?client_id=x\n",
+    ],
+)
+def test_extract_auth_url_refuses_anything_but_googles_consent_page(stdout: str) -> None:
+    assert gogcli_runtime.extract_gogcli_auth_url(stdout) is None
+
+
+def _listed(email: str, **checked: object) -> dict[str, object]:
+    return {"email": email, "client": "default", "services": ["gmail"], "auth": "oauth", **checked}
 
 
 def test_parse_auth_status_sanitizes_raw_gog_output() -> None:
     # Given
-    stdout = "Logged in as maraclaw@example.com\nraw diagnostic line: should-not-leak\n"
+    stdout = json.dumps({"accounts": [_listed("maraclaw@example.com", valid=True, note="should-not-leak")]}, indent=2)
     stderr = "debug trace: should-not-leak"
-    parse_auth_status = gogcli_runtime.parse_gogcli_auth_status
 
     # When
-    status = parse_auth_status(stdout=stdout, stderr=stderr, exit_code=0)
+    status = gogcli_runtime.parse_gogcli_auth_status(stdout=stdout, stderr=stderr, exit_code=0)
 
     # Then
     assert status.authenticated is True
@@ -158,6 +173,41 @@ def test_parse_auth_status_sanitizes_raw_gog_output() -> None:
     assert "stdout" not in serialized
     assert "stderr" not in serialized
     assert "should-not-leak" not in repr(serialized)
+
+
+def test_parse_auth_status_names_the_account_whose_token_works() -> None:
+    stdout = json.dumps(
+        {
+            "accounts": [
+                _listed("revoked@example.com", valid=False, error="invalid_grant"),
+                _listed("works@example.com", valid=True),
+            ]
+        }
+    )
+
+    status = gogcli_runtime.parse_gogcli_auth_status(stdout=stdout, stderr="", exit_code=0)
+
+    assert status.authenticated is True
+    assert status.account_hint == "works@example.com"
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        json.dumps({"accounts": [_listed("user@example.com", valid=False, error="invalid_grant")]}),
+        json.dumps({"accounts": [_listed("user@example.com")]}),
+        json.dumps({"accounts": []}),
+        "Logged in as user@example.com",
+    ],
+    ids=["refused-token", "unchecked", "no-account", "not-json"],
+)
+def test_parse_auth_status_needs_a_token_that_gog_checked(stdout: str) -> None:
+    """`gog auth list --check` exits 0 and still names the account when its token or keyring entry is refused."""
+    status = gogcli_runtime.parse_gogcli_auth_status(stdout=stdout, stderr="", exit_code=0)
+
+    assert status.authenticated is False
+    assert status.account_hint is None
+    assert status.detail == "Not authenticated"
 
 
 def test_parse_auth_status_handles_unauthenticated_output_safely() -> None:

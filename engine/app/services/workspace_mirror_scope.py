@@ -16,13 +16,13 @@ from pathlib import Path
 from typing import Protocol
 
 from app.records.organization_plan import OrganizationFileLimitBytes
+from app.services.storage_runtime.local_contained import MAX_DEPTH
 from app.services.storage_runtime.utils import normalize_storage_key
 from app.services.workspace_mirror_local import unsettled
 
 ROOT_FILES = frozenset({"AGENTS.md", "HEARTBEAT.md", "soul.md", "state.json"})
 SETTLE_SECONDS = 5
 MAX_ENTRIES = 20_000
-MAX_DEPTH = 64
 MAX_FILE_BYTES = int(max(OrganizationFileLimitBytes))
 
 _TREE_ROOTS = ("workspace", "memory", "daily_reports", "skills")

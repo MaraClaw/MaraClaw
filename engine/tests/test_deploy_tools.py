@@ -21,6 +21,7 @@ from app.services.agent_tools import (
     _vercel_manage_domain,
     _vercel_set_env,
 )
+from guest_config_fakes import act_before_open
 
 
 @pytest.mark.asyncio
@@ -204,6 +205,25 @@ async def test_vercel_deploy_uploads_the_project_and_follows_no_link_in_it(
     assert result.startswith("✅")
     assert "- **Left out** (a link, or not readable): leak.md\n" in result
     assert deployed == {"css/a.css": b"agent/workspace/site/css/a.css"}
+
+
+@pytest.mark.parametrize("swapped", ["site", "css"])
+async def test_vercel_deploy_names_no_file_of_a_folder_swapped_for_a_link_while_it_is_read(
+    deployed: dict[str, bytes], agent_folder: Path, monkeypatch: pytest.MonkeyPatch, swapped: str
+):
+    folder = agent_folder / "workspace/site" if swapped == "site" else agent_folder / "workspace/site/css"
+
+    def swap() -> None:
+        _ = folder.rename(agent_folder / "moved")
+        folder.symlink_to(agent_folder.parent / "other", target_is_directory=True)
+
+    act_before_open(monkeypatch, swapped, swap)
+
+    result = await _vercel_deploy(uuid.uuid4(), agent_folder, {"project_name": "site", "source_dir": "workspace/site"})
+
+    assert folder.is_symlink()
+    assert "soul.md" not in result
+    assert deployed == {}
 
 
 @pytest.mark.parametrize(

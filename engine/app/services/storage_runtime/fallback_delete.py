@@ -11,18 +11,8 @@ from app.services.storage_runtime.base import (
     copy_stayed_result,
     deleted_result,
     kept_result,
+    listed_files,
 )
-
-
-async def legacy_files(legacy: StorageBackend, keys: Sequence[str]) -> dict[str, StorageVersion]:
-    """The regular files the legacy side holds at `keys` now, as a listing reports them: a stamp, no hash."""
-    listed = {
-        entry.key: entry.version()
-        for parent in {key.rpartition("/")[0] for key in keys}
-        for entry in await legacy.list_dir(parent)
-        if not entry.is_dir
-    }
-    return {key: listed[key] for key in keys if key in listed}
 
 
 async def remove_legacy_files(
@@ -40,13 +30,12 @@ async def _delete_from_legacy(
 ) -> dict[str, ConditionalWriteResult]:
     """The legacy side's batch delete, once the primary has answered: a file it cannot check or remove stays.
 
-    The guest can put a link in a file's place at any moment, and its disk can fail. Raising then would report what
-    the primary already deleted as failed. One such file ends a batch, so the rest are settled one by one; a file
-    that is gone by then was removed by the batch.
+    The guest's disk can fail, and raising then would report what the primary already deleted as failed. One such file
+    ends a batch, so the rest are settled one by one; a file that is gone by then was removed by the batch.
     """
     try:
         return await legacy.delete_batch_if_match(versions)
-    except (OSError, StorageLinkRefusedError) as error:
+    except OSError as error:
         if len(versions) > 1:
             settled = {version.key: (await _delete_from_legacy(legacy, [version]))[version.key] for version in versions}
             return {key: deleted_result(key) if result.key_gone else result for key, result in settled.items()}
@@ -78,7 +67,7 @@ async def delete_batch(
     # A single-file move already pinned the guest copy before publication. Listing
     # it again here would authorize deletion of a newer edit or a newly created file.
     listed = [version for version in versions if version.legacy_version is None]
-    copies = await legacy_files(legacy, [version.key for version in listed])
+    copies = await listed_files(legacy, [version.key for version in listed])
     results = await primary.delete_batch_if_match(versions)
     legacy_only = [version for version in listed if results[version.key].key_gone]
     landed = [copies[version.key] for version in listed if results[version.key].ok and version.key in copies]

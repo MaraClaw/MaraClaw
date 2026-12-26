@@ -155,7 +155,7 @@ async def _arm(
         if rel not in unchanged
     ]
     steps += [Step(rel=rel, old=old) for rel, old in sorted(replaced.items()) if rel not in files]
-    local = None if shared else await anyio.to_thread.run_sync(fingerprint, skill_dir)
+    local = None if shared else await anyio.to_thread.run_sync(fingerprint, journal.agent_dir, skill_dir)
     await anyio.to_thread.run_sync(journal.stage, files)
     plan = Plan(agent_id=agent_id, folder=skill_dir.name, prefix=prefix, shared=shared, local=local, steps=steps)
     await anyio.to_thread.run_sync(journal.arm, plan)

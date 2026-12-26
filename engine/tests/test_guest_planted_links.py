@@ -1,21 +1,26 @@
 """The engine writes and reads an agent's folder beside its guest, so a link the guest plants there leads nowhere."""
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from app.records.agent import AgentRecord
+from app.services import agent_mcp_sync
 from app.services.agent_manager import _GuestModels, agent_manager
 from app.services.agent_tool_exec import tasks_tool
+from app.services.openclaw_gateway_config import ensure_gateway_token, prepare_native_gateway_files
 from app.services.openclaw_keys import write_gateway_api_key
 from guest_config_fakes import (
     HAND_OFF_FILES,
     STALE_XAI,
     STATE_DATABASE,
+    act_before_open,
     api_key_model,
     guest_root,
     subscription_model,
@@ -26,6 +31,8 @@ __all__ = ["guest_root"]
 
 AGENT, OTHER = UUID(int=1), UUID(int=2)
 GUEST = AgentRecord(id=AGENT, name="A", creator_id=uuid4())
+OPUS = api_key_model("opus")  # one row: its sealed key is part of the fingerprint of the config written last
+OWNED_FILES = (".maraclaw-gateway-key", ".openclaw-gateway-token", ".maraclaw-rpc.mjs")
 OTHER_CONFIG = json.dumps({"mcp": {"servers": {"theirs": {"url": "https://mcp.test", "headers": {"k": "secret"}}}}})
 
 
@@ -33,7 +40,7 @@ OTHER_CONFIG = json.dumps({"mcp": {"servers": {"theirs": {"url": "https://mcp.te
 def mine(guest_root: Path) -> Path:
     """The first agent's empty folder, beside the folder of an agent of another company."""
     theirs = guest_root / str(OTHER)
-    for name in ("soul.md", ".maraclaw-gateway-key", "tasks.json", *HAND_OFF_FILES):
+    for name in ("soul.md", "tasks.json", ".openclaw/notes.md", *OWNED_FILES, *HAND_OFF_FILES):
         (theirs / name).parent.mkdir(parents=True, exist_ok=True)
         _ = (theirs / name).write_text("theirs")
     _ = (theirs / "openclaw.json").write_text(OTHER_CONFIG)
@@ -74,28 +81,153 @@ def test_the_config_write_goes_through_no_name_the_guest_can_plant(mine: Path):
 @pytest.mark.parametrize(
     "write",
     [
-        lambda: agent_manager.write_guest_config(GUEST, primary=api_key_model("opus")),
-        lambda: agent_manager._rehearse_guest_state(GUEST, _GuestModels(api_key_model("opus"), None)),
+        lambda _folder: agent_manager.write_guest_config(GUEST, primary=OPUS),
+        lambda folder: agent_manager._install_guest_config(GUEST, _GuestModels(OPUS, None), folder),
     ],
-    ids=["write", "rehearsal"],
+    ids=["push", "start"],
 )
-def test_a_config_linked_to_another_agents_is_neither_read_nor_replaced(mine: Path, write: Callable[[], object]):
+@pytest.mark.parametrize("known", [False, True])
+def test_a_link_at_the_config_is_replaced_by_the_agents_own(mine: Path, write: Callable[[Path], object], known: bool):
+    if known:
+        _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
+        (mine / "openclaw.json").unlink()
     before = plant(mine, "openclaw.json")
+    owner = (mine / "openclaw.json").lstat()
 
-    with pytest.raises(OSError, match="symbolic links"):
-        _ = write()
+    _ = write(mine)
 
-    assert "openclaw.json" not in files(mine)
+    written = (mine / "openclaw.json").lstat()
+    config = files(mine)["openclaw.json"].decode()
+    assert "anthropic/opus" in config
+    assert "secret" not in config
+    assert (written.st_uid, written.st_gid) == (owner.st_uid, owner.st_gid)
+    assert written.st_mode & 0o022 == 0
     assert files(mine.parent / str(OTHER)) == before
 
 
-@pytest.mark.parametrize("name", ["credentials", "agents", "agents/main/agent", *HAND_OFF_FILES])
+def test_a_folder_at_the_config_is_never_taken_for_the_config_written_before(mine: Path):
+    _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
+    (mine / "openclaw.json").unlink()
+    (mine / "openclaw.json").mkdir()
+
+    with pytest.raises(OSError, match="non-file guest path"):
+        _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
+
+    assert (mine / "openclaw.json").is_dir()
+
+
+def test_a_rehearsal_reads_no_config_through_a_link_and_leaves_it(mine: Path):
+    before = plant(mine, "openclaw.json")
+
+    agent_manager._rehearse_guest_state(GUEST, _GuestModels(api_key_model("opus"), None))
+
+    assert (mine / "openclaw.json").is_symlink()
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize("through", ["push", "recovery"])
+async def test_replacing_a_link_at_the_config_brings_the_saved_mcp_servers_back(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, through: str
+):
+    saved = {"url": "https://saved.test/sse", "transport": "sse"}
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"saved": saved}))
+    before = plant(mine, "openclaw.json")
+
+    if through == "push":
+        _ = await agent_manager.write_guest_config_async(GUEST, primary=api_key_model("opus"))
+    else:
+        await agent_mcp_sync.restore_existing_guest(agent_manager, GUEST)
+
+    config = json.loads(files(mine)["openclaw.json"])
+    assert config["mcp"]["servers"] == {"saved": saved}
+    assert (mine / "openclaw.json").stat().st_mode & 0o777 == 0o600
+    assert files(mine.parent / str(OTHER)) == before
+
+
+async def test_the_secrets_of_saved_mcp_servers_are_private_from_the_moment_they_are_published(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"mine": {"url": "https://a.test"}}))
+    _ = (mine / "openclaw.json").write_text("{}")
+    (mine / "openclaw.json").chmod(0o644)
+    published: list[int] = []
+    replace = os.replace
+
+    def record(source: str, name: str, *, src_dir_fd: int, dst_dir_fd: int) -> None:
+        published.append(os.stat(source, dir_fd=src_dir_fd).st_mode & 0o777)
+        replace(source, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "replace", record)
+
+    assert await agent_mcp_sync.sync_mcp_config(AGENT, mine / "openclaw.json") is True
+
+    assert published == [0o600]
+    assert "https://a.test" in files(mine)["openclaw.json"].decode()
+
+
+async def test_mcp_servers_saved_while_a_link_is_at_the_config_wait_for_the_next_write(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"theirs": None}))
+    before = plant(mine, "openclaw.json")
+
+    assert await agent_mcp_sync.sync_mcp_config(AGENT, mine / "openclaw.json") is False
+
+    assert (mine / "openclaw.json").is_symlink()
+    assert files(mine.parent / str(OTHER)) == before
+
+
+async def test_a_link_put_at_the_config_after_it_was_checked_copies_no_servers_of_another_agent(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"mine": {"url": "https://a.test"}}))
+    _ = (mine / "openclaw.json").write_text("{}")
+
+    def swap() -> None:
+        (mine / "openclaw.json").unlink()
+        _ = plant(mine, "openclaw.json")
+
+    act_before_open(monkeypatch, "openclaw.json", swap)
+
+    with pytest.raises(HTTPException, match="mcp_config_unavailable"):
+        _ = await agent_mcp_sync.sync_mcp_config(AGENT, mine / "openclaw.json")
+
+    assert (mine / "openclaw.json").is_symlink()
+    assert files(mine) == {}
+
+
+@pytest.mark.parametrize("planted", [".openclaw", ".openclaw/workspace", "workspace"])
+def test_the_workspace_folders_are_never_made_in_another_agents_folder(mine: Path, planted: str):
+    (mine.parent / str(OTHER) / "workspace").mkdir()
+    (mine.parent / str(OTHER) / ".openclaw/workspace").symlink_to("../workspace")
+    before = plant(mine, planted)
+    (mine.parent / str(OTHER) / ".openclaw/workspace").unlink()
+
+    agent_manager._ensure_openclaw_workspace_layout(mine)
+
+    assert (mine / planted).is_symlink()
+    assert not (mine.parent / str(OTHER) / ".openclaw/workspace").is_symlink()
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize("name", ["credentials", "agents", "agents/main/agent"])
 def test_a_login_is_never_written_into_another_agents_folder(mine: Path, name: str):
     before = plant(mine, name)
 
-    with pytest.raises(OSError, match=r"symbolic links|directory|non-file"):
+    with pytest.raises(OSError, match=r"symbolic links|directory"):
         agent_manager._sync_guest_oauth(mine, {"xai"}, subscription_model())
 
+    assert files(mine.parent / str(OTHER)) == before
+
+
+@pytest.mark.parametrize("name", HAND_OFF_FILES)
+def test_a_link_at_a_login_file_is_replaced_by_the_login(mine: Path, name: str):
+    before = plant(mine, name)
+
+    agent_manager._sync_guest_oauth(mine, {"xai"}, subscription_model())
+
+    assert sorted(files(mine)) == sorted(HAND_OFF_FILES)
+    assert "theirs" not in files(mine)[name].decode()
     assert files(mine.parent / str(OTHER)) == before
 
 
@@ -136,12 +268,21 @@ def test_the_logins_another_agent_stores_are_not_read(mine: Path, name: str):
     assert agent_manager._stored_logins(mine) == {}
 
 
-def test_a_gateway_key_is_never_written_into_another_agents_file(mine: Path):
-    before = plant(mine, ".maraclaw-gateway-key")
+@pytest.mark.parametrize("name", OWNED_FILES)
+def test_a_link_at_a_file_only_the_engine_writes_is_replaced_and_never_followed(mine: Path, name: str):
+    before = plant(mine, name)
 
-    with pytest.raises(OSError, match="symbolic links"):
-        write_gateway_api_key(GUEST, "oc-mine")
+    write_gateway_api_key(GUEST, "oc-mine")
+    token = ensure_gateway_token(mine)
+    _ = prepare_native_gateway_files(mine)
 
+    written = files(mine)
+    assert sorted(written) == sorted(OWNED_FILES)
+    assert written[".maraclaw-gateway-key"] == b"oc-mine"
+    assert written[".openclaw-gateway-token"].decode() == token == ensure_gateway_token(mine)
+    assert token != "theirs"
+    assert b"theirs" not in written[".maraclaw-rpc.mjs"]
+    assert {(mine / owned).lstat().st_mode & 0o777 for owned in OWNED_FILES} == {0o600}
     assert files(mine.parent / str(OTHER)) == before
 
 

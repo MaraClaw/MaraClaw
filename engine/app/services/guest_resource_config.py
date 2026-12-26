@@ -1,10 +1,11 @@
+import stat
 from pathlib import Path
 from typing import Final, NotRequired, TypedDict
 
 from pydantic import TypeAdapter
 
 from app.core.json_types import JsonObject, is_json_object, json_loads_object, json_object_from, str_list_from_row
-from app.services.storage_runtime.channel_files import read_guest_file
+from app.services.storage_runtime.channel_files import lstat_guest_path, read_guest_file
 
 _MAX_CONFIG_BYTES: Final = 16 * 1024 * 1024
 
@@ -110,14 +111,24 @@ def _normalized_skill_dir(directory: str) -> str:
     return directory
 
 
-def stored_guest_config(path: Path) -> bytes | None:
-    """The guest's config file as it is, None when there is none.
+def has_guest_config(path: Path) -> bool:
+    """Whether the guest has a config file. A link it planted there is not one: the next write replaces it."""
+    try:
+        return stat.S_ISREG(lstat_guest_path(path.parent, path.name).st_mode)
+    except FileNotFoundError:
+        return False
 
-    ``OSError`` for a link the guest planted in its place, which would copy another agent's settings and keys.
+
+def stored_guest_config(path: Path) -> bytes | None:
+    """The guest's config file as it is, None when there is none (see `has_guest_config`).
+
+    It is never read through a link, which would copy another agent's settings and keys.
     """
     try:
         return read_guest_file(path.parent, path.name, _MAX_CONFIG_BYTES)
-    except FileNotFoundError:
+    except OSError:
+        if has_guest_config(path):
+            raise
         return None
 
 

@@ -3,7 +3,7 @@
 A listed version is the file's modification time and size (``local_version_stamp``), which a directory scan reads without
 opening the file. A version from ``get_version`` carries the content hash too, and that is compared as well, so a
 same-size edit that put the modification time back is still a change. The check and the change use the same open entry,
-so a link planted on the way is refused as always.
+so a link planted on the way is never followed: a delete leaves that key as changed and goes on, a copy raises.
 A copy stages the complete bytes beside its destination and publishes them whole, so a destination is replaced or left
 as it was and never truncated.
 """
@@ -11,7 +11,7 @@ as it was and never truncated.
 import os
 import stat
 from collections.abc import Sequence
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from pathlib import Path
 
 from app.services.storage_runtime.base import (
@@ -27,6 +27,7 @@ from app.services.storage_runtime.local_contained import (
     contained_parent,
     entry_unchanged,
     local_version_stamp,
+    lstat_entry,
     open_regular_entry,
     token_digest,
     token_stamp,
@@ -46,26 +47,34 @@ def copy_batch(root: Path, copies: Sequence[CopyRequest]) -> dict[str, Condition
     return {copy.source.key: _copy_if_unchanged(root, copy) for copy in copies}
 
 
+def gone_keys(root: Path, versions: Sequence[StorageVersion]) -> frozenset[str]:
+    """The keys nothing sits at now. An entry that cannot be looked at raises, where a listing would leave it out."""
+    return frozenset(version.key for version in versions if not _holds_entry(root, version.key))
+
+
+def _holds_entry(root: Path, key: str) -> bool:
+    try:
+        return lstat_entry(root, normalize_storage_key(key)) is not None
+    except StorageLinkRefusedError:
+        return True
+
+
 def _delete_if_unchanged(root: Path, version: StorageVersion) -> ConditionalWriteResult:
-    with (
-        suppress(FileNotFoundError, NotADirectoryError),
-        contained_parent(root, normalize_storage_key(version.key)) as (
-            directory,
-            name,
-        ),
-    ):
-        if name == ".":
-            return kept_result(version.key, exists=True)  # the storage root is never an entry to delete
-        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        if stat.S_ISLNK(info.st_mode):
-            raise StorageLinkRefusedError
-        if not stat.S_ISREG(info.st_mode) or local_version_stamp(info) != token_stamp(version.version_id):
-            return kept_result(version.key, exists=True)
-        if not holds_digest(directory, name, token_digest(version.version_id), info):
-            return kept_result(version.key, exists=True)
-        os.unlink(name, dir_fd=directory)
-        return deleted_result(version.key)
-    return kept_result(version.key, exists=False)
+    try:
+        with contained_parent(root, normalize_storage_key(version.key)) as (directory, name):
+            if name == ".":
+                return kept_result(version.key, exists=True)  # the storage root is never an entry to delete
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or local_version_stamp(info) != token_stamp(version.version_id):
+                return kept_result(version.key, exists=True)
+            if not holds_digest(directory, name, token_digest(version.version_id), info):
+                return kept_result(version.key, exists=True)
+            os.unlink(name, dir_fd=directory)
+            return deleted_result(version.key)
+    except FileNotFoundError, NotADirectoryError:
+        return kept_result(version.key, exists=False)
+    except StorageLinkRefusedError:
+        return kept_result(version.key, exists=True)
 
 
 def _publish(staged: StagedFile, destination: StorageVersion | None) -> bool:

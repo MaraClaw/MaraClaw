@@ -27,6 +27,16 @@ from app.services.storage_runtime.utils import normalize_storage_key
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _ENTRY = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+MAX_DEPTH = 64  # a walk holds one descriptor open per level, and the guest chooses how deep its folders go
+
+
+class FolderTooDeepError(OSError):
+    """A tree the guest nested deeper than `MAX_DEPTH`."""
+
+
+def refuse_too_deep(relative: str) -> None:
+    if relative.count("/") > MAX_DEPTH:
+        raise FolderTooDeepError(f"Folders nested deeper than {MAX_DEPTH} levels")
 
 
 def refuse_if_link(directory: int, name: str, error: OSError) -> None:
@@ -113,7 +123,7 @@ def open_regular_entry(root: Path, relative: str) -> Generator[tuple[FileIO, int
 
     Nothing above `root` is opened, so only the root and the folders below it need to be readable. A link anywhere on
     the path raises `StorageLinkRefusedError`. A missing path, a file where a directory should be, and an entry that is
-    not a regular file (a directory, a pipe) raise `FileNotFoundError`; the entry is opened non-blocking and
+    not a regular file (a directory, a pipe, a socket) raise `FileNotFoundError`; the entry is opened non-blocking and
     checked with `fstat` before anything reads it, so a pipe the guest planted cannot stall a worker.
     """
     with ExitStack() as stack:
@@ -125,6 +135,8 @@ def open_regular_entry(root: Path, relative: str) -> Generator[tuple[FileIO, int
             fd = os.open(name, _ENTRY, dir_fd=directory)
         except OSError as error:
             refuse_if_link(directory, name, error)
+            if error.errno in (errno.ENXIO, errno.EOPNOTSUPP):  # what opening a socket reports on Linux and on macOS
+                raise FileNotFoundError(relative) from error
             raise
         stack.callback(os.close, fd)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -137,6 +149,22 @@ def open_regular_file(root: Path, relative: str) -> Generator[FileIO]:
     """Yield a read stream of the regular file at `relative`; `open_regular_entry` says what it refuses."""
     with open_regular_entry(root, relative) as (stream, _directory, _name):
         yield stream
+
+
+def walk_contained(root: Path, relative: str) -> Generator[tuple[str, list[str], list[str]]]:
+    """`os.walk` below the folder `relative`, with folders named from it (`"."` first).
+
+    Each folder is entered from the open one above it, so one the guest swaps for a link meanwhile is not entered.
+    The names are only names: read each file through `open_regular_file`. `FolderTooDeepError` below `MAX_DEPTH`.
+    """
+    with contained_parent(root, relative) as (parent, name):
+        folder = open_directory(parent, name)
+        try:
+            for path, folders, files, _descriptor in os.fwalk(".", dir_fd=folder):
+                refuse_too_deep(path)
+                yield path, folders, files
+        finally:
+            os.close(folder)
 
 
 def local_version_stamp(info: os.stat_result) -> str:

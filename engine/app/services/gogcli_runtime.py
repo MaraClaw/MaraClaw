@@ -1,5 +1,6 @@
 """Runtime helpers for optional gogcli support in OpenClaw containers."""
 
+import json
 import re
 from pathlib import Path
 from typing import ClassVar, Final, Protocol
@@ -8,6 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from app.config import get_settings
+from app.core.json_types import is_json_object, json_as_str_or, json_loads_object
 
 settings = get_settings()
 
@@ -19,9 +21,8 @@ NOT_AUTHENTICATED_DETAIL: Final = "Not authenticated"
 _SECRET_ROOT_NAME = "_gogcli_secrets"  # noqa: S105 - directory name, not a secret value
 _SECRET_FILE_NAME = "keyring_password"  # noqa: S105 - file name, not a password
 _GOOGLE_OAUTH_URL_RE: Final[re.Pattern[str]] = re.compile(
-    r"https://accounts\.google\.com/o/oauth2/v2/auth\?[^\s\])>'\"]+"
+    r"https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?[^\s\])>'\"]+"
 )
-_EMAIL_RE: Final[re.Pattern[str]] = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 
 class GogcliAuthStatus(BaseModel):
@@ -62,12 +63,32 @@ def extract_gogcli_auth_url(stdout: str) -> str | None:
     return match.group(0).rstrip(".,;")
 
 
+def _checked_account(stdout: str) -> str | None:
+    """Return the first account `gog auth list --check --json` reports as valid."""
+    try:
+        accounts = json_loads_object(stdout).get("accounts")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(accounts, list):
+        return None
+    for account in accounts:
+        if is_json_object(account) and account.get("valid") is True:
+            email = json_as_str_or(account.get("email"))
+            if email:
+                return email
+    return None
+
+
 def parse_gogcli_auth_status(stdout: str, stderr: str, exit_code: int) -> GogcliAuthStatus:
-    """Parse gogcli auth status into a sanitized status object."""
+    """Parse `gog auth list --check --json` into a sanitized status object.
+
+    The command exits 0 and lists an account even when its refresh token or keyring entry is refused, so only
+    the per-account ``valid`` flag says that the agent can use Google.
+    """
     del stderr
-    account_match = _EMAIL_RE.search(stdout)
-    if exit_code == 0 and account_match is not None:
-        return GogcliAuthStatus(authenticated=True, account_hint=account_match.group(0), detail="Authenticated")
+    account = _checked_account(stdout) if exit_code == 0 else None
+    if account is not None:
+        return GogcliAuthStatus(authenticated=True, account_hint=account, detail="Authenticated")
     return GogcliAuthStatus(authenticated=False, account_hint=None, detail=NOT_AUTHENTICATED_DETAIL)
 
 

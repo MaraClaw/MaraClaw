@@ -23,10 +23,11 @@ from app.services.storage_runtime.base import (
     StorageSnapshot,
     StorageVersion,
     WriteCondition,
+    listed_files,
     walk_order,
 )
 from app.services.storage_runtime.fallback_copy import copy_batch
-from app.services.storage_runtime.fallback_delete import delete_batch, legacy_files, remove_legacy_files
+from app.services.storage_runtime.fallback_delete import delete_batch, remove_legacy_files
 from app.services.storage_runtime.upload_source import UploadSource
 
 
@@ -258,7 +259,7 @@ class FallbackStorageBackend(StorageBackend):
             await self._promote_file(key)
         elif await self._local_only(key):
             return await super().delete_if_match(key, condition=condition)
-        copies = await legacy_files(self.fallback, [key])
+        copies = await listed_files(self.fallback, [key])
         result = await self.primary.delete_if_match(key, condition=condition)
         if result.ok:
             return (await remove_legacy_files(self.fallback, list(copies.values()))).get(key, result)
@@ -267,6 +268,17 @@ class FallbackStorageBackend(StorageBackend):
     @override
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
         return await delete_batch(self.primary, self.fallback, versions)
+
+    @override
+    async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
+        """What the primary no longer holds, whatever copy the legacy side kept.
+
+        A file only the legacy side held is listed without an etag, and is gone when it is gone there.
+        """
+        gone = await self.primary.gone_among(versions)
+        legacy_only = [version for version in versions if version.key in gone and not version.etag]
+        kept = {version.key for version in legacy_only} - await self.fallback.gone_among(legacy_only)
+        return gone - kept
 
     @override
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:

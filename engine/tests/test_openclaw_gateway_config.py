@@ -66,18 +66,6 @@ def test_retirement_does_not_follow_legacy_symlinks(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == "keep"
 
 
-def test_staging_refuses_to_replace_rpc_symlink(tmp_path: Path) -> None:
-    target = tmp_path / "user-data"
-    target.write_text("keep", encoding="utf-8")
-    (tmp_path / ".maraclaw-rpc.mjs").symlink_to(target)
-
-    with pytest.raises(OSError):
-        prepare_native_gateway_files(tmp_path)
-
-    assert (tmp_path / ".maraclaw-rpc.mjs").is_symlink()
-    assert target.read_text(encoding="utf-8") == "keep"
-
-
 def test_retirement_refuses_to_traverse_workspace_symlink(tmp_path: Path) -> None:
     target = tmp_path / "user-workspace"
     target.mkdir()
@@ -89,17 +77,6 @@ def test_retirement_refuses_to_traverse_workspace_symlink(tmp_path: Path) -> Non
         prepare_native_gateway_files(tmp_path)
 
     assert bootstrap.read_bytes() == LEGACY_BOOTSTRAP
-
-
-def test_token_creation_refuses_symlink(tmp_path: Path) -> None:
-    target = tmp_path / "user-data"
-    target.write_text("keep", encoding="utf-8")
-    (tmp_path / ".openclaw-gateway-token").symlink_to(target)
-
-    with pytest.raises(OSError):
-        ensure_gateway_token(tmp_path)
-
-    assert target.read_text(encoding="utf-8") == "keep"
 
 
 def test_unchanged_adapter_is_not_rewritten_and_a_changed_one_is(tmp_path: Path) -> None:

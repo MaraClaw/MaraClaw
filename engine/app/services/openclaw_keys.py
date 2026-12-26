@@ -8,6 +8,7 @@ import secrets
 
 from app.records.agent import AgentRecord
 from app.services.agent_manager import agent_manager
+from app.services.storage_runtime.channel_files import drop_guest_link
 
 GATEWAY_KEY_FILENAME = ".maraclaw-gateway-key"
 
@@ -21,10 +22,11 @@ def mint_openclaw_gateway_key() -> tuple[str, str]:
 def write_gateway_api_key(agent: AgentRecord, raw_key: str) -> None:
     """Write the one-time key into the bind-mounted agent dir for the guest.
 
-    A link the guest planted there is refused with ``OSError``: followed, it would give the key to another agent.
+    A link the guest planted there is replaced by the file: followed, it would give the key to another agent.
     """
     agent_dir = agent_manager._agent_dir(agent.id)
     agent_dir.mkdir(parents=True, exist_ok=True)
+    _ = drop_guest_link(agent_dir, GATEWAY_KEY_FILENAME)
     fd = os.open(agent_dir / GATEWAY_KEY_FILENAME, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         os.fchmod(fd, 0o600)

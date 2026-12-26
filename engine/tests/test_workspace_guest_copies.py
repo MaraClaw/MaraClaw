@@ -11,7 +11,7 @@ import pytest
 from app.api import background_tasks, files
 from app.services import agent_tools, workspace_collaboration
 from app.services.agent_tool_exec import workspace_temp
-from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, WriteCondition
+from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, StorageVersion, WriteCondition
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_collaboration import WorkspaceWriteResult
@@ -195,3 +195,26 @@ async def test_a_file_a_tool_deletes_leaves_the_caches_when_only_its_guest_copy_
 
     assert (result["deleted"], result["conflicted"], world.stored) == ([], [NOTES], [])
     assert effects.invalidated == [(NOTES,)]
+
+
+async def test_a_batch_that_failed_records_what_storage_deleted_and_not_what_only_the_guest_holds(
+    build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch
+):
+    deleted, kept, guest_only, edited = (f"{FOLDER}/{name}.md" for name in ("a", "b", "guest", "guest-edited"))
+    world = await build(deleted, kept, guest_only, edited)
+    for path in (guest_only, edited):
+        _ = world.primary.files.pop(f"{world.agent_id}/{path}")
+
+    async def stop_after_one(versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+        _ = world.primary.files.pop(versions[0].key)
+        _ = (world.guest / edited).write_text("the guest went on writing it", encoding="utf-8")
+        raise OSError("storage stopped answering")
+
+    monkeypatch.setattr(world.primary, "delete_batch_if_match", stop_after_one)
+
+    with pytest.raises(OSError, match="storage stopped answering"):
+        _ = await world.delete(FOLDER, "service")
+
+    assert world.stored == [kept]
+    assert all((world.guest / path).is_file() for path in (deleted, kept, guest_only, edited))
+    assert effects.operations == [(deleted, "delete")]

@@ -1,8 +1,10 @@
 import base64
 import io
 import shutil
+import socket
 import uuid
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +12,8 @@ import pytest
 
 from app.services import gogcli_persistence, gogcli_runtime
 from app.services.gogcli_runtime import GogcliAuthStatus
+from app.services.storage_runtime.local_contained import MAX_DEPTH
+from guest_config_fakes import act_before_open
 
 
 class FakeGogcliDAO:
@@ -183,3 +187,82 @@ def test_build_archive_skips_symlinked_file_targets(tmp_path: Path) -> None:
     assert "credentials.json" in names
     assert "linked-secret" not in names
     assert b"HOST_SECRET_MARKER" not in archive_bytes
+
+
+@pytest.mark.parametrize("swapped", ["gogcli/data/keyring/token", "gogcli/data/keyring", "gogcli/data", "gogcli"])
+def test_build_archive_reads_nothing_through_a_link_put_there_while_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped: str
+) -> None:
+    # Given a running guest beside another agent whose files have the same names.
+    agent_dir, theirs = tmp_path / "agent", tmp_path / "other"
+    for owner in (agent_dir, theirs):
+        for name in ("keyring/token", "keyring/token2"):
+            (owner / "gogcli/data" / name).parent.mkdir(parents=True, exist_ok=True)
+            (owner / "gogcli/data" / name).write_text(f"{owner.name} {name}", encoding="utf-8")
+
+    def swap() -> None:
+        (agent_dir / swapped).rename(agent_dir / "moved")
+        (agent_dir / swapped).symlink_to(theirs / swapped)
+
+    # When it swaps one of them for a link just before the engine opens it.
+    act_before_open(monkeypatch, Path(swapped).name, swap)
+    archive_b64: str | None = None
+    with suppress(gogcli_persistence.GogcliArchivePathError):
+        archive_b64 = gogcli_persistence.build_gogcli_data_archive(agent_dir)
+
+    # Then the snapshot holds none of the other agent's bytes.
+    assert (agent_dir / swapped).is_symlink()
+    if archive_b64 is not None:
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(archive_b64))) as archive:
+            assert {archive.read(name).split()[0] for name in archive.namelist()} == {b"agent"}
+
+
+def test_build_archive_gives_up_on_folders_nested_too_deep(tmp_path: Path) -> None:
+    # Given a guest that nested more folders than the engine should ever hold open at once.
+    (tmp_path / "gogcli/data" / "/".join(["d"] * (MAX_DEPTH + 1))).mkdir(parents=True)
+
+    # When the engine walks them, then it stops there and takes no snapshot.
+    with pytest.raises(gogcli_persistence.GogcliArchivePathError):
+        _ = gogcli_persistence.build_gogcli_data_archive(tmp_path)
+
+
+def test_build_archive_leaves_a_socket_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a socket beside the token, named shortly because a socket path has a small length limit.
+    data = tmp_path / "gogcli/data"
+    data.mkdir(parents=True)
+    (data / "token").write_text("mine", encoding="utf-8")
+    monkeypatch.chdir(data)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind("agent.sock")
+
+        # When the engine takes a snapshot.
+        archive_b64 = gogcli_persistence.build_gogcli_data_archive(tmp_path)
+
+    # Then it holds the token alone.
+    assert archive_b64 is not None
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(archive_b64))) as archive:
+        assert archive.namelist() == ["token"]
+
+
+def test_build_archive_takes_nothing_from_a_directory_that_goes_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "gogcli/data").mkdir(parents=True)
+    act_before_open(monkeypatch, "data", lambda: (tmp_path / "gogcli/data").rmdir())
+
+    assert gogcli_persistence.build_gogcli_data_archive(tmp_path) is None
+
+
+def test_build_archive_gives_up_on_more_bytes_than_a_login_takes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gogcli_persistence, "_MAX_DATA_BYTES", 10, raising=False)
+    data = tmp_path / "gogcli/data"
+    data.mkdir(parents=True)
+    _ = (data / "one").write_bytes(b"123456")
+    _ = (data / "two").write_bytes(b"1234")
+    assert gogcli_persistence.build_gogcli_data_archive(tmp_path) is not None
+    _ = (data / "two").write_bytes(b"12345")
+
+    with pytest.raises(gogcli_persistence.GogcliArchivePathError):
+        _ = gogcli_persistence.build_gogcli_data_archive(tmp_path)

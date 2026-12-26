@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -27,6 +27,7 @@ from app.services.storage_runtime.base import (
     StorageReadLimitExceededError,
     StorageVersion,
     WriteCondition,
+    listed_files,
 )
 from app.services.workspace_locking import WorkspaceLockLostError, check_workspace_lock, workspace_locks
 
@@ -666,8 +667,9 @@ class TreeOutcome:
     unresolved write, and stay where they were. A file storage deleted while the agent's own copy stayed is in both.
     ``copied`` files are at a move's destination although their source is not in ``done``. ``unreached`` files were not
     attempted because the workspace lock was lost; it is ``None`` when the lock held to the end. ``error`` is the
-    storage failure that ended the operation: the batch it hit may have landed in part, so the caller records what is
-    known, drops its caches and then raises it.
+    storage failure that ended the operation. The batch it hit may have landed in part, so storage is asked what
+    became of it; when it cannot say, that batch is in neither list. The caller records what is known, drops its
+    caches and then raises the error.
     """
 
     done: list[str]
@@ -715,6 +717,8 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
         try:
             results = await storage.delete_batch_if_match(chunk)
         except Exception as error:
+            gone = await _learnt_after_failure(root_key, storage.gone_among(chunk))
+            outcome.done.extend(version.key for version in chunk if version.key in gone)
             return _stopped("deleting", root_key, replace(outcome, error=error))
         _settle_deletes(outcome, results)
     return outcome
@@ -741,13 +745,20 @@ async def _move_storage_tree(
             )
             for version in chunk
         ]
-        landed: list[StorageVersion] = []
         try:
             copies = await storage.copy_batch_if_match(requests)
-            landed = [version for version in chunk if copies[version.key].ok]
+        except Exception as error:
+            destinations = listed_files(storage, [request.destination_key for request in requests])
+            held = await _learnt_after_failure(move.destination_key, destinations)
+            outcome.copied.extend(request.source.key for request in requests if request.destination_key in held)
+            return _stopped("moving", move.source_key, replace(outcome, error=error))
+        landed = [version for version in chunk if copies[version.key].ok]
+        try:
             deletes = await storage.delete_batch_if_match(landed) if landed else {}
         except Exception as error:
-            outcome.copied.extend(version.key for version in landed)
+            gone = await _learnt_after_failure(move.source_key, storage.gone_among(landed))
+            for version in landed:
+                (outcome.done if version.key in gone else outcome.copied).append(version.key)
             return _stopped("moving", move.source_key, replace(outcome, error=error))
         outcome.rejected.extend(version.key for version in chunk if not copies[version.key].ok)
         _settle_deletes(outcome, deletes)
@@ -761,6 +772,15 @@ def _settle_deletes(outcome: TreeOutcome, results: Mapping[str, ConditionalWrite
             outcome.done.append(key)
         if not deleted.ok:
             outcome.rejected.append(key)
+
+
+async def _learnt_after_failure(key: str, question: Awaitable[Container[str]]) -> Container[str]:
+    """What storage says of a batch that raised, or nothing when it cannot answer: the first error is the one to raise."""
+    try:
+        return await question
+    except Exception as error:
+        logger.error(f"Storage could not say what the failed batch did to {key}: {type(error).__name__}: {error}")
+        return ()
 
 
 def _stopped(action: str, key: str, outcome: TreeOutcome) -> TreeOutcome:

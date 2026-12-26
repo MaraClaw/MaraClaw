@@ -758,7 +758,8 @@ async def _sidecar_or_queue_ocr(
     """The sidecar path of an uploaded document, or what became of the OCR job of a scanned PDF.
 
     ``queued`` is a job queued now or already active for these bytes; ``capacity`` is no job, because the owner
-    already holds its limit of scans. Neither is set when the job could not be queued.
+    already holds its limit of scans. Neither is set when the job could not be queued, nor when the text could not be
+    read or saved: the original is already stored, so the upload does not fail over it, and a reader parses it on demand.
     """
     try:
         return await _persist_office_sidecar(storage, make_key, office_rel, filename, source), None
@@ -781,6 +782,9 @@ async def _sidecar_or_queue_ocr(
         if admission is None:
             return None, None
         return None, "capacity" if admission == DocumentOcrAdmission.CAPACITY else "queued"
+    except Exception as error:
+        logger.error(f"[Files] Stored {office_rel} without its text: {type(error).__name__}: {error}")
+        return None, None
 
 
 async def _read_storage_companion(

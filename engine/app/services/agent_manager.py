@@ -77,7 +77,7 @@ from app.services.guest_providers import (
     guest_provider_placeholder,
     resolve_guest_endpoints,
 )
-from app.services.guest_resource_config import preserve_guest_resources, stored_guest_config
+from app.services.guest_resource_config import has_guest_config, preserve_guest_resources, stored_guest_config
 from app.services.llm import get_model_api_key
 from app.services.llm.reasoning import guest_thinking_level
 from app.services.openclaw_gateway_config import (
@@ -89,13 +89,15 @@ from app.services.openclaw_gateway_config import (
 )
 from app.services.service_contracts import GatewayResourceProfile
 from app.services.storage import get_storage_backend, normalize_storage_key
-from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.base import StorageLinkRefusedError, StorageReadLimitExceededError
 from app.services.storage_runtime.channel_files import (
     delete_guest_file,
+    drop_guest_link,
     lstat_guest_path,
     open_guest_stage,
     read_guest_file,
 )
+from app.services.storage_runtime.local_contained import contained_parent
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
 __all__ = [
@@ -370,15 +372,20 @@ class AgentManager:
         return agent_dir
 
     def _ensure_openclaw_workspace_layout(self, agent_dir: Path) -> None:
-        """Guarantee ``workspace/`` exists and ``.openclaw/workspace`` links to it."""
+        """Guarantee ``workspace/`` exists and ``.openclaw/workspace`` links to it.
+
+        Nothing else the guest put at ``.openclaw`` is touched: a link there may lead into another agent's folder.
+        """
         workspace = agent_dir / "workspace"
         workspace.mkdir(parents=True, exist_ok=True)
-        config_dir = agent_dir / ".openclaw"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        link = config_dir / "workspace"
-        if link.is_symlink() or link.exists():
-            return
-        link.symlink_to(workspace)
+        try:
+            with (
+                suppress(FileExistsError),
+                contained_parent(agent_dir, ".openclaw/workspace", create=True) as (directory, name),
+            ):
+                os.symlink(workspace, name, dir_fd=directory)
+        except NotADirectoryError, StorageLinkRefusedError:
+            logger.warning("[OpenClaw] guest {} has no folder at .openclaw to link its workspace in", agent_dir.name)
 
     async def initialize_agent_files(self, agent: AgentRecord, personality: str = "", boundaries: str = "") -> None:
         """Await resumable initialization for synchronous bootstrap callers."""
@@ -519,10 +526,11 @@ class AgentManager:
     def _atomic_write_json(self, agent_dir: Path, relative: str, data: JsonObject) -> bool:
         """Write JSON below the agent's folder. False when the file already has the same bytes.
 
-        The guest writes in that folder too, so a link it planted at the file or at a folder above it is refused with
-        ``OSError``: followed, it would put this agent's keys into another agent's files.
+        The guest writes in that folder too, and a link it planted there would put this agent's keys into another
+        agent's files. One at the file is replaced by the file, one at a folder above is refused with ``OSError``.
         """
         body = json.dumps(data, indent=2).encode()
+        planted = drop_guest_link(agent_dir, relative)
         try:
             current = lstat_guest_path(agent_dir, relative)
         except FileNotFoundError:
@@ -532,8 +540,8 @@ class AgentManager:
                 if read_guest_file(agent_dir, relative, len(body)) == body:
                     return False
         with open_guest_stage(agent_dir, relative) as stage:
-            if current is not None:
-                os.fchown(stage.stream.fileno(), current.st_uid, current.st_gid)
+            if (previous := current or planted) is not None:
+                os.fchown(stage.stream.fileno(), previous.st_uid, previous.st_gid)
             _ = stage.stream.write(body)
             _ = stage.publish()
         return True
@@ -710,7 +718,7 @@ class AgentManager:
         )
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
-            if path.is_file() and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
+            if has_guest_config(path) and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
                 logger.info(
                     "[OpenClaw] keeping existing guest config for {}; turn model {} travels in the RPC",
                     agent.id,
@@ -736,16 +744,24 @@ class AgentManager:
     ) -> Path | None:
         """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop.
 
-        The company catalog is read here, fresh, because the lane threads have no database access.
+        The company catalog is read here, fresh, because the lane threads have no database access. So are the MCP
+        servers, which are only written again when the guest had put a link in the config's place.
         """
+        from app.services.agent_mcp_sync import sync_mcp_config
         from app.services.enterprise_llm import company_provider_catalog
 
         catalog = await company_provider_catalog(agent.tenant_id)
-        return await GUEST_CONFIG_LANE.run(
-            partial(
-                self.write_guest_config, agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
+
+        def write() -> tuple[bool, Path | None]:
+            linked = (self._agent_dir(agent.id) / "openclaw.json").is_symlink()
+            return linked, self.write_guest_config(
+                agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
             )
-        )
+
+        linked, path = await GUEST_CONFIG_LANE.run(write)
+        if linked and path is not None:
+            _ = await sync_mcp_config(agent.id, path)
+        return path
 
     def _generate_openclaw_config(
         self,
@@ -1470,23 +1486,25 @@ class AgentManager:
             agent_dir = self._agent_dir(agent.id)
             await GUEST_CONFIG_LANE.run(partial(refuse_half_replaced_skills, agent_dir))
         # Each blocking step is its own lane call: none holds a thread or the agent scope across the database await.
-        await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
-        if rehydrate or reconcile_mcp:
+        linked = await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
+        if rehydrate or reconcile_mcp or linked:
             from app.services.agent_mcp_sync import sync_mcp_config
 
             _ = await sync_mcp_config(agent.id, agent_dir / "openclaw.json")
         return await GUEST_CONFIG_LANE.run(partial(self._prepare_guest_state, agent, models, agent_dir))
 
-    def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> None:
+    def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> bool:
+        """Write the config of a guest about to start. True when it replaced a link, so it lacks the MCP servers."""
+        path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             config = self._generate_openclaw_config(
                 agent, models.primary, fallback=models.fallback, catalog=models.catalog
             )
-            (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
+            agent_dir.mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
-            self._atomic_write_json(
-                agent_dir, "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
-            )
+            linked = path.is_symlink()
+            self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
+            return linked
 
     def _prepare_guest_state(
         self, agent: AgentRecord, models: _GuestModels, agent_dir: Path

@@ -99,6 +99,23 @@ def test_credential_scrub_removes_what_an_interrupted_write_left(
     assert not left.exists()
 
 
+@pytest.mark.parametrize("free", [True, False])
+def test_a_link_at_the_guest_config_does_not_stop_the_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free: bool
+) -> None:
+    # Given a guest that put a link to another agent's config where its own belongs.
+    root, theirs = tmp_path / str(uuid4()), tmp_path / "other.json"
+    root.mkdir()
+    theirs.write_text('{"env": {"OTHER_API_KEY": "secret"}}', encoding="utf-8")
+    (root / "openclaw.json").symlink_to(theirs)
+    monkeypatch.setattr(credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / root.name / "k")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(root, free=free, source_tool_names=frozenset())
+    # Then the link is gone and what it led to is as it was.
+    assert not (root / "openclaw.json").is_symlink()
+    assert theirs.read_text(encoding="utf-8") == '{"env": {"OTHER_API_KEY": "secret"}}'
+
+
 def test_credential_cleanup_refuses_symlinked_parent(tmp_path: Path) -> None:
     # Given guest storage reached through a symlink to someone else's directory.
     real = tmp_path / "real"

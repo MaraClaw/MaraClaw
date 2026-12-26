@@ -525,6 +525,11 @@ class StorageBackend:
             for version in versions
         }
 
+    async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
+        """The keys that hold no file now: what a ``delete_batch_if_match`` that raised had already deleted."""
+        keys = [version.key for version in versions]
+        return frozenset(keys).difference(await listed_files(self, keys))
+
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
         """Copy each source to its destination while the source holds its listed version; results keyed by source key.
 
@@ -616,6 +621,17 @@ class StorageBackend:
     ) -> str | None:
         del key, filename, inline, expires_in_seconds
         return None
+
+
+async def listed_files(storage: StorageBackend, keys: Sequence[str]) -> dict[str, StorageVersion]:
+    """The files ``storage`` holds at ``keys`` now, as one listing of each of their folders reports them."""
+    listed = {
+        entry.key: entry.version()
+        for parent in {key.rpartition("/")[0] for key in keys}
+        for entry in await storage.list_dir(parent)
+        if not entry.is_dir
+    }
+    return {key: listed[key] for key in keys if key in listed}
 
 
 def content_hash_bytes(data: bytes) -> str:

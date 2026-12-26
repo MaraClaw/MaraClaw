@@ -16,6 +16,7 @@ from io import BytesIO
 from pathlib import Path, PosixPath
 from types import FunctionType, SimpleNamespace
 from typing import Any, cast, override
+from unittest.mock import AsyncMock
 from zipfile import ZIP_STORED, ZipFile
 
 import pytest
@@ -24,6 +25,7 @@ from fastapi import HTTPException, UploadFile
 from app.api import files as files_api, upload as upload_api
 from app.config import get_settings
 from app.core.domain.documents import DocumentOcrState, DocumentScope, DocumentType
+from app.core.thread_slots import SlotsBusyError
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.records.document_ocr_job import (
     OWNER_OUTSTANDING_LIMIT,
@@ -478,6 +480,47 @@ async def test_enterprise_upload_when_encrypted_then_keeps_original_without_side
     original = tmp_path / f"enterprise_info_{user.tenant_id}" / "secret.odt"
     assert original.exists()
     assert not (tmp_path / f"enterprise_info_{user.tenant_id}" / "secret.md").exists()
+
+
+@pytest.mark.parametrize("through", ["agent", "enterprise"])
+@pytest.mark.parametrize(
+    ("step", "failure"),
+    [
+        ("create_bytes_if_absent", OSError("disk full")),
+        ("create_bytes_if_absent", HTTPException(status_code=507, detail="Storage quota exceeded")),
+        ("convert", SlotsBusyError()),
+    ],
+    ids=["storage-down", "quota-full", "parser-busy"],
+)
+async def test_upload_when_only_its_text_cannot_be_saved_then_reports_the_stored_original(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, through: str, step: str, failure: Exception
+) -> None:
+    user = make_user(role="org_admin")
+    agent = make_agent(user.id, tenant_id=user.tenant_id)
+    storage = LocalStorageBackend(str(tmp_path))
+    data = _fixture("supported.docx")
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(files_api, "check_agent_access", AsyncMock(return_value=(agent, "manage")))
+    stop = AsyncMock(side_effect=failure)
+    if step == "convert":
+        monkeypatch.setattr(files_api, "convert_document_input_async", stop)
+    else:
+        monkeypatch.setattr(storage, step, stop)
+
+    upload: Any = MemoryUpload("brief.docx", data)
+    if through == "agent":
+        result = await files_api.upload_file_to_workspace(
+            agent_id=agent.id, file=upload, path="workspace", current_user=user
+        )
+        original = tmp_path / str(agent.id) / "workspace" / "brief.docx"
+    else:
+        result = await files_api.upload_enterprise_kb_file(file=upload, sub_path="", current_user=user)
+        original = tmp_path / f"enterprise_info_{user.tenant_id}" / "brief.docx"
+
+    stop.assert_awaited_once()
+    assert (result["status"], result["extracted_text_path"], result["ocr_status"]) == ("ok", None, None)
+    assert original.read_bytes() == data
+    assert [path.name for path in original.parent.iterdir()] == ["brief.docx"]
 
 
 async def test_agent_upload_when_scanned_pdf_then_queues_ocr_and_writes_no_sidecar(

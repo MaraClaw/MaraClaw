@@ -38,7 +38,9 @@ class RecordingDockerClient:
         self.run_args = None
         self.run_kwargs = None
         self.execute_calls = []
-        self.execute_output = "Open https://accounts.google.com/o/oauth2/v2/auth?client_id=public-client to continue"
+        self.execute_output = (
+            "auth_url\thttps://accounts.google.com/o/oauth2/auth?client_id=public-client\nstate_reused\tfalse\n"
+        )
         self.container = _RecordingContainerAPI()
         self.image = _RecordingImageAPI()
         self.system = SimpleNamespace(info=lambda: SimpleNamespace(logging_driver="json-file"))
@@ -271,7 +273,7 @@ async def test_start_gogcli_auth_executes_gogcli_with_argv_sequence() -> None:
     result = await gogcli_oauth.start_gogcli_auth(docker_client, agent, "maraclaw@example.com")
 
     # Then
-    assert result.auth_url == "https://accounts.google.com/o/oauth2/v2/auth?client_id=public-client"
+    assert result.auth_url == "https://accounts.google.com/o/oauth2/auth?client_id=public-client"
     assert len(docker_client.execute_calls) == 1
     assert_secret_wrapped_gog_command(
         docker_client.execute_calls[0],
@@ -371,7 +373,7 @@ async def test_start_gogcli_auth_reports_unavailable_when_the_exec_times_out() -
 async def test_gogcli_auth_status_executes_status_with_argv_sequence() -> None:
     # Given
     docker_client = RecordingDockerClient()
-    docker_client.execute_output = "Logged in as maraclaw@example.com"
+    docker_client.execute_output = '{"accounts": [{"email": "maraclaw@example.com", "auth": "oauth", "valid": true}]}'
     agent: Any = SimpleNamespace(id=uuid.uuid4(), name="Gog Agent", creator_id=uuid.uuid4(), primary_model_id=None)
     agent.container_id = "container-oauth"
 
