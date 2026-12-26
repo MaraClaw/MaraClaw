@@ -270,6 +270,35 @@ N guests needs N minutes or more. This is the one admin-triggered exception to "
 engine does not restart arbitrary idle
 agents".
 
+### What A Guest Put In The Engine's Way
+
+A guest can write in its whole state directory, so an agent can remove, replace or link what
+the engine keeps there. The engine never follows such a link, since it may lead into another
+agent's directory, and it does not let one block the agent:
+
+- **Files only the engine writes** (`openclaw.json`, the login hand-off files,
+  `.openclaw-gateway-token`, `.maraclaw-gateway-key`, `.maraclaw-rpc.mjs`). The next write
+  removes a link. A folder there is moved aside to `.maraclaw-displaced-<id>-<name>` in the
+  same directory, where the agent can still read or delete it. A replaced `openclaw.json` also
+  gets the saved MCP servers back.
+- **Folders** (`workspace`, `.openclaw`, `credentials`, `agents`, `agents/main`,
+  `agents/main/agent`, `state`, `gogcli`, `gogcli/data`). They are put back only at the next
+  start, resume or company transfer, while no guest runs. A folder the agent had moved elsewhere
+  in its own directory, leaving a link to it, is moved back with its contents. Any other link is
+  removed, except when the same container is resumed: what the link leads to can be inside that
+  container, so it stays until the container is replaced. A file is moved aside like the folder
+  above. When a file or a link out of the directory had taken the place of `workspace` in S3
+  mode, the [mirror](workspace-mirror.md) restores the files from storage instead of deleting
+  them there.
+- **The gateway key.** The database holds only its hash, so a lost key comes back from the
+  environment of the stopped container. When that container is gone or holds another key, the
+  start mints a new one and the old one stops working, as after
+  `POST /api/agents/{id}/api-key`. An agent that has no key, because a company transfer took it,
+  gets none.
+
+An [upgrade](openclaw-updates.md) puts folders and secrets back as a resume does, once it has
+stopped the old container and before it copies the state.
+
 ### Guest Image Before Admission
 
 After preparation succeeds, and before aggregate admission, the ownership check and
@@ -432,7 +461,7 @@ and moves `workspace/skills/maraclaw-sync` outside loaded skills into
 `.maraclaw-retired-sync-*`, preserving modified skill contents. Only the exact
 former generated `BOOTSTRAP.md` is replaced with neutral SOUL/IDENTITY guidance;
 user, template and empty variants remain unchanged. Directory and artifact opens
-refuse symlinks. Regenerated config omits the old hooks and model-poll heartbeat;
+refuse symlinks; what the guest put at the adapter itself is [cleared away](#what-a-guest-put-in-the-engines-way). Regenerated config omits the old hooks and model-poll heartbeat;
 the Gateway token/API key, OAuth profiles, Tavily configuration and guest-owned
 MCP/skill/plugin resources keep their independent lifecycle. No sibling guest
 image change is required for this transport retirement.
