@@ -738,16 +738,24 @@ class AgentManager:
     ) -> Path | None:
         """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop.
 
-        The company catalog is read here, fresh, because the lane threads have no database access.
+        The company catalog is read here, fresh, because the lane threads have no database access. So are the MCP
+        servers, which are only written again when the guest had put a link in the config's place.
         """
+        from app.services.agent_mcp_sync import sync_mcp_config
         from app.services.enterprise_llm import company_provider_catalog
 
         catalog = await company_provider_catalog(agent.tenant_id)
-        return await GUEST_CONFIG_LANE.run(
-            partial(
-                self.write_guest_config, agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
+
+        def write() -> tuple[bool, Path | None]:
+            linked = (self._agent_dir(agent.id) / "openclaw.json").is_symlink()
+            return linked, self.write_guest_config(
+                agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
             )
-        )
+
+        linked, path = await GUEST_CONFIG_LANE.run(write)
+        if linked and path is not None:
+            _ = await sync_mcp_config(agent.id, path)
+        return path
 
     def _generate_openclaw_config(
         self,
@@ -1472,23 +1480,25 @@ class AgentManager:
             agent_dir = self._agent_dir(agent.id)
             await GUEST_CONFIG_LANE.run(partial(refuse_half_replaced_skills, agent_dir))
         # Each blocking step is its own lane call: none holds a thread or the agent scope across the database await.
-        await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
-        if rehydrate or reconcile_mcp:
+        linked = await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
+        if rehydrate or reconcile_mcp or linked:
             from app.services.agent_mcp_sync import sync_mcp_config
 
             _ = await sync_mcp_config(agent.id, agent_dir / "openclaw.json")
         return await GUEST_CONFIG_LANE.run(partial(self._prepare_guest_state, agent, models, agent_dir))
 
-    def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> None:
+    def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> bool:
+        """Write the config of a guest about to start. True when it replaced a link, so it lacks the MCP servers."""
+        path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             config = self._generate_openclaw_config(
                 agent, models.primary, fallback=models.fallback, catalog=models.catalog
             )
             (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
-            self._atomic_write_json(
-                agent_dir, "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
-            )
+            linked = path.is_symlink()
+            self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
+            return linked
 
     def _prepare_guest_state(
         self, agent: AgentRecord, models: _GuestModels, agent_dir: Path

@@ -125,6 +125,25 @@ def test_a_rehearsal_reads_no_config_through_a_link_and_leaves_it(mine: Path):
     assert files(mine.parent / str(OTHER)) == before
 
 
+@pytest.mark.parametrize("through", ["push", "recovery"])
+async def test_replacing_a_link_at_the_config_brings_the_saved_mcp_servers_back(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, through: str
+):
+    saved = {"url": "https://saved.test/sse", "transport": "sse"}
+    monkeypatch.setattr(agent_mcp_sync, "desired_servers", AsyncMock(return_value={"saved": saved}))
+    before = plant(mine, "openclaw.json")
+
+    if through == "push":
+        _ = await agent_manager.write_guest_config_async(GUEST, primary=api_key_model("opus"))
+    else:
+        await agent_mcp_sync.restore_existing_guest(agent_manager, GUEST)
+
+    config = json.loads(files(mine)["openclaw.json"])
+    assert config["mcp"]["servers"] == {"saved": saved}
+    assert (mine / "openclaw.json").stat().st_mode & 0o777 == 0o600
+    assert files(mine.parent / str(OTHER)) == before
+
+
 async def test_the_secrets_of_saved_mcp_servers_are_private_from_the_moment_they_are_published(
     mine: Path, monkeypatch: pytest.MonkeyPatch
 ):
