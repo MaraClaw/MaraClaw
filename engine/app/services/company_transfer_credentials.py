@@ -10,6 +10,7 @@ from typing import Final
 from app.core.json_types import json_loads_object, json_object_from
 from app.services.gogcli_runtime import gogcli_secret_file
 from app.services.guest_folders import put_back_guest_folders
+from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked
 from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
@@ -80,6 +81,8 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
     for relative in ("openclaw.json", *(f"{name}{suffix}" for name in _DATABASES for suffix in ("", *SIDECARS))):
         if guest_file_blocked(agent_dir, relative):
             remove_artifact(agent_dir, relative)
+    # The keys in it cannot be told from the rest, so all of it goes with what else was moved aside.
+    set_unreadable_config_aside(agent_dir / "openclaw.json")
     for relative in (
         ".maraclaw-gateway-key",
         ".openclaw-hooks-token",

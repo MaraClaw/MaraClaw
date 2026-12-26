@@ -416,6 +416,17 @@ def test_the_scrub_removes_a_database_that_is_none(guest: Path, kind: str, free:
 
 
 @pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("config", ['{"env": {"KEY": "a key"', '{"env": {"KEY": "a key"}, // mine\n}', '["a key"]', ""])
+def test_the_scrub_removes_a_config_that_cannot_be_read(guest: Path, config: str, free: bool) -> None:
+    # Given a config whose keys the engine cannot tell from the rest of it.
+    (guest / "openclaw.json").write_text(config, encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then nothing of it is left, and the guest gets a new one.
+    assert list(guest.iterdir()) == []
+
+
+@pytest.mark.parametrize("free", [True, False])
 def test_the_scrub_removes_what_was_moved_out_of_the_way(guest: Path, free: bool) -> None:
     # Given a folder a guest had put at its config, which a config write moved aside, and one that is still there.
     (guest / ".maraclaw-displaced-0123-openclaw.json").mkdir()
