@@ -77,7 +77,7 @@ from app.services.guest_providers import (
     guest_provider_placeholder,
     resolve_guest_endpoints,
 )
-from app.services.guest_resource_config import preserve_guest_resources, stored_guest_config
+from app.services.guest_resource_config import has_guest_config, preserve_guest_resources, stored_guest_config
 from app.services.llm import get_model_api_key
 from app.services.llm.reasoning import guest_thinking_level
 from app.services.openclaw_gateway_config import (
@@ -712,7 +712,7 @@ class AgentManager:
         )
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
-            if path.is_file() and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
+            if has_guest_config(path) and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
                 logger.info(
                     "[OpenClaw] keeping existing guest config for {}; turn model {} travels in the RPC",
                     agent.id,

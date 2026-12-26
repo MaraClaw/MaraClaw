@@ -27,6 +27,7 @@ __all__ = ["guest_root"]
 
 AGENT, OTHER = UUID(int=1), UUID(int=2)
 GUEST = AgentRecord(id=AGENT, name="A", creator_id=uuid4())
+OPUS = api_key_model("opus")  # one row: its sealed key is part of the fingerprint of the config written last
 OWNED_FILES = (".maraclaw-gateway-key", ".openclaw-gateway-token", ".maraclaw-rpc.mjs")
 OTHER_CONFIG = json.dumps({"mcp": {"servers": {"theirs": {"url": "https://mcp.test", "headers": {"k": "secret"}}}}})
 
@@ -76,18 +77,47 @@ def test_the_config_write_goes_through_no_name_the_guest_can_plant(mine: Path):
 @pytest.mark.parametrize(
     "write",
     [
-        lambda: agent_manager.write_guest_config(GUEST, primary=api_key_model("opus")),
-        lambda: agent_manager._rehearse_guest_state(GUEST, _GuestModels(api_key_model("opus"), None)),
+        lambda _folder: agent_manager.write_guest_config(GUEST, primary=OPUS),
+        lambda folder: agent_manager._install_guest_config(GUEST, _GuestModels(OPUS, None), folder),
     ],
-    ids=["write", "rehearsal"],
+    ids=["push", "start"],
 )
-def test_a_config_linked_to_another_agents_is_neither_read_nor_replaced(mine: Path, write: Callable[[], object]):
+@pytest.mark.parametrize("known", [False, True])
+def test_a_link_at_the_config_is_replaced_by_the_agents_own(mine: Path, write: Callable[[Path], object], known: bool):
+    if known:
+        _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
+        (mine / "openclaw.json").unlink()
+    before = plant(mine, "openclaw.json")
+    owner = (mine / "openclaw.json").lstat()
+
+    _ = write(mine)
+
+    written = (mine / "openclaw.json").lstat()
+    config = files(mine)["openclaw.json"].decode()
+    assert "anthropic/opus" in config
+    assert "secret" not in config
+    assert (written.st_uid, written.st_gid) == (owner.st_uid, owner.st_gid)
+    assert written.st_mode & 0o022 == 0
+    assert files(mine.parent / str(OTHER)) == before
+
+
+def test_a_folder_at_the_config_is_never_taken_for_the_config_written_before(mine: Path):
+    _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
+    (mine / "openclaw.json").unlink()
+    (mine / "openclaw.json").mkdir()
+
+    with pytest.raises(OSError, match="non-file guest path"):
+        _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
+
+    assert (mine / "openclaw.json").is_dir()
+
+
+def test_a_rehearsal_reads_no_config_through_a_link_and_leaves_it(mine: Path):
     before = plant(mine, "openclaw.json")
 
-    with pytest.raises(OSError, match="symbolic links"):
-        _ = write()
+    agent_manager._rehearse_guest_state(GUEST, _GuestModels(api_key_model("opus"), None))
 
-    assert "openclaw.json" not in files(mine)
+    assert (mine / "openclaw.json").is_symlink()
     assert files(mine.parent / str(OTHER)) == before
 
 
