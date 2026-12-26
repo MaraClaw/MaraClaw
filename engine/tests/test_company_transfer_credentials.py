@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from app.services import company_transfer_credentials as credentials
+from guest_config_fakes import store_profiles
 
 
 @pytest.mark.parametrize("free", [True, False])
@@ -116,6 +117,23 @@ def test_a_link_at_the_guest_config_does_not_stop_the_scrub(
     # Then the link is gone and what it led to is as it was.
     assert not (root / "openclaw.json").is_symlink()
     assert theirs.read_text(encoding="utf-8") == '{"env": {"OTHER_API_KEY": "secret"}}'
+
+
+@pytest.mark.parametrize("does", ["SELECT RAISE(ABORT, 'no')", "INSERT INTO kept SELECT OLD.value_json"])
+def test_a_trigger_of_the_guest_neither_stops_the_scrub_nor_keeps_the_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, does: str
+) -> None:
+    root = tmp_path / str(uuid4())
+    store_profiles(root, "xai:default", access="the-login")
+    database = root / "state/openclaw.sqlite"
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("CREATE TABLE kept(value TEXT)")
+        _ = db.execute(f"CREATE TRIGGER mine BEFORE DELETE ON config_machine_state BEGIN {does}; END")
+    monkeypatch.setattr(credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / root.name / "k")
+
+    credentials.scrub_credentials(root, free=False, source_tool_names=frozenset())
+
+    assert b"the-login" not in database.read_bytes()
 
 
 def test_credential_cleanup_refuses_symlinked_parent(tmp_path: Path) -> None:

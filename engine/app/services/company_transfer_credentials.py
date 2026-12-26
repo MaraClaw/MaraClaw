@@ -1,4 +1,5 @@
 import shutil
+import sqlite3
 from contextlib import suppress
 from json import dumps
 from pathlib import Path
@@ -40,6 +41,7 @@ def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, 
         open_guest_database(agent_dir, relative) as database,
         database.connect(writable=True, timeout=5) as db,
     ):
+        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # they are the guest's, and could refuse
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             with db:
                 _ = db.execute(statement)
