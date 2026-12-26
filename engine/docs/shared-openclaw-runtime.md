@@ -506,6 +506,14 @@ id (at most the longest alias plus one character), never emits a raw prefix, res
 after a sequence gap from a dropped delta, withholds appends, whether or not an alias needs redacting, until the next
 snapshot or the authoritative `done`.
 
+The same field tells the model how to return a generated file: a line `MEDIA:/home/node/custom-state/workspace/<path>`
+(`openclaw_channel_media.channel_input`). Up to 2026.12.20 OpenClaw explained such lines in every turn. 2026.12.21 does
+so only in a turn that has a chat channel, and the adapter's `agent` request names none, so without the engine's own line
+the model is not told how to return a file. A side question and a goal go through `chat.send`, which gives the
+conversation the `webchat` channel: goal turns, their continuations and the ordinary turns after a side question still
+carry OpenClaw's explanation (lab, 2026-12-26). A goal turn gets only that one, because `chat.send` refuses
+`extraSystemPrompt` for a goal start.
+
 The adapter sends the user's text as `message`, with the operator scopes of the shared token. For such a caller OpenClaw
 would run `/new` and `/reset` (any case, optional trailing text) itself: no model call happens and the model context
 of that conversation's own session key is dropped, while the engine's history, `openclaw.json` and the workspace stay.
