@@ -40,13 +40,12 @@ async def _delete_from_legacy(
 ) -> dict[str, ConditionalWriteResult]:
     """The legacy side's batch delete, once the primary has answered: a file it cannot check or remove stays.
 
-    The guest can put a link in a file's place at any moment, and its disk can fail. Raising then would report what
-    the primary already deleted as failed. One such file ends a batch, so the rest are settled one by one; a file
-    that is gone by then was removed by the batch.
+    The guest's disk can fail, and raising then would report what the primary already deleted as failed. One such file
+    ends a batch, so the rest are settled one by one; a file that is gone by then was removed by the batch.
     """
     try:
         return await legacy.delete_batch_if_match(versions)
-    except (OSError, StorageLinkRefusedError) as error:
+    except OSError as error:
         if len(versions) > 1:
             settled = {version.key: (await _delete_from_legacy(legacy, [version]))[version.key] for version in versions}
             return {key: deleted_result(key) if result.key_gone else result for key, result in settled.items()}

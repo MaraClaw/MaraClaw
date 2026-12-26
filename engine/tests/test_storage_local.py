@@ -1254,3 +1254,25 @@ async def test_a_restamped_source_edit_while_staging_cannot_publish_an_obsolete_
     result = (await backend.copy_batch_if_match([request]))["s/draft"]
     assert (result.ok, result.conflict, result.destination_conflict) == (False, True, False)
     assert left_in(tmp_path / "t") == {"report": b"old report"}
+
+
+@pytest.mark.parametrize("linked", ["w/b", "w/b/two.md"])
+async def test_a_link_planted_in_a_folder_being_deleted_leaves_only_its_own_file(tmp_path: Path, linked: str):
+    root = tmp_path / "root"
+    backend = LocalStorageBackend(str(root))
+    versions = [
+        (await backend.write_bytes_if_match(f"w/{name}", b"mine")).current_version
+        for name in ("a/one.md", "b/two.md", "c/three.md")
+    ]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _ = (outside / "two.md").write_bytes(b"theirs")
+    (root / linked).rename(tmp_path / "moved")
+    (root / linked).symlink_to(outside if linked == "w/b" else outside / "two.md")
+
+    results = await backend.delete_batch_if_match([version for version in versions if version is not None])
+
+    assert [result.ok for result in results.values()] == [True, False, True]
+    assert not results["w/b/two.md"].key_gone
+    assert left_in(outside) == {"two.md": b"theirs"}
+    assert (root / linked).is_symlink()
