@@ -4,7 +4,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import time
 from collections.abc import Callable, Generator, Sequence
 from compression import zstd
@@ -19,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, Strict
 from app.records.chat_attachment import ChatAttachment
 from app.records.openclaw_reply_binding import ReplyMedia, TranscriptReply
 from app.services.openclaw_run_ids import engine_run_id
+from app.services.storage_runtime.channel_files import _open_contained
 
 PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
@@ -145,21 +145,6 @@ class SessionGoalUnreadableError(Exception):
 
 
 type GoalRead = SessionGoal | SessionGoalUnreadableError | None
-
-
-@contextmanager
-def _open_contained(root: Path, relative: PurePosixPath) -> Generator[int]:
-    with ExitStack() as stack:
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        stack.callback(os.close, directory)
-        for part in relative.parts[:-1]:
-            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            stack.callback(os.close, directory)
-        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        stack.callback(os.close, fd)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("Expected a regular guest file")
-        yield fd
 
 
 @dataclass(frozen=True, slots=True)

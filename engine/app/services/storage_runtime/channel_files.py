@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from app.core.logging import logger
 from app.records.channel_media import StoredFile
-from app.services.openclaw_transcript import _open_contained
 from app.services.storage_runtime.base import StorageReadLimitExceededError
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -66,6 +65,17 @@ def _enter_parent(stack: ExitStack, root: Path, path: PurePosixPath, *, create: 
         directory = os.open(part, _DIRECTORY, dir_fd=directory)
         stack.callback(os.close, directory)
     return directory
+
+
+@contextmanager
+def _open_contained(root: Path, relative: PurePosixPath) -> Generator[int]:
+    with ExitStack() as stack:
+        directory = _enter_parent(stack, root, relative, create=False)
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Expected a regular guest file")
+        yield fd
 
 
 def _read_bounded(fd: int, limit: int) -> bytes:
