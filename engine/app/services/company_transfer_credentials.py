@@ -2,13 +2,18 @@ import os
 import shutil
 import sqlite3
 import stat
-from contextlib import suppress
+from functools import partial
 from json import dumps
 from pathlib import Path
+from tempfile import gettempdir
+from time import monotonic
 from typing import Final
 
+from app.config import get_settings
 from app.core.json_types import json_loads_object, json_object_from
+from app.services import host_disk_headroom
 from app.services.gogcli_runtime import gogcli_secret_file
+from app.services.guest_database_rebuild import UNREADABLE, rebuild_without_logins
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
@@ -16,6 +21,7 @@ from app.services.storage_runtime.channel_files import guest_file_blocked
 from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
+_SECONDS: Final = 60.0  # for a VACUUM; a database that takes longer is rebuilt, which has a limit of its own
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -51,26 +57,50 @@ def remove_artifact(root: Path, relative: str) -> None:
         path.unlink(missing_ok=True)
 
 
+def _in_table_only(table: str, action: int, name: str | None, *_rest: str | None) -> int:
+    """SQLite's authorizer for a DELETE in ``table``.
+
+    A virtual table keeps its rows in others, and an index of the words in them that a DELETE leaves as it is. A table
+    whose name has capitals is not OpenClaw's either. Both are left to the rebuild.
+    """
+    writes = action in {sqlite3.SQLITE_DELETE, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE}
+    return sqlite3.SQLITE_DENY if writes and name != table else sqlite3.SQLITE_OK
+
+
+def _too_much(end: float) -> bool:
+    """The progress handler of a VACUUM: True, which interrupts it, after ``end`` or when the disk runs full.
+
+    It copies a row as often as a page leads to it, which a guest can have go on for days (see `GuestDatabase.connect`).
+    The rebuild takes each row once.
+    """
+    free = host_disk_headroom.disk_usage(Path(gettempdir())).free
+    return monotonic() >= end or free < get_settings().HOST_DISK_HEADROOM_BYTES
+
+
 def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, vacuum: bool = False) -> None:
+    end = monotonic() + _SECONDS
     try:
         with (
-            suppress(FileNotFoundError),
             open_guest_database(agent_dir, relative) as database,
             database.connect(writable=True, timeout=5) as db,
         ):
             _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # they are the guest's, and could refuse
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            # What SQLite made of the schema, not its entries: the guest can write one that only SQLite knows as a table.
+            if db.execute("SELECT 1 FROM pragma_table_xinfo(?) LIMIT 1", (table,)).fetchone():
+                db.set_authorizer(partial(_in_table_only, table))
                 with db:
                     _ = db.execute(statement)
+                db.set_authorizer(None)
                 if vacuum:
+                    db.set_progress_handler(partial(_too_much, end), 20)
                     # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
                     _ = db.execute("VACUUM")
-    except sqlite3.DatabaseError as error:
-        if error.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
-            raise
-        # The guest wrote something else there. Nobody can open it as a database, and it may still hold a login.
-        for suffix in ("", *SIDECARS):
+    except FileNotFoundError:
+        # What a database the guest removed has left beside it can still hold a login.
+        for suffix in SIDECARS:
             remove_artifact(agent_dir, f"{relative}{suffix}")
+    except UNREADABLE as error:
+        rebuild_without_logins(agent_dir, relative, error)
 
 
 def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
@@ -96,10 +126,11 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         ".maraclaw-displaced-*",
         "agents/main/agent/auth-profiles.json.*",
         "credentials/oauth.json.*",
-        # The staged copy of the three files above, left by an engine that stopped before it replaced one.
+        # The staged copy of a file above or of a database, left by an engine that stopped before it replaced one.
         ".mirror-*",
         "agents/main/agent/.mirror-*",
         "credentials/.mirror-*",
+        "state/.mirror-*",
         "state/openclaw.sqlite.pre-startup-migration-*.bak",
         # The copies OpenClaw makes before it converges a new build still hold the profile rows the live databases
         # lose below.
@@ -113,7 +144,8 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         agent_dir,
         state_database,
         "config_machine_state",
-        "DELETE FROM config_machine_state WHERE state_key = 'authProfiles.store'",
+        # Not by an index: the guest can have one that does not know the row, and nothing would say so.
+        "DELETE FROM config_machine_state NOT INDEXED WHERE state_key = 'authProfiles.store'",
         vacuum=True,
     )
     config_path = agent_dir / "openclaw.json"
