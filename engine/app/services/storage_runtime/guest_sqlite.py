@@ -484,8 +484,8 @@ class GuestDatabase:
     def _require_files_of_their_own(self, *, writable: bool) -> None:
         """Keep SQLite from a file that is the database and one of its sidecars at once, as a hard link makes it.
 
-        SQLite 3.54 crashes the process on such a journal or ``-wal``. A writer, whose guest is stopped, removes the
-        second name; a reader refuses the database.
+        The SQLite that comes with macOS crashes the process on such a journal or ``-wal``. A writer, whose guest is
+        stopped, removes the second name; a reader refuses the database.
         """
         database = self.stat()
         for suffix in SIDECARS:

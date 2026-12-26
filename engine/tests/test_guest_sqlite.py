@@ -180,7 +180,7 @@ def test_a_database_that_is_its_own_journal_never_has_a_writer_delete_another_ag
 def test_a_database_that_is_a_file_beside_itself_is_refused_until_its_guest_is_stopped(
     agents: tuple[Path, Path], suffix: str
 ) -> None:
-    """A hard link makes it one, and SQLite 3.54 crashes the process on such a journal or ``-wal``."""
+    """A hard link makes it one, and the SQLite of macOS crashes the process on such a journal or ``-wal``."""
     mine, _ = agents
     beside = mine / f"{STATE_DATABASE}{suffix}"
     beside.hardlink_to(mine / STATE_DATABASE)
