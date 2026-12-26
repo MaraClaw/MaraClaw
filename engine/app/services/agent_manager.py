@@ -900,8 +900,20 @@ class AgentManager:
         # migration adds skill_library to tools.deny once, when it finds skill_workshop denied. The guest config writer
         # drops the guest's tools block on every rewrite and the gateway never adds the entry again, so without it here
         # the model can still call skill_library (2026.12.5 offers the tool as well).
+        # intent is denied because its reminders cross users: OpenClaw 2026.12.21 loads memory-core beside Knowledge, and
+        # that plugin adds the tool. A reminder is kept per agent and sender, and OpenClaw sees every platform user as the
+        # same sender, so one saved in a user's goal turn is put into the next goal turn of another user that names its
+        # trigger. In all other turns the tool refuses to save.
         config["tools"] = {
-            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create", "skill_library"],
+            "deny": [
+                "web_search",
+                "web_fetch",
+                "skill_workshop",
+                "automations",
+                "sessions_create",
+                "skill_library",
+                "intent",
+            ],
             "web": {
                 "search": {
                     "enabled": False,
