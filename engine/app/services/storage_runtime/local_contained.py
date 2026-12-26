@@ -27,6 +27,7 @@ from app.services.storage_runtime.utils import normalize_storage_key
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _ENTRY = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+MAX_DEPTH = 64  # a walk holds one descriptor open per level, and the guest chooses how deep its folders go
 
 
 def refuse_if_link(directory: int, name: str, error: OSError) -> None:
