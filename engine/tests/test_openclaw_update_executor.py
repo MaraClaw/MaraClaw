@@ -28,6 +28,7 @@ from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
 from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_update_docker import ContainerInfo
@@ -157,6 +158,20 @@ async def test_success_publishes_new_container_pins_target_and_cleans_old_artifa
     assert "old-id" not in h.docker.containers
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
     assert (h.agent_dir / "workspace" / "written-by-new-writer.txt").is_file()
+
+
+async def test_an_upgrade_puts_a_folder_the_guest_linked_back_before_the_target_reads_it(h: Harness):
+    # Given a guest that moved its state elsewhere in its own folder and left a link to it.
+    write_databases(h)
+    (h.agent_dir / "state").rename(h.agent_dir / "moved")
+    (h.agent_dir / "state").symlink_to("moved")
+    # When it is upgraded.
+    await h.executor.process(h.run.id)
+    # Then the target image was asked about the databases, and the state is a folder again.
+    assert h.stored_run.state == "succeeded"
+    assert h.docker.preflighted == [NEW_IMAGE]
+    assert not (h.agent_dir / "state").is_symlink()
+    assert newest_stamp(h.agent_dir) is not None
 
 
 @pytest.mark.parametrize("initial_status", ["running", "stopped"])
@@ -1145,11 +1160,22 @@ async def test_reconcile_skips_a_run_marked_while_it_waited(leaked: Harness, mon
     assert snapshot_path(h.agent_dir, h.run.id).is_dir()
 
 
-FILE_WORK = (commit_snapshot, restore_snapshot, drop_snapshot, newest_stamp, stage, discard, remove_convergence_copies)
+FILE_WORK = (
+    put_back_guest_folders,
+    commit_snapshot,
+    restore_snapshot,
+    drop_snapshot,
+    newest_stamp,
+    stage,
+    discard,
+    remove_convergence_copies,
+)
 # The file steps of an upgrade with no databases to preflight, in the order they run: the guest's last state stamp is
-# read before the journal; the copy, the staging, the replacement's convergence cleanup and the leftover snapshot follow.
-CUTOVER_FILE_STEPS = ["newest_stamp", "commit_snapshot", "stage", "remove_convergence_copies", "drop_snapshot"]
-ROLLBACK_FILE_STEPS = ["newest_stamp", "commit_snapshot", "stage", "restore_snapshot", "drop_snapshot"]
+# read before the journal; the folders put back, the copy, the staging, the replacement's convergence cleanup and the
+# leftover snapshot follow.
+BEFORE_THE_START = ["newest_stamp", "put_back_guest_folders", "commit_snapshot", "stage"]
+CUTOVER_FILE_STEPS = [*BEFORE_THE_START, "remove_convergence_copies", "drop_snapshot"]
+ROLLBACK_FILE_STEPS = [*BEFORE_THE_START, "restore_snapshot", "drop_snapshot"]
 
 
 @contextmanager
@@ -1465,9 +1491,7 @@ async def test_the_preflight_copies_are_staged_and_discarded_on_the_guest_lane(
     with file_work_only(monkeypatch) as files:
         await h.executor.process(h.run.id)
     assert files.admitted == [
-        "newest_stamp",
-        "commit_snapshot",
-        "stage",
+        *BEFORE_THE_START,
         "discard",
         "remove_convergence_copies",
         "drop_snapshot",
@@ -1475,7 +1499,7 @@ async def test_the_preflight_copies_are_staged_and_discarded_on_the_guest_lane(
     assert h.stored_run.state == "succeeded"
 
 
-@pytest.mark.parametrize("step", ["commit_snapshot", "stage", "remove_convergence_copies"])
+@pytest.mark.parametrize("step", ["put_back_guest_folders", "commit_snapshot", "stage", "remove_convergence_copies"])
 async def test_a_few_refusals_delay_a_cutover_file_step_without_skipping_or_repeating_it(
     h: Harness, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -1533,7 +1557,7 @@ async def test_a_refusal_before_the_cutover_is_journaled_skips_the_pass_for_the_
     assert h.stored_run.state == "succeeded"
 
 
-@pytest.mark.parametrize("step", ["commit_snapshot", "stage", "remove_convergence_copies"])
+@pytest.mark.parametrize("step", ["put_back_guest_folders", "commit_snapshot", "stage", "remove_convergence_copies"])
 async def test_a_file_step_the_guest_lane_refuses_past_its_retries_leaves_the_run_in_cutover_with_no_verdict(
     h: Harness, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -1558,7 +1582,7 @@ async def test_a_file_step_the_guest_lane_refuses_past_its_retries_leaves_the_ru
         "old-id",
         None,
     )
-    assert snapshot_path(h.agent_dir, h.run.id).is_dir() == (step != "commit_snapshot")
+    assert snapshot_path(h.agent_dir, h.run.id).is_dir() == (step in ("stage", "remove_convergence_copies"))
     # When the lane frees and the next pass finds the interrupted run.
     files.lift()
     await h.executor.process(h.run.id)

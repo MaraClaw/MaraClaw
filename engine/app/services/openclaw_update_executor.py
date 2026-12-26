@@ -51,6 +51,7 @@ from app.services.agent_setup_lock import (
     setup_workspace_lock,
 )
 from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.guest_image import is_local_reference
 from app.services.guest_io import GUEST_IO_LANE
@@ -302,6 +303,8 @@ class UpgradeExecutor:
         await self._docker(self.docker.set_restart, plan.old_id, "no", journaled=True)
         await self._docker(self.docker.stop, plan.old_id, journaled=True)
         await self._docker(self.docker.rename, plan.old_id, plan.parked, journaled=True)
+        # The replacement is made from the agent's folder alone, and a rollback starts the old container again.
+        await self._files(partial(put_back_guest_folders, plan.agent_dir, container_kept=True), journaled=True)
         _ = await self._files(commit_snapshot, plan.agent_dir, run.id, journaled=True)
         await self._preflight(run, plan)
         replacement = replace(agent, container_id=None)
