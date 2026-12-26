@@ -166,16 +166,12 @@ async def test_a_link_at_the_key_file_neither_stops_a_start_nor_gives_the_guest_
     assert outside.read_text(encoding="utf-8") == "not a guest credential"
 
 
-@pytest.mark.parametrize("refusal", ["missing-image", "unsafe-key-file"])
 async def test_missing_environment_preserves_original_when_preflight_fails(
-    stopped_guest: tuple[AgentManager, Docker, AgentRecord], refusal: str
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord],
 ) -> None:
     manager, docker, agent = stopped_guest
     del docker.guests["old"].config.env[-2]
-    if refusal == "missing-image":
-        docker.image_present = False
-    else:
-        (manager._agent_dir(agent.id) / ".maraclaw-gateway-key").mkdir()
+    docker.image_present = False
 
     with pytest.raises(GuestStartPreflightError) as failure:
         await manager.start_container(agent)

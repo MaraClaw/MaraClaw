@@ -7,11 +7,12 @@ from uuid import UUID
 from app.config import Settings
 from app.records.agent import AgentRecord
 from app.services.gogcli_runtime import gogcli_docker_extras
-from app.services.openclaw_gateway_config import guest_engine_base_url
-from app.services.storage_runtime.channel_files import drop_guest_link, read_guest_file
+from app.services.openclaw_gateway_config import guest_engine_base_url, read_gateway_secret
 
 GUEST_STATE_PATH: Final = "/home/node/custom-state"
 GATEWAY_AUTH_ENV: Final = "OPENCLAW_GATEWAY_TOKEN"
+GATEWAY_KEY_ENV: Final = "MARACLAW_GATEWAY_API_KEY"
+GATEWAY_KEY_FILENAME: Final = ".maraclaw-gateway-key"
 
 
 def tavily_proxy_environment(agent_id: UUID, settings: Settings) -> dict[str, str]:
@@ -29,7 +30,7 @@ def guest_environment(
 ) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
     """Resolve the launch variables and extra mounts without writing state or provisioning secrets.
 
-    A link the guest put at its key file is removed, and it has no key then, as when the file is missing.
+    A link or a folder the guest put at its key file makes way, and it has no key then, as when the file is missing.
     """
     gogcli_env, gogcli_mounts = gogcli_docker_extras(agent, agent_dir)
     env = {
@@ -43,13 +44,8 @@ def guest_environment(
     }
     if isinstance(workspace_id := getattr(agent, "primary_workspace_id", None), str):
         env["PRIMARY_WORKSPACE_ID"] = workspace_id
-    _ = drop_guest_link(agent_dir, ".maraclaw-gateway-key")
-    try:
-        key = read_guest_file(agent_dir, ".maraclaw-gateway-key", 4096).decode("utf-8").strip()
-    except FileNotFoundError:
-        key = ""
-    if key:
-        env["MARACLAW_GATEWAY_API_KEY"] = key
+    if key := read_gateway_secret(agent_dir, GATEWAY_KEY_FILENAME):
+        env[GATEWAY_KEY_ENV] = key
     return env, gogcli_mounts
 
 
