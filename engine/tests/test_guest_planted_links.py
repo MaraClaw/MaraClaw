@@ -11,6 +11,7 @@ import pytest
 from app.records.agent import AgentRecord
 from app.services.agent_manager import _GuestModels, agent_manager
 from app.services.agent_tool_exec import tasks_tool
+from app.services.openclaw_gateway_config import ensure_gateway_token, prepare_native_gateway_files
 from app.services.openclaw_keys import write_gateway_api_key
 from guest_config_fakes import (
     HAND_OFF_FILES,
@@ -26,6 +27,7 @@ __all__ = ["guest_root"]
 
 AGENT, OTHER = UUID(int=1), UUID(int=2)
 GUEST = AgentRecord(id=AGENT, name="A", creator_id=uuid4())
+OWNED_FILES = (".maraclaw-gateway-key", ".openclaw-gateway-token", ".maraclaw-rpc.mjs")
 OTHER_CONFIG = json.dumps({"mcp": {"servers": {"theirs": {"url": "https://mcp.test", "headers": {"k": "secret"}}}}})
 
 
@@ -33,7 +35,7 @@ OTHER_CONFIG = json.dumps({"mcp": {"servers": {"theirs": {"url": "https://mcp.te
 def mine(guest_root: Path) -> Path:
     """The first agent's empty folder, beside the folder of an agent of another company."""
     theirs = guest_root / str(OTHER)
-    for name in ("soul.md", ".maraclaw-gateway-key", "tasks.json", *HAND_OFF_FILES):
+    for name in ("soul.md", "tasks.json", *OWNED_FILES, *HAND_OFF_FILES):
         (theirs / name).parent.mkdir(parents=True, exist_ok=True)
         _ = (theirs / name).write_text("theirs")
     _ = (theirs / "openclaw.json").write_text(OTHER_CONFIG)
@@ -136,12 +138,21 @@ def test_the_logins_another_agent_stores_are_not_read(mine: Path, name: str):
     assert agent_manager._stored_logins(mine) == {}
 
 
-def test_a_gateway_key_is_never_written_into_another_agents_file(mine: Path):
-    before = plant(mine, ".maraclaw-gateway-key")
+@pytest.mark.parametrize("name", OWNED_FILES)
+def test_a_link_at_a_file_only_the_engine_writes_is_replaced_and_never_followed(mine: Path, name: str):
+    before = plant(mine, name)
 
-    with pytest.raises(OSError, match="symbolic links"):
-        write_gateway_api_key(GUEST, "oc-mine")
+    write_gateway_api_key(GUEST, "oc-mine")
+    token = ensure_gateway_token(mine)
+    _ = prepare_native_gateway_files(mine)
 
+    written = files(mine)
+    assert sorted(written) == sorted(OWNED_FILES)
+    assert written[".maraclaw-gateway-key"] == b"oc-mine"
+    assert written[".openclaw-gateway-token"].decode() == token == ensure_gateway_token(mine)
+    assert token != "theirs"
+    assert b"theirs" not in written[".maraclaw-rpc.mjs"]
+    assert {(mine / owned).lstat().st_mode & 0o777 for owned in OWNED_FILES} == {0o600}
     assert files(mine.parent / str(OTHER)) == before
 
 
