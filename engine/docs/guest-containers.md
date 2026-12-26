@@ -148,9 +148,8 @@ leftover files are deleted and no doctor runs, so a leftover file is never impor
 guest started without them is fine). The doctor never replaces a stored profile, so the
 engine first removes just the stale profiles from the `authProfiles.store` row of
 `state/openclaw.sqlite` (one write transaction with a short lock wait and a new
-`updated_at_ms`, no VACUUM; other profiles, keys and rows are untouched). It opens the
-database with the credential scrub's refusals of a symlinked database or sidecar and without
-trusting its schema; a store that cannot be edited (those refusals, a locked database, a store
+`updated_at_ms`, no VACUUM; other profiles, keys and rows are untouched). It refuses a
+symlinked database or sidecar and does not trust the database's schema; a store that cannot be edited (those refusals, a locked database, a store
 that is not a JSON object with a `profiles` object, one nested too deeply to parse) fails the
 import before the doctor runs and leaves the store untouched. A state database that has no
 `config_machine_state` table has nothing to edit: the import goes on to the doctor as for a state with no
