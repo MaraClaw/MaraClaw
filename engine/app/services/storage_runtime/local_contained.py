@@ -114,7 +114,7 @@ def open_regular_entry(root: Path, relative: str) -> Generator[tuple[FileIO, int
 
     Nothing above `root` is opened, so only the root and the folders below it need to be readable. A link anywhere on
     the path raises `StorageLinkRefusedError`. A missing path, a file where a directory should be, and an entry that is
-    not a regular file (a directory, a pipe) raise `FileNotFoundError`; the entry is opened non-blocking and
+    not a regular file (a directory, a pipe, a socket) raise `FileNotFoundError`; the entry is opened non-blocking and
     checked with `fstat` before anything reads it, so a pipe the guest planted cannot stall a worker.
     """
     with ExitStack() as stack:
@@ -126,6 +126,8 @@ def open_regular_entry(root: Path, relative: str) -> Generator[tuple[FileIO, int
             fd = os.open(name, _ENTRY, dir_fd=directory)
         except OSError as error:
             refuse_if_link(directory, name, error)
+            if error.errno in (errno.ENXIO, errno.EOPNOTSUPP):  # what opening a socket reports on Linux and on macOS
+                raise FileNotFoundError(relative) from error
             raise
         stack.callback(os.close, fd)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
