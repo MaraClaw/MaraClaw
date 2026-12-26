@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import shutil
 import tracemalloc
 import uuid
@@ -39,12 +40,15 @@ from app.services.agent_tool_exec import clawhub
 from app.services.skill_archive import fetch_clawhub_skill_archive
 from app.services.skill_provider import SkillFilePayload, fetch_clawhub_skill_meta, fetch_github_directory
 from app.services.skill_transport import SkillDownloadRefused
-from app.services.storage_runtime import facade, skill_journal
+from app.services.storage_runtime import facade, skill_journal, skill_local
 from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, StorageSnapshot, WriteCondition
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.local_contained import MAX_DEPTH
 from app.services.storage_runtime.skill_install import install_agent_skill
 from app.services.storage_runtime.skill_journal import Journal, SkillFilesConflictError
+from app.services.storage_runtime.skill_local import fingerprint
 from app.services.storage_runtime.skill_replacement import replace_skill_folder
+from guest_config_fakes import act_before_open
 from managed_storage_fixtures import StorageWorld, quota_world
 
 __all__ = ["deletion_scenario", "quota_world"]
@@ -168,6 +172,124 @@ async def test_a_skills_folder_the_guest_moved_within_its_own_tree_still_takes_a
 
     assert result.startswith("✅")
     assert _tree(ws / "workspace/skills/reporting") == {file["path"]: file["content"].encode() for file in FILES}
+
+
+@pytest.mark.parametrize("swapped", ["SKILL.md", "scripts", "scripts/old.py"])
+def test_the_digest_of_a_guests_skill_reads_nothing_through_a_link_put_there_while_it_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, swapped: str
+) -> None:
+    def digest(outside: bytes) -> str | None:
+        """Of one skill, when the guest swaps `swapped` for a link just before the engine opens it."""
+        world = tmp_path / outside.decode()
+        mine, theirs = world / "mine", world / "theirs"
+        for skill, content in ((mine, b"the guest's own"), (theirs, outside)):
+            (skill / "scripts").mkdir(parents=True)
+            _ = (skill / "SKILL.md").write_bytes(content)
+            _ = (skill / "scripts/old.py").write_bytes(content)
+
+        def swap() -> None:
+            (mine / swapped).rename(world / "moved")
+            (mine / swapped).symlink_to(theirs / swapped)
+
+        act_before_open(monkeypatch, Path(swapped).name, swap)
+        found = fingerprint(world, mine)
+        assert (mine / swapped).is_symlink()
+        return found
+
+    assert digest(b"one") == digest(b"two")
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_the_digest_of_a_guests_skill_never_leaves_the_agents_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, when: str
+) -> None:
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    for agent in (mine, theirs):
+        (agent / "skills/reporting").mkdir(parents=True)
+        _ = (agent / "skills/reporting/SKILL.md").write_text(SKILL)
+
+    def swap() -> None:
+        (mine / "skills").rename(mine / "moved")
+        (mine / "skills").symlink_to(theirs / "skills")
+
+    if when == "before":
+        swap()
+    else:
+        act_before_open(monkeypatch, "skills", swap)
+
+    with pytest.raises(SkillFilesConflictError):
+        _ = fingerprint(mine, mine / "skills/reporting")
+    assert (mine / "skills").is_symlink()
+
+
+def test_the_digest_of_a_guests_skill_gives_up_on_folders_nested_too_deep(tmp_path: Path) -> None:
+    (tmp_path / "skill" / "/".join(["d"] * (MAX_DEPTH + 1))).mkdir(parents=True)
+
+    with pytest.raises(SkillFilesConflictError, match="nested deeper"):
+        _ = fingerprint(tmp_path, tmp_path / "skill")
+
+
+def test_a_skills_link_to_a_folder_nested_too_deep_is_refused(tmp_path: Path) -> None:
+    deep = tmp_path / "/".join(["d"] * (MAX_DEPTH + 1))
+    (deep / "reporting").mkdir(parents=True)
+    (tmp_path / "skills").symlink_to(deep)
+    folder, journal = tmp_path / "skills/reporting", Journal(tmp_path, "reporting")
+
+    with pytest.raises(SkillFilesConflictError, match="nested deeper"):
+        _ = fingerprint(tmp_path, folder)
+    with pytest.raises(SkillFilesConflictError, match="nested deeper"), skill_local._skills_folder(folder, journal):
+        pytest.fail("the folder was opened")
+
+
+def test_the_digest_kept_in_a_journal_is_the_same_after_an_upgrade(tmp_path: Path) -> None:
+    folder = tmp_path / "skill"
+    (folder / "docs").mkdir(parents=True)
+    _ = (folder / "SKILL.md").write_bytes(b"# Skill")
+    for name, target in {"a": "./SKILL.md", "b": "docs/", "c": "docs//gone"}.items():
+        (folder / name).symlink_to(target)
+    lines = [
+        "\0dir",
+        f"/SKILL.md\0file\0{len(b'# Skill')}\0{hashlib.sha256(b'# Skill').hexdigest()}",
+        "/a\0link\0SKILL.md",
+        "/b\0link\0docs",
+        "/c\0link\0docs/gone",
+        "/docs\0dir",
+    ]
+
+    assert fingerprint(tmp_path, folder) == hashlib.sha256("".join(f"{line}\n" for line in lines).encode()).hexdigest()
+
+
+def test_the_digest_of_a_guests_skill_gives_up_on_more_bytes_than_a_workspace_holds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(skill_local, "_MAX_DIGESTED_BYTES", 10, raising=False)
+    (tmp_path / "skill").mkdir()
+    _ = (tmp_path / "skill/one").write_bytes(b"123456")
+    _ = (tmp_path / "skill/two").write_bytes(b"1234")
+    whole = fingerprint(tmp_path, tmp_path / "skill")
+    _ = (tmp_path / "skill/two").write_bytes(b"12345")
+
+    with pytest.raises(SkillFilesConflictError, match="exceeds 10 bytes"):
+        _ = fingerprint(tmp_path, tmp_path / "skill")
+    assert whole is not None
+
+
+def test_a_skill_folder_grown_past_comparing_goes_back_to_the_guest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    folder, journal = tmp_path / "agent/skills/reporting", Journal(tmp_path / "agent", "reporting")
+    folder.mkdir(parents=True)
+    _ = (folder / "SKILL.md").write_text(SKILL)
+    planned = fingerprint(journal.agent_dir, folder)
+    journal.reset()
+    journal.stage({"SKILL.md": b"new"})
+    monkeypatch.setattr(skill_local, "_MAX_DIGESTED_BYTES", 1)
+
+    with pytest.raises(SkillFilesConflictError):
+        skill_local.publish(folder, journal, planned)
+
+    assert _tree(folder) == {"SKILL.md": SKILL.encode()}
+    assert not journal.aside.exists()
 
 
 async def test_storage_failure_preserves_old_skill(

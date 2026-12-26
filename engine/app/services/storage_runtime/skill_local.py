@@ -9,37 +9,96 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
-from app.services.storage_runtime.local_contained import contained_parent
+from app.records.organization_plan import OrganizationWorkspaceDiskBytes
+from app.services.storage_runtime.base import StorageLinkRefusedError, StorageReadLimitExceededError
+from app.services.storage_runtime.bounded import ReadBudget
+from app.services.storage_runtime.local_contained import (
+    FolderTooDeepError,
+    contained_parent,
+    open_directory,
+    open_regular_file,
+    refuse_too_deep,
+)
 from app.services.storage_runtime.skill_journal import Journal, SkillFilesConflictError
 
+_MAX_DIGESTED_BYTES = int(max(OrganizationWorkspaceDiskBytes))
 
-def fingerprint(path: Path) -> str | None:
-    """A digest of everything at ``path``: names, kinds, link targets, sizes and bytes; None when nothing is there."""
+
+def _relative(base: Path, path: Path) -> str:
+    """``path`` named from ``base``, the resolved folder it must be in; ``SkillFilesConflictError`` when it is not.
+
+    The guest may link ``skills`` to another folder of its own, so a link above ``path`` is resolved, but only here and
+    only within ``base``: one put in its place while an install was sending its files leads into no other agent.
+    Opening the path holds a descriptor per folder of it, so one nested too deep is refused as well.
+    """
+    parent = path.parent.resolve()
+    if not parent.is_relative_to(base):
+        raise SkillFilesConflictError(f"the folder of skills/{path.name} leads out of the agent's own folder")
+    relative = (parent.relative_to(base) / path.name).as_posix()
     try:
-        _ = path.lstat()
-    except FileNotFoundError:
-        return None
+        refuse_too_deep(relative)
+    except FolderTooDeepError as error:
+        raise SkillFilesConflictError(f"the folder of skills/{path.name}: {error}") from error
+    return relative
+
+
+def fingerprint(base: Path, path: Path) -> str | None:
+    """A digest of everything at ``path``: names, kinds, link targets, sizes and bytes; None when nothing is there.
+
+    The guest can change the folder meanwhile, so every entry is opened from ``base`` down without following a link: one
+    swapped in could lead to another agent, or to a device that is never read to its end. ``SkillFilesConflictError``
+    when ``path`` is not below ``base``, or holds deeper folders or more bytes than a workspace may.
+    """
+    top = _relative(base, path)
     digest = hashlib.sha256()
-    pending: list[tuple[Path, str]] = [(path, "")]
-    while pending:
-        current, rel = pending.pop()
-        try:
-            info = current.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                digest.update(f"{rel}\0link\0{current.readlink()}\n".encode())
-            elif stat.S_ISDIR(info.st_mode):
-                digest.update(f"{rel}\0dir\n".encode())
-                names = sorted((child.name for child in current.iterdir()), reverse=True)
-                pending.extend((current / name, f"{rel}/{name}") for name in names)
-            elif stat.S_ISREG(info.st_mode):
-                with current.open("rb") as stream:
-                    content = hashlib.file_digest(stream, "sha256").hexdigest()
-                digest.update(f"{rel}\0file\0{info.st_size}\0{content}\n".encode())
-            else:
-                digest.update(f"{rel}\0other\n".encode())
-        except FileNotFoundError:
-            digest.update(f"{rel}\0gone\n".encode())  # it changed under the walk, so it can match no earlier digest
+    budget = ReadBudget(_MAX_DIGESTED_BYTES)
+    pending = [""]
+    try:
+        while pending:
+            rel = pending.pop()
+            refuse_too_deep(rel)
+            try:
+                line, below = _describe(base, f"{top}{rel}", budget)
+            except (FileNotFoundError, NotADirectoryError, StorageLinkRefusedError) as error:
+                if not rel:
+                    if isinstance(error, FileNotFoundError):
+                        return None
+                    raise SkillFilesConflictError(
+                        f"skills/{path.name} is not in a folder of the agent's own"
+                    ) from error
+                line, below = "gone", []  # it changed under the walk, so it can match no earlier digest
+            digest.update(f"{rel}\0{line}\n".encode())
+            pending.extend(f"{rel}/{name}" for name in sorted(below, reverse=True))
+    except (FolderTooDeepError, StorageReadLimitExceededError) as too_much:
+        raise SkillFilesConflictError(f"skills/{path.name} holds too much to compare: {too_much}") from too_much
     return digest.hexdigest()
+
+
+def _describe(base: Path, relative: str, budget: ReadBudget) -> tuple[str, list[str]]:
+    """The kind and content of the entry at ``relative``, and the names in it when it is a folder."""
+    with contained_parent(base, relative) as (directory, name):
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            # A journal keeps the digest across restarts and upgrades, and its links were always written as a `Path`.
+            return f"link\0{Path(os.readlink(name, dir_fd=directory))}", []
+        if stat.S_ISDIR(info.st_mode):
+            return "dir", _names(directory, name)
+        if not stat.S_ISREG(info.st_mode):
+            return "other", []
+    content = hashlib.sha256()
+    with open_regular_file(base, relative) as stream:
+        for chunk in budget.chunks(stream):
+            content.update(chunk)
+    return f"file\0{info.st_size}\0{content.hexdigest()}", []
+
+
+def _names(directory: int, name: str) -> list[str]:
+    folder = open_directory(directory, name)
+    try:
+        with os.scandir(folder) as entries:
+            return [entry.name for entry in entries]
+    finally:
+        os.close(folder)
 
 
 def _both_exist(name: str) -> SkillFilesConflictError:
@@ -60,7 +119,8 @@ def check(skill_dir: Path, journal: Journal, expected: str | None) -> None:
     ``SkillFilesConflictError`` when it was edited, created or removed since the plan was armed, or when the folder and
     its set-aside copy both exist, so which one holds the guest's files needs a person.
     """
-    if fingerprint(_guest_folder(skill_dir, journal)) != expected:
+    folder = _guest_folder(skill_dir, journal)
+    if fingerprint(journal.root if folder == journal.aside else journal.agent_dir, folder) != expected:
         raise SkillFilesConflictError(f"skills/{skill_dir.name} changed in the guest while the replacement ran")
 
 
@@ -68,14 +128,9 @@ def check(skill_dir: Path, journal: Journal, expected: str | None) -> None:
 def _skills_folder(skill_dir: Path, journal: Journal) -> Generator[int]:
     """The open folder that holds the skill, made when it is missing; the swap is done inside this descriptor.
 
-    The guest may link ``skills`` to another folder of its own, so a link is resolved, but only here and only within
-    the agent's tree: one put in its place while an install was sending its files must not publish into another
-    agent's skills. ``SkillFilesConflictError`` when the folder is outside the agent's tree.
+    ``SkillFilesConflictError`` when the folder is outside the agent's tree (see `_relative`).
     """
-    parent = skill_dir.parent.resolve()
-    if not parent.is_relative_to(journal.agent_dir):
-        raise SkillFilesConflictError(f"the folder of skills/{skill_dir.name} leads out of the agent's own folder")
-    relative = (parent.relative_to(journal.agent_dir) / skill_dir.name).as_posix()
+    relative = _relative(journal.agent_dir, skill_dir)
     with contained_parent(journal.agent_dir, relative, create=True) as (directory, _name):
         yield directory
 
@@ -100,7 +155,11 @@ def publish(skill_dir: Path, journal: Journal, expected: str | None) -> None:
             if os.path.lexists(journal.aside):
                 raise _both_exist(name)
             os.rename(name, journal.aside, src_dir_fd=directory)
-        if fingerprint(journal.aside) != expected:
+        try:
+            unchanged = fingerprint(journal.root, journal.aside) == expected
+        except SkillFilesConflictError:
+            unchanged = False  # it grew past what can be compared, so it is not what the plan saw
+        if not unchanged:
             if os.path.lexists(journal.aside):
                 os.rename(journal.aside, name, dst_dir_fd=directory)
             raise SkillFilesConflictError(f"skills/{name} changed in the guest while the replacement ran")
