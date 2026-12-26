@@ -42,7 +42,16 @@ MAX_REVISION_TEXT_BYTES = 512 * 1024
 _COPY_STAYED = "the agent's own copy changed or could not be removed, and is still there"
 MAX_NAMED_REJECTED_PATHS = 50
 # Operations that are recorded even when neither side of the change has any text.
-_RECORDED_WITHOUT_TEXT = frozenset({"delete", "delete_unconfirmed", "move_source", "move_destination"})
+_RECORDED_WITHOUT_TEXT = frozenset(
+    {
+        "delete",
+        "delete_unconfirmed",
+        "move_source",
+        "move_source_unconfirmed",
+        "move_destination",
+        "move_destination_unconfirmed",
+    }
+)
 BINARY_REVISION_EXTENSIONS = {
     ".7z",
     ".avif",
