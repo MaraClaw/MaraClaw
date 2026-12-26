@@ -1,14 +1,18 @@
 """Seams for the guest-config lane tests: a detector of blocking calls, a guest root, and models to write."""
 
 import asyncio
+import builtins
+import io
 import json
+import os
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -105,6 +109,24 @@ def guest_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(enterprise_llm, "company_provider_catalog", AsyncMock(return_value=()))
     manager_module._guest_config_fingerprints.clear()
     return tmp_path
+
+
+def act_before_open(monkeypatch: pytest.MonkeyPatch, name: str, act: Callable[[], object]) -> None:
+    """The guest does ``act`` once, right before the engine first opens or lists ``name``: after all it checked."""
+    waiting = [act]
+
+    def patch(module: ModuleType, function: str) -> None:
+        original = getattr(module, function)
+
+        def opened(path: object, *args: object, **kwargs: object) -> object:
+            if waiting and isinstance(path, (str, os.PathLike)) and Path(os.fsdecode(path)).name == name:
+                _ = waiting.pop()()
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(module, function, opened)
+
+    for module, function in ((os, "open"), (io, "open"), (builtins, "open"), (os, "scandir")):
+        patch(module, function)
 
 
 @dataclass(slots=True)
