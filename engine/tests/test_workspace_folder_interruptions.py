@@ -22,6 +22,7 @@ from app.services.storage_runtime.base import (
     StorageVersion,
 )
 from app.services.workspace_collaboration import WorkspaceWriteResult
+from app.services.workspace_locking import WorkspaceLockLostError
 from test_agent_tools_storage_workspace import MemoryStorageBackend
 from test_files_api_storage import make_agent, make_user
 from test_workspace_move_conflicts import Effects, _free_workspace_locks, effects
@@ -59,11 +60,6 @@ class StoppingStorage(MemoryStorageBackend):
     async def list_dir(self, key: str) -> list[StorageEntry]:
         self._answer("list")
         return await super().list_dir(key)
-
-    @override
-    async def delete_tree(self, key: str) -> None:
-        await super().delete_tree(key)
-        self._answer("delete_tree")
 
     @override
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
@@ -130,15 +126,67 @@ async def test_a_folder_whose_files_cannot_be_listed_replaces_nothing(workspace:
     assert storage.files == {f"{agent_id}/{path}": data for path, data in held.items()}
 
 
-async def test_a_replaced_folder_is_dropped_from_the_caches_even_when_the_move_then_stops(
-    workspace: Build, effects: Effects
+@pytest.mark.parametrize(
+    ("stops", "stays_down", "recorded"),
+    [
+        (("delete", 1), False, {"a.md": "delete"}),
+        (("delete", 1), True, {"a.md": "delete_unconfirmed", "b.md": "delete_unconfirmed"}),
+        # The third listing looks for the folders the old files left empty.
+        (("list", 3), False, {"a.md": "delete", "b.md": "delete"}),
+    ],
+)
+async def test_a_folder_storage_stops_replacing_is_recorded_and_dropped_from_the_caches(
+    workspace: Build, effects: Effects, stops: tuple[str, int], stays_down: bool, recorded: dict[str, str]
 ):
-    agent_id, _ = workspace({f"{SOURCE}/a.md": b"new", f"{DESTINATION}/src/a.md": b"old"}, ("delete_tree", 1))
+    old = f"{DESTINATION}/src"
+    held = {f"{SOURCE}/a.md": b"new", f"{old}/a.md": b"old", f"{old}/b.md": b"old"}
+    agent_id, storage = workspace(held, stops)
+    storage.lands, storage.stays_down = 1, stays_down
 
-    with pytest.raises(OSError, match="stopped answering: delete_tree"):
+    with pytest.raises(OSError, match=f"stopped answering: {stops[0]}"):
         _ = await move(agent_id, SOURCE, DESTINATION, overwrite=True)
 
-    assert effects.invalidated == [(SOURCE, f"{DESTINATION}/src")]
+    left = [f"{SOURCE}/a.md"] if stops[0] == "list" else [f"{SOURCE}/a.md", f"{old}/b.md"]
+    assert sorted(storage.files) == sorted(f"{agent_id}/{path}" for path in left)
+    assert effects.operations == [(f"{old}/{name}", operation) for name, operation in recorded.items()]
+    assert effects.invalidated == [(old,)]
+
+
+@pytest.mark.parametrize(
+    ("lands", "stays_down", "recorded"), [(1, False, ["delete"]), (1, True, ["delete_unconfirmed"]), (0, False, [])]
+)
+async def test_a_file_storage_stops_replacing_keeps_its_text_in_the_history(
+    workspace: Build, effects: Effects, lands: int, stays_down: bool, recorded: list[str]
+):
+    agent_id, storage = workspace({f"{SOURCE}/a.md": b"new", f"{DESTINATION}/src": b"the old file"}, ("delete", 1))
+    storage.lands, storage.stays_down = lands, stays_down
+
+    with pytest.raises(OSError, match="stopped answering: delete"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=True)
+
+    assert storage.files[f"{agent_id}/{SOURCE}/a.md"] == b"new"
+    assert effects.operations == [(f"{DESTINATION}/src", operation) for operation in recorded]
+    assert [row["before_content"] for row in effects.revisions] == ["the old file" for _ in recorded]
+
+
+@pytest.mark.parametrize(("old", "action"), [(MANY, "replacing"), ({"a.md": b"x"}, "moving")])
+async def test_a_lock_lost_after_the_first_files_were_replaced_moves_nothing_and_records_them(
+    workspace: Build, effects: Effects, monkeypatch: pytest.MonkeyPatch, old: dict[str, bytes], action: str
+):
+    replaced = [f"{DESTINATION}/src/{name}" for name in sorted(old)]
+    agent_id, storage = workspace({f"{SOURCE}/a.md": b"new"} | dict.fromkeys(replaced, b"old"), ("", 0))
+
+    def check_lock() -> None:
+        if "delete" in storage.seen:
+            raise WorkspaceLockLostError(SOURCE)
+
+    monkeypatch.setattr(workspace_collaboration, "check_workspace_lock", check_lock)
+
+    result = await move(agent_id, SOURCE, DESTINATION, overwrite=True)
+
+    assert (result.ok, f"lock lost while {action}" in result.message) == (False, True)
+    assert set(storage.files) == {f"{agent_id}/{path}" for path in [f"{SOURCE}/a.md", *replaced[BATCH_KEY_LIMIT:]]}
+    assert effects.operations == [(path, "delete") for path in replaced[:BATCH_KEY_LIMIT]]
 
 
 @pytest.mark.parametrize("call", ["copy", "delete"])

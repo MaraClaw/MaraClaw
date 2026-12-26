@@ -170,7 +170,7 @@ async def test_a_copy_whose_source_changed_is_recorded_at_the_destination(
     assert effects.operations == [(f"{ELSEWHERE}/a.md", "move_destination")]
 
 
-async def test_a_file_a_folder_replaces_leaves_the_caches_when_only_its_guest_copy_stays(
+async def test_a_file_a_folder_replaces_is_recorded_when_only_its_guest_copy_stays(
     build: Callable[..., Awaitable[World]], effects: Effects
 ):
     world = await build(f"{FOLDER}/a.md", f"{ELSEWHERE}/dir")
@@ -179,7 +179,28 @@ async def test_a_file_a_folder_replaces_leaves_the_caches_when_only_its_guest_co
 
     assert (result.ok, world.stored) == (False, [f"{FOLDER}/a.md"])
     assert "Conflict detected while replacing" in result.message
+    assert [(row["path"], row["operation"], row["before_content"]) for row in effects.revisions] == [
+        (f"{ELSEWHERE}/dir", "delete", "words")
+    ]
     assert effects.invalidated == [(f"{ELSEWHERE}/dir",)]
+
+
+async def test_a_file_only_the_guest_holds_is_not_recorded_as_replaced_while_it_is_still_there(
+    build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch
+):
+    world = await build(f"{FOLDER}/a.md", f"{ELSEWHERE}/dir")
+    _ = world.primary.files.pop(f"{world.agent_id}/{ELSEWHERE}/dir")
+
+    async def stop(_versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+        raise OSError("storage stopped answering")
+
+    monkeypatch.setattr(world.primary, "delete_batch_if_match", stop)
+
+    with pytest.raises(OSError, match="storage stopped answering"):
+        _ = await world.move(FOLDER, ELSEWHERE, overwrite=True)
+
+    assert (world.guest / ELSEWHERE / "dir").is_file()
+    assert effects.operations == []
 
 
 async def test_a_file_a_tool_deletes_leaves_the_caches_when_only_its_guest_copy_stays(

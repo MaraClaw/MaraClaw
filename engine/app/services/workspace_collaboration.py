@@ -29,6 +29,7 @@ from app.services.storage_runtime.base import (
     WriteCondition,
     listed_files,
 )
+from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.workspace_locking import WorkspaceLockLostError, check_workspace_lock, workspace_locks
 
 USER_AUTOSAVE_MERGE_SECONDS = 60
@@ -456,15 +457,29 @@ async def move_workspace_path(
     match outcome:
         case WorkspaceWriteResult():
             return outcome
-        case TreeOutcome(error=error) as tree:
-            failure = tree_failure(agent_id, "moving", source_normalized, tree)
+        case FolderMove(replaced=replaced, replaced_text=replaced_text, moved=moved):
             revision = await _record_each_file(
                 agent_id,
-                _move_entries(agent_id, source_normalized, destination_normalized, tree),
+                _delete_entries(agent_id, replaced),
                 actor_type=actor_type,
                 actor_id=actor_id,
                 session_id=session_id,
+                before=replaced_text,
             )
+            if moved is None:
+                touched = (destination_normalized,)
+                failure = tree_failure(agent_id, "replacing", destination_normalized, replaced)
+                error = replaced.error
+            else:
+                failure = tree_failure(agent_id, "moving", source_normalized, moved)
+                error = moved.error
+                revision = await _record_each_file(
+                    agent_id,
+                    _move_entries(agent_id, source_normalized, destination_normalized, moved),
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    session_id=session_id,
+                )
         case FileMove() as published:
             source_revision = (
                 await record_revision(
@@ -623,32 +638,57 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     return FileMove(source_before, destination_before, destination_after, source)
 
 
-async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | TreeOutcome:
-    """Move a folder file by file; what it replaces at the destination is removed once its own files are listed."""
+async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
+    """Move a folder file by file, once its own files are listed and what it replaces at the destination is removed.
+
+    A file at the destination that changed since it was read stays, and then nothing is moved.
+    """
     destination_exists = await storage.exists(move.destination_key)
     destination_is_dir = await storage.is_dir(move.destination_key)
     if (destination_exists or destination_is_dir) and not move.overwrite:
         return _destination_exists(move.destination)
     versions = await _collect_tree_versions(storage, move.source_key)
-    try:
-        if destination_is_dir:
-            await storage.delete_tree(move.destination_key)
-        elif destination_exists:
-            deleted = await storage.delete_if_match(
-                move.destination_key,
-                condition=WriteCondition(version_token=move.expected_destination_token)
-                if move.expected_destination_token is not None
-                else None,
-            )
-            if deleted.copy_stayed:
-                from app.services.agent_context_cache import invalidate_for_workspace_paths
-
-                await invalidate_for_workspace_paths(move.agent_id, move.destination)
-            if not deleted.ok:
+    replaced, replaced_text = TreeOutcome([], []), RevisionText(omitted=True)
+    if destination_is_dir:
+        replaced = await delete_storage_tree(storage, move.destination_key)
+    elif destination_exists:
+        # Without a mirror the fallback copies a file only the guest holds into its primary when it is first read. That
+        # has to happen before the listing, whose version the delete goes by.
+        _ = await storage.get_version(move.destination_key)
+        # Listed like a folder's files: ``gone_among`` tells a file only the guest holds by its listed version.
+        listed = await listed_files(storage, [move.destination_key])
+        if move.expected_destination_token is not None:
+            version = await storage.get_version(move.destination_key)
+            if version.token != move.expected_destination_token:
                 return _replace_conflict(move.destination)
-    except Exception as error:
-        return _stopped("replacing", move.destination_key, TreeOutcome([], [], error=error))
-    return await _move_storage_tree(storage, versions, move)
+        replaced_text = await read_revision_text(storage, move.destination_key)
+        replaced = await _delete_files(storage, move.destination_key, list(listed.values()))
+    if replaced.rejected or replaced.unreached is not None or replaced.error is not None:
+        return FolderMove(replaced, replaced_text, None)
+    if destination_is_dir:
+        try:
+            await _remove_empty_folders(storage, move.destination_key)
+        except Exception as error:
+            stopped = _stopped("replacing", move.destination_key, replace(replaced, error=error))
+            return FolderMove(stopped, replaced_text, None)
+    return FolderMove(replaced, replaced_text, await _move_storage_tree(storage, versions, move))
+
+
+async def _remove_empty_folders(storage: StorageBackend, key: str) -> None:
+    """Remove every folder at and under ``key`` that lists nothing, deepest first.
+
+    A batch delete takes listed files only. On disk their folders stay, with the ``.gitkeep`` and the links no listing
+    shows, and one of them would refuse a moved file of the same name. A fallback removes its primary's folders only,
+    so the guest's own disk is asked by itself.
+    """
+    if isinstance(storage, FallbackStorageBackend):
+        await _remove_empty_folders(storage.primary, key)
+        await _remove_empty_folders(storage.fallback, key)
+        return
+    for entry in await storage.list_dir(key):
+        if entry.is_dir:
+            await _remove_empty_folders(storage, entry.key)
+    await storage.remove_empty_directory(key, unlisted=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,6 +711,19 @@ class TreeOutcome:
     copies_unconfirmed: list[str] = field(default_factory=list)
     unreached: int | None = None
     error: Exception | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FolderMove:
+    """A folder move: what became of the files it replaces, removed first, and of the files it moved after that.
+
+    ``replaced_text`` is the text of a single file the folder took the place of; a replaced folder's files are not
+    read. ``moved`` is ``None`` when the destination could not be cleared, so nothing was moved.
+    """
+
+    replaced: TreeOutcome
+    replaced_text: RevisionText
+    moved: TreeOutcome | None
 
 
 def _delete_entries(agent_id: uuid.UUID, tree: TreeOutcome) -> list[tuple[str, str]]:
@@ -828,9 +881,11 @@ async def _record_each_file(
     actor_type: str,
     actor_id: uuid.UUID | None,
     session_id: str | None,
+    before: RevisionText = RevisionText(omitted=True),
 ) -> WorkspaceFileRevisionRecord | None:
     """One revision per (path, operation), written in order on purpose: a folder must not open a pool's worth of
-    connections at once. A tree's files are not read back, so these carry no content and say so. Returns the last one."""
+    connections at once. A tree's files are not read back, so these carry no content and say so, unless the caller
+    read the one file there was (``before``). Returns the last one."""
     last: WorkspaceFileRevisionRecord | None = None
     for path, operation in entries:
         last = (
@@ -840,10 +895,10 @@ async def _record_each_file(
                 operation=operation,
                 actor_type=actor_type,
                 actor_id=actor_id,
-                before_content=None,
+                before_content=before.text,
                 after_content=None,
                 session_id=session_id,
-                content_omitted=True,
+                content_omitted=before.omitted,
             )
             or last
         )
