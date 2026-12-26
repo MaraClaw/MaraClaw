@@ -1,0 +1,180 @@
+"""Bring a folder back that a guest moved into its container, leaving a link to it, while that container still exists.
+
+Nothing outside the container can follow such a link, so an upgrade or a new container would begin without the folder:
+without the agent's history, when it is ``state``. ``docker cp`` follows the link as the guest does, also while the container
+is stopped.
+"""
+
+import errno
+import os
+import shutil
+import subprocess
+import tarfile
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import ExitStack
+from functools import partial
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryFile
+from threading import Timer
+from time import monotonic
+from typing import IO, Final
+from uuid import uuid4
+
+from pywhales import ClientNotFoundError, DockerClient
+
+from app.core.logging import logger
+from app.records.organization_plan import OrganizationWorkspaceDiskBytes
+from app.services.docker_capacity import run_docker
+from app.services.guest_config_lane import GUEST_CONFIG_LANE
+from app.services.guest_environment import GUEST_STATE_PATH
+from app.services.guest_folders import put_back_guest_folders
+from app.services.guest_probe import ProbeChild
+from app.services.host_disk_headroom import Reservation, reserve_headroom
+from app.services.storage_runtime.channel_files import _enter_parent
+
+# For one folder. A link can lead to anything in the container, also to its whole image.
+_MOST_BYTES: Final = OrganizationWorkspaceDiskBytes.PRO.value
+_MOST_ENTRIES: Final = 500_000
+_COPY_SECONDS: Final = 300.0
+_BLOCK_BYTES: Final = 4096  # what even an empty file or folder takes on the disk
+_STEP: Final = 1024  # entries for which that room is held at a time
+_CHUNK_BYTES: Final = 4 * 1024 * 1024
+# What Docker answers when the link leads nowhere, or only to itself.
+_NOTHING_THERE: Final = (b"Could not find the file", b"too many links")
+
+
+def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reservation) -> bool:
+    """Write what is at ``source``, the path in a container, to ``archive``. False when nothing is there."""
+    child = ProbeChild()
+    with TemporaryFile() as errors, ExitStack() as stack:
+        command = [*(str(part) for part in client.docker_cmd), "cp", "--follow-link", source, "-"]
+        process = child.spawn(command, stdout=subprocess.PIPE, stderr=errors)
+        output: IO[bytes] | None = None if process is None else process.stdout
+        if process is None or output is None:
+            raise OSError("The Docker CLI gave no output")
+        stack.callback(output.close)
+        stack.callback(process.wait)
+        stack.callback(child.kill)
+        deadline = Timer(_COPY_SECONDS, child.kill)
+        stack.callback(deadline.cancel)
+        deadline.start()
+        size = 0
+        while chunk := output.read(_CHUNK_BYTES):
+            if size == 0 and chunk.startswith(b"/"):  # the first name in the archive, which is not a path otherwise
+                raise OSError("The link leads to the whole container")
+            size += len(chunk)
+            if size > _MOST_BYTES:
+                raise OSError(errno.EFBIG, "The folder in the container is too large")
+            room.resize(len(chunk))
+            _ = archive.write(chunk)
+        if process.wait() == 0:
+            return True
+        _ = errors.seek(0)
+        said = errors.read(4096)
+        if any(answer in said for answer in _NOTHING_THERE):
+            return False
+        raise OSError(f"docker cp failed: {said.decode(errors='replace').strip()}")
+
+
+def _entries(archive: IO[bytes], room: Reservation, end: float) -> Generator[tuple[tarfile.TarFile, tarfile.TarInfo]]:
+    """All that is in the folder ``docker cp`` packed, with names from there on; nothing when it packed a file."""
+    size = archive.seek(0, os.SEEK_END)
+    _ = archive.seek(0)
+    # ``stream`` keeps no list of what came by: a guest can have millions of empty files.
+    with tarfile.TarFile(fileobj=archive, stream=True) as packed:
+        entry = packed.next()
+        if entry is None or not entry.isdir():
+            return
+        root = PurePosixPath(entry.name)
+
+        def inside(name: str) -> str:
+            path = PurePosixPath(name).relative_to(root)
+            if ".." in path.parts:
+                raise ValueError("A name in the archive leads out of the folder")
+            return path.as_posix()
+
+        count = 0
+        while entry is not None:
+            if count > _MOST_ENTRIES or monotonic() >= end:
+                raise OSError(errno.EFBIG, "The folder in the container has too much in it")
+            if count % _STEP == 0:
+                room.resize(size - packed.offset + _STEP * _BLOCK_BYTES)
+            count += 1
+            linkname = inside(entry.linkname) if entry.islnk() else entry.linkname
+            yield packed, entry.replace(name=inside(entry.name), linkname=linkname, deep=False)
+            entry = packed.next()
+
+
+def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> None:
+    """Unpack the folder that ``docker cp`` packed; nothing when it packed a file.
+
+    A guest chose the names, links and rights in it. A link comes back as a link, and only after everything else, so that
+    nothing is ever written through one. The engine keeps its rights on all of it.
+    """
+    for packed, entry in _entries(archive, room, end):
+        if entry.isreg() or entry.isdir() or (entry.islnk() and (folder / entry.linkname).is_file()):
+            packed.extract(entry, folder, filter="data")
+    for _, entry in _entries(archive, room, end):
+        target = entry.linkname
+        if entry.islnk() and (first := folder / target).is_symlink():  # the second name of a link
+            target = str(first.readlink())
+        elif not entry.issym():
+            continue
+        path = PurePosixPath(entry.name)
+        with ExitStack() as stack:
+            os.symlink(target, path.name, dir_fd=_enter_parent(stack, folder, path, create=False))
+
+
+def _lead_to(agent_dir: Path, path: PurePosixPath, name: str) -> None:
+    """Make the link at ``path`` lead to ``name`` in the agent's folder, in one step."""
+    with ExitStack() as stack:
+        parent = _enter_parent(stack, agent_dir, path, create=False)
+        os.symlink(f"{GUEST_STATE_PATH}/{name}", f"{name}.link", dir_fd=parent)
+        os.replace(f"{name}.link", path.name, src_dir_fd=parent, dst_dir_fd=parent)
+
+
+def _bring_back(client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath) -> None:
+    """Copy what the link at ``path`` leads to into the agent's folder and lead the link there, or to nothing."""
+    name = f".maraclaw-displaced-{uuid4().hex}-{'-'.join(path.parts).lstrip('.')}"
+    copy = agent_dir / name
+    # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
+    with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
+        end = monotonic() + _COPY_SECONDS
+        if _copy_out(client, f"{container}:{GUEST_STATE_PATH}/{path}", archive, room):
+            try:
+                _unpack(archive, copy, room, end)
+            except BaseException:
+                shutil.rmtree(copy, ignore_errors=True)
+                raise
+        _lead_to(agent_dir, path, name)
+
+
+def bring_back_folder(
+    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath
+) -> Sequence[PurePosixPath]:
+    """Copy the folder that the link at ``path`` leads to back from the stopped ``container``.
+
+    One that cannot be copied is logged and keeps its link. Answers what `put_back_guest_folders` does afterwards: a
+    folder that came back can hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
+    """
+    try:
+        _bring_back(client, container, agent_dir, path)
+    except (ClientNotFoundError, OSError, tarfile.TarError, ValueError, OverflowError) as exc:
+        logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
+    return put_back_guest_folders(agent_dir, container_kept=True)
+
+
+async def bring_back_folders(
+    bring_back: Callable[[PurePosixPath], Awaitable[Sequence[PurePosixPath]]], links: Sequence[PurePosixPath]
+) -> None:
+    """Have ``bring_back`` run `bring_back_folder` for each of ``links``, once, in a Docker slot of its own."""
+    tried: set[PurePosixPath] = set()
+    while (path := next((path for path in links if path not in tried), None)) is not None:
+        tried.add(path)
+        links = await bring_back(path)
+
+
+async def put_back_with_container(client: DockerClient, container: str, agent_dir: Path) -> None:
+    """`put_back_guest_folders` for a guest whose stopped ``container`` still exists, with the folders it keeps in it."""
+    links = await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, agent_dir, container_kept=True))
+    await bring_back_folders(lambda path: run_docker(bring_back_folder, client, container, agent_dir, path), links)
