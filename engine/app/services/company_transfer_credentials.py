@@ -96,15 +96,14 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         vacuum=True,
     )
     config_path = agent_dir / "openclaw.json"
-    if free:
+    if free or config_path.is_symlink():  # a link is never the guest's config, and the next config write needs no file
         remove_artifact(agent_dir, "openclaw.json")
+    if free:
         remove_artifact(agent_dir, "credentials")
         remove_artifact(agent_dir, "gogcli/data")
         secret = gogcli_secret_file(agent_dir.name)
         remove_artifact(secret.parent.parent.parent, f"{secret.parent.parent.name}/{secret.parent.name}")
     elif config_path.exists():
-        if config_path.is_symlink():
-            raise OSError("Credential cleanup refuses symlinked guest config")
         previous = json_loads_object(config_path.read_text(encoding="utf-8"))
         for section in ("env", "models", "auth"):
             previous.pop(section, None)
