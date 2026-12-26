@@ -177,6 +177,7 @@ class FakeContainer:
     running: bool = True
     restart: str = "unless-stopped"
     agent_id: str | None = None
+    env: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -224,7 +225,7 @@ class FakeDocker:
     def inspect(self, reference: str) -> ContainerInfo | None:
         self.inspected.append(reference)
         found = self._find(reference)
-        return ContainerInfo(found.id, found.name, found.image_id, found.agent_id) if found else None
+        return ContainerInfo(found.id, found.name, found.image_id, found.agent_id, found.env) if found else None
 
     def stop(self, reference: str) -> None:
         self.calls.append(("stop", reference))

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from contextlib import closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from pywhales import DockerClient
@@ -32,6 +32,7 @@ class ContainerInfo:
     name: str
     image_id: str
     agent_id: str | None
+    env: tuple[str, ...] = field(default=(), repr=False)  # it holds the guest's secrets
 
 
 _DIGEST_LINE = re.compile(r"^Digest: (sha256:[0-9a-f]{64})$")
@@ -99,6 +100,7 @@ class UpgradeDocker:
             name=name,
             image_id=image,
             agent_id=(config.labels or {}).get(AGENT_LABEL) if config is not None else None,
+            env=tuple(config.env or ()) if config is not None else (),
         )
 
     def openclaw_version(self, image: str, agent_id: UUID) -> Version:
