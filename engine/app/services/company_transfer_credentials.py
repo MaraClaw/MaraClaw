@@ -1,6 +1,5 @@
 import shutil
-import sqlite3
-from contextlib import closing
+from contextlib import suppress
 from json import dumps
 from pathlib import Path
 from typing import Final
@@ -10,7 +9,7 @@ from app.services.gogcli_runtime import gogcli_secret_file
 from app.services.guest_folders import put_back_guest_folders
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked
-from app.services.storage_runtime.guest_sqlite import SIDECARS
+from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
 
@@ -35,25 +34,12 @@ def remove_artifact(root: Path, relative: str) -> None:
         path.unlink(missing_ok=True)
 
 
-def guest_database(agent_dir: Path, relative: str) -> Path | None:
-    """The guest database at ``relative``, or None when there is none; a symlinked database or sidecar is refused."""
-    database = credential_path(agent_dir, relative)
-    if not database.exists():
-        return None
-    if database.is_symlink():
-        raise OSError("Credential cleanup refuses symlinked guest database")
-    for suffix in SIDECARS:
-        # SQLite writes through a sidecar symlink the guest planted, so it is refused like the database itself.
-        if database.with_name(f"{database.name}{suffix}").is_symlink():
-            raise OSError("Credential cleanup refuses symlinked guest database sidecar")
-    return database
-
-
 def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, vacuum: bool = False) -> None:
-    database = guest_database(agent_dir, relative)
-    if database is None:
-        return
-    with closing(sqlite3.connect(database)) as db:
+    with (
+        suppress(FileNotFoundError),
+        open_guest_database(agent_dir, relative) as database,
+        database.connect(writable=True, timeout=5) as db,
+    ):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             with db:
                 _ = db.execute(statement)
