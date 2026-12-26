@@ -78,14 +78,13 @@ def test_the_config_write_goes_through_no_name_the_guest_can_plant(mine: Path):
     assert files(mine.parent / str(OTHER)) == before
 
 
-@pytest.mark.parametrize(
-    "write",
-    [
-        lambda _folder: agent_manager.write_guest_config(GUEST, primary=OPUS),
-        lambda folder: agent_manager._install_guest_config(GUEST, _GuestModels(OPUS, None), folder),
-    ],
-    ids=["push", "start"],
+WRITES: tuple[Callable[[Path], object], ...] = (
+    lambda _folder: agent_manager.write_guest_config(GUEST, primary=OPUS),
+    lambda folder: agent_manager._install_guest_config(GUEST, _GuestModels(OPUS, None), folder),
 )
+
+
+@pytest.mark.parametrize("write", WRITES, ids=["push", "start"])
 @pytest.mark.parametrize("known", [False, True])
 def test_a_link_at_the_config_is_replaced_by_the_agents_own(mine: Path, write: Callable[[Path], object], known: bool):
     if known:
@@ -105,15 +104,55 @@ def test_a_link_at_the_config_is_replaced_by_the_agents_own(mine: Path, write: C
     assert files(mine.parent / str(OTHER)) == before
 
 
-def test_a_folder_at_the_config_is_never_taken_for_the_config_written_before(mine: Path):
-    _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
-    (mine / "openclaw.json").unlink()
-    (mine / "openclaw.json").mkdir()
+def put_folder(mine: Path, name: str, *, note: bool = True) -> None:
+    """A folder of the guest's own in place of a file of the engine's, with a note in it unless it is empty."""
+    (mine / name).unlink(missing_ok=True)
+    (mine / name).mkdir(parents=True)
+    if note:
+        _ = (mine / name / "note").write_text("kept")
 
-    with pytest.raises(OSError, match="non-file guest path"):
+
+@pytest.mark.parametrize("write", WRITES, ids=["push", "start"])
+@pytest.mark.parametrize("known", [False, True])
+def test_a_folder_at_the_config_makes_way_for_the_config_and_is_kept(
+    mine: Path, write: Callable[[Path], object], known: bool
+):
+    if known:
         _ = agent_manager.write_guest_config(GUEST, primary=OPUS)
+    put_folder(mine, "openclaw.json")
 
-    assert (mine / "openclaw.json").is_dir()
+    agent_manager._rehearse_guest_state(GUEST, _GuestModels(OPUS, None))
+    assert (mine / "openclaw.json/note").exists()
+    _ = write(mine)
+
+    assert "anthropic/opus" in (mine / "openclaw.json").read_text()
+    assert (mine / "openclaw.json").stat().st_mode & 0o022 == 0
+    ((aside, note),) = [(name, text) for name, text in files(mine).items() if name.endswith("/note")]
+    assert aside.startswith(".maraclaw-displaced-")
+    assert note == b"kept"
+
+
+@pytest.mark.parametrize("name", [*OWNED_FILES, *HAND_OFF_FILES])
+@pytest.mark.parametrize("what", ["folder", "empty-folder", "pipe"])
+def test_nothing_the_guest_puts_at_a_file_only_the_engine_writes_stops_the_engine(mine: Path, name: str, what: str):
+    if what == "pipe":
+        (mine / name).parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(mine / name)
+    else:
+        put_folder(mine, name, note=what == "folder")
+
+    write_gateway_api_key(GUEST, "oc-mine")
+    token = ensure_gateway_token(mine)
+    _ = prepare_native_gateway_files(mine)
+    agent_manager._sync_guest_oauth(mine, {"xai"}, subscription_model())
+
+    assert (mine / ".maraclaw-gateway-key").read_text() == "oc-mine"
+    assert (mine / ".openclaw-gateway-token").read_text() == token
+    assert all((mine / written).is_file() for written in (*OWNED_FILES, *HAND_OFF_FILES))
+    aside = [path for path in mine.iterdir() if path.name.startswith(".maraclaw-displaced-")]
+    assert len(aside) == (0 if what == "empty-folder" else 1)
+    if what == "folder":
+        assert (aside[0] / "note").read_text() == "kept"
 
 
 def test_a_rehearsal_reads_no_config_through_a_link_and_leaves_it(mine: Path):

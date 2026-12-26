@@ -91,8 +91,8 @@ from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageLinkRefusedError, StorageReadLimitExceededError
 from app.services.storage_runtime.channel_files import (
     delete_guest_file,
-    drop_guest_link,
     lstat_guest_path,
+    make_way,
     open_guest_stage,
     read_guest_file,
 )
@@ -527,10 +527,11 @@ class AgentManager:
         """Write JSON below the agent's folder. False when the file already has the same bytes.
 
         The guest writes in that folder too, and a link it planted there would put this agent's keys into another
-        agent's files. One at the file is replaced by the file, one at a folder above is refused with ``OSError``.
+        agent's files. Whatever is at the file makes way for it (`make_way`); a link at a folder above raises
+        ``OSError``.
         """
         body = json.dumps(data, indent=2).encode()
-        planted = drop_guest_link(agent_dir, relative)
+        planted = make_way(agent_dir, relative)
         try:
             current = lstat_guest_path(agent_dir, relative)
         except FileNotFoundError:
@@ -713,7 +714,8 @@ class AgentManager:
         )
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
-            if has_guest_config(path) and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
+            kept = _guest_config_fingerprints.get(str(agent.id)) == fingerprint
+            if kept and has_guest_config(path):
                 logger.info(
                     "[OpenClaw] keeping existing guest config for {}; turn model {} travels in the RPC",
                     agent.id,

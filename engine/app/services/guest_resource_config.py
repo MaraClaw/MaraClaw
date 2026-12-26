@@ -112,7 +112,7 @@ def _normalized_skill_dir(directory: str) -> str:
 
 
 def has_guest_config(path: Path) -> bool:
-    """Whether the guest has a config file. A link it planted there is not one: the next write replaces it."""
+    """Whether the guest has a config file. A link or a folder it put there is none: the next write replaces it."""
     try:
         return stat.S_ISREG(lstat_guest_path(path.parent, path.name).st_mode)
     except FileNotFoundError:
