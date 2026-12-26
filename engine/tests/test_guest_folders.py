@@ -1,0 +1,158 @@
+"""The engine's folders in an agent's own folder come back when a guest left a link or a file in their place."""
+
+import os
+from pathlib import Path
+
+import pytest
+
+from app.services.guest_folders import OWN_FOLDERS, put_back_guest_folders
+from app.services.workspace_mirror_local import MARKER
+
+STATE = "/home/node/custom-state"
+
+
+@pytest.fixture
+def mine(tmp_path: Path) -> Path:
+    folder = tmp_path / "mine"
+    folder.mkdir()
+    for name in OWN_FOLDERS:
+        (tmp_path / "theirs" / name).mkdir(parents=True)
+        _ = (tmp_path / "theirs" / name / "note").write_text("theirs")
+    return folder
+
+
+def contents(folder: Path) -> dict[str, str]:
+    return {
+        path.relative_to(folder).as_posix(): path.readlink().as_posix() if path.is_symlink() else path.read_text()
+        for path in folder.rglob("*")
+        if path.is_symlink() or path.is_file()
+    }
+
+
+def link(mine: Path, name: str, target: str) -> None:
+    (mine / name).parent.mkdir(parents=True, exist_ok=True)
+    (mine / name).symlink_to(target)
+
+
+@pytest.mark.parametrize("container_kept", [True, False])
+@pytest.mark.parametrize("through", ["container-path", "relative"])
+@pytest.mark.parametrize("name", OWN_FOLDERS)
+def test_a_folder_the_guest_moved_inside_its_own_folder_is_moved_back(
+    mine: Path, name: str, through: str, container_kept: bool
+):
+    (mine / "elsewhere/kept").mkdir(parents=True)
+    _ = (mine / "elsewhere/kept/note").write_text("mine")
+    up = "../" * name.count("/")
+    link(mine, name, f"{STATE}/elsewhere/kept" if through == "container-path" else f"{up}elsewhere/kept/")
+    _ = (mine / MARKER).write_text("generation")
+
+    put_back_guest_folders(mine, container_kept=container_kept)
+
+    assert contents(mine) == {f"{name}/note": "mine", MARKER: "generation"}
+
+
+@pytest.mark.parametrize("name", OWN_FOLDERS)
+@pytest.mark.parametrize("target", ["other-agent", "container"])
+def test_a_link_that_leads_out_goes_with_the_container_it_belonged_to(mine: Path, name: str, target: str):
+    up = "../" * (name.count("/") + 1)
+    link(mine, name, f"{up}theirs/{name}" if target == "other-agent" else "/home/node/somewhere")
+    before, theirs = contents(mine), contents(mine.parent / "theirs")
+
+    put_back_guest_folders(mine, container_kept=True)
+    assert contents(mine) == before
+
+    put_back_guest_folders(mine)
+    assert contents(mine) == {}
+    assert contents(mine.parent / "theirs") == theirs
+
+
+@pytest.mark.parametrize(
+    ("name", "target"),
+    [
+        ("credentials", "workspace"),
+        ("credentials", "."),
+        ("state", "agents/main"),
+        ("agents/main/agent", "../../skills"),
+        ("workspace", "workspace/inner"),
+        ("workspace", "other-link"),
+        ("workspace", "report.txt"),
+        ("workspace", "missing"),
+        ("workspace", "../mine/kept"),
+        ("workspace", STATE),
+    ],
+)
+def test_a_link_never_takes_a_folder_that_has_its_own_place(mine: Path, name: str, target: str):
+    for folder in ("workspace", "skills", "agents/main", "kept"):
+        if folder != name:
+            (mine / folder).mkdir(parents=True)
+            _ = (mine / folder / "note").write_text(folder)
+    _ = (mine / "report.txt").write_text("report")
+    link(mine, "other-link", "kept")
+    before = contents(mine)
+    link(mine, name, target)
+
+    put_back_guest_folders(mine)
+
+    assert contents(mine) == before
+    assert not (mine / name).is_symlink()
+
+
+@pytest.mark.parametrize("container_kept", [True, False])
+@pytest.mark.parametrize("name", OWN_FOLDERS)
+def test_a_file_in_place_of_a_folder_is_kept_aside(mine: Path, name: str, container_kept: bool):
+    (mine / name).parent.mkdir(parents=True, exist_ok=True)
+    _ = (mine / name).write_text("mine")
+
+    put_back_guest_folders(mine, container_kept=container_kept)
+
+    assert not (mine / name).exists()
+    ((aside, text),) = contents(mine).items()
+    assert text == "mine"
+    assert aside.startswith(".maraclaw-displaced-")
+    assert aside.endswith(name.lstrip(".").replace("/", "-"))
+
+
+@pytest.mark.parametrize("target", ["/home/node/somewhere", None])
+def test_storage_restores_a_workspace_whose_files_are_out_of_reach(mine: Path, target: str | None):
+    """Were the marker kept, the mirror would take every file for deleted by the guest and delete it in storage."""
+    _ = (mine / MARKER).write_text("generation")
+    if target is None:
+        _ = (mine / "workspace").write_text("no folder")
+    else:
+        link(mine, "workspace", target)
+
+    put_back_guest_folders(mine, container_kept=True)
+    assert (mine / MARKER).exists() is (target is not None)
+
+    put_back_guest_folders(mine)
+    assert not (mine / MARKER).exists()
+
+
+def test_folders_in_their_place_and_a_missing_agent_folder_are_left_alone(mine: Path):
+    for name in OWN_FOLDERS:
+        (mine / name).mkdir(parents=True, exist_ok=True)
+        _ = (mine / name / "note").write_text(name)
+    link(mine, "skills", "workspace")
+    _ = (mine / MARKER).write_text("generation")
+    before = contents(mine)
+
+    put_back_guest_folders(mine)
+    put_back_guest_folders(mine.parent / "no-such-agent")
+
+    assert contents(mine) == before
+
+
+def test_a_folder_that_cannot_be_moved_back_keeps_its_link(mine: Path, monkeypatch: pytest.MonkeyPatch):
+    (mine / "elsewhere").mkdir()
+    link(mine, "workspace", "elsewhere")
+    link(mine, "state", "/home/node/somewhere")
+
+    def refuse(*_: object, **__: object) -> None:
+        raise PermissionError("the guest's folder")
+
+    monkeypatch.setattr(os, "rename", refuse)
+
+    put_back_guest_folders(mine)
+
+    assert (mine / "workspace").readlink() == Path("elsewhere")
+    assert not (mine / "state").is_symlink()
