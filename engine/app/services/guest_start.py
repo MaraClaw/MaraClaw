@@ -31,6 +31,7 @@ from app.services.guest_admission import (
 )
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
     GuestSnapshot,
@@ -84,9 +85,10 @@ def _restart_image(inspected: GuestSnapshot, agent: AgentRecord, agent_dir: Path
 
 
 async def _put_state_right(agent: AgentRecord, agent_dir: Path, inspected: GuestSnapshot) -> None:
-    """Give a stopped guest back the secrets it put something else in place of, before it is resumed."""
+    """Give a stopped guest back the folders and secrets it put something else in place of, before it is resumed."""
     config = inspected.config
     try:
+        await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, agent_dir, container_kept=True))
         await restore_gateway_secrets(agent, agent_dir, config.env or [] if config is not None else [])
     except OSError as exc:
         raise GuestStartPreflightError("Guest secrets could not be restored", code="runtime_failed") from exc
@@ -346,6 +348,8 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     await run_docker(client.container.start, guest.id)
         else:
             image = agent.openclaw_image_id or settings.MARACLAW_OPENCLAW_IMAGE
+            # Before the floor reads the state, which a link can hide from it.
+            await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, manager._agent_dir(agent.id)))
             await _require_state_floor(client, agent, manager._agent_dir(agent.id), image)
             reference = await manager.replace_container(
                 agent, image=image, create_only=True, operation_id=start_operation_id.get()

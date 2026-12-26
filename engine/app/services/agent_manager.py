@@ -55,6 +55,7 @@ from app.services.guest_environment import (
     guest_environment,
     tavily_proxy_environment,
 )
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
     OAUTH_DOCTOR_LABEL,
@@ -1466,14 +1467,15 @@ class AgentManager:
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         """Write the guest's mounted state; every old owned writer must already be stopped.
 
-        A gateway token or key the old guest lost is put back first (`restore_gateway_secrets`, which reads the old
-        container's ``container_env``).
+        What the old guest left in the way of a folder or a secret of the engine is put right first
+        (`put_back_guest_folders`, `restore_gateway_secrets`, which reads the old container's ``container_env``).
 
         Rehydrating restores the agent's state snapshot first when the host has no OpenClaw state, with
         ``guest_image``, the image the guest will run. A start that keeps the state as it is writes none of it from
         storage, so it only refuses, before anything is written, while an unfinished skill replacement left the guest's
         own files half changed; it settles nothing.
         """
+        await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, self._agent_dir(agent.id)))
         if rehydrate:
             from app.services.agent_materialize import pull_durable_state
             from app.services.agent_state_snapshot_restore import restore_agent_state

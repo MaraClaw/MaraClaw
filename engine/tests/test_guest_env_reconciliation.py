@@ -14,7 +14,7 @@ from app.core.json_types import JsonObject
 from app.dao.agent_dao import agent_dao
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
-from app.services import agent_manager as module, agent_materialize, agent_mcp_config, openclaw_keys
+from app.services import agent_manager as module, agent_materialize, agent_mcp_config, guest_start, openclaw_keys
 from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
@@ -321,3 +321,37 @@ async def test_a_resumed_guest_gets_back_the_token_its_gateway_runs_with(
     assert await manager.start_container(agent) == "old"
 
     assert (token.read_text(encoding="utf-8"), token.lstat().st_mode & 0o777) == (TOKEN, 0o600)
+
+
+@pytest.mark.parametrize("container", ["resumed", "recreated", "gone"])
+async def test_a_start_puts_the_folders_of_the_engine_back(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    container: str,
+) -> None:
+    manager, docker, agent = stopped_guest
+    directory, outside = manager._agent_dir(agent.id), tmp_path / "another-agent"
+    outside.mkdir()
+    (directory / "moved").mkdir()
+    _ = (directory / "moved/openclaw.sqlite").write_bytes(b"")
+    (directory / "state").symlink_to("/home/node/custom-state/moved")
+    (directory / "workspace").symlink_to(outside)
+    if container == "recreated":
+        del docker.guests["old"].config.env[-2]
+    elif container == "gone":
+        docker.guests.clear()
+    seen: list[bool] = []
+
+    async def floor(*_: object) -> None:
+        seen.append((directory / "state/openclaw.sqlite").is_file())
+
+    monkeypatch.setattr(guest_start, "_require_state_floor", floor)
+
+    assert await manager.start_container(agent) == ("old" if container == "resumed" else "created-1")
+
+    assert (directory / "state/openclaw.sqlite").is_file()
+    assert not (directory / "state").is_symlink()
+    assert (directory / "workspace").is_symlink() is (container == "resumed")
+    assert list(outside.iterdir()) == []
+    assert seen == ([True] if container == "gone" else [])
