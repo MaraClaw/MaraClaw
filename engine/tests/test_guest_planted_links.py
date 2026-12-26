@@ -40,7 +40,7 @@ OTHER_CONFIG = json.dumps({"mcp": {"servers": {"theirs": {"url": "https://mcp.te
 def mine(guest_root: Path) -> Path:
     """The first agent's empty folder, beside the folder of an agent of another company."""
     theirs = guest_root / str(OTHER)
-    for name in ("soul.md", "tasks.json", *OWNED_FILES, *HAND_OFF_FILES):
+    for name in ("soul.md", "tasks.json", ".openclaw/notes.md", *OWNED_FILES, *HAND_OFF_FILES):
         (theirs / name).parent.mkdir(parents=True, exist_ok=True)
         _ = (theirs / name).write_text("theirs")
     _ = (theirs / "openclaw.json").write_text(OTHER_CONFIG)
@@ -194,6 +194,20 @@ async def test_a_link_put_at_the_config_after_it_was_checked_copies_no_servers_o
 
     assert (mine / "openclaw.json").is_symlink()
     assert files(mine) == {}
+
+
+@pytest.mark.parametrize("planted", [".openclaw", ".openclaw/workspace", "workspace"])
+def test_the_workspace_folders_are_never_made_in_another_agents_folder(mine: Path, planted: str):
+    (mine.parent / str(OTHER) / "workspace").mkdir()
+    (mine.parent / str(OTHER) / ".openclaw/workspace").symlink_to("../workspace")
+    before = plant(mine, planted)
+    (mine.parent / str(OTHER) / ".openclaw/workspace").unlink()
+
+    agent_manager._ensure_openclaw_workspace_layout(mine)
+
+    assert (mine / planted).is_symlink()
+    assert not (mine.parent / str(OTHER) / ".openclaw/workspace").is_symlink()
+    assert files(mine.parent / str(OTHER)) == before
 
 
 @pytest.mark.parametrize("name", ["credentials", "agents", "agents/main/agent"])

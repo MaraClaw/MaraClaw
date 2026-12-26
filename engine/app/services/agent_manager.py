@@ -89,7 +89,7 @@ from app.services.openclaw_gateway_config import (
 )
 from app.services.service_contracts import GatewayResourceProfile
 from app.services.storage import get_storage_backend, normalize_storage_key
-from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.base import StorageLinkRefusedError, StorageReadLimitExceededError
 from app.services.storage_runtime.channel_files import (
     delete_guest_file,
     drop_guest_link,
@@ -97,6 +97,7 @@ from app.services.storage_runtime.channel_files import (
     open_guest_stage,
     read_guest_file,
 )
+from app.services.storage_runtime.local_contained import contained_parent
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
 __all__ = [
@@ -371,15 +372,20 @@ class AgentManager:
         return agent_dir
 
     def _ensure_openclaw_workspace_layout(self, agent_dir: Path) -> None:
-        """Guarantee ``workspace/`` exists and ``.openclaw/workspace`` links to it."""
+        """Guarantee ``workspace/`` exists and ``.openclaw/workspace`` links to it.
+
+        Nothing else the guest put at ``.openclaw`` is touched: a link there may lead into another agent's folder.
+        """
         workspace = agent_dir / "workspace"
         workspace.mkdir(parents=True, exist_ok=True)
-        config_dir = agent_dir / ".openclaw"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        link = config_dir / "workspace"
-        if link.is_symlink() or link.exists():
-            return
-        link.symlink_to(workspace)
+        try:
+            with (
+                suppress(FileExistsError),
+                contained_parent(agent_dir, ".openclaw/workspace", create=True) as (directory, name),
+            ):
+                os.symlink(workspace, name, dir_fd=directory)
+        except NotADirectoryError, StorageLinkRefusedError:
+            logger.warning("[OpenClaw] guest {} has no folder at .openclaw to link its workspace in", agent_dir.name)
 
     async def initialize_agent_files(self, agent: AgentRecord, personality: str = "", boundaries: str = "") -> None:
         """Await resumable initialization for synchronous bootstrap callers."""
@@ -1494,7 +1500,7 @@ class AgentManager:
             config = self._generate_openclaw_config(
                 agent, models.primary, fallback=models.fallback, catalog=models.catalog
             )
-            (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
+            agent_dir.mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             linked = path.is_symlink()
             self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
