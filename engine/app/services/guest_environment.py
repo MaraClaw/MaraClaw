@@ -11,6 +11,8 @@ from app.services.gogcli_runtime import gogcli_docker_extras
 from app.services.openclaw_gateway_config import guest_engine_base_url, read_gateway_secret
 
 GUEST_STATE_PATH: Final = "/home/node/custom-state"
+AGENT_DB: Final = "agents/main/agent/openclaw-agent.sqlite"
+STATE_DB: Final = "state/openclaw.sqlite"
 GATEWAY_AUTH_ENV: Final = "OPENCLAW_GATEWAY_TOKEN"
 GATEWAY_KEY_ENV: Final = "MARACLAW_GATEWAY_API_KEY"
 GATEWAY_KEY_FILENAME: Final = ".maraclaw-gateway-key"
