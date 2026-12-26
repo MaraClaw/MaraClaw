@@ -33,12 +33,15 @@ class StoppingStorage(MemoryStorageBackend):
         super().__init__(files)
         self.stops = stops
         self.lands = 0
+        self.stays_down = False
         self.seen: list[str] = []
 
     def _answer(self, call: str) -> None:
         self.seen.append(call)
         if self._stops(call):
             raise OSError(f"storage stopped answering: {call}")
+        if self.stays_down and self.seen.count(self.stops[0]) >= self.stops[1]:
+            raise OSError(f"storage is still down: {call}")
 
     def _stops(self, call: str) -> bool:
         return (call, self.seen.count(call)) == self.stops
@@ -58,6 +61,8 @@ class StoppingStorage(MemoryStorageBackend):
 
     @override
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
+        if self._stops_next("copy"):
+            _ = await super().copy_batch_if_match(copies[: self.lands])
         self._answer("copy")
         return await super().copy_batch_if_match(copies)
 
@@ -226,3 +231,35 @@ async def test_the_files_a_failed_batch_did_delete_are_recorded(
     assert len(gone) == lands
     assert sorted(effects.operations) == [(path, "delete") for path in (gone if recorded is None else recorded)]
     assert effects.invalidated == [(SOURCE,)]
+
+
+@pytest.mark.parametrize("call", ["copy", "delete"])
+async def test_the_files_a_failed_batch_did_move_are_recorded(workspace: Build, effects: Effects, call: str):
+    agent_id, storage = workspace(dict.fromkeys(FEW, b"x"), (call, 1))
+    storage.lands = 3
+
+    with pytest.raises(OSError, match=f"stopped answering: {call}"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
+
+    stored = {key.removeprefix(f"{agent_id}/") for key in storage.files}
+    assert sorted(effects.operations) == sorted(
+        [(path, "move_source") for path in FEW if path not in stored]
+        + [(path, "move_destination") for path in stored if path.startswith(DESTINATION)]
+    )
+    assert len(stored) == {"copy": 7, "delete": 5}[call]
+    assert effects.invalidated == [(SOURCE, DESTINATION)]
+
+
+@pytest.mark.parametrize("call", ["copy", "delete"])
+async def test_storage_that_cannot_say_what_landed_still_fails_with_the_first_error(
+    workspace: Build, effects: Effects, call: str
+):
+    agent_id, storage = workspace(dict.fromkeys(FEW, b"x"), (call, 1))
+    storage.lands, storage.stays_down = 3, True
+
+    with pytest.raises(OSError, match=f"stopped answering: {call}"):
+        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
+
+    copied = [(path.replace(SOURCE, DESTINATION), "move_destination") for path in FEW] if call == "delete" else []
+    assert sorted(effects.operations) == copied
+    assert effects.invalidated == [(SOURCE, DESTINATION)]

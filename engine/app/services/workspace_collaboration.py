@@ -27,6 +27,7 @@ from app.services.storage_runtime.base import (
     StorageReadLimitExceededError,
     StorageVersion,
     WriteCondition,
+    listed_files,
 )
 from app.services.workspace_locking import WorkspaceLockLostError, check_workspace_lock, workspace_locks
 
@@ -744,13 +745,20 @@ async def _move_storage_tree(
             )
             for version in chunk
         ]
-        landed: list[StorageVersion] = []
         try:
             copies = await storage.copy_batch_if_match(requests)
-            landed = [version for version in chunk if copies[version.key].ok]
+        except Exception as error:
+            destinations = listed_files(storage, [request.destination_key for request in requests])
+            held = await _learnt_after_failure(move.destination_key, destinations)
+            outcome.copied.extend(request.source.key for request in requests if request.destination_key in held)
+            return _stopped("moving", move.source_key, replace(outcome, error=error))
+        landed = [version for version in chunk if copies[version.key].ok]
+        try:
             deletes = await storage.delete_batch_if_match(landed) if landed else {}
         except Exception as error:
-            outcome.copied.extend(version.key for version in landed)
+            gone = await _learnt_after_failure(move.source_key, storage.gone_among(landed))
+            for version in landed:
+                (outcome.done if version.key in gone else outcome.copied).append(version.key)
             return _stopped("moving", move.source_key, replace(outcome, error=error))
         outcome.rejected.extend(version.key for version in chunk if not copies[version.key].ok)
         _settle_deletes(outcome, deletes)
