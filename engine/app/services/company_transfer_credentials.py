@@ -1,5 +1,7 @@
+import os
 import shutil
 import sqlite3
+import stat
 from contextlib import suppress
 from json import dumps
 from pathlib import Path
@@ -27,9 +29,22 @@ def credential_path(root: Path, relative: str) -> Path:
     return path
 
 
+def _regain_folders(folder: Path) -> None:
+    """Give the owner, which the engine and the guest both run as, its rights on ``folder`` and on those in it back."""
+    if folder.stat().st_mode & 0o700 != 0o700:
+        folder.chmod(0o700)
+    for _path, names, _files, parent in os.fwalk(folder):
+        for name in names:
+            # A link to a folder is listed as well, and is not one to follow.
+            mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode) and mode & 0o700 != 0o700:
+                os.chmod(name, 0o700, dir_fd=parent)
+
+
 def remove_artifact(root: Path, relative: str) -> None:
     path = credential_path(root, relative)
     if path.is_dir() and not path.is_symlink():
+        _regain_folders(path)
         shutil.rmtree(path)
     else:
         path.unlink(missing_ok=True)

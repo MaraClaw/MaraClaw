@@ -466,3 +466,21 @@ def test_credential_scrub_clears_a_database_beside_regular_sidecars(guest: Path,
     # Then the profile rows are gone.
     with closing(sqlite3.connect(database)) as db:
         assert db.execute(PROFILE_ROWS[kind]).fetchone() == (0,)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root needs no rights")
+@pytest.mark.parametrize("name", ["credentials", ".maraclaw-displaced-0123-agents", "openclaw.json"])
+@pytest.mark.parametrize("closed", [".", "a", "a/b"])
+def test_a_folder_without_rights_does_not_stop_the_scrub(guest: Path, name: str, closed: str) -> None:
+    # Given a folder of the guest that nobody may enter, or one in it, beside a link to one that is not its own.
+    outside = guest.parent / "outside"
+    outside.mkdir(mode=0o500)
+    (guest / name / "a/b").mkdir(parents=True)
+    (guest / name / "a/b/copy").write_text("a login", encoding="utf-8")
+    (guest / name / "a/link").symlink_to(outside, target_is_directory=True)
+    (guest / name / closed).chmod(0)
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=True, source_tool_names=frozenset())
+    # Then it is gone, and the folder behind the link is as it was.
+    assert not (guest / name).exists()
+    assert outside.stat().st_mode & 0o777 == 0o500
