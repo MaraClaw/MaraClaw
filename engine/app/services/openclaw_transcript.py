@@ -17,6 +17,7 @@ from typing import ClassVar, override
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictInt, TypeAdapter, ValidationError
 
 from app.records.chat_attachment import ChatAttachment
+from app.records.openclaw_reply_binding import ReplyMedia, TranscriptReply
 from app.services.openclaw_run_ids import engine_run_id
 
 PAGE_SIZE = 100
@@ -100,26 +101,10 @@ class _GoalEntry(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class TranscriptReply:
-    id: str
-    run_id: str
-    """The engine message id when the reply belongs to an attempt of a native turn, else the guest's own run id."""
-    text: str
-    run_terminal: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class TranscriptRow:
     session_id: str
     seq: int
     event: TranscriptReply | None
-
-
-@dataclass(frozen=True, slots=True)
-class ReplyMedia:
-    text: str
-    attachments: tuple[ChatAttachment, ...]
-    pending: bool
 
 
 @dataclass(slots=True)
