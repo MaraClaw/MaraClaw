@@ -24,6 +24,7 @@ from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.storage_runtime import guest_sqlite
 from app.services.storage_runtime.guest_sqlite import _Connection, distrust_schema
 from guest_config_fakes import STATE_DATABASE, memory_is_limited, store_profiles, write_schema
+from host_disk_fakes import private_ledger
 from im_token_cache_fakes import captured_app_log
 
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
@@ -52,6 +53,7 @@ def guest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Path]:
         _ = db.execute("INSERT INTO notes VALUES (?)", (f"it was {LOGIN}, {OF_AGENT}",))
     monkeypatch.setattr(credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / root.name / "k")
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("STORAGE_LOCAL_ROOT", str(private_ledger(monkeypatch)))  # for the child, which sees no patch
     before = active_children()  # the document parser keeps one waiting for the next document
     yield root
     assert set(active_children()) <= set(before)
