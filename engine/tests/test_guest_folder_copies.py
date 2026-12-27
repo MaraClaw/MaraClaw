@@ -766,6 +766,22 @@ async def test_a_database_comes_back_from_any_depth_before_the_container_goes(
     assert (names(mine), names(mine.parent)) == (["agents"], ["mine"])
 
 
+@pytest.mark.parametrize("comes", ["whole", "in-part"])
+async def test_storage_restores_what_does_not_come_back_of_a_workspace(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, comes: str
+):
+    """With its marker the mirror would take that for deleted by the guest, and delete it in storage."""
+    _ = move_out(container, mine, "workspace", {"a-note": "kept", "big": "x" * 2 * MOST})
+    _ = (mine / MARKER).write_text("generation")
+    if comes == "in-part":
+        spoil("bytes", client, tmp_path, monkeypatch)
+
+    await remove(client, mine)
+
+    assert (mine / "workspace/a-note").read_text() == "kept"
+    assert names(mine) == ([MARKER, "workspace"] if comes == "whole" else ["workspace"])
+
+
 async def test_a_folder_of_which_docker_sends_no_archive_is_not_taken_for_an_empty_one(
     client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

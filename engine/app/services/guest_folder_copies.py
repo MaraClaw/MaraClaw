@@ -33,9 +33,9 @@ from app.services.guest_environment import GUEST_STATE_PATH
 from app.services.guest_folders import OWN_FOLDERS, Copied, follow, point_link, put_back_guest_folders
 from app.services.guest_probe import ProbeChild
 from app.services.host_disk_headroom import Reservation, reserve_headroom
-from app.services.storage_runtime.channel_files import _enter_parent
+from app.services.storage_runtime.channel_files import _enter_parent, delete_guest_file, make_way
 from app.services.storage_runtime.local_contained import MAX_DEPTH
-from app.services.workspace_mirror_local import unsettled
+from app.services.workspace_mirror_local import MARKER, unsettled
 
 # For one copy. A link can lead to anything in the container, also to its whole image.
 _MOST_BYTES: Final = OrganizationWorkspaceDiskBytes.PRO.value
@@ -387,6 +387,12 @@ async def _bring_back_what_fits(
 
     def finish() -> Sequence[PurePosixPath]:
         nonlocal leads
+        if copied is not None and copied.missing and path.name == "workspace":
+            # As in `put_back_guest_folders`: with its marker the mirror would take what is missing for deleted by the
+            # guest, and delete it in storage. Without it, storage restores it.
+            _ = make_way(agent_dir, MARKER)
+            with suppress(FileNotFoundError):
+                delete_guest_file(agent_dir, MARKER)
         _lead_to(agent_dir, path, name)
         leads = True
         if copied is not None and copied.missing:
