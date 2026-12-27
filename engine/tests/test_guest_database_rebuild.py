@@ -16,7 +16,14 @@ from pydantic import TypeAdapter
 
 from app.services import company_transfer_credentials as credentials, host_disk_headroom
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
-from guest_config_fakes import STATE_DATABASE, repeat_rows, store_profiles
+from guest_config_fakes import (
+    STATE_DATABASE,
+    endless_columns,
+    endless_view,
+    memory_is_limited,
+    repeat_rows,
+    store_profiles,
+)
 from host_disk_fakes import Ticks, Usage, fake_disk, full_disk
 from im_token_cache_fakes import captured_app_log
 
@@ -482,6 +489,21 @@ def test_a_table_without_end_does_not_keep_the_scrub(
     database = guest / STATE_DATABASE
     repeat_rows(database, "messages")
     limit(monkeypatch)
+
+    scrub(guest)
+
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
+@memory_is_limited
+@pytest.mark.parametrize("table", ["config_machine_state", "messages_by_day"])
+@pytest.mark.parametrize("endless_table", [endless_view, endless_columns])
+def test_a_table_that_takes_all_memory_costs_only_itself(
+    guest: Path, endless_table: Callable[..., tuple[str, ...]], table: str
+) -> None:
+    database = guest / STATE_DATABASE
+    change(database, f"DROP TABLE IF EXISTS {table}", *endless_table(table, "state_key", "value_json"))
+    break_schema(database)
 
     scrub(guest)
 

@@ -25,8 +25,9 @@ from app.services import host_disk_headroom
 from app.services.storage_runtime.channel_files import delete_guest_file, open_guest_stage
 from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
 
-# What SQLite raises for a database it cannot make sense of. Its message can hold a name that is no text.
-UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError)
+# What SQLite raises for a database it cannot make sense of. Its message can hold a name that is no text, and the schema
+# can have a statement take more memory than there is, which does not pass (see `LIMIT_MEMORY` of the file layer).
+UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError, MemoryError)
 _SECONDS: Final = 60.0  # for one of an agent's two databases; the loop that waits for both has 300 for a pass
 _SPARE_BYTES: Final = 64 * 1024 * 1024
 _LONGEST_ROW: Final = 64 * 1024 * 1024
@@ -42,7 +43,6 @@ _MAY_PASS: Final = frozenset(
         sqlite3.SQLITE_LOCKED,
         sqlite3.SQLITE_IOERR,
         sqlite3.SQLITE_FULL,
-        sqlite3.SQLITE_NOMEM,
         sqlite3.SQLITE_CANTOPEN,
         sqlite3.SQLITE_PERM,
     }
@@ -206,7 +206,6 @@ class _Copy:
             "trusted_schema=OFF",
             "ignore_check_constraints=ON",
             "synchronous=OFF",
-            "journal_mode=MEMORY",
             "cache_spill=1",  # as soon as the cache is full, so that the size of the file says how much was written
         ):
             _ = self.new.execute(f"PRAGMA {pragma}")
