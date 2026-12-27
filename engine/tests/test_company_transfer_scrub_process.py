@@ -6,6 +6,7 @@ import signal
 import sqlite3
 import tempfile
 from collections.abc import Callable, Generator
+from compression import zstd
 from contextlib import closing, nullcontext
 from itertools import count, repeat
 from multiprocessing import active_children
@@ -20,8 +21,9 @@ from pydantic import TypeAdapter
 from app.services import company_transfer_credentials as credentials
 from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.isolated_calls import IsolatedCalls, LostCallError
+from app.services.storage_runtime import guest_sqlite
 from app.services.storage_runtime.guest_sqlite import _Connection, distrust_schema
-from guest_config_fakes import STATE_DATABASE, memory_is_limited, store_profiles
+from guest_config_fakes import STATE_DATABASE, memory_is_limited, store_profiles, write_schema
 from im_token_cache_fakes import captured_app_log
 
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
@@ -104,6 +106,42 @@ def test_memory_that_other_guests_take_does_not_cost_a_healthy_database_its_rows
         scrub(guest)
 
     assert_is_clean(guest, with_index=True)
+
+
+def clean_in_a_quarter_of_the_memory(*arguments: Any, **options: Any) -> None:
+    """`_clean`, for which an old session of 64 MB is what one of 256 MB, the longest of OpenClaw, is without this."""
+    with pytest.MonkeyPatch.context() as patch:
+        for limit in ("_MEMORY", "_MEMORY_OF_A_CHILD"):
+            patch.setattr(guest_sqlite, limit, getattr(guest_sqlite, limit) // 4)
+        credentials._clean(*arguments, **options)
+
+
+@memory_is_limited
+@pytest.mark.parametrize("damaged", [True, False])
+def test_two_of_the_longest_old_sessions_cost_a_database_none_of_them(
+    guest: Path, monkeypatch: pytest.MonkeyPatch, damaged: bool
+) -> None:
+    # Given two of the longest sessions that OpenClaw keeps one after the other, among short ones, and a key in one.
+    texts = [os.urandom(100), os.urandom(64 * 1024**2), KEY.encode() + os.urandom(64 * 1024**2), os.urandom(100)]
+    with closing(sqlite3.connect(guest / AGENT_DATABASE)) as db, db:
+        _ = db.execute("CREATE TABLE session_transcript_archives(id INTEGER PRIMARY KEY, archive_blob BLOB) STRICT")
+        _ = db.executemany(
+            "INSERT INTO session_transcript_archives(archive_blob) VALUES (?)",
+            [(zstd.compress(text),) for text in texts],
+        )
+        if damaged:
+            write_schema(db, "notes", "CREATE nothing")
+    before = (guest / AGENT_DATABASE).stat().st_ino
+    monkeypatch.setattr(credentials, "_clean", clean_in_a_quarter_of_the_memory)
+
+    scrub(guest)
+
+    assert ((guest / AGENT_DATABASE).stat().st_ino == before) is not damaged
+    kept = rows(guest / AGENT_DATABASE, "SELECT id, archive_blob FROM session_transcript_archives")
+    assert [n for n, _ in kept] == [1, 2, 3, 4]
+    clean = [zstd.decompress(blob) for _, blob in kept if isinstance(blob, bytes)]
+    texts[2] = texts[2].replace(KEY.encode(), MARKER.ljust(len(KEY)).encode())
+    assert [text == old for text, old in zip(clean, texts, strict=True)] == [True] * 4
 
 
 def hang(*_arguments: object, **_options: object) -> None:

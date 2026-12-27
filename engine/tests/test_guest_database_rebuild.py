@@ -1098,6 +1098,19 @@ def test_an_archive_with_a_very_long_text_loses_a_key_and_can_still_be_read(
     assert digest(zstd.decompress(clean)) == digest(hidden(text).encode())  # it would show all of it when they differ
 
 
+def test_an_archive_as_long_as_openclaw_makes_them_is_kept_when_the_database_is_written_anew(guest: Path) -> None:
+    # Given a session that takes 70 MB although it is packed, which OpenClaw does up to 256 MB, in a damaged database.
+    database, some = guest / STATE_DATABASE, Random(1)
+    text = some.randbytes(35_000_000) + KEY.encode() + some.randbytes(35_000_000)
+    old_sessions(database, zstd.compress(text))
+    break_schema(database)
+    scrub_copies(guest)
+    ((_, hashed, clean),) = rows(database, "SELECT * FROM session_transcript_archives")
+    assert isinstance(clean, bytes)
+    assert hashed == digest(clean)
+    assert digest(zstd.decompress(clean)) == digest(text.replace(KEY.encode(), MARKER.ljust(len(KEY)).encode()))
+
+
 @pytest.mark.parametrize("damaged", [True, False])
 def test_a_text_that_takes_too_long_to_look_through_goes_with_its_row(
     guest: Path, monkeypatch: pytest.MonkeyPatch, damaged: bool

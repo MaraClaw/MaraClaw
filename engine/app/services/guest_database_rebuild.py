@@ -41,6 +41,7 @@ _SHARE: Final = 0.75
 _SPARE_SECONDS: Final = 10.0  # for the few entries without which OpenClaw could not use the rest
 _SPARE_BYTES: Final = 64 * 1024 * 1024
 _LONGEST_ROW: Final = 64 * 1024 * 1024
+_LONGEST_ARCHIVE: Final = 260 * 1024 * 1024  # of a row; OpenClaw packs an old session into up to 256 MB
 _LONGEST_SCHEMA: Final = 64 * 1024 * 1024
 _COPY_CHUNK: Final = 1024 * 1024
 # OpenClaw has two kinds of full-text index: one with its own texts, in ``<name>_content``, and one of the texts in the
@@ -405,8 +406,8 @@ class _Copy:
         self.old.set_progress_handler(self.bounds.spent, 20)
         self.new.set_progress_handler(self.bounds.late, 1000)
         # It gets the guest's; a full-text index in it can name a view as its texts.
-        distrust_schema(self.new)
-        _ = self.new.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _LONGEST_ROW)
+        distrust_schema(self.new, in_a_child=True)
+        _ = self.new.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, self.old.getlimit(sqlite3.SQLITE_LIMIT_LENGTH))
         for option in (
             sqlite3.SQLITE_DBCONFIG_DEFENSIVE,
             sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER,
@@ -710,11 +711,11 @@ def _replace(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCo
     _remove(agent_dir, relative, "-shm", "-journal")
     with ExitStack() as stack:
         with open_guest_database(agent_dir, relative) as database, database.connect(tables=None) as old:
-            read_what_is_left(old, _LONGEST_ROW)
+            size = stored_bytes(database)
+            # The schema can have SQLite make a long row of a short one. One that is stored is no longer than the file.
+            read_what_is_left(old, min(_LONGEST_ARCHIVE, max(_LONGEST_ROW, size)))
             entries = _read_schema(old)
-            rebuilt = (
-                _rebuild(stack, old, entries, stored_bytes(database), rules, copies, bare=bare) if entries else None
-            )
+            rebuilt = _rebuild(stack, old, entries, size, rules, copies, bare=bare) if entries else None
         if rebuilt is None:
             remove_database(agent_dir, relative)
             logger.error(

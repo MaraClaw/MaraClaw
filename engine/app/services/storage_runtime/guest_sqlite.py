@@ -49,6 +49,9 @@ _ANSWER_SECONDS: Final = 30.0  # for all that is asked of one connection; an ans
 # The guest's can each hold the one before twice, which took all memory there is and ended the engine. This limit is for
 # all of SQLite in the process, and can be lowered but not raised again.
 _MEMORY: Final = 512 * 1024**2
+# In a process that can be lost, and copies whole rows. OpenClaw has some of 256 MB: SQLite holds one twice while it
+# writes it, and has read the next one by then.
+_MEMORY_OF_A_CHILD: Final = 832 * 1024**2
 # What the guest's schema can still ask for once no function runs in it, so that no step of a statement takes long. The
 # databases of OpenClaw 2026.12.21 need 4,666 characters for one table and 84 steps for one statement.
 _LIMITS: Final = {
@@ -459,17 +462,18 @@ class _Connection(sqlite3.Connection):
         super().close()
 
 
-def distrust_schema(db: sqlite3.Connection) -> None:
+def distrust_schema(db: sqlite3.Connection, *, in_a_child: bool = False) -> None:
     """Have the schema of a guest's database neither take the engine's memory nor reach out of the database.
 
     ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema (views, triggers, generated columns, CHECK
     constraints) calls from running unless SQLite marks them safe. Views are off altogether, also one with the name of a
     table: SQLite writes out all the views in a view before it runs a statement, which no limit ends.
 
-    What is left can still run for days, or end the process: see `GuestDatabase.connect`.
+    What is left can still run for days, or end the process: see `GuestDatabase.connect`. ``in_a_child`` lets it take
+    more memory, and only counts when nothing in the process has set the limit before.
     """
     _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
-    _ = db.execute(f"PRAGMA hard_heap_limit={_MEMORY}").fetchall()
+    _ = db.execute(f"PRAGMA hard_heap_limit={_MEMORY_OF_A_CHILD if in_a_child else _MEMORY}").fetchall()
     _ = db.execute("PRAGMA trusted_schema=OFF")
 
 
@@ -572,7 +576,7 @@ class GuestDatabase:
             ):
                 if _layer is None:
                     self._require_same_folder()
-                distrust_schema(db)
+                distrust_schema(db, in_a_child=tables is None)
                 # A writer keeps the database to itself, which takes no ``-shm``. SQLite deletes that file by the name
                 # the first connection of the process gave it. A reader's names a descriptor, which may since have been
                 # closed and lead to another agent's folder.
