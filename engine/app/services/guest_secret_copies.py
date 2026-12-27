@@ -1,4 +1,4 @@
-"""What the source company's secrets look like in an agent's databases: copies of a key in any row.
+"""What the source company's secrets look like in an agent's databases: the login rows, and copies of a key elsewhere.
 
 A key can come up in a chat message, a tool result or a search index, where no rule about tables finds it. So the engine
 collects the secrets it knows, and has every copy of one replaced (`company_transfer_credentials.scrub_credentials`).
@@ -11,13 +11,16 @@ piece, since a whole session can be longer than there is memory.
 """
 
 import re
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from compression import zstd
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
 from itertools import chain, islice
 from typing import Final, final, overload, override
+
+from app.core.json_types import JsonObject, json_object_from
 
 # Shorter than any secret, so none can be in it, and of characters that need no escape in JSON.
 MARKER: Final = "[removed]"
@@ -36,8 +39,21 @@ _IS_NO_SECRET: Final = re.compile(
     r"|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)/[a-z_/]+\Z",
     re.IGNORECASE,
 ).match
+# ``${NAME}`` or ``${NAME:-what to take without it}`` in OpenClaw's config, and with one more ``$`` no variable.
+_VARIABLE: Final = re.compile(r"\$(\$?)\{([A-Z_][A-Z0-9_]*)(?::-([^${}]*))?\}")
+_STORE_OF_THE_USER: Final = "secret_store_entries"
 ARCHIVE: Final = "archive_blob"  # the column in which OpenClaw keeps a session that nobody has used for long
 OF_AN_ARCHIVE: Final = frozenset({"archive_name", "archive_sha256", "archive_bytes"})
+LOGIN_TABLES: Final = frozenset(
+    {
+        "auth_profile_store",
+        "auth_profile_state",
+        "config_machine_state",
+        "mcp_oauth_stores",
+        "mcp_oauth_pending_authorizations",
+        _STORE_OF_THE_USER,
+    }
+)
 
 
 def _is_secret(text: str) -> bool:
@@ -281,3 +297,86 @@ class SecretCopies:
 
 
 NO_SECRETS: Final = SecretCopies()
+
+
+@dataclass(frozen=True, slots=True)
+class LoginRule:
+    """Which rows of a table are logins: all of them, or those whose ``column`` has a key that ``knows`` finds.
+
+    ``asked`` are the keys by which OpenClaw itself looks for one, as far as they are always the same.
+    """
+
+    column: str = ""
+    knows: Callable[[str], object] = bool
+    asked: tuple[str, ...] = ()
+
+    def covers(self, key: object) -> bool:
+        """Whether the row with ``key`` is one, however the guest's schema has SQLite compare or keep that key."""
+        if not self.column:
+            return True
+        return bool(self.knows(_as_text(key).rstrip().lower()))
+
+
+type LoginRules = Mapping[str, LoginRule]
+
+
+def login_rules(config: JsonObject, *, free: bool, source_tool_names: Iterable[str]) -> LoginRules:
+    """The rule for each table in which a transfer removes logins.
+
+    A paid one leaves the user's own secrets, and the logins at the servers that stay in ``config``.
+    """
+    rules = {
+        "auth_profile_store": LoginRule(),
+        "auth_profile_state": LoginRule(),
+        "config_machine_state": LoginRule(
+            "state_key", re.compile(r"authprofiles\.").match, ("authProfiles.store", "authProfiles.state")
+        ),
+    }
+    if free:
+        return rules | dict.fromkeys(
+            ("mcp_oauth_stores", "mcp_oauth_pending_authorizations", _STORE_OF_THE_USER), LoginRule()
+        )
+    # Not the other way round, by the company's servers: one that the guest took out of the config, or changed there, has
+    # its login here all the same.
+    stay = frozenset(_key_ends(config, but=frozenset(source_tool_names)))
+    rule = LoginRule("store_key", partial(_is_elsewhere, stay)) if stay else LoginRule()
+    return rules | dict.fromkeys(("mcp_oauth_stores", "mcp_oauth_pending_authorizations"), rule)
+
+
+def _is_elsewhere(stay: AbstractSet[str], key: str) -> bool:
+    """Whether the login with ``key`` is at none of the servers with these `_key_ends`.
+
+    OpenClaw writes ``-r-`` and 16 letters behind that end when the login is of a single user.
+    """
+    end = key[-36:-19] if key[-19:-16] == "-r-" else key[-17:]
+    return end not in stay
+
+
+def _servers(config: JsonObject) -> JsonObject:
+    return json_object_from(json_object_from(config.get("mcp")).get("servers"))
+
+
+def _key_ends(config: JsonObject, *, but: AbstractSet[str]) -> Generator[str]:
+    """How OpenClaw's key for the login at each server ends, after the name of the server in letters allowed there."""
+    env = json_object_from(config.get("env"))
+    variables = {**json_object_from(env.get("vars")), **env}
+    for name, server in _servers(config).items():
+        url = json_object_from(server).get("url")
+        if name not in but and isinstance(url, str):
+            address = _VARIABLE.sub(partial(_value_of, variables), url).strip()
+            yield "-" + sha256(f"{name}\0{address}".encode(errors="replace")).hexdigest()[:16]
+
+
+def _value_of(variables: JsonObject, place: re.Match[str]) -> str:
+    """What OpenClaw writes in place of a variable; only the container knew one that the config does not have."""
+    escape, name, otherwise = place.groups()
+    if escape:
+        return place[0][1:]
+    value = variables.get(name)
+    if isinstance(value, str) and value.strip():
+        return value
+    return otherwise if isinstance(otherwise, str) else place[0]
+
+
+def _as_text(value: object) -> str:
+    return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
