@@ -1182,6 +1182,40 @@ async def test_fallback_conditional_delete_removes_the_legacy_copy_only_while_it
     assert await legacy.exists("s/draft") == edited
 
 
+@pytest.mark.parametrize("beside", ["file", "nothing", "folder", "link", "pipe"])
+async def test_fallback_deletes_one_file_without_listing_the_folder_it_is_in_on_either_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, beside: str
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    copy = tmp_path / "l/s/draft"
+    copy.parent.mkdir(parents=True)
+    match beside:
+        case "file":
+            _ = copy.write_bytes(b"the draft, as the guest has it")
+        case "folder":
+            copy.mkdir()
+        case "link":
+            copy.symlink_to(tmp_path / "elsewhere")
+        case "pipe":
+            os.mkfifo(copy)
+        case _:
+            pass
+
+    async def forbidden(_key: str) -> list[StorageEntry]:
+        raise AssertionError("one file is asked for by its own key")
+
+    monkeypatch.setattr(primary, "list_dir", forbidden)
+    monkeypatch.setattr(legacy, "list_dir", forbidden)
+
+    result = await storage.delete_if_match("s/draft")
+
+    # What is no file was never the guest's copy. A pipe is listed as a file, but nothing of it can be compared.
+    assert (result.ok, result.copy_stayed) == (beside != "pipe", beside == "pipe")
+    assert not await primary.exists("s/draft")
+    assert (copy.exists() or copy.is_symlink()) == (beside not in {"file", "nothing"})
+
+
 class StreamingBackend(MemoryStorageBackend):
     """A memory backend that reports versions and notes which keys it was asked to open a read stream for."""
 

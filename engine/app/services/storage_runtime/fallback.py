@@ -23,7 +23,6 @@ from app.services.storage_runtime.base import (
     StorageSnapshot,
     StorageVersion,
     WriteCondition,
-    listed_files,
     walk_order,
 )
 from app.services.storage_runtime.fallback_copy import copy_batch
@@ -259,10 +258,10 @@ class FallbackStorageBackend(StorageBackend):
             await self._promote_file(key)
         elif await self._local_only(key):
             return await super().delete_if_match(key, condition=condition)
-        copies = await listed_files(self.fallback, [key])
+        copy = await self.fallback.listed_file(key)
         result = await self.primary.delete_if_match(key, condition=condition)
-        if result.ok:
-            return (await remove_legacy_files(self.fallback, list(copies.values()))).get(key, result)
+        if result.ok and copy is not None:
+            return (await remove_legacy_files(self.fallback, [copy])).get(copy.key, result)
         return result
 
     @override
