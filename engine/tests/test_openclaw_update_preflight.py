@@ -23,6 +23,7 @@ from pywhales.exceptions import DockerException
 from app.services import openclaw_update_preflight as preflight
 from app.services.agent_state_snapshot import AGENT_DB
 from app.services.host_disk_headroom import reserve_headroom, tree_bytes
+from app.services.isolated_calls import IsolatedCalls
 from app.services.openclaw_update_floor import STATE_DB
 from app.services.openclaw_update_preflight import (
     AGENT,
@@ -37,10 +38,13 @@ from app.services.openclaw_update_preflight import (
     stage,
 )
 from app.services.openclaw_update_snapshot import drop_snapshot, preflight_path, snapshot_path
-from guest_config_fakes import plant_journal
+from app.services.storage_runtime.guest_sqlite import open_guest_database
+from guest_config_fakes import another_process, plant_function_in_statistics, plant_journal
 from host_disk_fakes import FLOOR, fake_disk, full_disk, room_left
 from openclaw_update_fakes import SCHEMA_PROBE_1205, SCHEMA_PROBE_1206, printed
 from state_snapshot_fakes import ScriptedDocker, agent_database, sqlite_file
+
+__all__ = ["another_process"]
 
 BOTH = (STATE, AGENT)
 
@@ -246,6 +250,22 @@ def test_a_file_that_is_no_database_fails_after_one_retry_and_leaves_nothing(
         _ = stage(agent_dir, run_id)
     assert len(attempts) == 2
     assert not preflight_path(agent_dir, run_id).exists()
+
+
+def test_a_function_in_the_schema_never_holds_up_the_backup(tmp_path: Path, another_process: IsolatedCalls) -> None:
+    """SQLite would run it as it opens the copy, and once more as it opens the result."""
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    copy = sqlite_file(copies / "openclaw.sqlite", "kept")
+    plant_function_in_statistics(copy)
+
+    another_process.call(30, preflight._backup, copy, tmp_path / "openclaw.sqlite")
+
+    with (
+        open_guest_database(tmp_path, "openclaw.sqlite") as result,
+        result.connect(tables=["facts"]) as db,
+    ):
+        assert db.execute("SELECT value FROM facts").fetchall() == [("kept",)]
 
 
 def test_a_journal_in_the_snapshot_never_has_the_backup_delete_a_file_elsewhere(tmp_path: Path) -> None:

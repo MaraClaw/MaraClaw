@@ -219,7 +219,7 @@ def _consolidate(copy: Path, target: Path) -> None:
 def _backup(copy: Path, target: Path) -> None:
     """Rewrite `copy`, WAL included, as `target`: a rollback-journal database with no sidecar.
 
-    The copy is the guest's, so it is opened like the guest's own.
+    Both hold what the guest wrote, so SQLite opens them like the guest's own.
     """
     with (
         open_guest_database(copy.parent, copy.name) as database,
@@ -227,6 +227,7 @@ def _backup(copy: Path, target: Path) -> None:
         closing(sqlite3.connect(target)) as consolidated,
     ):
         source.backup(consolidated)
+    with open_guest_database(target.parent, target.name) as database, database.connect(writable=True) as consolidated:
         # The backup copies the WAL flag of the source's header.
         _ = consolidated.execute("PRAGMA journal_mode=DELETE").fetchall()
     for suffix in _SIDECARS:
