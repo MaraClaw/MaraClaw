@@ -141,6 +141,30 @@ def plain_columns(db: sqlite3.Connection, table: str) -> tuple[str, ...]:
     return tuple(column for column, hidden in columns.values() if not hidden)
 
 
+def has_login(db: sqlite3.Connection, rules: LoginRules) -> bool:
+    """Whether OpenClaw could still find a login, which it looks for in the table itself or by an index of it.
+
+    For a last look at a database from which they were removed: a guest that knows how the engine looks for a row can
+    write a file in which that search misses it. ``db`` replaces what is no text in its answers from here on.
+    """
+    db.text_factory = _text
+    for table, rule in rules.items():
+        columns = plain_columns(db, table)
+        if not columns:
+            continue
+        for search in (quoted_sql(t"FROM main.{table}"), quoted_sql(t"FROM main.{table} NOT INDEXED")):
+            if rule.column not in map(fold, columns):  # every row is one, or none can be told from one
+                if db.execute(f"SELECT 1 {search} LIMIT 1").fetchone() is not None:
+                    return True
+                continue
+            if any(rule.covers(row[0]) for row in read_rows(db, f"SELECT {rule.column} {search}")):
+                return True
+            asked = f"SELECT 1 {search} WHERE {rule.column} = ? LIMIT 1"
+            if any(db.execute(asked, (key,)).fetchone() is not None for key in rule.asked):
+                return True
+    return False
+
+
 def split_schema(entries: Iterable[Entry]) -> tuple[Entries, Entries, Entries]:
     """The tables, the virtual tables, and the indexes, views and triggers of a schema."""
     tables: Entries = []
@@ -387,14 +411,22 @@ def _read_schema(old: sqlite3.Connection) -> list[Entry]:
 
 def _rebuild(
     stack: ExitStack, old: sqlite3.Connection, entries: Iterable[Entry], size: int, rules: LoginRules
-) -> tuple[Path, str]:
-    """The new file, which goes with ``stack``, and what is not in it."""
+) -> tuple[Path, str] | None:
+    """The new file, which goes with ``stack``, and what is not in it; None when it may have a login all the same."""
     most = 2 * size + _SPARE_BYTES  # a VACUUM takes twice the size as well
     room = stack.enter_context(host_disk_headroom.reserve_headroom(Path(gettempdir()), most))
     folder = stack.enter_context(TemporaryDirectory(prefix="maraclaw-guest-database-"))
     file = Path(folder) / "rebuilt.sqlite"
     with closing(sqlite3.connect(file)) as new:
         lost = _Copy(old, new, _Bounds(file, most, seconds_for(size)), rules).fill(entries)
+        end = monotonic() + seconds_for(size)
+        new.set_progress_handler(lambda: monotonic() >= end, 1000)
+        try:
+            if has_login(new, rules):
+                return None
+        except UNREADABLE as error:
+            raise_what_may_pass(error)
+            return None
     room.resize(0)
     return file, lost
 
@@ -424,9 +456,9 @@ def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception, rul
 
     ``rules`` tell those, and ``error`` is what kept them from being deleted. One that may pass by itself, because
     somebody has the database open or the disk is full, is raised again for the next attempt. Otherwise this ends: a
-    database with nothing to read in it is removed, and a table that takes too long, or grows too large, goes without its
-    other rows. The damaged file is not kept, since it may still hold a login. Only while no container runs on
-    ``agent_dir``.
+    database with nothing to read in it, or in which a login is found after all, is removed, and a table that takes too
+    long, or grows too large, goes without its other rows. The damaged file is not kept, since it may still hold a
+    login. Only while no container runs on ``agent_dir``.
     """
     if _code(error) == sqlite3.SQLITE_FULL:
         # SQLite says so of a page number beyond the end of the database as well. This raises if it is the disk.
@@ -443,8 +475,11 @@ def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception, rul
             rebuilt = _rebuild(stack, old, entries, stored_bytes(database), rules) if entries else None
         if rebuilt is None:
             _remove(agent_dir, relative, *SIDECARS, "")
-            logger.warning(
-                "[CompanyTransfer] removed {} of guest {}: nothing in it can be read", relative, agent_dir.name
+            logger.error(
+                "[CompanyTransfer] removed {} of guest {}: {}",
+                relative,
+                agent_dir.name,
+                "there may be a login in all that can be read" if entries else "nothing in it can be read",
             )
             return
         file, lost = rebuilt

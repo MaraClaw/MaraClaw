@@ -3,6 +3,7 @@
 import errno
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Iterable
 from compression import zstd
@@ -19,6 +20,7 @@ from pydantic import TypeAdapter
 
 from app.services import (
     company_transfer_credentials as credentials,
+    guest_database_rebuild as rebuild,
     guest_secret_copies,
     host_disk_headroom,
 )
@@ -38,6 +40,7 @@ from im_token_cache_fakes import captured_app_log
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 LOGIN = "zzloginmarker0123456789"  # one word, as a full-text index keeps it
 KEY = "sk-Yycompanykey0123456789abcdef"
+OPAQUE = '{"a": "short"}'  # a login in which nothing looks like a secret, so that only its key tells what it is
 ROWS = TypeAdapter(list[tuple[object, ...]])
 MESSAGES = [(n, f"message {n:05d} " + "x" * 200) for n in range(1, 3001)]
 
@@ -724,6 +727,12 @@ def test_a_table_without_end_costs_only_its_own_rows(
     assert database.stat().st_size < 20_000_000  # of three hundred million
 
 
+def plant(database: Path, *statements: str, **texts: str) -> None:
+    """`change`, with the secrets and ``texts`` in place of their names after a colon."""
+    names = {"KEY": KEY, "LOGIN": LOGIN, "OPAQUE": OPAQUE, **texts}
+    change(database, *(re.sub(r":([A-Z]+)", lambda name: names[name[1]], statement) for statement in statements))
+
+
 def compressed(text: str) -> bytes:
     """A text as OpenClaw 2026.12.21 keeps a long event or an old session."""
     parameters = zstd.CompressionParameter
@@ -805,3 +814,111 @@ def test_a_text_is_not_taken_for_clean_when_there_was_no_memory_to_pack_it(monke
             _ = copies.without(blob)
 
     assert text_of(copies.without(blob)) == event(hidden(KEY))
+
+
+COMPUTED = "state_key TEXT AS (CASE WHEN note = NOTE THEN 'authProfiles.store' ELSE 'x' END)"
+
+
+def an_index_over_the_question(database: Path) -> None:
+    """An index of what a search for the logins could ask, which has another answer and is said to be the shortest way."""
+    plant(
+        database,
+        "DROP TABLE config_machine_state",
+        "CREATE TABLE config_machine_state(id INTEGER PRIMARY KEY, state_key TEXT, value_json TEXT) WITHOUT ROWID",
+        "CREATE INDEX forged ON config_machine_state(substr('x', 1, id), state_key, value_json, id)",
+        "INSERT INTO config_machine_state VALUES (1, 'more', ''), (2, 'authProfiles.store', ':OPAQUE')",
+        "ANALYZE",
+    )
+    change(
+        database,
+        "DELETE FROM sqlite_stat1",
+        "INSERT INTO sqlite_stat1 VALUES ('config_machine_state', 'forged', '1000000 1 1 1 1 sz=1')",
+        "INSERT INTO sqlite_stat1 VALUES ('config_machine_state', 'config_machine_state', '1000000 1 sz=9000')",
+        "UPDATE sqlite_master SET sql = 'CREATE INDEX forged ON"
+        " config_machine_state(rtrim(CAST(state_key AS TEXT)), state_key, value_json, id)' WHERE name = 'forged'",
+    )
+
+
+def a_key_that_is_computed_anew(database: Path) -> None:
+    """The row keeps the key it was written with, until somebody writes it again."""
+    plant(
+        database,
+        "DROP TABLE config_machine_state",
+        "CREATE TABLE config_machine_state(note, state_key TEXT AS ('x') STORED, value_json TEXT)",
+        "INSERT INTO config_machine_state(note, value_json) VALUES ('login', ':OPAQUE')",
+        "UPDATE sqlite_master SET sql = 'CREATE TABLE config_machine_state(note, :AFTER STORED, value_json TEXT)'"
+        " WHERE name = 'config_machine_state'",
+        AFTER=COMPUTED.replace("NOTE", "'login'").replace("'", "''"),
+    )
+
+
+def a_key_that_the_copy_changes(database: Path) -> None:
+    """Python reads what is no text as this character, and the new database would have it in the row."""
+    column = COMPUTED.replace("NOTE", "CAST(x'EFBFBD' AS TEXT)")
+    plant(
+        database,
+        "DROP TABLE config_machine_state",
+        f"CREATE TABLE config_machine_state(note, {column} VIRTUAL, value_json TEXT)",
+        "INSERT INTO config_machine_state(note, value_json) VALUES (CAST(x'FF' AS TEXT), ':OPAQUE')",
+    )
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+@pytest.mark.parametrize("hide", [an_index_over_the_question, a_key_that_is_computed_anew, a_key_that_the_copy_changes])
+def test_a_login_that_a_search_by_its_key_misses_goes(guest: Path, hide: Callable[[Path], None], damaged: bool) -> None:
+    database = guest / STATE_DATABASE
+    hide(database)
+    if damaged:
+        break_schema(database)
+
+    scrub(guest)
+
+    change(database, "UPDATE config_machine_state SET value_json = value_json || ' '")  # as OpenClaw may
+    keys = "SELECT state_key FROM config_machine_state"
+    assert rows(database, keys) == ([("more",)] if hide is an_index_over_the_question else [])
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
+def test_a_login_behind_a_row_in_the_wrong_place_goes(guest: Path) -> None:
+    # SQLite goes on after the row it has deleted, by its number. With two numbers swapped that is past the next row.
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "DROP TABLE config_machine_state",
+        "CREATE TABLE config_machine_state(state_key TEXT, value_json TEXT)",
+        "INSERT INTO config_machine_state SELECT 'key ' || id, ':LONG' FROM messages WHERE id < 40",
+        "INSERT INTO config_machine_state(rowid, state_key, value_json) VALUES (50, 'authProfiles.decoy', ':DECOY')",
+        "INSERT INTO config_machine_state(rowid, state_key, value_json) VALUES (51, 'authProfiles.store', ':OPAQUE')",
+        "INSERT INTO config_machine_state SELECT 'key ' || id, ':LONG' FROM messages WHERE id BETWEEN 60 AND 99",
+        LONG="v" * 900,
+        DECOY="d" * 3000,  # so large that SQLite moves the other rows of the page when it goes
+    )
+    raw = bytearray(database.read_bytes())
+    # A row starts with its length, its number, and how long and of which types its three values are.
+    first = raw.index(b"\x32\x04", raw.index(b"authProfiles.decoy" + b"d") - 8)
+    second = raw.index(b"\x33\x03", raw.index(b"authProfiles.store" + OPAQUE.encode()) - 8)
+    raw[first], raw[second] = raw[second], raw[first]
+    _ = database.write_bytes(raw)
+
+    scrub(guest)
+
+    others = [(f"key {n}",) for n in (*range(1, 40), *range(60, 100))]
+    assert rows(database, "SELECT state_key FROM config_machine_state") == others
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
+def test_a_database_that_has_a_login_after_all_is_removed(guest: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whatever the guest found that the copy does not see.
+    def blind(
+        _self: object, _table: str, _columns: object, found: Iterable[tuple[object, ...]]
+    ) -> Iterable[tuple[object, ...]]:
+        return found
+
+    monkeypatch.setattr(rebuild._Copy, "_clean", blind)
+    break_schema(guest / STATE_DATABASE)
+
+    with captured_app_log() as log:
+        scrub(guest)
+
+    assert [path.name for path in (guest / "state").iterdir()] == []
+    assert "ERROR" in "".join(log)

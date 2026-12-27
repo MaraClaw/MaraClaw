@@ -17,6 +17,7 @@ from app.services import host_disk_headroom
 from app.services.gogcli_runtime import gogcli_secret_file
 from app.services.guest_database_rebuild import (
     UNREADABLE,
+    has_login,
     quoted_sql,
     rebuild_without_logins,
     seconds_for,
@@ -147,6 +148,9 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, *, vacuum: bool) -
                     _ = db.execute(f"REINDEX main.{table}")
                 # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
                 _ = db.execute("VACUUM")
+            if has_login(db, rules):
+                # In a damaged page a row can be where SQLite does not look for it after it has deleted another one.
+                raise sqlite3.DatabaseError("a login is left")
     except FileNotFoundError:
         # What a database the guest removed has left beside it can still hold a login.
         for suffix in SIDECARS:
