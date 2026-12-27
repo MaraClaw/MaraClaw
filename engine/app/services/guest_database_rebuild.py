@@ -12,7 +12,9 @@ import sqlite3
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence, Set as AbstractSet
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
-from itertools import takewhile
+from hashlib import sha256
+from itertools import groupby, takewhile
+from json import dumps
 from pathlib import Path
 from string.templatelib import Template
 from tempfile import TemporaryDirectory, gettempdir
@@ -45,6 +47,8 @@ _COPY_CHUNK: Final = 1024 * 1024
 _FULL_TEXT: Final = re.compile(r"CREATE\s+VIRTUAL\s+TABLE\s.*?\bUSING\s+fts5\b", re.IGNORECASE | re.DOTALL).match
 _OF_ANOTHER_TABLE: Final = re.compile(r"\bcontent\s*=\s*['\"`\[]?\w", re.IGNORECASE).search
 _INDEX_PARTS: Final = ("data", "idx", "docsize", "config")
+ARCHIVE_CHUNKS: Final = "session_transcript_cold_archive_chunks"
+CHUNKED_ARCHIVES: Final = "session_transcript_cold_archives"  # with an empty blob for a session that is in chunks
 _MAY_PASS: Final = frozenset(
     {
         sqlite3.SQLITE_BUSY,
@@ -201,7 +205,29 @@ def split_schema(entries: Iterable[Entry]) -> tuple[Entries, Entries, Entries]:
 def tell_secrets(db: sqlite3.Connection, copies: SecretCopies) -> None:
     """Give ``db`` the functions that replace a secret in the bytes of a value, and find a trace of one."""
     db.create_function("maraclaw_clean", 1, copies.without)
+    db.create_function("maraclaw_renewed", 3, copies.renewed)
     db.create_function("maraclaw_traced", 1, copies.traced)
+
+
+def renew_chunked_archives(db: sqlite3.Connection) -> None:
+    """Write down what an old session is now that `SecretCopies.renewed` has changed what stands beside its chunks.
+
+    OpenClaw reads none whose hash is not that of all this as a list in JSON.
+    """
+    # Grouped here and not by SQLite, for which a single damaged row would be the end of the whole statement.
+    beside = quoted_sql(
+        t"SELECT session_id, chunk_index, archive_name, archive_sha256, first_seq, last_seq, event_count, raw_bytes,"
+        t" archive_bytes FROM main.{ARCHIVE_CHUNKS} ORDER BY session_id, chunk_index"
+    )
+    change = quoted_sql(
+        t"UPDATE main.{CHUNKED_ARCHIVES} SET archive_name = ? || '.jsonl.zst', archive_sha256 = ?, archive_bytes = ?"
+        t" WHERE session_id = ?"
+    )
+    for session, chunks in groupby(filter(_is_row, db.execute(beside)), lambda row: row[0]):
+        listed = [chunk[1:] for chunk in chunks]
+        size = sum(chunk[-1] for chunk in listed if isinstance(chunk[-1], int))
+        found = sha256(dumps(listed, separators=(",", ":"), default=repr).encode()).hexdigest()
+        _ = db.execute(change, (found, found, size, session))
 
 
 @dataclass(frozen=True, slots=True)
