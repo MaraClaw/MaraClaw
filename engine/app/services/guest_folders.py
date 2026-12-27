@@ -6,8 +6,10 @@ and one at ``workspace`` would fail the start. Only the engine can clear it: the
 The guest runs as the same user, so it can take the engine's rights on these folders away as well.
 """
 
+import ctypes
 import os
 import stat
+import sys
 from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath
 from typing import Final
@@ -22,7 +24,7 @@ from app.services.storage_runtime.channel_files import (
     set_aside,
 )
 from app.services.storage_runtime.guest_sqlite import SIDECARS
-from app.services.workspace_mirror_local import MARKER
+from app.services.workspace_mirror_local import MARKER, unsettled
 
 OWN_FOLDERS: Final = (
     "workspace",
@@ -42,6 +44,10 @@ _OWN_FILES: Final = (
 )
 # Folders with a place of their own, so none of them is moved to where a link to it stands.
 _PLACED: Final = tuple(PurePosixPath(name) for name in (*OWN_FOLDERS, "skills", "media"))
+# Swaps what two names stand for in one step. Python has no call for it, and its flag is 2 on both systems.
+_system: Final = ctypes.CDLL(None, use_errno=True)
+_swap: Final = _system.renameat2 if sys.platform == "linux" else _system.renameatx_np
+_BOTH: Final = 2
 
 
 def _target(link: str, path: PurePosixPath) -> PurePosixPath | None:
@@ -68,6 +74,12 @@ def _move_back(agent_dir: Path, parent: int, path: PurePosixPath, link: str, tar
                 return False
         except OSError:  # nothing there, or only behind another link
             return False
+        if _swap(source, os.fsencode(target.name), parent, os.fsencode(path.name), _BOTH) == 0:
+            os.unlink(target.name, dir_fd=source)
+            return True
+        if not unsettled(fault := OSError(ctypes.get_errno(), "The folder and the link to it could not be swapped")):
+            raise fault
+        # A file system that cannot do that. When the engine ends between these two steps, nothing leads to the folder.
         os.unlink(path.name, dir_fd=parent)
         try:
             os.rename(target.name, path.name, src_dir_fd=source, dst_dir_fd=parent)

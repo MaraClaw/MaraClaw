@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from app.services import guest_folders
 from app.services.guest_environment import AGENT_DB
 from app.services.guest_folders import OWN_FOLDERS, put_back_guest_folders
 from app.services.workspace_mirror_local import MARKER
@@ -36,11 +37,13 @@ def link(mine: Path, name: str, target: str) -> None:
 
 
 @pytest.mark.parametrize("container_kept", [True, False])
-@pytest.mark.parametrize("through", ["container-path", "relative"])
+@pytest.mark.parametrize("through", ["container-path", "relative", "a-system-that-cannot-swap"])
 @pytest.mark.parametrize("name", OWN_FOLDERS)
 def test_a_folder_the_guest_moved_inside_its_own_folder_is_moved_back(
-    mine: Path, name: str, through: str, container_kept: bool
+    mine: Path, monkeypatch: pytest.MonkeyPatch, name: str, through: str, container_kept: bool
 ):
+    if through == "a-system-that-cannot-swap":
+        monkeypatch.setattr(guest_folders, "_swap", lambda *_: -1)
     (mine / "elsewhere/kept").mkdir(parents=True)
     _ = (mine / "elsewhere/kept/note").write_text("mine")
     up = "../" * name.count("/")
@@ -151,12 +154,32 @@ def test_a_folder_that_cannot_be_moved_back_keeps_its_link(mine: Path, monkeypat
     def refuse(*_: object, **__: object) -> None:
         raise PermissionError("the guest's folder")
 
+    monkeypatch.setattr(guest_folders, "_swap", lambda *_: -1)
     monkeypatch.setattr(os, "rename", refuse)
 
     put_back_guest_folders(mine)
 
     assert (mine / "workspace").readlink() == Path("elsewhere")
     assert not (mine / "state").is_symlink()
+
+
+def test_a_folder_is_never_without_a_way_to_it_whenever_the_engine_ends(mine: Path, monkeypatch: pytest.MonkeyPatch):
+    (mine / "elsewhere").mkdir()
+    _ = (mine / "elsewhere/note").write_text("mine")
+    link(mine, "state", f"{STATE}/elsewhere")
+    unlink = os.unlink
+
+    def ends(name: str, *, dir_fd: int) -> None:
+        unlink(name, dir_fd=dir_fd)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "unlink", ends)
+        with pytest.raises(KeyboardInterrupt):
+            put_back_guest_folders(mine, container_kept=True)
+    put_back_guest_folders(mine)
+
+    assert contents(mine) == {"state/note": "mine"}
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root needs no rights")
