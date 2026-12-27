@@ -8,7 +8,7 @@ import os
 import sqlite3
 import struct
 import threading
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -322,6 +322,45 @@ def repeat_rows(database: Path, table: str, levels: int = 1) -> None:
             raw[start + at : start + at + 4] = (len(raw) // size).to_bytes(4)
     raw[28:32] = (len(raw) // size).to_bytes(4)
     _ = database.write_bytes(raw)
+
+
+def _page(kind: int, cells: Sequence[bytes], right: int = 0, size: int = 4096) -> bytes:
+    """A page of a table: 13 for one with rows, 5 for one whose cells lead to other pages, as `right` does."""
+    places, content = [], b""
+    for cell in cells:
+        content = cell + content
+        places.append(size - len(content))
+    start = struct.pack(">BHHHB", kind, 0, len(cells), size - len(content), 0) + (
+        right.to_bytes(4) if kind == 5 else b""
+    )
+    page = start + b"".join(place.to_bytes(2) for place in places)
+    return page + bytes(size - len(page) - len(content)) + content
+
+
+def schema_without_end(database: Path) -> None:
+    """Write a database of a few pages whose list of tables does not end while anybody reads it.
+
+    SQLite reads that list when it opens a database, and takes the same index as often as the list names it.
+    """
+
+    def row(*values: str | int | None) -> bytes:
+        kinds = bytes(0 if value is None else 1 if isinstance(value, int) else 13 + 2 * len(value) for value in values)
+        body = b"".join(bytes([value]) if isinstance(value, int) else (value or "").encode() for value in values)
+        return bytes([len(kinds) + 1 + len(body), 1, len(kinds) + 1]) + kinds + body
+
+    with closing(sqlite3.connect(database)) as db:
+        _ = db.execute("CREATE TABLE t (a UNIQUE)")
+    table, index = (
+        row("table", "t", "t", 2, "CREATE TABLE t (a UNIQUE)"),
+        row("index", "sqlite_autoindex_t_1", "t", 3, None),
+    )
+    pages = [_page(13, [table, index]), _page(13, [index])]  # after the first three, which SQLite wrote
+    pages += [_page(5, [(4).to_bytes(4) + b"\1"], right=7)]
+    pages += [_page(5, [(below).to_bytes(4) + b"\1"] * 400, right=below) for below in (8, 9, 10, 5)]
+    written = bytearray(database.read_bytes() + b"".join(pages))
+    written[28:32] = (len(written) // 4096).to_bytes(4)
+    written[100:112] = struct.pack(">BHHHBI", 5, 0, 0, 4096, 0, 6)  # all of the list is at page 6
+    _ = database.write_bytes(written)
 
 
 def _limits_memory() -> bool:

@@ -10,6 +10,7 @@ import errno
 import hashlib
 import shutil
 import sqlite3
+import struct
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,8 +39,9 @@ from app.services.openclaw_update_preflight import (
     stage,
 )
 from app.services.openclaw_update_snapshot import drop_snapshot, preflight_path, snapshot_path
+from app.services.storage_runtime import guest_sqlite
 from app.services.storage_runtime.guest_sqlite import open_guest_database
-from guest_config_fakes import another_process, plant_function_in_statistics, plant_journal
+from guest_config_fakes import another_process, plant_function_in_statistics, plant_journal, schema_without_end
 from host_disk_fakes import FLOOR, fake_disk, full_disk, room_left
 from openclaw_update_fakes import SCHEMA_PROBE_1205, SCHEMA_PROBE_1206, printed
 from state_snapshot_fakes import ScriptedDocker, agent_database, sqlite_file
@@ -250,6 +252,53 @@ def test_a_file_that_is_no_database_fails_after_one_retry_and_leaves_nothing(
         _ = stage(agent_dir, run_id)
     assert len(attempts) == 2
     assert not preflight_path(agent_dir, run_id).exists()
+
+
+def _checksum(data: bytes, first: int, second: int) -> tuple[int, int]:
+    for at in range(0, len(data), 8):
+        first = (first + int.from_bytes(data[at : at + 4]) + second) & 0xFFFFFFFF
+        second = (second + int.from_bytes(data[at + 4 : at + 8]) + first) & 0xFFFFFFFF
+    return first, second
+
+
+def _wal_that_claims(database: Path, pages: int) -> None:
+    """Leave a -wal of one page beside `database` that says how many pages the database has."""
+    with closing(sqlite3.connect(database)) as db:
+        _ = db.execute("PRAGMA journal_mode=WAL").fetchall()
+    page = bytearray(database.read_bytes()[:4096])
+    page[28:32] = struct.pack(">I", pages)
+    header = struct.pack(">6I", 0x377F0683, 3007000, len(page), 0, 1, 2)
+    checksum = _checksum(header, 0, 0)
+    frame = struct.pack(">2I", 1, pages)
+    after = _checksum(frame + bytes(page), *checksum)
+    _ = database.with_name(f"{database.name}-wal").write_bytes(
+        header + struct.pack(">2I", *checksum) + frame + struct.pack(">4I", 1, 2, *after) + bytes(page)
+    )
+
+
+def test_a_small_database_that_claims_to_be_huge_never_fills_the_disk(tmp_path: Path) -> None:
+    """SQLite believes the number of pages in a -wal, and a backup writes every one of them."""
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    database = _snapshot_file(agent_dir, run_id, STATE_DB)
+    _ = sqlite_file(database, "one")
+    pages = 50 * 1024 * 1024 // 4096  # what the unchecked backup writes, small enough to do so in a test
+    _wal_that_claims(database, pages)
+
+    with pytest.raises(sqlite3.DatabaseError, match="more pages than its files"):
+        _ = stage(agent_dir, run_id)
+
+    assert not preflight_path(agent_dir, run_id).exists()
+
+
+def test_a_schema_whose_pages_never_end_fails_the_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The backup copies the pages as they are, and SQLite reads the schema when it then opens the result."""
+    monkeypatch.setattr(guest_sqlite, "_ANSWER_SECONDS", 0.5)
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    database = _snapshot_file(agent_dir, run_id, STATE_DB)
+    schema_without_end(database)
+
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        _ = stage(agent_dir, run_id)
 
 
 def test_a_function_in_the_schema_never_holds_up_the_backup(tmp_path: Path, another_process: IsolatedCalls) -> None:
