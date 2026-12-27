@@ -62,7 +62,6 @@ def read_turns(root: Path, turns: Sequence[Turn]) -> dict[UUID, TurnRead]:
     """
     try:
         with open_transcript(root) as source, source.connect() as db:
-            _ = db.execute("BEGIN")
             return {
                 turn.message_id: TurnRead(_ask(successful_recovery, db, turn), _ask(interruption, db, turn))
                 for turn in turns

@@ -23,15 +23,18 @@ import sqlite3
 import stat
 import struct
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import batched
+from math import inf
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Final, final, override
 from weakref import WeakSet
+
+from pydantic import TypeAdapter
 
 from app.core.json_types import object_call
 from app.core.logging import logger
@@ -44,8 +47,21 @@ SIDECARS: Final = ("-wal", "-shm", "-journal")
 _ANSWER_SECONDS: Final = 30.0  # for all that is asked of one connection; an answer takes milliseconds
 # SQLite writes out the views and generated columns in a statement while it prepares it, before it looks at a time limit.
 # The guest's can each hold the one before twice, which took all memory there is and ended the engine. This limit is for
-# all of SQLite in the process, and can be lowered but not raised again. A row of 64 MB takes a few times its size.
+# all of SQLite in the process, and can be lowered but not raised again.
 _MEMORY: Final = 512 * 1024**2
+# What the guest's schema can still ask for once no function runs in it, so that no step of a statement takes long. The
+# databases of OpenClaw 2026.12.21 need 4,666 characters for one table and 84 steps for one statement.
+_LIMITS: Final = {
+    # of one entry in the schema. SQLite calls itself for each level of an expression, which takes up to 431 bytes of the
+    # thread's 8 MB of stack a character. Its own limit on the depth is no help, as it counts anew from each COLLATE.
+    sqlite3.SQLITE_LIMIT_SQL_LENGTH: 12 * 1024,
+    sqlite3.SQLITE_LIMIT_LENGTH: 4 * 1024**2,  # of a value, and a write takes a whole row as one
+    sqlite3.SQLITE_LIMIT_VDBE_OP: 500,
+}
+_STEPS: Final = 10  # between two looks at a time limit; one can take seconds, where a row's pages lead round in a ring
+_OF_THE_ENGINE: Final = frozenset({"coalesce", "octet_length", "typeof"})  # the functions in its own statements
+_OF_SQLITE: Final = frozenset({"sqlite_master", "json_each"})  # what these read besides the tables of the guest
+_counted: Final = TypeAdapter(list[tuple[str, int]])
 _OPEN_FOLDERS: Final = Path("/proc/self/fd")
 _LAYER_NAME: Final = "maraclaw-guest"
 _CANNOT_OPEN: Final = 14  # SQLITE_CANTOPEN
@@ -386,6 +402,20 @@ def _install_layer() -> _FileLayer | None:
 _layer: Final = _install_layer()
 
 
+def _functions() -> frozenset[tuple[str, int]]:
+    """Every SQL function of this SQLite but the engine's own, by its name and number of arguments (-1 for any)."""
+    with closing(sqlite3.connect(":memory:")) as db:
+        found = _counted.validate_python(db.execute("SELECT name, narg FROM pragma_function_list").fetchall())
+    return frozenset((name, max(count, -1)) for name, count in found if name not in _OF_THE_ENGINE)
+
+
+_FUNCTIONS: Final = _functions()
+
+
+def _refuse(*_values: object) -> None:
+    raise ValueError("A guest's schema calls a function")
+
+
 @final
 class _Connection(sqlite3.Connection):
     """A connection that closes what `execute` answered before it closes itself.
@@ -395,12 +425,27 @@ class _Connection(sqlite3.Connection):
     (`_methods_with_a_copied_index`). So a read uses `execute`, and not a cursor of its own.
     """
 
+    end: float = inf  # of all answers (`monotonic`), whatever the limit that a caller sets for the next one
+    one_state: bool = False  # whether all answers come from the state that it saw first
+
+    @override
+    def set_progress_handler(self, progress_handler: Callable[[], int | None] | None, /, n: int) -> None:
+        end = self.end
+        if end == inf:
+            super().set_progress_handler(progress_handler, n)
+            return
+        super().set_progress_handler(
+            lambda: monotonic() >= end or (progress_handler is not None and progress_handler()), min(n, _STEPS)
+        )
+
     @cached_property
     def _cursors(self) -> WeakSet[sqlite3.Cursor]:
         return WeakSet()
 
     @override
     def execute(self, sql: str, parameters: _Parameters = (), /) -> sqlite3.Cursor:
+        if self.one_state and not self.in_transaction:
+            raise sqlite3.OperationalError("An error ended the state that this reader saw")
         cursor = super().execute(sql, parameters)
         self._cursors.add(cursor)
         return cursor
@@ -420,10 +465,55 @@ def distrust_schema(db: sqlite3.Connection) -> None:
     ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema (views, triggers, generated columns, CHECK
     constraints) calls from running unless SQLite marks them safe. Views are off altogether, also one with the name of a
     table: SQLite writes out all the views in a view before it runs a statement, which no limit ends.
+
+    What is left can still run for days, or end the process: see `GuestDatabase.connect`.
     """
     _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
     _ = db.execute(f"PRAGMA hard_heap_limit={_MEMORY}").fetchall()
     _ = db.execute("PRAGMA trusted_schema=OFF")
+
+
+def _run_nothing_of_the_guest(db: sqlite3.Connection, tables: Collection[str]) -> None:
+    """Have every statement end soon, whatever the guest put in its schema. SQLite must not have read any of it yet.
+
+    SQLite looks at a time limit between the steps of a statement, and the guest's schema can add steps of any length: in
+    a generated column, an index or a check, and also in a table that SQLite reads by itself as it opens the database.
+    So every function in there fails, no trigger or check runs, and `_LIMITS` bounds what operators can do.
+
+    Only ``tables`` can be read. The code behind a virtual table looks at no limit either, but it reads the tables in
+    which the guest filled it before it does anything else.
+    """
+    for name, count in _FUNCTIONS:
+        db.create_function(name, count, _refuse, deterministic=True)
+    # An honest index calls IFNULL(), and SQLite knows of no function from Python that it is safe.
+    _ = db.execute("PRAGMA trusted_schema=ON")
+    for limit, most in _LIMITS.items():
+        _ = db.setlimit(limit, most)
+    _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+    _ = db.execute("PRAGMA ignore_check_constraints=ON")
+    known = _OF_SQLITE.union(tables)
+
+    def allow(action: int, table: str | None, _column: str | None, _database: str | None, _by: str | None) -> int:
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table not in known else sqlite3.SQLITE_OK
+
+    db.set_authorizer(allow)
+
+
+def _require_tables(db: sqlite3.Connection, tables: Collection[str]) -> None:
+    """Fail when one of ``tables`` is a view or a virtual table, which none of OpenClaw's is.
+
+    For a statement that names a view, SQLite goes down through all the views under it before it finds that they are off
+    (`distrust_schema`). It calls itself for each, so enough of them end the process, and it has no limit for that. The
+    code behind a virtual table reads tables of its own, and those can be such views.
+
+    This asks for the schema that SQLite holds. What the file says can change at any time while its guest is running.
+    """
+    for table in tables:
+        try:
+            db.blobopen(table, "", 0, readonly=True).close()
+        except sqlite3.OperationalError as error:  # which comes for a table too, as it has no such column
+            if str(error).startswith(("cannot open view", "cannot open virtual table")):
+                raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,17 +540,26 @@ class GuestDatabase:
         return info
 
     @contextmanager
-    def connect(self, *, writable: bool = False, timeout: float = 1) -> Generator[sqlite3.Connection]:
+    def connect(
+        self, *, writable: bool = False, timeout: float = 1, tables: Collection[str] | None = ()
+    ) -> Generator[sqlite3.Connection]:
         """A connection to the database, which must exist; without ``writable`` it refuses every write.
+
+        ``tables`` are those the caller reads, or writes to. A reader sees one state of them, that of the moment it
+        connects, and gets no more answers after an error that ends it, like a failed read. Nothing of the guest's schema
+        runs (`_run_nothing_of_the_guest`): a statement that needs a function of it fails, and an engine statement can use
+        the functions in `_OF_THE_ENGINE` only. ``None`` lifts all this, for a process that can be lost and is killed when
+        it takes too long.
 
         A writer waits until nobody else has the database open and then keeps everybody out, so it is for a guest that
         is stopped.
 
-        After `_ANSWER_SECONDS` SQLite gives up with ``SQLITE_INTERRUPT``. The guest can write a small file whose pages
-        lead to each other so often that no search of a table in it ends, and the thread would never come back. A caller
-        with another limit sets its own progress handler in place of this one. For the rest see `distrust_schema`. A
-        statement that takes more memory than `_MEMORY` fails with `sqlite3.DatabaseError`, like any other the
-        guest's schema makes unreadable.
+        After `_ANSWER_SECONDS` SQLite gives up with ``SQLITE_INTERRUPT``, once the step it is in ends. The guest can write
+        a small file whose pages lead to each other so often that no search of a table in it ends, and the thread would
+        never come back. A caller sets its own progress handler for less time, or, without ``tables``, for more. For the
+        rest see `distrust_schema`. A statement that gets no more memory fails with `sqlite3.DatabaseError`, like any
+        other the guest's schema makes unreadable. The memory is that of the whole process, so another guest's database
+        may have taken it.
         """
         self._require_files_of_their_own(writable=writable)
         path = self.path if _layer is None else _OPEN_FOLDERS / str(self.folder) / self.path.name
@@ -480,7 +579,20 @@ class GuestDatabase:
                 # Its answer is read, because SQLite runs no VACUUM while a statement still has a row to give.
                 _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON").fetchall()
                 end = monotonic() + _ANSWER_SECONDS
-                db.set_progress_handler(lambda: monotonic() >= end, 1000)
+                if tables is None:
+                    db.set_progress_handler(lambda: monotonic() >= end, 1000)
+                else:
+                    db.end = end
+                    db.set_progress_handler(None, _STEPS)
+                    _run_nothing_of_the_guest(db, tables)
+                    if not writable:
+                        _ = db.execute("BEGIN")
+                    # The first statement that reads the schema, whose header asks for a cache of the guest's choice.
+                    _ = db.execute("PRAGMA cache_size=-2000")
+                    # From here on a reader sees one state, so that no table is replaced by a view after the look at it.
+                    _ = db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+                    _require_tables(db, tables)
+                    db.one_state = not writable
                 yield db
         except MemoryError as error:  # as Python calls that failure of SQLite, which no caller expects
             raise sqlite3.DatabaseError("SQLite got no more memory") from error

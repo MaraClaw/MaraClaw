@@ -74,7 +74,7 @@ def version_text(version: Version) -> str:
 
 @contextmanager
 def _read_only(agent_dir: Path, relative: str) -> Generator[sqlite3.Connection]:
-    with open_guest_database(agent_dir, relative) as database, database.connect() as db:
+    with open_guest_database(agent_dir, relative) as database, database.connect(tables=("schema_meta",)) as db:
         yield db
 
 

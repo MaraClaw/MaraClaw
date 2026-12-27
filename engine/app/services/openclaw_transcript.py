@@ -49,6 +49,7 @@ _WRAPPED_MEDIA = re.compile(
     )[ \t]*$""",
     re.MULTILINE | re.VERBOSE,
 )
+_TABLES = ("session_windows", "session_nodes", "session_pending_inputs", "transcript_events")
 # SQLite keeps the written order of a CROSS JOIN, so the planner cannot go back to scanning all events. A guest can keep
 # anything of any size in any column, so only keys like those of OpenClaw count.
 _EVENTS_AFTER = (
@@ -262,8 +263,8 @@ class TranscriptSource:
 
     @contextmanager
     def connect(self) -> Generator[sqlite3.Connection]:
-        """A short-lived connection that refuses writes and does not trust the guest's schema."""
-        with self.database.connect() as db:
+        """A short-lived connection that reads one state of the tables a transcript is in."""
+        with self.database.connect(tables=_TABLES) as db:
             yield db
 
     def read(
@@ -306,11 +307,10 @@ class TranscriptSource:
         :class:`SessionGoalUnreadableError` for an entry or goal that is there but untrustworthy (oversized, ambiguous,
         malformed, no id or status, an unknown status) or a SQLite failure on that key alone; its code never carries
         guest text. One bad key never hides its siblings. Each key reads under its own progress deadline. A failure of
-        the snapshot itself (open, ``BEGIN``, the table check) propagates.
+        the snapshot itself (open, the table check) propagates.
         """
         found: dict[str, GoalRead] = {}
         with self.connect() as db:
-            _ = db.execute("BEGIN")
             db.set_progress_handler(_deadline_handler(2), 1000)
             has_entries = _has_session_nodes(db)
             for key in dict.fromkeys(session_keys):

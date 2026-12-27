@@ -8,7 +8,7 @@ import os
 import sqlite3
 import struct
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -29,6 +29,7 @@ from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.services import agent_manager as manager_module, enterprise_llm
 from app.services.agent_manager import AgentManager
+from app.services.isolated_calls import IsolatedCalls
 from app.services.storage_runtime.guest_sqlite import GuestDatabase
 
 LANE_THREAD_PREFIX = "guest-config-lane"
@@ -193,8 +194,8 @@ def store_profiles(agent_dir: Path, *profile_ids: str, access: str = ROW_ACCESS)
 
 
 def auth_store_row(agent_dir: Path) -> tuple[str, int]:
-    """The store row's JSON text and ``updated_at_ms``."""
-    with closing(sqlite3.connect(agent_dir / STATE_DATABASE)) as db:
+    """The store row's JSON text and ``updated_at_ms``, from the file alone, whatever the guest has beside it."""
+    with closing(sqlite3.connect(f"{(agent_dir / STATE_DATABASE).as_uri()}?immutable=1", uri=True)) as db:
         row = db.execute(
             "SELECT value_json, updated_at_ms FROM config_machine_state WHERE state_key = 'authProfiles.store'"
         ).fetchone()
@@ -355,6 +356,10 @@ def endless_columns(name: str, *columns: str) -> tuple[str, ...]:
     return f"CREATE TABLE {name}(a)", entry.replace("TABLE", table).replace("NAME", name)
 
 
+# Takes SQLite days, and it looks at no time limit before it has the answer.
+ENDLESS_FUNCTION = "(printf('%.*c', 100000000, 'a') LIKE '%' || printf('%.*c', 49000, 'a') || 'b')"
+
+
 def write_schema(db: sqlite3.Connection, name: str, sql: str) -> None:
     """Have the list of tables say this about ``name``, which SQLite would not let everybody create."""
     _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
@@ -363,3 +368,29 @@ def write_schema(db: sqlite3.Connection, name: str, sql: str) -> None:
         _ = db.execute("UPDATE sqlite_schema SET sql = ? WHERE name = ?", (sql, name))
     except sqlite3.OperationalError:
         pytest.skip("This SQLite does not let anybody write to the list of tables")
+
+
+def plant_function_in_statistics(database: Path) -> None:
+    """Have SQLite call a function while it opens ``database``: it reads this table of its own before any statement."""
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("CREATE TABLE counted(x UNIQUE)")
+        _ = db.execute("INSERT INTO counted VALUES (1)")
+        _ = db.execute("ANALYZE")
+        write_schema(db, "sqlite_stat1", f"CREATE TABLE sqlite_stat1(tbl, idx, stat AS {ENDLESS_FUNCTION})")
+
+
+@pytest.fixture(scope="module")
+def another_process() -> Generator[IsolatedCalls]:
+    """For a call that would hold up the test run if it did not end."""
+    with IsolatedCalls() as calls:
+        yield calls
+
+
+def guards(db: sqlite3.Connection) -> tuple[bool, bool]:
+    """Whether the connection runs no function for the guest's schema, and whether it refuses every write."""
+    runs_none = False
+    try:
+        _ = db.execute("SELECT lower('A')").fetchall()
+    except sqlite3.OperationalError:
+        runs_none = True
+    return runs_none, db.execute("PRAGMA query_only").fetchall() == [(1,)]

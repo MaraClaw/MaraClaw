@@ -15,7 +15,10 @@ from uuid import uuid4
 import pytest
 from pydantic import TypeAdapter
 
-from app.services import company_transfer_credentials as credentials, host_disk_headroom
+from app.services import (
+    company_transfer_credentials as credentials,
+    host_disk_headroom,
+)
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
 from guest_config_fakes import (
     STATE_DATABASE,
@@ -532,7 +535,7 @@ def test_what_is_left_of_a_database_the_guest_removed_goes_too(guest: Path) -> N
 def test_a_database_in_use_is_left_for_the_next_attempt(guest: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     database, connect = guest / STATE_DATABASE, GuestDatabase.connect
     monkeypatch.setattr(
-        GuestDatabase, "connect", lambda self, *, writable=False, timeout=0: connect(self, writable=writable, timeout=0)
+        GuestDatabase, "connect", lambda self, *, timeout, **options: connect(self, timeout=0, **options)
     )
     before = database.read_bytes()
     with closing(sqlite3.connect(database)) as db:

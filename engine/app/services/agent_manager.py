@@ -562,7 +562,10 @@ class AgentManager:
         A profile that is not a JSON object is not a stored login.
         """
         try:
-            with open_guest_database(agent_dir, _STATE_DATABASE) as database, database.connect(timeout=5) as conn:
+            with (
+                open_guest_database(agent_dir, _STATE_DATABASE) as database,
+                database.connect(timeout=5, tables=("config_machine_state",)) as conn,
+            ):
                 cursor = conn.execute(
                     "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
                 )
@@ -1373,7 +1376,7 @@ class AgentManager:
         with (
             suppress(FileNotFoundError),
             open_guest_database(agent_dir, _STATE_DATABASE) as database,
-            database.connect(writable=True, timeout=_AUTH_STORE_LOCK_SECONDS) as conn,
+            database.connect(writable=True, timeout=_AUTH_STORE_LOCK_SECONDS, tables=("config_machine_state",)) as conn,
         ):
             _ = conn.execute("BEGIN IMMEDIATE")
             with conn:

@@ -80,7 +80,7 @@ def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, 
     try:
         with (
             open_guest_database(agent_dir, relative) as database,
-            database.connect(writable=True, timeout=5) as db,
+            database.connect(writable=True, timeout=5, tables=None) as db,
         ):
             _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # they are the guest's, and could refuse
             # What SQLite made of the schema, not its entries: the guest can write one that only SQLite knows as a table.

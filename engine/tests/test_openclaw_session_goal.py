@@ -17,6 +17,7 @@ from app.services.openclaw_transcript import (
     open_transcript,
     read_session_goals,
 )
+from guest_config_fakes import guards
 
 KEY = "agent:main:hook:maraclaw:task:6f1d3a3e-8c0b-4a55-9a53-0d6f3c1b7e42:0b8a1c7e-52d4-4f0e-9a6b-3e7d5c2a9f10"
 OTHER = "agent:main:main"
@@ -275,14 +276,9 @@ def test_two_entries_for_one_session_are_unreadable_and_a_valid_sibling_still_re
 
 
 def test_a_sqlite_failure_on_one_session_is_isolated_to_that_session(tmp_path: Path) -> None:
-    with closing(guest(tmp_path, "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, raw TEXT NOT NULL)")) as db:
-        for key, entry in (("boom", "{}"), (KEY, json.dumps({"goal": goal(status="complete")}))):
-            _ = db.execute("INSERT INTO session_nodes VALUES (?, ?)", (key, entry))
-        _ = db.execute(
-            "ALTER TABLE session_nodes ADD COLUMN entry_json TEXT "
-            "AS (CASE WHEN session_key = 'boom' THEN abs(-9223372036854775808) ELSE raw END)"
-        )
-        db.commit()
+    with closing(guest(tmp_path)) as db:
+        _ = db.execute("INSERT INTO session_nodes VALUES ('boom', CAST(x'ff41' AS TEXT))")  # text that is no UTF-8
+        put(db, KEY, {"goal": goal(status="complete")})
 
         found = read_session_goals(tmp_path, ["boom", KEY])
 
@@ -331,21 +327,16 @@ def test_a_database_that_cannot_be_opened_leaves_every_session_unreadable_not_ab
         assert outcome.code == "database_unreadable"
 
 
-def test_one_call_opens_the_guest_database_once_read_only_with_the_schema_untrusted(
+def test_one_call_opens_the_guest_database_once_read_only_and_runs_nothing_of_its_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen: list[tuple[int, int]] = []
+    seen: list[tuple[bool, bool]] = []
     connect = TranscriptSource.connect
 
     @contextmanager
     def spy(source: TranscriptSource) -> Generator[sqlite3.Connection]:
         with connect(source) as db:
-            seen.append(
-                (
-                    int(db.execute("PRAGMA trusted_schema").fetchone()[0]),
-                    int(db.execute("PRAGMA query_only").fetchone()[0]),
-                )
-            )
+            seen.append(guards(db))
             yield db
 
     monkeypatch.setattr(TranscriptSource, "connect", spy)
@@ -361,7 +352,7 @@ def test_one_call_opens_the_guest_database_once_read_only_with_the_schema_untrus
         assert read_session_goals(tmp_path, [OTHER])[OTHER] is None
 
     # One connection for the three-session call, and one fresh connection for each single-session call.
-    assert seen == [(0, 1)] * 3
+    assert seen == [(True, True)] * 3
 
 
 def test_every_session_of_one_call_is_read_from_the_same_snapshot(

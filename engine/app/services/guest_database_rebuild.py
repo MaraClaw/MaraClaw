@@ -404,7 +404,7 @@ def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception) -> 
     # failed attempt could not roll back is of no use to a connection that may not write.
     _remove(agent_dir, relative, "-shm", "-journal")
     with ExitStack() as stack:
-        with open_guest_database(agent_dir, relative) as database, database.connect() as old:
+        with open_guest_database(agent_dir, relative) as database, database.connect(tables=None) as old:
             entries = _read_schema(old)
             rebuilt = _rebuild(stack, old, entries, stored_bytes(database)) if entries else None
         if rebuilt is None:
