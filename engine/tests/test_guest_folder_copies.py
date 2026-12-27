@@ -1,12 +1,14 @@
 """A folder a guest moved into its container, leaving a link, comes back before that container is gone."""
 
+import errno
 import os
 import sys
 import tarfile
+from collections.abc import Awaitable, Callable
 from functools import partial
 from io import BytesIO
 from itertools import count
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -17,6 +19,7 @@ from app.config import get_settings
 from app.services import guest_folder_copies
 from app.services.docker_capacity import run_docker
 from app.services.guest_folder_copies import put_back_with_container
+from app.services.openclaw_update_docker import UpgradeDocker
 from app.services.workspace_mirror_local import MARKER
 from host_disk_fakes import FLOOR, fake_disk, private_ledger
 
@@ -219,6 +222,31 @@ async def test_a_slow_copy_leaves_the_unpacking_its_own_time(
     await put_back_with_container(client, "stopped", mine)
 
     assert tree(mine) == {"state/note": "kept"}
+
+
+async def upgrade(client: DockerClient, mine: Path) -> None:
+    _ = await run_docker(UpgradeDocker(client).bring_back, "stopped", mine, PurePosixPath("state"))
+
+
+@pytest.mark.parametrize("caller", [partial(put_back_with_container, container="stopped", last=True), upgrade])
+async def test_a_full_disk_is_raised_while_the_container_is_still_there(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: Callable[..., Awaitable[None]],
+):
+    """It would be gone next, with the only copy of the folder. The start or upgrade can wait for room instead."""
+    moved = move_out(container, mine, "state", {"openclaw.sqlite": "history"})
+    _ = fake_disk(monkeypatch, free=FLOOR + 10)
+
+    with pytest.raises(OSError) as full:
+        await caller(client, agent_dir=mine) if caller is not upgrade else await caller(client, mine)
+
+    assert full.value.errno == errno.ENOSPC
+    assert (mine / "state").is_symlink()
+    assert names(moved) == ["openclaw.sqlite"]
+    assert names(mine) == ["state"]
 
 
 async def test_what_comes_back_opens_no_file_of_the_engine(

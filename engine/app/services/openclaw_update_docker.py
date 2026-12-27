@@ -136,7 +136,7 @@ class UpgradeDocker:
         _ = self.client.container.start(reference)
 
     def bring_back(self, reference: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
-        return bring_back_folder(self.client, reference, agent_dir, path)
+        return bring_back_folder(self.client, reference, agent_dir, path, last=True)
 
     def set_restart(self, reference: str, policy: str) -> None:
         self.client.container.update(reference, restart=policy)
