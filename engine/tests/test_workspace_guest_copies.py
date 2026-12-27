@@ -14,6 +14,7 @@ from app.services.agent_tool_exec import workspace_temp
 from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, StorageVersion, WriteCondition
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.workspace_collaboration import WorkspaceWriteResult
 from app.services.workspace_locking import WorkspaceLockLostError
 from test_agent_tools_storage_workspace import MemoryStorageBackend
@@ -247,6 +248,27 @@ async def test_a_moved_file_only_the_guest_holds_is_not_recorded_as_gone_while_i
     assert (result.ok, "it is still there" in result.message) == (False, True)
     assert ((world.guest / NOTES).is_file(), world.stored) == (True, [ELSEWHERE])
     assert effects.operations == [(ELSEWHERE, "move_destination")]
+
+
+@pytest.mark.parametrize("folder", [False, True])
+async def test_a_destination_another_change_fills_is_not_recorded_as_moved_there(
+    build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch, folder: bool
+):
+    """Only the guest holds the source, and nothing is sent for it. The change that holds the destination lands."""
+    name = f"{FOLDER}/a.md" if folder else NOTES
+    world = await build(name)
+    world.primary.files.clear()
+
+    async def refuse(key: str, *_: object) -> ConditionalWriteResult:
+        await world.primary.write_bytes(key, b"words")
+        raise StorageKeyPendingError
+
+    monkeypatch.setattr(world.primary, "create_file_if_absent", refuse)
+
+    result = await world.move(FOLDER if folder else NOTES, ELSEWHERE)
+
+    assert (result.ok, (world.guest / name).is_file()) == (False, True)
+    assert effects.operations == []
 
 
 type Change = Callable[[World], Awaitable[WorkspaceWriteResult]]
