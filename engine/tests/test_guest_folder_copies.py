@@ -21,7 +21,7 @@ from app.services.docker_capacity import run_docker
 from app.services.guest_folder_copies import put_back_with_container
 from app.services.openclaw_update_docker import UpgradeDocker
 from app.services.workspace_mirror_local import MARKER
-from host_disk_fakes import FLOOR, fake_disk, private_ledger
+from host_disk_fakes import FLOOR, fake_disk, measured_disk, private_ledger
 
 # Answers as Docker 29 does: it follows the link inside the container, and names the archive after what it leads to.
 DOCKER = r"""
@@ -222,6 +222,21 @@ async def test_a_slow_copy_leaves_the_unpacking_its_own_time(
     await put_back_with_container(client, "stopped", mine)
 
     assert tree(mine) == {"state/note": "kept"}
+
+
+async def test_the_links_take_no_room_for_the_files_a_second_time(
+    client: DockerClient, container: Path, mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    size = 4 * 1024**2
+    moved = move_out(container, mine, "state", {"a": "x" * size, "b": "y"})
+    (moved / "link").symlink_to("a")
+    monkeypatch.setattr(guest_folder_copies, "_STEP", 1)
+    # The archive has no name, so this disk does not show it.
+    _ = measured_disk(monkeypatch, root=mine.parent, capacity=FLOOR + size + 64 * 1024)
+
+    await put_back_with_container(client, "stopped", mine, last=True)
+
+    assert tree(mine) == {"state/a": "x" * size, "state/b": "y", "state/link": "a"}
 
 
 async def upgrade(client: DockerClient, mine: Path) -> None:

@@ -76,9 +76,13 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
         raise OSError(f"docker cp failed: {said.decode(errors='replace').strip()}")
 
 
-def _entries(archive: IO[bytes], room: Reservation, end: float) -> Generator[tuple[tarfile.TarFile, tarfile.TarInfo]]:
-    """All that is in the folder ``docker cp`` packed, with names from there on; nothing when it packed a file."""
-    size = archive.seek(0, os.SEEK_END)
+def _entries(
+    archive: IO[bytes], room: Reservation, end: float, *, size: int = 0
+) -> Generator[tuple[tarfile.TarFile, tarfile.TarInfo]]:
+    """All that is in the folder ``docker cp`` packed, with names from there on; nothing when it packed a file.
+
+    ``size`` is that of the archive when the files in it are to be written.
+    """
     _ = archive.seek(0)
     # ``stream`` keeps no list of what came by: a guest can have millions of empty files.
     with tarfile.TarFile(fileobj=archive, stream=True) as packed:
@@ -98,7 +102,7 @@ def _entries(archive: IO[bytes], room: Reservation, end: float) -> Generator[tup
             if count > _MOST_ENTRIES or monotonic() >= end:
                 raise OSError(errno.EFBIG, "The folder in the container has too much in it")
             if count % _STEP == 0:
-                room.resize(size - packed.offset + _STEP * _BLOCK_BYTES)
+                room.resize(max(0, size - packed.offset) + _STEP * _BLOCK_BYTES)
             count += 1
             linkname = inside(entry.linkname) if entry.islnk() else entry.linkname
             yield packed, entry.replace(name=inside(entry.name), linkname=linkname, deep=False)
@@ -111,7 +115,7 @@ def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> 
     A guest chose the names, links and rights in it. A link comes back as a link, and only after everything else, so that
     nothing is ever written through one. The engine keeps its rights on all of it.
     """
-    for packed, entry in _entries(archive, room, end):
+    for packed, entry in _entries(archive, room, end, size=archive.seek(0, os.SEEK_END)):
         if entry.isreg() or entry.isdir() or (entry.islnk() and (folder / entry.linkname).is_file()):
             packed.extract(entry, folder, filter="data")
     for _, entry in _entries(archive, room, end):
