@@ -62,8 +62,12 @@ class ContainerFate(Enum):
     REMOVED = auto()  # it goes next
 
 
+class DockerCopyError(OSError):
+    """Docker copied nothing, or broke off. The container still has it all for the next try."""
+
+
 # What ends the copy of a folder, but for the end of the engine itself.
-_FAILURES: Final = (ClientNotFoundError, OSError, tarfile.TarError, ValueError, OverflowError)
+_FAILURES: Final = (OSError, tarfile.TarError, ValueError, OverflowError)
 
 
 def _check_begin(chunk: bytes) -> None:
@@ -85,11 +89,14 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
     """
     child = ProbeChild()
     with TemporaryFile() as errors, ExitStack() as stack:
-        command = [*(str(part) for part in client.docker_cmd), "cp", source, "-"]
-        process = child.spawn(command, stdout=subprocess.PIPE, stderr=errors)
+        try:
+            command = [*(str(part) for part in client.docker_cmd), "cp", source, "-"]
+            process = child.spawn(command, stdout=subprocess.PIPE, stderr=errors)
+        except (ClientNotFoundError, OSError) as exc:
+            raise DockerCopyError(f"The Docker CLI did not run: {exc}") from exc
         output: IO[bytes] | None = None if process is None else process.stdout
         if process is None or output is None:
-            raise OSError("The Docker CLI gave no output")
+            raise DockerCopyError("The Docker CLI gave no output")
         stack.callback(output.close)
         stack.callback(process.wait)
         stack.callback(child.kill)
@@ -105,41 +112,52 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
                 raise OSError(errno.EFBIG, "The folder in the container is too large")
             room.resize(len(chunk))
             _ = archive.write(chunk)
-        if process.wait() == 0:
+        if process.wait() == 0 and size:
             return True
         _ = errors.seek(0)
         said = errors.read(16384).strip()  # more than the longest path that Docker can name in it
         if size == 0 and _NOTHING_THERE.match(said):
             return False
-        raise OSError(f"docker cp failed: {said.decode(errors='replace')}")
+        raise DockerCopyError(f"docker cp failed: {said.decode(errors='replace') or 'it sent nothing'}")
 
 
 def _entries(
-    archive: IO[bytes], room: Reservation, end: float, *, size: int = 0
+    archive: IO[bytes], room: Reservation, end: float, *, files: bool = False
 ) -> Generator[tuple[tarfile.TarFile, tarfile.TarInfo]]:
     """All that is in the folder ``docker cp`` packed, with names from there on.
 
-    ``size`` is that of the archive when the files in it are to be written.
+    ``files`` says that the files in it are to be written. One that the archive ends in is not given out.
     """
+    size = archive.seek(0, os.SEEK_END)
     _ = archive.seek(0)
     # ``stream`` keeps no list of what came by: a guest can have millions of empty files.
-    with tarfile.TarFile(fileobj=archive, stream=True) as packed:
+    try:
+        packed = tarfile.TarFile(fileobj=archive, stream=True)
+    except tarfile.ReadError as exc:
+        raise DockerCopyError("docker cp sent no archive") from exc
 
-        def inside(name: str) -> str:
-            path = PurePosixPath(name)
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError("A name in the archive leads out of the folder")
-            return path.as_posix()
+    def inside(name: str) -> str:
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("A name in the archive leads out of the folder")
+        return path.as_posix()
 
+    with packed:
         count = 0
         while (entry := packed.next()) is not None:
             if count > _MOST_ENTRIES or monotonic() >= end:
                 raise OSError(errno.EFBIG, "The folder in the container has too much in it")
+            if packed.offset > size:
+                raise tarfile.ReadError("The archive ends in a file")
             if count % _STEP == 0:
-                room.resize(max(0, size - packed.offset) + _STEP * _BLOCK_BYTES)
+                room.resize((size - packed.offset if files else 0) + _STEP * _BLOCK_BYTES)
             count += 1
             linkname = inside(entry.linkname) if entry.islnk() else entry.linkname
             yield packed, entry.replace(name=inside(entry.name), linkname=linkname, deep=False)
+        # `tarfile` takes a header that is cut off or makes no sense for the end, too.
+        _ = archive.seek(packed.offset)
+        if archive.read(tarfile.BLOCKSIZE) != bytes(tarfile.BLOCKSIZE):
+            raise tarfile.ReadError("The archive has no end")
 
 
 def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> None:
@@ -148,7 +166,7 @@ def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> 
     A guest chose the names, links and rights in it. A link comes back as a link, and only after everything else, so that
     nothing is ever written through one. The engine keeps its rights on all of it.
     """
-    for packed, entry in _entries(archive, room, end, size=archive.seek(0, os.SEEK_END)):
+    for packed, entry in _entries(archive, room, end, files=True):
         if entry.isreg() or entry.isdir() or (entry.islnk() and (folder / entry.linkname).is_file()):
             packed.extract(entry, folder, filter="data")
     for _, entry in _entries(archive, room, end):
