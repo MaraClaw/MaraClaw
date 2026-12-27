@@ -78,18 +78,18 @@ def _code(error: Exception) -> int:
     return code & 0xFF if isinstance(code, int) else 0
 
 
-def _raise_what_may_pass(error: Exception) -> None:
+def raise_what_may_pass(error: Exception) -> None:
     """Raise ``error`` for the next attempt, unless that one would end so too, as after a limit that interrupted it."""
     if _code(error) in _MAY_PASS:
         raise error
 
 
-def _fold(name: str) -> bytes:
+def fold(name: str) -> bytes:
     """A name as SQLite compares it: only the letters of ASCII are the same in both cases."""
     return name.encode().lower()
 
 
-def _sql(template: Template) -> str:
+def quoted_sql(template: Template) -> str:
     """SQL with names in it that a guest chose, each quoted; several become a list, ``:values`` a parameter for each."""
     parts = [template.strings[0]]
     places = zip(_names.validate_python(template.values), template.interpolations, template.strings[1:], strict=True)
@@ -106,7 +106,7 @@ def _no_select(action: int, *_rest: str | None) -> int:
 
 def _no_logins_view(action: int, name: str | None, *_rest: str | None) -> int:
     """No view with the name of a login table: OpenClaw makes none, and would read a login that the guest shows in it."""
-    logins = action == sqlite3.SQLITE_CREATE_VIEW and name is not None and _fold(name) in {_LOGIN_TABLE, _STATE_TABLE}
+    logins = action == sqlite3.SQLITE_CREATE_VIEW and name is not None and fold(name) in {_LOGIN_TABLE, _STATE_TABLE}
     return sqlite3.SQLITE_DENY if logins else sqlite3.SQLITE_OK
 
 
@@ -114,7 +114,7 @@ def _is_row(row: object) -> TypeIs[tuple[object, ...]]:
     return isinstance(row, tuple)
 
 
-def _read(old: sqlite3.Connection, query: str, parameters: tuple[str, ...] = ()) -> Generator[tuple[object, ...]]:
+def read_rows(old: sqlite3.Connection, query: str, parameters: tuple[str, ...] = ()) -> Generator[tuple[object, ...]]:
     """Every row that comes before an error.
 
     Python's cursor looks one row ahead, and drops the one it holds when that fails. This asks for it once more.
@@ -180,7 +180,7 @@ class _Copy:
         virtual: list[tuple[str, str]] = []
         others: list[str] = []
         for kind, name, sql in entries:
-            if _fold(name).startswith(b"sqlite_"):
+            if fold(name).startswith(b"sqlite_"):
                 continue  # SQLite makes these itself
             match sql.upper().split(maxsplit=2)[:2]:
                 case ["CREATE", "VIRTUAL"]:
@@ -193,12 +193,12 @@ class _Copy:
                     continue
         # A virtual table keeps its rows in tables named after it. One for the logins goes with those: OpenClaw makes
         # an ordinary table there.
-        logins = tuple(_fold(name) + b"_" for name, _ in virtual if _fold(name) in {_LOGIN_TABLE, _STATE_TABLE})
-        tables = [(name, sql) for name, sql in tables if not _fold(name).startswith(logins)]
+        logins = tuple(fold(name) + b"_" for name, _ in virtual if fold(name) in {_LOGIN_TABLE, _STATE_TABLE})
+        tables = [(name, sql) for name, sql in tables if not fold(name).startswith(logins)]
         lost = sum(not self._table(name, sql) for name, sql in tables)
         self._sequences()
         for name, sql in virtual:
-            if _fold(name) + b"_" not in logins:
+            if fold(name) + b"_" not in logins:
                 self._virtual_table(name, sql)
         self.new.set_progress_handler(self.bounds.short, 20)
         self.new.set_authorizer(_no_logins_view)
@@ -237,7 +237,7 @@ class _Copy:
                 (value,) = _setting.validate_python(self.old.execute(f"PRAGMA {name}").fetchone())
                 _ = self.new.execute(f"PRAGMA {name}='{value}'")
             except UNREADABLE as error:
-                _raise_what_may_pass(error)
+                raise_what_may_pass(error)
 
     def _make(self, sql: str) -> None:
         """Make a table, but none that fills itself: with ``AS SELECT``, which SQLite never writes into a schema."""
@@ -255,42 +255,42 @@ class _Copy:
         try:
             self._make(sql)
             # Not by SQLite's functions of these names: a table of the guest can have the same one.
-            rows = self.new.execute(_sql(t"PRAGMA main.table_xinfo({name})")).fetchall()
+            rows = self.new.execute(quoted_sql(t"PRAGMA main.table_xinfo({name})")).fetchall()
             # The order in which a table without a rowid keeps its rows. Of another table this says nothing.
-            order = self.new.execute(_sql(t"PRAGMA main.index_xinfo({name})")).fetchall()
+            order = self.new.execute(quoted_sql(t"PRAGMA main.index_xinfo({name})")).fetchall()
         except UNREADABLE as error:
-            _raise_what_may_pass(error)
+            raise_what_may_pass(error)
             return False
-        columns = {_fold(column): (column, hidden) for _, column, *_, hidden in _columns.validate_python(rows)}
+        columns = {fold(column): (column, hidden) for _, column, *_, hidden in _columns.validate_python(rows)}
         state_key = columns.get(_STATE_KEY)
-        if _fold(name) == _LOGIN_TABLE or (_fold(name) == _STATE_TABLE and state_key is None):
+        if fold(name) == _LOGIN_TABLE or (fold(name) == _STATE_TABLE and state_key is None):
             return True
         names = tuple(column for column, hidden in columns.values() if not hidden)  # SQLite generates the others
         back = ", ".join(
-            _sql(t"{column} COLLATE {collation}") + ("" if descending else " DESC")
+            quoted_sql(t"{column} COLLATE {collation}") + ("" if descending else " DESC")
             for _, _, column, descending, collation, key in _keys.validate_python(order)
             if key
         )
         # A column may have a name that SQLite has for the rowid, which then goes by its other ones only.
         rowid = next((alias for alias in ("rowid", "_rowid_", "oid") if alias.encode() not in columns), None)
         if not order and rowid is not None:
-            names, back = (rowid, *names), _sql(t"{rowid} DESC")
-        return self._rows(name, names, back, state_key[0] if state_key and _fold(name) == _STATE_TABLE else None)
+            names, back = (rowid, *names), quoted_sql(t"{rowid} DESC")
+        return self._rows(name, names, back, state_key[0] if state_key and fold(name) == _STATE_TABLE else None)
 
     def _rows(self, table: str, columns: tuple[str, ...], back: str, state_key: str | None = None) -> bool:
         """Copy the rows from the first on, and in the order ``back`` when that ends at a page nobody can read."""
         # Not by an index, which can be damaged where the table is not.
-        read = _sql(t"SELECT {columns} FROM {table} NOT INDEXED")
+        read = quoted_sql(t"SELECT {columns} FROM {table} NOT INDEXED")
         logins = () if state_key is None else (_LOGIN_KEY,)
         if state_key is not None:
             # The new table may compare its keys in another way than the old one, which the schema can define twice.
-            read += _sql(t" WHERE rtrim(CAST({state_key} AS TEXT)) COLLATE NOCASE IS NOT ?")
-        write = _sql(t"INSERT OR IGNORE INTO {table} ({columns}) VALUES ({columns:values})")
+            read += quoted_sql(t" WHERE rtrim(CAST({state_key} AS TEXT)) COLLATE NOCASE IS NOT ?")
+        write = quoted_sql(t"INSERT OR IGNORE INTO {table} ({columns}) VALUES ({columns:values})")
         for order in ("", f" ORDER BY {back}") if back else ("",):
             try:
-                _ = self.new.executemany(write, _read(self.old, read + order, logins))
+                _ = self.new.executemany(write, read_rows(self.old, read + order, logins))
             except UNREADABLE as error:
-                _raise_what_may_pass(error)
+                raise_what_may_pass(error)
                 self.new.commit()
                 if _code(error) == sqlite3.SQLITE_INTERRUPT:
                     break
@@ -305,7 +305,7 @@ class _Copy:
         try:
             _ = self.new.execute("DELETE FROM sqlite_sequence")
         except UNREADABLE as error:  # there is none without such a table
-            _raise_what_may_pass(error)
+            raise_what_may_pass(error)
         else:
             _ = self._rows("sqlite_sequence", ("rowid", "name", "seq"), "rowid DESC")
 
@@ -320,7 +320,7 @@ class _Copy:
             _ = self.new.execute("SELECT 1 FROM sqlite_master").fetchall()
             self.new.commit()
         except UNREADABLE as error:
-            _raise_what_may_pass(error)
+            raise_what_may_pass(error)
             self.new.rollback()
 
 
@@ -341,7 +341,7 @@ def _read_schema(old: sqlite3.Connection) -> list[tuple[str, str, str]]:
     room = _LONGEST_SCHEMA  # entries can share the pages their SQL is on, and be longer than the file
     for order in ("", " DESC"):
         try:
-            for row in _read(old, _SCHEMA + order):
+            for row in read_rows(old, _SCHEMA + order):
                 rowid, kind, name, sql = _entry.validate_python(row)
                 found[rowid] = kind, name, sql
                 room -= len(name) + len(sql)
@@ -349,7 +349,7 @@ def _read_schema(old: sqlite3.Connection) -> list[tuple[str, str, str]]:
                     break
             break
         except UNREADABLE as error:
-            _raise_what_may_pass(error)
+            raise_what_may_pass(error)
     return [entry for _, entry in sorted(found.items())]
 
 
