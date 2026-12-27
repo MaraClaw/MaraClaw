@@ -109,6 +109,12 @@ def _no_select(action: int, *_rest: str | None) -> int:
     return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_SELECT else sqlite3.SQLITE_OK
 
 
+def _no_logins_view(action: int, name: str | None, *_rest: str | None) -> int:
+    """No view with the name of a login table: OpenClaw makes none, and would read a login that the guest shows in it."""
+    logins = action == sqlite3.SQLITE_CREATE_VIEW and name is not None and _fold(name) in {_LOGIN_TABLE, _STATE_TABLE}
+    return sqlite3.SQLITE_DENY if logins else sqlite3.SQLITE_OK
+
+
 def _is_row(row: object) -> TypeIs[tuple[object, ...]]:
     return isinstance(row, tuple)
 
@@ -200,6 +206,7 @@ class _Copy:
             if _fold(name) + b"_" not in logins:
                 self._virtual_table(name, sql)
         self.new.set_progress_handler(self.bounds.short, 20)
+        self.new.set_authorizer(_no_logins_view)
         written = 0
         for sql in others:
             self.bounds.share()

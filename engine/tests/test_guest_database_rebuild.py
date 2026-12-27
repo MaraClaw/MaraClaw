@@ -325,6 +325,26 @@ def test_an_index_that_does_not_know_the_login_does_not_hide_it(guest: Path) -> 
     assert rows(database, "SELECT * FROM messages") == MESSAGES
 
 
+def test_a_view_in_place_of_a_login_table_goes(guest: Path) -> None:
+    # OpenClaw would go on with what it shows, wherever the guest keeps that.
+    for name in (AGENT_DATABASE, STATE_DATABASE):
+        change(
+            guest / name,
+            "DROP TABLE IF EXISTS config_machine_state",
+            "CREATE TABLE kept(a)",
+            "INSERT INTO kept VALUES ('kept')",
+            "CREATE VIEW seen AS SELECT a FROM kept",
+            "CREATE VIEW Auth_Profile_Store AS SELECT * FROM seen",
+            "CREATE VIEW config_machine_state AS SELECT * FROM seen",
+        )
+
+    scrub(guest)
+
+    for name in (AGENT_DATABASE, STATE_DATABASE):
+        assert rows(guest / name, "SELECT * FROM seen") == [("kept",)]
+        assert rows(guest / name, "SELECT name FROM sqlite_master WHERE type = 'view'") == [("seen",)]
+
+
 @pytest.mark.parametrize("suffix", ["", "-wal"])
 def test_a_file_that_claims_to_be_huge_does_not_keep_the_scrub(guest: Path, suffix: str) -> None:
     # The guest can have a file of any length that takes no room on the disk.
