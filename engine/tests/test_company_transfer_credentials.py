@@ -1,5 +1,6 @@
 import json
 import os
+import resource
 import shutil
 import sqlite3
 import threading
@@ -495,3 +496,24 @@ def test_a_folder_without_rights_does_not_stop_the_scrub(guest: Path, name: str,
     # Then it is gone, and the folder behind the link is as it was.
     assert not (guest / name).exists()
     assert outside.stat().st_mode & 0o777 == 0o500
+
+
+KEY = "sk-qa-Zzcompanykey0123456789abcdefghij_KLMNOP-qrstuvwxyz"
+
+
+def test_a_config_that_finds_no_room_on_the_disk_stays_whole(guest: Path) -> None:
+    # Given a config with more in it than the disk takes.
+    config = json.dumps({"env": {"KEY": KEY}, "notes": "x" * 100_000})
+    (guest / "openclaw.json").write_text(config, encoding="utf-8")
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+    # When the credentials are scrubbed.
+    resource.setrlimit(resource.RLIMIT_FSIZE, (50_000, before[1]))
+    try:
+        with pytest.raises(OSError, match="too large"):
+            credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, before)
+    # Then the user has all of it still, and the next attempt gets through.
+    assert (guest / "openclaw.json").read_text(encoding="utf-8") == config
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    assert json.loads((guest / "openclaw.json").read_text(encoding="utf-8")) == {"notes": "x" * 100_000}

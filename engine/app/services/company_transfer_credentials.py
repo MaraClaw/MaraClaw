@@ -17,7 +17,7 @@ from app.services.guest_database_rebuild import UNREADABLE, rebuild_without_logi
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
-from app.services.storage_runtime.channel_files import guest_file_blocked
+from app.services.storage_runtime.channel_files import guest_file_blocked, write_guest_file
 from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
@@ -172,4 +172,5 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
             servers.pop(name, None)
         if mcp:
             previous["mcp"] = {**mcp, "servers": servers}
-        _ = config_path.write_text(dumps(previous), encoding="utf-8")
+        # In one step: on a full disk, a write into the file itself would leave the user with the start of it.
+        _ = write_guest_file(agent_dir, "openclaw.json", dumps(previous).encode())
