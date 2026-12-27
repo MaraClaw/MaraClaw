@@ -247,7 +247,8 @@ class DelayedReplyRecovery:
             logger.warning("[OpenClaw] delayed reply read failed agent={}", agent_id)
             return 0
         count = 0
-        for binding, page in zip(due, pages, strict=True):
+        # The last ones have no page when the events before them were large. They are still due in the next scan.
+        for binding, page in zip(due, pages, strict=False):
             self._idle.pop(binding.id, None)
             try:
                 pending = publications.get(binding.id, ())

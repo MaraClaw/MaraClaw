@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable, Generator
 from contextlib import closing, suppress
 from itertools import islice
+from math import inf
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
@@ -18,22 +19,30 @@ import pytest
 from app.services.agent_manager import AgentManager
 from app.services.agent_state_snapshot import STATE_DBS
 from app.services.company_transfer_credentials import scrub_credentials
+from app.services.isolated_calls import IsolatedCalls
 from app.services.openclaw_transcript import read_session_goals
 from app.services.openclaw_update_floor import schema_versions, state_version
 from app.services.storage_runtime import guest_sqlite
 from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
 from guest_config_fakes import (
+    ENDLESS_FUNCTION,
     STATE_DATABASE,
+    CallsInThisProcess,
+    another_process,
     auth_store_row,
     endless_columns,
     endless_view,
     memory_is_limited,
     plant_database_that_is_its_journal,
+    plant_function_in_statistics,
     plant_journal,
     plant_journal_with_nothing_to_roll_back,
     repeat_rows,
     store_profiles,
+    write_schema,
 )
+
+__all__ = ["another_process"]
 
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 SESSION = "agent:main:hook:maraclaw:one"
@@ -135,6 +144,8 @@ def test_a_writer_never_changes_another_agents_database(
     before = _files(theirs)
     database = STATE_DATABASE if writer == "login-edit" else AGENT_DATABASE
     done = _swap_at_connect(monkeypatch, mine, theirs, database.split("/")[0] if whole_folder else database)
+    # The scrub opens it in a process of its own, where nothing would swap it.
+    monkeypatch.setattr("app.services.company_transfer_credentials.IsolatedCalls", CallsInThisProcess)
 
     with suppress(OSError, sqlite3.Error):  # refusing is as good as working on this agent's own database
         _write(writer, mine)
@@ -191,7 +202,7 @@ def test_a_database_that_is_a_file_beside_itself_is_refused_until_its_guest_is_s
     with (
         pytest.raises(OSError, match="is also its"),
         open_guest_database(mine, STATE_DATABASE) as database,
-        database.connect(),
+        database.connect(tables=None),
     ):
         pass
     assert beside.samefile(mine / STATE_DATABASE)
@@ -241,12 +252,12 @@ def test_a_guest_that_cuts_the_shared_memory_short_never_ends_the_process(
     version = "SELECT app_version FROM schema_meta"
     _ = running_guest("UPDATE schema_meta SET app_version = '2026.8.1'")
 
-    with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as db:
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as db:
         assert db.execute(version).fetchone() == ("2026.8.1",)
         os.truncate(mine / f"{STATE_DATABASE}-shm", 0)
         with suppress(sqlite3.OperationalError):
             assert db.execute(version).fetchone() == ("2026.8.1",)
-        with suppress(sqlite3.OperationalError), database.connect() as another:
+        with suppress(sqlite3.OperationalError), database.connect(tables=None) as another:
             assert another.execute(version).fetchone() == ("2026.8.1",)
 
 
@@ -264,7 +275,7 @@ def test_a_reader_keeps_its_state_while_a_running_guest_starts_its_wal_anew(
     )
     copied = running_guest("PRAGMA wal_checkpoint(PASSIVE)")
 
-    with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as reader:
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as reader:
         _ = reader.execute("BEGIN")
         before = reader.execute("SELECT name FROM sqlite_master WHERE name = 'filled'").fetchone()
         _ = running_guest("BEGIN IMMEDIATE")
@@ -285,7 +296,7 @@ def test_a_reader_sees_each_commit_of_a_running_guest_and_one_state_in_a_transac
     with (
         closing(sqlite3.connect(mine / STATE_DATABASE, isolation_level=None)) as guest,
         open_guest_database(mine, STATE_DATABASE) as database,
-        database.connect() as reader,
+        database.connect(tables=None) as reader,
     ):
         assert guest.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
         for commit in range(20, 30):
@@ -293,7 +304,7 @@ def test_a_reader_sees_each_commit_of_a_running_guest_and_one_state_in_a_transac
                 _ = guest.execute(f"{number} = {value}")
             if commit % 3 == 0:
                 _ = guest.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            with database.connect() as another:
+            with database.connect(tables=None) as another:
                 assert reader.execute(number).fetchone() == another.execute(number).fetchone() == (commit,)
         _ = guest.execute("BEGIN IMMEDIATE")
         _ = guest.execute(f"{number} = 40")
@@ -331,7 +342,7 @@ def test_a_read_that_ends_in_an_exception_gives_that_exception_and_the_lock_back
         os.truncate(mine / f"{STATE_DATABASE}-wal", 32)
 
     for _ in range(20):
-        with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as db:
+        with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as db:
             if begin:
                 _ = db.execute("BEGIN")
             if cut == "x FROM cut":
@@ -357,7 +368,7 @@ def test_a_cursor_that_outlives_its_connection_ends_its_read_when_the_connection
     _ = running_guest("INSERT INTO many VALUES (1), (2), (3)")
 
     def left_behind() -> sqlite3.Cursor:
-        with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as db:
+        with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as db:
             return db.execute("SELECT n FROM many")
 
     for _ in range(3):
@@ -385,7 +396,7 @@ def test_a_reader_finds_its_place_beside_a_guest_that_commits_during_every_copy(
         copy(index, address, to, size)
 
     monkeypatch.setattr(guest_sqlite._IndexCopy, "_copy", copy_beside_two_commits)
-    with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as db:
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (139,)
 
 
@@ -411,7 +422,7 @@ def test_a_reader_never_answers_from_what_a_failed_copy_left_behind(
         copy(index)
 
     _ = running_guest("PRAGMA user_version = 20")
-    with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as db:
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (20,)
         _ = running_guest("PRAGMA user_version = 21")
         monkeypatch.setattr(index, "refresh", look)
@@ -446,7 +457,7 @@ def test_a_reader_waits_for_a_guest_that_is_still_setting_the_index_up(
 
         monkeypatch.setattr(guest_sqlite._IndexCopy, "refresh", look)
         write(bytes(2 * HEAD))
-        with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as db:
+        with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (20,)
 
     assert len(looks) > 8
@@ -467,12 +478,12 @@ def test_a_reader_beside_a_guest_that_died_in_a_commit_sees_the_state_before_it(
     with open_guest_database(mine, STATE_DATABASE) as database, shared.open("r+b") as file:
         _ = file.write(before)
         file.flush()
-        with database.connect() as db:
+        with database.connect(tables=None) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (20,)
         _ = file.seek(0)
         _ = file.write(after[: HEAD // 2])
         file.flush()
-        with database.connect() as db, pytest.raises(sqlite3.OperationalError):
+        with database.connect(tables=None) as db, pytest.raises(sqlite3.OperationalError):
             _ = db.execute("PRAGMA user_version").fetchone()
 
 
@@ -487,7 +498,7 @@ def test_a_reader_has_the_newest_index_after_sqlite_slept_and_leaves_nothing_ope
     _ = running_guest("PRAGMA user_version = 20")
     before = len(list(Path("/proc/self/fd").iterdir()))
 
-    with open_guest_database(mine, STATE_DATABASE) as database, database.connect() as db:
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=None) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (20,)
         index = guest_sqlite._thread.index
         assert index is not None
@@ -518,7 +529,7 @@ def test_a_reader_that_gets_no_memory_leaves_no_descriptor_open(
     for _ in range(5):
         with (
             open_guest_database(mine, STATE_DATABASE) as database,
-            database.connect() as db,
+            database.connect(tables=None) as db,
             pytest.raises(sqlite3.OperationalError),
         ):
             _ = db.execute("PRAGMA user_version").fetchone()
@@ -560,21 +571,26 @@ def test_a_reader_never_waits_at_a_pipe(
     assert not waits
 
 
+def _fill_without_end(database: Path) -> None:
+    """Add a table ``messages`` whose pages lead to each other so often that no search of it comes to its end."""
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("CREATE TABLE messages(content TEXT)")
+        _ = db.executemany("INSERT INTO messages VALUES (?)", [("x" * 200,)] * 3000)
+    repeat_rows(database, "messages")
+
+
 @pytest.mark.parametrize("writable", [False, True])
 def test_a_table_without_end_is_given_up(
     agents: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, writable: bool
 ) -> None:
     """A guest can have pages lead to each other so often that no search of a small file comes to its end."""
     mine, _ = agents
-    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
-        _ = db.execute("CREATE TABLE messages(content TEXT)")
-        _ = db.executemany("INSERT INTO messages VALUES (?)", [("x" * 200,)] * 3000)
-    repeat_rows(mine / STATE_DATABASE, "messages")
-    monkeypatch.setattr(guest_sqlite, "_ANSWER_SECONDS", 0, raising=False)
+    _fill_without_end(mine / STATE_DATABASE)
+    monkeypatch.setattr(guest_sqlite, "_ANSWER_SECONDS", 0)
 
     with (
         open_guest_database(mine, STATE_DATABASE) as database,
-        database.connect(writable=writable) as db,
+        database.connect(writable=writable, tables=None) as db,
         pytest.raises(sqlite3.OperationalError) as given_up,
     ):
         _ = db.execute("SELECT 1 FROM messages WHERE content = 'missing'").fetchone()
@@ -597,6 +613,324 @@ def test_a_table_that_takes_all_memory_is_only_unreadable(
 
     assert state_version(mine) is None
     assert state_version(theirs) is not None
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le"])
+def test_a_function_of_the_guest_never_runs_for_a_table(
+    tmp_path: Path, another_process: IsolatedCalls, encoding: str
+) -> None:
+    (tmp_path / STATE_DATABASE).parent.mkdir()
+    with closing(sqlite3.connect(tmp_path / STATE_DATABASE)) as db, db:
+        _ = db.execute(f"PRAGMA encoding = '{encoding}'")
+        _ = db.execute("CREATE TABLE schema_meta(meta_key TEXT, app_version TEXT AS (meta_key))")
+        _ = db.execute("INSERT INTO schema_meta VALUES ('primary')")
+        write_schema(
+            db, "schema_meta", f"CREATE TABLE schema_meta(meta_key TEXT, app_version TEXT AS {ENDLESS_FUNCTION})"
+        )
+
+    assert another_process.call(30, state_version, tmp_path) is None
+
+
+def test_a_function_of_the_guest_never_runs_while_sqlite_opens_the_database(
+    agents: tuple[Path, Path], another_process: IsolatedCalls
+) -> None:
+    """SQLite reads this table of its own before the first statement, whatever that one asks."""
+    mine, _ = agents
+    plant_function_in_statistics(mine / STATE_DATABASE)
+
+    assert another_process.call(30, state_version, mine) == (2026, 7, 1)
+
+
+def test_a_virtual_table_in_the_place_of_a_table_is_never_read(agents: tuple[Path, Path]) -> None:
+    """The code behind one can take days over what the guest wrote in its other tables."""
+    mine, _ = agents
+    state = mine / STATE_DATABASE
+    before = state.read_bytes()
+    with closing(sqlite3.connect(":memory:")) as db:
+        modules = [name for (name,) in db.execute("SELECT name FROM pragma_module_list")]
+    planted: set[str] = set()
+    for module in modules:
+        _ = state.write_bytes(before)
+        with closing(sqlite3.connect(state)) as db, suppress(sqlite3.OperationalError), db:
+            _ = db.execute("DROP TABLE schema_meta")
+            _ = db.execute(f"CREATE VIRTUAL TABLE schema_meta USING {module}(meta_key, app_version, more)")
+            planted.add(module)
+        if module in planted:
+            with (
+                pytest.raises(sqlite3.DatabaseError),
+                open_guest_database(mine, STATE_DATABASE) as database,
+                database.connect(tables=["schema_meta"]) as db,
+            ):
+                _ = db.execute("SELECT app_version FROM schema_meta WHERE meta_key = 'primary'").fetchall()
+
+    assert planted >= {"fts5", "rtree"}
+
+
+def test_a_reader_still_reads_beside_what_else_is_in_the_schema(
+    agents: tuple[Path, Path], another_process: IsolatedCalls
+) -> None:
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.execute(f"ALTER TABLE schema_meta ADD COLUMN slow AS {ENDLESS_FUNCTION}")
+        _ = db.execute("CREATE INDEX non_virtual ON schema_meta(ifnull(meta_key, ''))")
+        _ = db.execute("CREATE VIRTUAL TABLE words USING fts5(word)")
+        _ = db.execute("CREATE VIEW versions AS SELECT app_version FROM schema_meta")
+
+    assert another_process.call(30, state_version, mine) == (2026, 7, 1)
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=["schema_meta"]) as db:
+        for query in ("SELECT word FROM words", "SELECT value_json FROM config_machine_state"):
+            with pytest.raises(sqlite3.DatabaseError, match=r"is prohibited|constructor failed"):
+                _ = db.execute(query)
+
+
+def test_an_entry_of_the_schema_that_is_longer_than_any_honest_one_is_not_read(agents: tuple[Path, Path]) -> None:
+    """SQLite reads each entry to its end before it looks at a time limit."""
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.execute(f"CREATE TABLE more(a DEFAULT '{'x' * 100_000}')")
+
+    assert state_version(mine) is None
+
+
+@pytest.mark.parametrize(
+    ("table", "columns"),
+    [("schema_meta", "meta_key, app_version"), ("sqlite_stat1", "tbl, idx, stat")],
+    ids=["that-is-read", "that-sqlite-reads-by-itself"],
+)
+def test_the_deepest_expression_that_a_guest_can_write_never_ends_the_process(
+    agents: tuple[Path, Path], another_process: IsolatedCalls, table: str, columns: str
+) -> None:
+    """SQLite calls itself for each level, and starts to count them anew at each COLLATE."""
+    mine, _ = agents
+    room = guest_sqlite._LIMITS[sqlite3.SQLITE_LIMIT_SQL_LENGTH] - 100
+    parts = room // 912
+    deepest = f"{('(' + '~' * 900) * parts}{columns.split(',')[0]}{' COLLATE a)' * parts}"
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.execute("CREATE TABLE counted(x UNIQUE)")
+        _ = db.execute("INSERT INTO counted VALUES (1)")
+        _ = db.execute("ANALYZE")
+        write_schema(db, table, f"CREATE TABLE {table}({columns} AS {deepest})")
+
+    # SQLite 3.54 refuses such an entry, and an older one fails where it works the column out.
+    assert another_process.call(30, state_version, mine) in (None, (2026, 7, 1))
+
+
+@pytest.mark.parametrize("virtual", [False, True], ids=["in-the-place-of-a-table", "below-a-virtual-table"])
+def test_a_chain_of_views_never_ends_the_process(
+    agents: tuple[Path, Path], another_process: IsolatedCalls, virtual: bool
+) -> None:
+    """SQLite goes down to the last of them before it finds that views are off, and there can be any number.
+
+    The code behind a virtual table reads tables of its own, and does so before anybody asks for a row.
+    """
+    mine, _ = agents
+    replaced = "schema_meta_node" if virtual else "schema_meta"
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        if virtual:
+            _ = db.execute("DROP TABLE schema_meta")
+            _ = db.execute("CREATE VIRTUAL TABLE schema_meta USING rtree(meta_key, app_version, more)")
+        _ = db.execute("CREATE VIEW v0 AS SELECT 'primary' AS meta_key, '2026.9.1' AS app_version")
+        write_schema(db, replaced, "")
+        _ = db.execute("DELETE FROM sqlite_schema WHERE name = ?", (replaced,))
+        _ = db.executemany(
+            "INSERT INTO sqlite_schema VALUES ('view', ?1, ?1, 0, 'CREATE VIEW ' || ?1 || ' AS SELECT * FROM ' || ?2)",
+            [*((f"v{n}", f"v{n - 1}") for n in range(1, 30_000)), (replaced, "v29999")],
+        )
+
+    assert another_process.call(30, state_version, mine) is None
+
+
+@pytest.mark.parametrize(
+    ("worked_out", "given"),
+    [
+        pytest.param("a || a", "x" * 3_000_000, id="longer-than-any-honest-value"),
+        pytest.param("a" + " + 1" * 600, 1, id="in-more-steps-than-any-honest-statement"),
+    ],
+)
+def test_a_value_that_operators_of_the_guest_make_is_bounded(
+    agents: tuple[Path, Path], worked_out: str, given: str | int
+) -> None:
+    """They need no function, and SQLite can double a text a hundred times between two looks at a time limit."""
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.execute(f"CREATE TABLE more(a, worked_out AS ({worked_out}))")
+        _ = db.execute("INSERT INTO more VALUES (?)", (given,))
+
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=["more"]) as db:
+        assert db.execute("SELECT a FROM more").fetchall() == [(given,)]
+        with pytest.raises((sqlite3.DatabaseError, MemoryError)):
+            _ = db.execute("SELECT worked_out FROM more").fetchall()
+
+
+def test_a_schema_that_sqlite_cannot_name_in_text_is_only_unreadable(agents: tuple[Path, Path]) -> None:
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        write_schema(db, "schema_meta", "CREATE nothing")
+        _ = db.execute("UPDATE sqlite_schema SET name = CAST(x'ff41' AS TEXT) WHERE name = 'schema_meta'")
+
+    assert state_version(mine) is None
+
+
+def test_a_guest_does_not_choose_how_much_memory_sqlite_keeps_of_its_database(agents: tuple[Path, Path]) -> None:
+    """The header of a database can ask for a cache of its whole size."""
+    mine, theirs = agents
+    with (mine / STATE_DATABASE).open("r+b") as file:
+        _ = file.seek(48)
+        _ = file.write((2_000_000).to_bytes(4))
+    kept: list[object] = []
+    for folder in (mine, theirs):
+        with open_guest_database(folder, STATE_DATABASE) as database, database.connect(tables=["schema_meta"]) as db:
+            _ = db.execute("SELECT app_version FROM schema_meta").fetchall()
+            kept.append(db.execute("PRAGMA cache_size").fetchone())
+
+    assert kept[0] == kept[1]
+
+
+def test_a_caller_ends_a_question_before_the_time_limit_of_the_connection(agents: tuple[Path, Path]) -> None:
+    mine, _ = agents
+    _fill_without_end(mine / STATE_DATABASE)
+    asked: list[int] = []
+
+    def has_no_time_left() -> bool:
+        asked.append(len(asked))
+        return True
+
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=["messages"]) as db:
+        db.set_progress_handler(has_no_time_left, 1000)
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            _ = db.execute("SELECT 1 FROM messages WHERE content = 'missing'").fetchone()
+
+    assert asked == [0]
+
+
+def test_a_caller_cannot_lift_the_time_limit_of_a_connection(
+    agents: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Or as many questions as there are sessions would each have a time of their own."""
+    mine, _ = agents
+    _fill_without_end(mine / STATE_DATABASE)
+    asked: list[int] = []
+
+    def has_time_left() -> bool:
+        asked.append(len(asked))
+        return len(asked) > 1000
+
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=["messages"]) as db:
+        monkeypatch.setattr(guest_sqlite, "monotonic", lambda: inf)
+        db.set_progress_handler(has_time_left, 1000)
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            _ = db.execute("SELECT 1 FROM messages WHERE content = 'missing'").fetchone()
+
+    assert asked == []
+
+
+def test_sqlite_looks_at_the_time_every_few_rows(agents: tuple[Path, Path]) -> None:
+    """One row of a guest can take it seconds, with pages that lead round in a ring."""
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.execute("CREATE TABLE more(x)")
+        _ = db.executemany("INSERT INTO more VALUES (?)", [(n,) for n in range(1000)])
+    looks: list[None] = []
+
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(tables=["more"]) as db:
+        db.set_progress_handler(lambda: looks.append(None), 1000)
+        _ = db.execute("SELECT 1 FROM more WHERE x = 'missing'").fetchall()
+
+    assert len(looks) > 1000 / 5
+
+
+def test_a_reader_sees_one_state_of_the_database(agents: tuple[Path, Path]) -> None:
+    mine, _ = agents
+    with (
+        closing(sqlite3.connect(mine / STATE_DATABASE)) as guest,
+        open_guest_database(mine, STATE_DATABASE) as database,
+    ):
+        _ = guest.execute("PRAGMA journal_mode=WAL").fetchall()
+        _ = guest.execute("CREATE TABLE more(x)")
+        with database.connect(tables=["schema_meta"]) as db:
+            for change in ("changed", "changed again"):
+                with guest:
+                    _ = guest.execute("UPDATE schema_meta SET app_version = ?", (change,))
+                assert db.execute("SELECT app_version FROM schema_meta").fetchall() == [("2026.7.1",)]
+
+
+def test_a_reader_answers_nothing_more_once_an_error_ended_the_state_that_it_saw(agents: tuple[Path, Path]) -> None:
+    """SQLite would go on with the next state, and with a schema that nobody looked at."""
+    mine, _ = agents
+    wal = mine / f"{STATE_DATABASE}-wal"
+    with (
+        closing(sqlite3.connect(mine / STATE_DATABASE)) as guest,
+        open_guest_database(mine, STATE_DATABASE) as database,
+    ):
+        _ = guest.execute("PRAGMA journal_mode=WAL").fetchall()
+        with guest:
+            _ = guest.execute("UPDATE schema_meta SET app_version = 'newer'")
+        with database.connect(tables=["schema_meta"]) as db:
+            written = wal.read_bytes()
+            os.truncate(wal, 0)
+            with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+                _ = db.execute("SELECT app_version FROM schema_meta").fetchall()
+            _ = wal.write_bytes(written)
+            with pytest.raises(sqlite3.OperationalError, match="state"):
+                _ = db.execute("SELECT app_version FROM schema_meta").fetchall()
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        (
+            "ALTER TABLE config_machine_state ADD COLUMN slow TEXT AS (lower(value_json)); "
+            "CREATE INDEX by_slow ON config_machine_state(slow)"
+        ),
+        "CREATE INDEX by_slow ON config_machine_state(lower(value_json))",
+        "CREATE INDEX by_slow ON config_machine_state(state_key) WHERE lower(value_json) > ''",
+    ],
+    ids=["computed-column", "computed-index", "partial-index"],
+)
+def test_a_login_is_not_edited_in_a_table_for_which_a_function_would_run(
+    agents: tuple[Path, Path], schema: str
+) -> None:
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.executescript(schema)
+    before = auth_store_row(mine)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        _ = AgentManager._remove_stored_logins(mine, [PROFILE])
+
+    assert auth_store_row(mine) == before
+
+
+def test_editing_a_login_runs_no_trigger_and_no_check_of_the_guest(agents: tuple[Path, Path]) -> None:
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.execute("ALTER TABLE config_machine_state RENAME TO before")
+        _ = db.execute(
+            "CREATE TABLE config_machine_state(state_key TEXT NOT NULL PRIMARY KEY, "
+            "value_json TEXT NOT NULL CHECK (value_json LIKE '%-access%'), updated_at_ms INTEGER NOT NULL) STRICT"
+        )
+        _ = db.execute("INSERT INTO config_machine_state SELECT * FROM before")
+        _ = db.execute(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON config_machine_state BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        )
+
+    assert list(AgentManager._remove_stored_logins(mine, [PROFILE])) == [PROFILE]
+
+    assert AgentManager._stored_logins(mine) == {}
+
+
+def test_a_connection_that_gets_no_memory_is_only_a_database_that_cannot_be_read(
+    agents: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another guest's database can hold all that SQLite may take while this one is opened."""
+
+    def refuse(*_args: object, **_options: object) -> sqlite3.Connection:
+        raise MemoryError
+
+    mine, _ = agents
+    monkeypatch.setattr(guest_sqlite.sqlite3, "connect", refuse)
+
+    assert state_version(mine) is None
 
 
 @pytest.mark.parametrize("writable", [False, True])
@@ -622,8 +956,11 @@ def test_a_writer_never_deletes_a_file_of_the_folder_that_took_a_readers_descrip
     beside = theirs / f"{STATE_DATABASE}-shm"
     _ = beside.write_bytes(b"theirs")
 
-    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(writable=True, timeout=0) as writer:
-        with open_guest_database(mine, STATE_DATABASE) as read, read.connect() as reader:
+    with (
+        open_guest_database(mine, STATE_DATABASE) as database,
+        database.connect(writable=True, timeout=0, tables=None) as writer,
+    ):
+        with open_guest_database(mine, STATE_DATABASE) as read, read.connect(tables=None) as reader:
             _ = reader.execute("SELECT count(*) FROM schema_meta").fetchone()
             with suppress(sqlite3.OperationalError):  # it may wait for the reader instead of sharing the file
                 _ = writer.execute("SELECT count(*) FROM schema_meta").fetchone()

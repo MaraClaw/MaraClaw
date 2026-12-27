@@ -219,18 +219,36 @@ def _consolidate(copy: Path, target: Path) -> None:
 def _backup(copy: Path, target: Path) -> None:
     """Rewrite `copy`, WAL included, as `target`: a rollback-journal database with no sidecar.
 
-    The copy is the guest's, so it is opened like the guest's own.
+    Both hold what the guest wrote, so SQLite opens them like the guest's own.
     """
     with (
         open_guest_database(copy.parent, copy.name) as database,
         database.connect(writable=True) as source,
         closing(sqlite3.connect(target)) as consolidated,
     ):
+        _require_its_pages(source, copy)
         source.backup(consolidated)
+    with open_guest_database(target.parent, target.name) as database, database.connect(writable=True) as consolidated:
         # The backup copies the WAL flag of the source's header.
         _ = consolidated.execute("PRAGMA journal_mode=DELETE").fetchall()
     for suffix in _SIDECARS:
         target.with_name(f"{target.name}{suffix}").unlink(missing_ok=True)
+
+
+def _require_its_pages(source: sqlite3.Connection, copy: Path) -> None:
+    """Refuse a database whose -wal claims pages that no file has: a backup would write them until the disk is full.
+
+    SQLite reads the schema for this, within the time limit of `GuestDatabase.connect`. One without an end fails here,
+    and not where the result is opened without a limit.
+    """
+    answers = [source.execute(f"PRAGMA {name}").fetchone() for name in ("page_count", "page_size")]
+    held = sum(path.stat().st_size for path in (copy, copy.with_name(f"{copy.name}-wal")) if path.exists())
+    match answers:
+        # SQLite never writes the page at its first gigabyte, so the -wal of an honest one can lack it.
+        case [(int(pages),), (int(size),)] if (pages - 1) * size <= held:
+            return
+        case _:
+            raise sqlite3.DatabaseError("The database claims more pages than its files have")
 
 
 def run_preflight(client: DockerClient, image: str, agent_id: UUID, staged: Staged) -> str:

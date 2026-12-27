@@ -5,8 +5,8 @@ import hashlib
 import os
 import shutil
 import stat
-from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from collections.abc import Collection, Generator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from io import FileIO
 from pathlib import Path
@@ -19,6 +19,7 @@ from app.services.storage_runtime.local_contained import (
     entry_identity,
     entry_unchanged,
     local_version_stamp,
+    lstat_entry,
     open_directory,
     refuse_if_link,
     token_digest,
@@ -250,11 +251,74 @@ def remove_empty_contained_directory(root: Path, relative: str, *, unlisted: boo
             return
         if unlisted:
             _drop_placeholders(directory, name)
+        _ = _remove_if_empty(directory, name)
+
+
+def move_empty_contained_directory(
+    root: Path, relative: str, destination: str, *, keep: Collection[str] | None
+) -> bool:
+    """Make the directory at `relative` at `destination` too, with its `.gitkeep`, then `rmdir` it; False when it stays.
+
+    One that holds anything else is left alone, and nothing is made for it: a link is not copied, and a file with a name
+    no storage key can say is known to nobody who moves the directory. A file that appears meanwhile stays, and so does
+    the directory then, or a `.gitkeep` when the destination has its own. With `keep` the directory stays with its
+    `.gitkeep`, and may hold the directories named there, which the caller has moved or has to keep as well. No other
+    one may be in it, since a listing leaves out what the engine has no right to look at.
+    """
+    with ExitStack() as stack:
         try:
-            os.rmdir(name, dir_fd=directory)
-        except OSError as error:
-            if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
-                raise
+            parent, name = stack.enter_context(contained_parent(root, relative))
+            source = open_directory(parent, name)
+        except FileNotFoundError:
+            return True
+        except NotADirectoryError:
+            return lstat_entry(root, relative) is None  # a file on the way leaves nothing here, one at the name stays
+        stack.callback(os.close, source)
+        if name == ".":
+            return False  # the storage root itself is never moved
+        with os.scandir(source) as scanner:
+            entries = list(scanner)
+        placeholder = any(entry.name == ".gitkeep" and entry.is_file(follow_symlinks=False) for entry in entries)
+        folders = sum(entry.name in (keep or ()) and entry.is_dir(follow_symlinks=False) for entry in entries)
+        if len(entries) > placeholder + folders:
+            return False
+        above, made = stack.enter_context(contained_parent(root, destination, create=True))
+        target = open_directory(above, made, create=True)
+        stack.callback(os.close, target)
+        if keep is not None:
+            return True
+        with suppress(FileNotFoundError):  # the guest can remove either meanwhile
+            if placeholder:
+                if not _link_placeholder(source, target):
+                    return False
+                os.unlink(".gitkeep", dir_fd=source)
+        with suppress(FileNotFoundError):
+            return _remove_if_empty(parent, name)
+        return True
+
+
+def _link_placeholder(source: int, target: int) -> bool:
+    """Give `target` the `.gitkeep` of `source`, which a rename would do in place of its own; False when it has one."""
+    if os.path.samestat(os.fstat(source), os.fstat(target)):
+        return False  # the guest has just moved the directory there itself, with the only `.gitkeep` there is
+    with suppress(FileExistsError):
+        os.link(".gitkeep", ".gitkeep", src_dir_fd=source, dst_dir_fd=target, follow_symlinks=False)
+        return True
+    # A move that stopped before it could remove the first name has left the same file here.
+    return os.path.samestat(
+        *(os.stat(".gitkeep", dir_fd=directory, follow_symlinks=False) for directory in (source, target))
+    )
+
+
+def _remove_if_empty(parent: int, name: str) -> bool:
+    """`rmdir` the directory `name`; False when it holds something and stays."""
+    try:
+        os.rmdir(name, dir_fd=parent)
+    except OSError as error:
+        if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+            raise
+        return False
+    return True
 
 
 def delete_contained_tree(root: Path, relative: str) -> None:

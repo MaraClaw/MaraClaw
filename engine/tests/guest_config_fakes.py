@@ -8,13 +8,13 @@ import os
 import sqlite3
 import struct
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Self
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -29,6 +29,7 @@ from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.services import agent_manager as manager_module, enterprise_llm
 from app.services.agent_manager import AgentManager
+from app.services.isolated_calls import IsolatedCalls
 from app.services.storage_runtime.guest_sqlite import GuestDatabase
 
 LANE_THREAD_PREFIX = "guest-config-lane"
@@ -45,6 +46,19 @@ STALE_XAI = {
     "expires": 1,
     "clientId": "client",
 }
+
+
+class CallsInThisProcess:
+    """`IsolatedCalls` without the other process, for a test that replaces something which that one would not see."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        """There is no process to end."""
+
+    def call[**P, T](self, _seconds: float, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+        return function(*args, **kwargs)
 
 
 @dataclass(slots=True)
@@ -193,8 +207,8 @@ def store_profiles(agent_dir: Path, *profile_ids: str, access: str = ROW_ACCESS)
 
 
 def auth_store_row(agent_dir: Path) -> tuple[str, int]:
-    """The store row's JSON text and ``updated_at_ms``."""
-    with closing(sqlite3.connect(agent_dir / STATE_DATABASE)) as db:
+    """The store row's JSON text and ``updated_at_ms``, from the file alone, whatever the guest has beside it."""
+    with closing(sqlite3.connect(f"{(agent_dir / STATE_DATABASE).as_uri()}?immutable=1", uri=True)) as db:
         row = db.execute(
             "SELECT value_json, updated_at_ms FROM config_machine_state WHERE state_key = 'authProfiles.store'"
         ).fetchone()
@@ -323,6 +337,45 @@ def repeat_rows(database: Path, table: str, levels: int = 1) -> None:
     _ = database.write_bytes(raw)
 
 
+def _page(kind: int, cells: Sequence[bytes], right: int = 0, size: int = 4096) -> bytes:
+    """A page of a table: 13 for one with rows, 5 for one whose cells lead to other pages, as `right` does."""
+    places, content = [], b""
+    for cell in cells:
+        content = cell + content
+        places.append(size - len(content))
+    start = struct.pack(">BHHHB", kind, 0, len(cells), size - len(content), 0) + (
+        right.to_bytes(4) if kind == 5 else b""
+    )
+    page = start + b"".join(place.to_bytes(2) for place in places)
+    return page + bytes(size - len(page) - len(content)) + content
+
+
+def schema_without_end(database: Path) -> None:
+    """Write a database of a few pages whose list of tables does not end while anybody reads it.
+
+    SQLite reads that list when it opens a database, and takes the same index as often as the list names it.
+    """
+
+    def row(*values: str | int | None) -> bytes:
+        kinds = bytes(0 if value is None else 1 if isinstance(value, int) else 13 + 2 * len(value) for value in values)
+        body = b"".join(bytes([value]) if isinstance(value, int) else (value or "").encode() for value in values)
+        return bytes([len(kinds) + 1 + len(body), 1, len(kinds) + 1]) + kinds + body
+
+    with closing(sqlite3.connect(database)) as db:
+        _ = db.execute("CREATE TABLE t (a UNIQUE)")
+    table, index = (
+        row("table", "t", "t", 2, "CREATE TABLE t (a UNIQUE)"),
+        row("index", "sqlite_autoindex_t_1", "t", 3, None),
+    )
+    pages = [_page(13, [table, index]), _page(13, [index])]  # after the first three, which SQLite wrote
+    pages += [_page(5, [(4).to_bytes(4) + b"\1"], right=7)]
+    pages += [_page(5, [(below).to_bytes(4) + b"\1"] * 400, right=below) for below in (8, 9, 10, 5)]
+    written = bytearray(database.read_bytes() + b"".join(pages))
+    written[28:32] = (len(written) // 4096).to_bytes(4)
+    written[100:112] = struct.pack(">BHHHBI", 5, 0, 0, 4096, 0, 6)  # all of the list is at page 6
+    _ = database.write_bytes(written)
+
+
 def _limits_memory() -> bool:
     with closing(sqlite3.connect(":memory:")) as db:
         return ("DEFAULT_MEMSTATUS=0",) not in db.execute("PRAGMA compile_options").fetchall()
@@ -353,3 +406,43 @@ def endless_columns(name: str, *columns: str) -> tuple[str, ...]:
     table = f"CREATE TABLE {name}({', '.join([*parts, *(f'{column} TEXT AS (g59)' for column in columns)])})"
     entry = "UPDATE sqlite_master SET sql = 'TABLE' WHERE name = 'NAME'"
     return f"CREATE TABLE {name}(a)", entry.replace("TABLE", table).replace("NAME", name)
+
+
+# Takes SQLite days, and it looks at no time limit before it has the answer.
+ENDLESS_FUNCTION = "(printf('%.*c', 100000000, 'a') LIKE '%' || printf('%.*c', 49000, 'a') || 'b')"
+
+
+def write_schema(db: sqlite3.Connection, name: str, sql: str) -> None:
+    """Have the list of tables say this about ``name``, which SQLite would not let everybody create."""
+    _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+    _ = db.execute("PRAGMA writable_schema=ON")
+    try:
+        _ = db.execute("UPDATE sqlite_schema SET sql = ? WHERE name = ?", (sql, name))
+    except sqlite3.OperationalError:
+        pytest.skip("This SQLite does not let anybody write to the list of tables")
+
+
+def plant_function_in_statistics(database: Path) -> None:
+    """Have SQLite call a function while it opens ``database``: it reads this table of its own before any statement."""
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("CREATE TABLE counted(x UNIQUE)")
+        _ = db.execute("INSERT INTO counted VALUES (1)")
+        _ = db.execute("ANALYZE")
+        write_schema(db, "sqlite_stat1", f"CREATE TABLE sqlite_stat1(tbl, idx, stat AS {ENDLESS_FUNCTION})")
+
+
+@pytest.fixture(scope="module")
+def another_process() -> Generator[IsolatedCalls]:
+    """For a call that would hold up the test run if it did not end."""
+    with IsolatedCalls() as calls:
+        yield calls
+
+
+def guards(db: sqlite3.Connection) -> tuple[bool, bool]:
+    """Whether the connection runs no function for the guest's schema, and whether it refuses every write."""
+    runs_none = False
+    try:
+        _ = db.execute("SELECT lower('A')").fetchall()
+    except sqlite3.OperationalError:
+        runs_none = True
+    return runs_none, db.execute("PRAGMA query_only").fetchall() == [(1,)]

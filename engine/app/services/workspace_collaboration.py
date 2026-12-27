@@ -24,6 +24,7 @@ from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
     ConditionalWriteResult,
     CopyRequest,
+    StoppedDelete,
     StorageBackend,
     StorageReadLimitExceededError,
     StorageVersion,
@@ -450,7 +451,7 @@ async def move_workspace_path(
     match outcome:
         case WorkspaceWriteResult():
             return outcome
-        case FolderMove(replaced=replaced, replaced_text=replaced_text, moved=moved):
+        case FolderMove(replaced=replaced, replaced_text=replaced_text, moved=moved, held=held):
             revision = await _record_each_file(
                 agent_id,
                 _delete_entries(agent_id, replaced),
@@ -465,6 +466,15 @@ async def move_workspace_path(
                 error = replaced.error
             else:
                 failure = tree_failure(agent_id, "moving", source_normalized, moved)
+                if held:
+                    failure = WorkspaceWriteResult(
+                        False,
+                        source_normalized,
+                        (
+                            f"{source_normalized} is still there: it holds something that cannot be moved, such as a "
+                            "link, or that was added meanwhile"
+                        ),
+                    )
                 error = moved.error
                 revision = await _record_each_file(
                     agent_id,
@@ -638,7 +648,6 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     # The copy holds the source's bytes, so its text is taken here: a read that fails after the move would report a
     # finished move as failed, with nothing recorded.
     destination_after = await read_revision_text(storage, move.source_key, stored_as=move.destination_key)
-    listed = await _listed_file(storage, move.source_key)
     request = CopyRequest(source_version, move.destination_key, destination_version)
     try:
         copied = (await storage.copy_batch_if_match([request]))[move.source_key]
@@ -658,7 +667,7 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     except Exception as error:
         # The destination is published by now, so the caller still records what it held before.
         logger.error(f"Move left {move.source_key} unsettled: {type(error).__name__}: {error}")
-        gone = await _learnt_after_failure(move.source_key, storage.gone_among([listed]))
+        gone = await _learnt_after_failure(move.source_key, storage.gone_among([source_version]))
         if gone is None:
             source = SourceFate.UNCONFIRMED
         elif move.source_key not in gone:
@@ -708,14 +717,13 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
             storage, move.destination_key, await _collect_tree_versions(storage, move.destination_key)
         )
         # A folder that stays could have the name of a moved file. When files stayed, the answer names those.
-        stayed = await _tidy_folders(storage, move.destination_key, replaced, unlisted=True)
+        stayed = await _tidy_folders(storage, move.destination_key, replaced)
         if not replaced.rejected and replaced.error is None:
             replaced = replace(replaced, error=stayed)
     elif destination_exists:
         # Without a mirror the fallback copies a file only the guest holds into its primary when it is first read. That
         # has to happen before the listing, whose version the delete goes by.
         _ = await storage.get_version(move.destination_key)
-        # Listed like a folder's files: ``gone_among`` tells a file only the guest holds by its listed version.
         listed = await listed_files(storage, [move.destination_key])
         if move.expected_destination_token is not None:
             version = await storage.get_version(move.destination_key)
@@ -726,16 +734,51 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
     if replaced.rejected or replaced.unreached is not None or replaced.error is not None:
         return FolderMove(replaced, replaced_text, None)
     moved = await _move_storage_tree(storage, versions, move)
-    if versions:
-        _ = await _tidy_folders(storage, move.source_key, moved, unlisted=False)
-    # No storage call makes a folder, so one without a file is not at the destination, and this is the only one there is.
-    return FolderMove(replaced, replaced_text, moved)
+    if moved.unreached is not None or moved.error is not None:
+        return FolderMove(replaced, replaced_text, moved)
+    try:
+        emptied = await _move_empty_folders(storage, move.source_key, move.destination_key)
+        if emptied and not versions and not _is_own_folder(move.source_key):
+            # S3 can hold a folder as an object of its own, which no listing shows.
+            emptied = not await storage.is_dir(move.source_key)
+    except Exception as error:
+        logger.warning(f"Empty folders at {move.source_key} were left: {type(error).__name__}: {error}")
+        if not versions:  # the folders are all there was to move
+            lost = isinstance(error, WorkspaceLockLostError)
+            moved = replace(moved, unreached=0) if lost else replace(moved, error=error)
+        return FolderMove(replaced, replaced_text, moved)
+    return FolderMove(replaced, replaced_text, moved, held=not versions and not emptied)
 
 
-async def _tidy_folders(
-    storage: StorageBackend, root_key: str, outcome: TreeOutcome, *, unlisted: bool
-) -> Exception | None:
-    """Remove the folders a delete or move emptied at and under ``root_key``, unless it stopped halfway.
+async def _move_empty_folders(storage: StorageBackend, key: str, destination: str) -> bool:
+    """Move every folder at and under ``key`` that is left without a file, deepest first; False when one stays.
+
+    A batch copy takes listed files only, so on disk the folders are still at the source, some with a ``.gitkeep`` that
+    no listing shows. One that holds anything else stays with it. Each side of a fallback has its own folders. The
+    engine's own are made at the destination and stay as well: it makes them with a container, so a guest that is
+    running would go without.
+    """
+    if isinstance(storage, FallbackStorageBackend):
+        emptied = await _move_empty_folders(storage.primary, key, destination)
+        return await _move_empty_folders(storage.fallback, key, destination) and emptied
+    entries = await storage.list_dir(key)
+    emptied = True
+    for entry in entries:
+        moved = entry.is_dir and await _move_empty_folders(storage, entry.key, f"{destination}/{entry.name}")
+        emptied = emptied and moved
+    if not emptied:
+        return False
+    check_workspace_lock()
+    keep = {entry.name for entry in entries} if _is_own_folder(key) else None
+    return await storage.move_empty_directory(key, destination, keep=keep)
+
+
+def _is_own_folder(key: str) -> bool:
+    return key.partition("/")[2] in OWN_FOLDERS
+
+
+async def _tidy_folders(storage: StorageBackend, root_key: str, outcome: TreeOutcome) -> Exception | None:
+    """Remove the folders a delete emptied at and under ``root_key``, unless it stopped halfway.
 
     Every file is settled by then, so a failure here does not undo or fail the change. It is logged and returned: the
     guest can, for one, take the engine's rights on its folders away.
@@ -743,31 +786,30 @@ async def _tidy_folders(
     if outcome.unreached is not None or outcome.error is not None:
         return None
     try:
-        await _remove_empty_folders(storage, root_key, unlisted=unlisted)
+        await _remove_empty_folders(storage, root_key)
     except Exception as error:
         logger.warning(f"Empty folders at {root_key} were left: {type(error).__name__}: {error}")
         return error
     return None
 
 
-async def _remove_empty_folders(storage: StorageBackend, key: str, *, unlisted: bool) -> None:
+async def _remove_empty_folders(storage: StorageBackend, key: str) -> None:
     """Remove every empty folder at and under ``key``, deepest first, while the workspace lock holds.
 
     A batch delete takes listed files only. On disk their folders stay, and one of them would refuse a moved file of
-    the same name. So do the ``.gitkeep`` and the links no listing shows, which go with a deleted folder (``unlisted``)
-    but not with one that was moved: they are not at its destination. A fallback removes its primary's folders only, so
-    the guest's own disk is asked by itself. The engine's own folders stay: it makes them with a container, so a guest
-    that is running would go without.
+    the same name. So do the ``.gitkeep`` and the links no listing shows, which go with a deleted folder. A fallback
+    removes its primary's folders only, so the guest's own disk is asked by itself. The engine's own folders stay, as
+    they do in a move.
     """
     if isinstance(storage, FallbackStorageBackend):
-        await _remove_empty_folders(storage.primary, key, unlisted=unlisted)
-        await _remove_empty_folders(storage.fallback, key, unlisted=unlisted)
+        await _remove_empty_folders(storage.primary, key)
+        await _remove_empty_folders(storage.fallback, key)
         return
     for entry in await storage.list_dir(key):
         if entry.is_dir:
-            await _remove_empty_folders(storage, entry.key, unlisted=unlisted)
-    if key.partition("/")[2] not in OWN_FOLDERS and not _lock_lost():
-        await storage.remove_empty_directory(key, unlisted=unlisted)
+            await _remove_empty_folders(storage, entry.key)
+    if not _is_own_folder(key) and not _lock_lost():
+        await storage.remove_empty_directory(key, unlisted=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -797,12 +839,14 @@ class FolderMove:
     """A folder move: what became of the files it replaces, removed first, and of the files it moved after that.
 
     ``replaced_text`` is the text of a single file the folder took the place of; a replaced folder's files are not
-    read. ``moved`` is ``None`` when the destination could not be cleared, so nothing was moved.
+    read. ``moved`` is ``None`` when the destination could not be cleared, so nothing was moved. ``held`` marks a folder
+    without files that is still at the source, for what it holds cannot be moved.
     """
 
     replaced: TreeOutcome
     replaced_text: RevisionText
     moved: TreeOutcome | None
+    held: bool = False
 
 
 def _delete_entries(agent_id: uuid.UUID, tree: TreeOutcome) -> list[tuple[str, str]]:
@@ -865,32 +909,22 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
     The folders this leaves empty go too, on local disk and in the guest's own copy.
     """
     outcome = await _delete_files(storage, root_key, await _collect_tree_versions(storage, root_key))
-    _ = await _tidy_folders(storage, root_key, outcome, unlisted=True)
+    _ = await _tidy_folders(storage, root_key, outcome)
     return outcome
 
 
 async def delete_storage_file(storage: StorageBackend, key: str, expected_token: str | None) -> TreeOutcome:
     """Delete one file, still at ``expected_token`` when that is given, and report it as a folder's files are."""
-    listed = await _listed_file(storage, key)
     condition = WriteCondition(version_token=expected_token) if expected_token is not None else None
     outcome = TreeOutcome([], [])
-    try:
-        deleted = await storage.delete_if_match(key, condition=condition)
-    except Exception as error:
-        stopped = replace(outcome, error=error)
-        if isinstance(error, StorageKeyPendingError) and not error.sent:
+    deleted = await storage.try_delete(key, condition=condition)
+    if isinstance(deleted, StoppedDelete):
+        stopped = replace(outcome, error=deleted.error)
+        if isinstance(deleted.error, StorageKeyPendingError) and not deleted.error.sent:
             return stopped  # another change holds the file, and what becomes of it is that one's to record
-        return await _delete_stopped(storage, key, [listed], stopped)
+        return await _delete_stopped(storage, key, [deleted.version], stopped)
     _settle_deletes(outcome, {key: deleted})
     return outcome
-
-
-async def _listed_file(storage: StorageBackend, key: str) -> StorageVersion:
-    """One file as its folder's listing reports it: ``gone_among`` tells a file only the guest holds by that version.
-
-    What no listing shows (``.gitkeep``) is on local disk, where the key is enough.
-    """
-    return (await listed_files(storage, [key])).get(key, StorageVersion(key=key, exists=True, is_dir=False))
 
 
 async def _delete_files(storage: StorageBackend, root_key: str, versions: Sequence[StorageVersion]) -> TreeOutcome:

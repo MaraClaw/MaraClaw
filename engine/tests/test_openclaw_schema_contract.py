@@ -16,7 +16,9 @@ Refresh recipe: add a guest for a new OpenClaw image (the next version bump):
 1. Run one turn on a guest of the new image, stop it, and copy ``agents/main/agent/openclaw-agent.sqlite`` and
    ``state/openclaw.sqlite`` out of its state directory together with their ``-wal`` and ``-shm`` files.
 2. Make each copy one file without sidecars: open it with ``sqlite3`` and ``backup()`` it into a new path.
-3. Save the script below outside the repository as ``gen_fixture.py`` and run it, reading only, from ``engine/``::
+3. Save the script below outside the repository as ``gen_fixture.py`` and run it, reading only, from ``engine/``. It
+   stops when any entry of a schema comes near the longest one that the engine lets SQLite read
+   (``guest_sqlite._LIMITS``): with a longer one, none of the engine's reads of that database would work::
 
        python -I gen_fixture.py AGENT_COPY STATE_COPY "<image tag, image id, what the copies are>" YYYY-MM-DD \
            > tests/fixtures/openclaw_<version>_schema.sql
@@ -38,6 +40,9 @@ Refresh recipe: add a guest for a new OpenClaw image (the next version bump):
        print("-- Statements are sqlite_master text, unmodified. Refresh recipe: tests/test_openclaw_schema_contract.py.")
        for relative, copy, tables in SECTIONS:
            with closing(sqlite3.connect(f"file:{copy}?mode=ro&immutable=1", uri=True)) as db:
+               name, size = db.execute("SELECT name, max(octet_length(sql)) FROM sqlite_master").fetchone()
+               if size > 8 * 1024:
+                   sys.exit(f"{name} in {relative} has {size} bytes")
                print()
                print(f"-- @database {relative}")
                print(f"PRAGMA user_version = {db.execute('PRAGMA user_version').fetchone()[0]};")

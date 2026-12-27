@@ -55,7 +55,7 @@ from app.services.guest_environment import (
     guest_environment,
     tavily_proxy_environment,
 )
-from app.services.guest_folder_copies import put_back_with_container
+from app.services.guest_folder_copies import ContainerFate, put_back_with_container
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
@@ -562,7 +562,10 @@ class AgentManager:
         A profile that is not a JSON object is not a stored login.
         """
         try:
-            with open_guest_database(agent_dir, _STATE_DATABASE) as database, database.connect(timeout=5) as conn:
+            with (
+                open_guest_database(agent_dir, _STATE_DATABASE) as database,
+                database.connect(timeout=5, tables=("config_machine_state",)) as conn,
+            ):
                 cursor = conn.execute(
                     "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
                 )
@@ -1069,7 +1072,9 @@ class AgentManager:
                 for guest in guests:
                     await run_docker(partial(client.container.stop, guest.id, time=GUEST_STOP_TIMEOUT_SECONDS))
                     try:
-                        await put_back_with_container(client, guest.id, self._agent_dir(agent.id), last=True)
+                        await put_back_with_container(
+                            client, guest.id, self._agent_dir(agent.id), fate=ContainerFate.REMOVED
+                        )
                     except OSError as exc:
                         _clear_runtime(original, agent)
                         raise GuestStartPreflightError(
@@ -1373,7 +1378,7 @@ class AgentManager:
         with (
             suppress(FileNotFoundError),
             open_guest_database(agent_dir, _STATE_DATABASE) as database,
-            database.connect(writable=True, timeout=_AUTH_STORE_LOCK_SECONDS) as conn,
+            database.connect(writable=True, timeout=_AUTH_STORE_LOCK_SECONDS, tables=("config_machine_state",)) as conn,
         ):
             _ = conn.execute("BEGIN IMMEDIATE")
             with conn:

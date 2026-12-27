@@ -11,6 +11,7 @@ from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     CopyRequest,
     MaterializedFile,
+    StoppedDelete,
     StorageBackend,
     StorageConditionalRaceError,
     StorageEntry,
@@ -1180,6 +1181,83 @@ async def test_fallback_conditional_delete_removes_the_legacy_copy_only_while_it
     assert (result.ok, result.conflict) == (not edited, edited)
     assert not await primary.exists("s/draft")
     assert await legacy.exists("s/draft") == edited
+
+
+@pytest.mark.parametrize("beside", ["file", "nothing", "folder", "link", "pipe"])
+async def test_fallback_deletes_one_file_without_listing_the_folder_it_is_in_on_either_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, beside: str
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    copy = tmp_path / "l/s/draft"
+    copy.parent.mkdir(parents=True)
+    match beside:
+        case "file":
+            _ = copy.write_bytes(b"the draft, as the guest has it")
+        case "folder":
+            copy.mkdir()
+        case "link":
+            copy.symlink_to(tmp_path / "elsewhere")
+        case "pipe":
+            os.mkfifo(copy)
+        case _:
+            pass
+
+    async def forbidden(_key: str) -> list[StorageEntry]:
+        raise AssertionError("one file is asked for by its own key")
+
+    monkeypatch.setattr(primary, "list_dir", forbidden)
+    monkeypatch.setattr(legacy, "list_dir", forbidden)
+
+    result = await storage.delete_if_match("s/draft")
+
+    # What is no file was never the guest's copy. A pipe is listed as a file, but nothing of it can be compared.
+    assert (result.ok, result.copy_stayed) == (beside != "pipe", beside == "pipe")
+    assert not await primary.exists("s/draft")
+    assert (copy.exists() or copy.is_symlink()) == (beside not in {"file", "nothing"})
+
+
+@pytest.mark.parametrize("promote", [False, True])
+@pytest.mark.parametrize("held_by", ["primary", "legacy"])
+async def test_a_stopped_delete_is_asked_about_on_the_side_that_held_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, promote: bool, held_by: str
+):
+    primary, legacy = LocalStorageBackend(str(tmp_path / "p")), LocalStorageBackend(str(tmp_path / "l"))
+    storage = FallbackStorageBackend(primary, legacy, promote=promote)
+    await legacy.write_bytes("s/draft", b"the guest's")
+    if held_by == "primary":
+        await primary.write_bytes("s/draft", b"stored")
+    failure = OSError("the answer was lost")
+
+    async def lose_the_answer(key: str) -> None:
+        (tmp_path / "p" / key).unlink(missing_ok=True)
+        raise failure
+
+    monkeypatch.setattr(primary, "delete", lose_the_answer)
+
+    stopped = await storage.try_delete("s/draft")
+
+    assert isinstance(stopped, StoppedDelete)
+    assert stopped.error is failure
+    # A promoted file is the primary's own by the time it is deleted.
+    stored = held_by == "primary" or promote
+    assert await storage.gone_among([stopped.version]) == ({"s/draft"} if stored else frozenset())
+    assert await legacy.exists("s/draft")
+
+
+async def test_a_delete_that_cannot_ask_who_holds_the_file_was_never_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await legacy.write_bytes("s/draft", b"the guest's")
+
+    async def fail(_key: str) -> bool:
+        raise OSError("storage does not answer")
+
+    monkeypatch.setattr(primary, "exists", fail)
+
+    with pytest.raises(OSError, match="does not answer"):
+        _ = await storage.try_delete("s/draft")
 
 
 class StreamingBackend(MemoryStorageBackend):

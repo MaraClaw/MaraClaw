@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, override
+from typing import Any, Self, override
 
 from pywhales.exceptions import DockerException
 
@@ -161,6 +161,19 @@ def agent_database(
             )
         db.commit()
     return path
+
+
+class CallsHere:
+    """`IsolatedCalls` that makes its calls in this process, where a test can replace what they use."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        return None
+
+    def call[**P, T](self, _seconds: float, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+        return function(*args, **kwargs)
 
 
 def openclaw_state(agent_dir: Path) -> Path:

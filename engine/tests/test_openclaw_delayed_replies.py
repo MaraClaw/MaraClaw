@@ -2,12 +2,16 @@
 
 import json
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
+from resource import RUSAGE_SELF, getrusage
 
 import pytest
 
-from app.services.openclaw_transcript import TranscriptRow
+from app.services import openclaw_transcript
+from app.services.isolated_calls import IsolatedCalls
+from app.services.openclaw_transcript import TranscriptQuery, TranscriptRow, open_transcript
 
 NATIVE = "6f1d3a3e-8c0b-4a55-9a53-0d6f3c1b7e42"
 ANOTHER = "0b8a1c7e-52d4-4f0e-9a6b-3e7d5c2a9f10"
@@ -197,6 +201,126 @@ def test_source_reads_every_query_with_its_own_key_and_cursor(tmp_path: Path) ->
         assert [[(row.session_id, row.seq) for row in page] for page in pages] == [[("a", 1), ("a", 2)], [("b", 2)]]
     finally:
         db.close()
+
+
+def test_a_page_ends_early_at_large_events_and_the_next_one_goes_on_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page of the largest events would take two hundred megabytes."""
+    monkeypatch.setattr(openclaw_transcript, "MAX_READ_BYTES", 5_000)
+    pages: list[list[int]] = []
+    cursor: dict[str, int] = {}
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        for seq in range(1, 8):
+            append(db, "s", seq, text="x" * 2_000)
+        with open_transcript(tmp_path) as source:
+            while page := source.read((TranscriptQuery("key", cursor),))[0]:
+                pages.append([row.seq for row in page])
+                cursor = {"s": page[-1].seq}
+
+    assert pages == [[1, 2, 3], [4, 5, 6], [7]]
+
+
+def test_a_read_without_room_for_every_query_answers_the_first_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(openclaw_transcript, "MAX_READ_BYTES", 1)
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.executemany("INSERT INTO session_windows VALUES (?, ?)", [("a", "key-a"), ("b", "key-b"), ("c", "key-c")])
+        append(db, "b", 1)
+        append(db, "c", 1)
+        with open_transcript(tmp_path) as source:
+            pages = source.read([TranscriptQuery(key, {}) for key in ("key-a", "key-b", "key-c")])
+
+    assert [[row.session_id for row in page] for page in pages] == [[], ["b"]]
+
+
+def test_the_newest_events_answer_a_terminal_lookup_without_room_for_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(openclaw_transcript, "MAX_READ_BYTES", 1)
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=NATIVE, text="Older")
+        append(db, "s", 2, run=NATIVE, text="Newest")
+        with open_transcript(tmp_path) as source:
+            reply = source.terminal("key", NATIVE)
+
+    assert reply is not None
+    assert reply.text == "Newest"
+
+
+def test_rows_unlike_any_of_openclaw_never_fail_the_page(tmp_path: Path) -> None:
+    """A failure that is not one of SQLite would end the sweep over every other agent as well."""
+    rows: list[tuple[object, object, object, object]] = [
+        ("s", 1, b"\xff\xfe", None),
+        ("s", 2, 7, 7),
+        ("s", 3, None, "text"),
+        ("s", 4, None, None),
+        ("s", 5, json.dumps({"padding": "x" * 5_000_000}), None),
+        ("s", "six", "{}", None),
+        ("s", b"7", "{}", None),
+        ("s", 7.5, "{}", None),
+        (b"s", 8, "{}", None),
+        ("s" * 5_000, 8, "{}", None),
+    ]
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.executemany("INSERT INTO session_windows VALUES (?, 'key')", [("s",), (b"s",), ("s" * 5_000,), (None,)])
+        db.executemany("INSERT INTO transcript_events VALUES (?, ?, ?, ?, 'assistant', 0)", rows)
+        append(db, "s", 9)
+        with open_transcript(tmp_path) as source:
+            (page,) = source.read((TranscriptQuery("key", {}),))
+            reply = source.terminal("key", "tool:background:ok")
+
+    assert [(row.seq, row.event is None) for row in page] == [
+        (1, True),
+        (2, True),
+        (3, True),
+        (4, True),
+        (5, True),
+        (9, False),
+    ]
+    assert reply == page[-1].event
+
+
+def _memory_of_a_page(root: Path) -> int:
+    """How many bytes a page adds to the most that this process has taken so far."""
+    before = getrusage(RUSAGE_SELF).ru_maxrss
+    with open_transcript(root) as source:
+        ((row,),) = source.read((TranscriptQuery("key", {}),))
+    assert row.event is None
+    return (getrusage(RUSAGE_SELF).ru_maxrss - before) * (1 if sys.platform == "darwin" else 1024)
+
+
+def test_a_guest_cannot_have_one_event_take_hundreds_of_times_its_size(tmp_path: Path) -> None:
+    """A million blocks that are none would give a million errors."""
+    message = {"role": "assistant", "stopReason": "stop", "content": [0] * 1_000_000, "__openclaw": {"runId": "run"}}
+    event = json.dumps({"type": "message", "id": "event", "message": message}, separators=(",", ":"))
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        db.execute("INSERT INTO transcript_events VALUES ('s', 1, ?, NULL, 'assistant', 0)", (event,))
+        db.commit()
+        with IsolatedCalls() as calls:
+            taken = calls.call(60, _memory_of_a_page, tmp_path)
+
+    assert taken < 100 * len(event)
+
+
+def test_a_transcript_in_another_encoding_reads_the_same(tmp_path: Path) -> None:
+    path = tmp_path / "agents/main/agent/openclaw-agent.sqlite"
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path)) as db:
+        _ = db.execute("PRAGMA encoding = 'UTF-16le'")
+        _ = db.execute("CREATE TABLE first(x)")
+    with closing(transcript(path)) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=NATIVE, text="Đã xong \N{PARTY POPPER}")
+        with open_transcript(tmp_path) as source:
+            reply = source.terminal("key", NATIVE)
+
+    assert reply is not None
+    assert reply.text == "Đã xong \N{PARTY POPPER}"
 
 
 def test_hint_moves_on_a_wal_only_commit_and_is_stable_when_idle(tmp_path: Path) -> None:

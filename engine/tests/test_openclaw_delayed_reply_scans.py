@@ -17,7 +17,11 @@ from pydantic import ValidationError
 from app.db.errors import DbError
 from app.records.chat import ChatMessageRecord
 from app.records.openclaw_reply_binding import OpenClawReplyBinding
-from app.services import openclaw_delayed_replies as recovery, openclaw_reply_authorization as authorization
+from app.services import (
+    openclaw_delayed_replies as recovery,
+    openclaw_reply_authorization as authorization,
+    openclaw_transcript,
+)
 from app.services.openclaw_transcript import (
     TranscriptQuery,
     TranscriptReply,
@@ -390,6 +394,22 @@ async def test_pending_media_and_the_backstop_force_rereads(sweep: Sweep) -> Non
     await scanner.scan_once()
     assert sweep.counters.reads == [1, 1]
     assert sweep.counters.persisted == ["event-pending", "event-pending"]
+
+
+async def test_a_binding_without_room_in_one_scan_is_read_in_the_next(
+    sweep: Sweep, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(openclaw_transcript, "MAX_READ_BYTES", 1)
+    first, second = sorted((sweep.add_binding() for _ in range(2)), key=lambda binding: binding.id)
+    for binding in (first, second):
+        append(sweep.db, f"s-{binding.id}", 1)
+    scanner = recovery.DelayedReplyRecovery()
+
+    await scanner.scan_once()
+    assert sweep.counters.persisted == [f"event-s-{first.id}-1"]
+
+    await scanner.scan_once()
+    assert sweep.counters.persisted == [f"event-s-{first.id}-1", f"event-s-{second.id}-1"]
 
 
 async def test_new_binding_is_read_while_the_others_stay_skipped(sweep: Sweep) -> None:

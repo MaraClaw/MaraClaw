@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final, override
@@ -25,6 +25,7 @@ class StorageEntry:
     etag: str = ""
     version_id: str = ""
     content_hash: str = ""
+    legacy_only: bool = False
 
     def version(self) -> StorageVersion:
         """The version this listing row names, so a caller can hold it without a second request per key."""
@@ -37,6 +38,7 @@ class StorageEntry:
             etag=self.etag,
             version_id=self.version_id,
             content_hash=self.content_hash,
+            legacy_only=self.legacy_only,
         )
 
 
@@ -50,6 +52,13 @@ class StoragePage:
 
 @dataclass
 class StorageVersion:
+    """What a key held when it was read or listed.
+
+    Two fields are a fallback's: ``legacy_version`` is the legacy side's copy of a file the primary holds, as
+    ``get_move_source`` pins it. ``legacy_only`` marks a file the legacy side alone held, as ``list_dir``,
+    ``get_move_source`` and ``try_delete`` report it.
+    """
+
     key: str
     exists: bool
     is_dir: bool
@@ -60,6 +69,7 @@ class StorageVersion:
     content_hash: str = ""
     publication_id: str | None = None
     legacy_version: StorageVersion | None = None
+    legacy_only: bool = False
 
     @property
     def token(self) -> str:
@@ -104,6 +114,14 @@ class ConditionalWriteResult:
             and self.current_version is not None
             and not self.current_version.exists
         )
+
+
+@dataclass(frozen=True, slots=True)
+class StoppedDelete:
+    """A delete that raised ``error``, and the file as ``gone_among`` takes it to say whether it was deleted."""
+
+    error: Exception
+    version: StorageVersion
 
 
 def deleted_result(key: str) -> ConditionalWriteResult:
@@ -445,6 +463,18 @@ class StorageBackend:
         """
         del key, unlisted
 
+    async def move_empty_directory(
+        self, key: str, destination_key: str, *, keep: Collection[str] | None = None
+    ) -> bool:
+        """Make the directory at ``key`` at ``destination_key`` and remove it, unless it holds more than a ``.gitkeep``.
+
+        The ``.gitkeep`` goes along. False says that something stays at ``key``. With ``keep`` the directory itself
+        stays, and is only made at the destination; it may then hold the directories of these names too. Stores without
+        real directories have nothing to move, so of a fallback each side is asked by itself.
+        """
+        del key, destination_key, keep
+        return True
+
     async def stat(self, key: str) -> StorageEntry:
         raise NotImplementedError
 
@@ -514,6 +544,19 @@ class StorageBackend:
         await self.delete(key)
         return deleted_result(current.key)
 
+    async def try_delete(
+        self, key: str, *, condition: WriteCondition | None = None
+    ) -> ConditionalWriteResult | StoppedDelete:
+        """``delete_if_match`` for a caller that records what an interrupted delete did: its failure is returned.
+
+        Only a fallback has more to say than the key. It knows which side held the file from what it asks before it
+        sends the delete; when that question fails, nothing was sent, and the failure is raised.
+        """
+        try:
+            return await self.delete_if_match(key, condition=condition)
+        except Exception as error:
+            return StoppedDelete(error, StorageVersion(key=key, exists=True, is_dir=False))
+
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
         """Delete each key only while it still holds its listed version; one result per key, keyed by storage key.
 
@@ -527,6 +570,13 @@ class StorageBackend:
             version.key: await self.delete_if_match(version.key, condition=WriteCondition(version_token=version.token))
             for version in versions
         }
+
+    async def listed_file(self, key: str) -> StorageVersion | None:
+        """The file at ``key`` as a listing of its folder reports it, or None when none shows a file there.
+
+        This default lists the folder. A backend that can ask for one name overrides it.
+        """
+        return (await listed_files(self, [key])).get(key)
 
     async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
         """The keys that hold no file now: what a ``delete_batch_if_match`` that raised had already deleted."""

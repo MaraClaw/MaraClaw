@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -91,6 +92,13 @@ async def test_the_readable_enabled_list_skips_a_row_whose_key_does_not_open_and
         await models.list_enabled(tenant_id=company)
 
     assert [row.id for row in await models.list_enabled_readable(tenant_id=company)] == sorted([original.id, intact.id])
+
+    # A row that is turned off is in the other list only, which a transfer reads for the keys it has to look for.
+    await db.execute("UPDATE llm_models SET enabled = FALSE WHERE id = %(id)s", {"id": intact.id})
+    assert [row.id for row in await models.list_enabled_readable(tenant_id=company)] == [original.id]
+    readable = await models.list_readable(tenant_id=company)
+    assert {row.id: get_model_api_key(row) for row in readable} == {original.id: "key-a", intact.id: "key-c"}
+    assert await models.list_readable(tenant_id=uuid4()) == []
 
 
 async def test_the_company_catalog_lists_only_the_enabled_keyed_rows_of_that_company(db: DbConnection) -> None:

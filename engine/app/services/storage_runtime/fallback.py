@@ -14,6 +14,7 @@ from app.services.storage_runtime.base import (
     CopyRequest,
     DownloadedObject,
     MaterializedFile,
+    StoppedDelete,
     StorageBackend,
     StorageConditionalRaceError,
     StorageEntry,
@@ -23,7 +24,6 @@ from app.services.storage_runtime.base import (
     StorageSnapshot,
     StorageVersion,
     WriteCondition,
-    listed_files,
     walk_order,
 )
 from app.services.storage_runtime.fallback_copy import copy_batch
@@ -63,7 +63,7 @@ class FallbackStorageBackend(StorageBackend):
     async def list_dir(self, key: str) -> list[StorageEntry]:
         entries_by_key: dict[str, StorageEntry] = {}
         for entry in await self.fallback.list_dir(key):
-            entries_by_key[entry.key] = entry
+            entries_by_key[entry.key] = replace(entry, legacy_only=True)
         for entry in await self.primary.list_dir(key):
             entries_by_key[entry.key] = entry
         return sorted(entries_by_key.values(), key=lambda entry: (not entry.is_dir, entry.name))
@@ -195,7 +195,7 @@ class FallbackStorageBackend(StorageBackend):
     async def get_move_source(self, key: str) -> StorageVersion:
         primary = await self._primary_version(key)
         if primary is None:
-            return await self.fallback.get_version(key)
+            return replace(await self.fallback.get_version(key), legacy_only=True)
         return replace(primary, legacy_version=await self.fallback.get_version(key))
 
     @override
@@ -255,14 +255,26 @@ class FallbackStorageBackend(StorageBackend):
 
     @override
     async def delete_if_match(self, key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
-        if self.promote:
-            await self._promote_file(key)
-        elif await self._local_only(key):
+        return await self._delete(key, condition, stored=await self._primary_serves(key))
+
+    @override
+    async def try_delete(
+        self, key: str, *, condition: WriteCondition | None = None
+    ) -> ConditionalWriteResult | StoppedDelete:
+        stored = await self._primary_serves(key)
+        try:
+            return await self._delete(key, condition, stored=stored)
+        except Exception as error:
+            return StoppedDelete(error, StorageVersion(key=key, exists=True, is_dir=False, legacy_only=not stored))
+
+    async def _delete(self, key: str, condition: WriteCondition | None, *, stored: bool) -> ConditionalWriteResult:
+        """Delete the key on both sides; ``stored`` says whether the primary holds it."""
+        if not stored and not self.promote and await self.fallback.is_file(key):
             return await super().delete_if_match(key, condition=condition)
-        copies = await listed_files(self.fallback, [key])
+        copy = await self.fallback.listed_file(key)
         result = await self.primary.delete_if_match(key, condition=condition)
-        if result.ok:
-            return (await remove_legacy_files(self.fallback, list(copies.values()))).get(key, result)
+        if result.ok and copy is not None:
+            return (await remove_legacy_files(self.fallback, [copy])).get(copy.key, result)
         return result
 
     @override
@@ -273,10 +285,10 @@ class FallbackStorageBackend(StorageBackend):
     async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
         """What the primary no longer holds, whatever copy the legacy side kept.
 
-        A file only the legacy side held is listed without an etag, and is gone when it is gone there.
+        A file only the legacy side held (``legacy_only``) is gone when it is gone there.
         """
         gone = await self.primary.gone_among(versions)
-        legacy_only = [version for version in versions if version.key in gone and not version.etag]
+        legacy_only = [version for version in versions if version.key in gone and version.legacy_only]
         kept = {version.key for version in legacy_only} - await self.fallback.gone_among(legacy_only)
         return gone - kept
 

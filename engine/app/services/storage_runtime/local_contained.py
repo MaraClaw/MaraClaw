@@ -108,13 +108,16 @@ def lstat_entry(root: Path, relative: str) -> os.stat_result | None:
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if stat.S_ISLNK(info.st_mode):
             raise StorageLinkRefusedError
-        # On case-insensitive macOS volumes, stat can match a different spelling.
-        if sys.platform == "darwin" and stat.S_ISREG(info.st_mode):
-            with os.scandir(directory) as entries:
-                if not any(entry.name == name for entry in entries):
-                    return None
-        return info
+        return info if not stat.S_ISREG(info.st_mode) or _is_spelled(directory, name) else None
     return None
+
+
+def _is_spelled(directory: int, name: str) -> bool:
+    """Whether an entry has this very name: on case-insensitive macOS volumes, stat can match a different spelling."""
+    if sys.platform == "darwin":
+        with os.scandir(directory) as entries:
+            return any(entry.name == name for entry in entries)
+    return True
 
 
 @contextmanager
@@ -308,6 +311,18 @@ def _storage_entry(directory: int, name: str, prefix: str) -> StorageEntry | Non
         modified_at=str(info.st_mtime),
         version_id=local_version_token(info, None),
     )
+
+
+def listed_file(root: Path, relative: str) -> StorageVersion | None:
+    """The file at `relative` as a listing of its folder reports it, without reading that folder; None when none does.
+
+    A link there, a folder and a `.gitkeep` are in no listing of files. A link on the way is refused, as it is there.
+    """
+    with suppress(FileNotFoundError, NotADirectoryError), contained_parent(root, relative) as (directory, name):
+        entry = _storage_entry(directory, name, relative.rpartition("/")[0]) if name != ".gitkeep" else None
+        if entry is not None and not entry.is_dir and _is_spelled(directory, name):
+            return entry.version()
+    return None
 
 
 def scan_directory(root: Path, relative: str) -> list[StorageEntry]:

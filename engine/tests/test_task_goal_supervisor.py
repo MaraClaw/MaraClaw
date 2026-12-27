@@ -19,7 +19,6 @@ from uuid import uuid4
 
 import anyio
 import pytest
-from pydantic import JsonValue
 
 from app.core.domain.activity import ActivityAction
 from app.core.domain.gateway import GatewayMessageStatus
@@ -52,7 +51,7 @@ STOPPED = [GoalStatus.PAUSED, GoalStatus.BLOCKED, GoalStatus.USAGE_LIMITED, Goal
 
 
 def goal(
-    status: GoalStatus, *, note: str | None = None, turns: int = 1, tokens: int = 10, updated_at: JsonValue = 1000
+    status: GoalStatus, *, note: str | None = None, turns: int = 1, tokens: int = 10, updated_at: int = 1000
 ) -> SessionGoal:
     return SessionGoal("goal-1", status, updated_at, turns, tokens, note)
 

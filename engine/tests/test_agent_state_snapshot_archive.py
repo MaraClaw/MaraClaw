@@ -3,8 +3,10 @@
 import errno
 import gzip
 import io
+import multiprocessing
 import sqlite3
 import tarfile
+import tempfile
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -20,6 +22,7 @@ from guest_config_fakes import endless_columns, memory_is_limited
 from host_disk_fakes import FLOOR, FakeDisk, fake_disk, room_left
 from state_snapshot_fakes import (
     STATE_ASSET,
+    CallsHere,
     agent_database,
     backup_report,
     openclaw_state,
@@ -299,6 +302,7 @@ def test_a_check_that_runs_out_of_disk_is_a_short_host_not_a_damaged_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state"))
+    monkeypatch.setattr(archives, "IsolatedCalls", CallsHere)
     monkeypatch.setattr(archives, "_connect", lambda _database, _deadline: _FullDisk())
     with pytest.raises(OSError, match="disk is full") as short:
         _inspect(tmp_path, archive)
@@ -319,6 +323,7 @@ def test_a_check_that_fails_without_an_error_code_rejects_the_archive_instead_of
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state"))
+    monkeypatch.setattr(archives, "IsolatedCalls", CallsHere)
     monkeypatch.setattr(archives, "_connect", lambda _database, _deadline: _Broken())
     with pytest.raises(SnapshotRejectedError, match="could not be checked"):
         _inspect(tmp_path, archive)
@@ -334,6 +339,46 @@ def test_a_database_whose_check_takes_all_memory_is_rejected_instead_of_ending_t
             _ = db.execute(statement)
     with pytest.raises(SnapshotRejectedError, match="could not be checked"):
         _inspect(tmp_path, write_archive(tmp_path / "out" / ARCHIVE_NAME, state))
+
+
+def _index_that_calculates(state: Path, expression: str, value: str) -> Path:
+    """An archive whose check has SQLite calculate `expression` of `value`; nothing did so when it was written."""
+    with closing(sqlite3.connect(state / AGENT_DB)) as db, db:
+        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+        _ = db.execute("CREATE TABLE planted (a TEXT)")
+        _ = db.execute("CREATE INDEX calculates ON planted (length(a))")
+        _ = db.execute("INSERT INTO planted VALUES (?)", (value,))
+        _ = db.execute("PRAGMA writable_schema=ON")
+        _ = db.execute(
+            "UPDATE sqlite_schema SET sql = ? WHERE name = 'calculates'",
+            (f"CREATE INDEX calculates ON planted ({expression})",),
+        )
+    return write_archive(state.parent / "out" / ARCHIVE_NAME, state)
+
+
+def test_a_check_that_no_time_limit_of_sqlite_ends_is_killed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLite looks at the time between two steps, and what a schema calculates for one row is one step."""
+    monkeypatch.setattr(archives, "CHECK_SECONDS", 0.5)
+    monkeypatch.setattr(archives, "_HANGS_AFTER_SECONDS", 0.5, raising=False)
+    slow = " + ".join(["instr(a || a, a || 'b')"] * 200)
+    archive = _index_that_calculates(openclaw_state(tmp_path / "state"), slow, "a" * 60_000)
+    with pytest.raises(SnapshotRejectedError, match="could not be checked: its time was up"):
+        _inspect(tmp_path, archive)
+
+
+def test_a_check_that_crashes_sqlite_rejects_the_archive_and_not_the_engine(tmp_path: Path) -> None:
+    """SQLite 3.46, which the production image has, goes one call deeper for every step of a path into JSON."""
+    archive = _index_that_calculates(openclaw_state(tmp_path / "state"), "json_set('{}', a, 1)", "$" + ".a" * 40_000)
+    with pytest.raises(SnapshotRejectedError):
+        _inspect(tmp_path, archive)
+
+
+def test_the_checks_leave_no_process_and_no_file_behind(tmp_path: Path) -> None:
+    before = {path.name for path in Path(tempfile.gettempdir()).glob("maraclaw-call-*")}
+    children = multiprocessing.active_children()
+    _inspect(tmp_path, write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state")))
+    assert set(multiprocessing.active_children()) <= set(children)
+    assert {path.name for path in Path(tempfile.gettempdir()).glob("maraclaw-call-*")} == before
 
 
 def _unfinished_member(path: Path, name: str, size: int = 4096) -> Path:

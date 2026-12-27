@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
+import tarfile
 import threading
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import override
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
+from typing import cast, override
 
 import pytest
 from anyio import Event, create_task_group, fail_after
 from anyio.abc import TaskStatus
+from pywhales import DockerClient
 from pywhales.exceptions import DockerException
 
 from app.core.domain.agents import AgentStatus
@@ -23,18 +27,19 @@ from app.core.thread_slots import SlotsBusyError
 from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal, RunState
 from app.runtime.tasks import capped_backoff
-from app.services import openclaw_update_executor as executor_module
+from app.services import guest_folder_copies, openclaw_update_executor as executor_module
 from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
 from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority
 from app.services.guest_environment import GATEWAY_AUTH_ENV, GATEWAY_KEY_ENV, GATEWAY_KEY_FILENAME
+from app.services.guest_folder_copies import DockerCopyError
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_gateway_config import GATEWAY_AUTH_FILENAME
 from app.services.openclaw_keys import mint_openclaw_gateway_key
-from app.services.openclaw_update_docker import ContainerInfo
+from app.services.openclaw_update_docker import ContainerInfo, UpgradeDocker
 from app.services.openclaw_update_executor import (
     DOWNGRADE_REFUSED,
     GATEWAY_REFUSED,
@@ -53,9 +58,10 @@ from app.services.openclaw_update_snapshot import (
     restore_snapshot,
     snapshot_path,
 )
+from app.services.storage_runtime.local_contained import MAX_DEPTH
 from docker_lane_fakes import BusyLane
 from guest_io_fixtures import BusyFiles
-from host_disk_fakes import FLOOR, fake_disk
+from host_disk_fakes import FLOOR, fake_disk, private_ledger
 from openclaw_update_fakes import (
     NEW_IMAGE,
     OLD_IMAGE,
@@ -73,6 +79,7 @@ from openclaw_update_fakes import (
     write_state_db,
 )
 from state_snapshot_fakes import agent_database
+from test_guest_folder_copies import docker_cli
 from test_openclaw_convergence import plant_copies
 from thread_lane_fixtures import ParkedThread, forbid_shared_threads, turns
 
@@ -219,6 +226,85 @@ async def test_an_upgrade_brings_a_folder_the_guest_moved_into_its_container_bac
     assert ("bring_back", "old-id:state") in h.docker.calls
     assert h.docker.preflighted == [NEW_IMAGE]
     assert newest_stamp(h.agent_dir) is not None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "too large",
+        DockerCopyError("docker cp failed"),
+        OSError(errno.ENOSPC, "Host disk headroom is short"),
+        tarfile.ReadError("The archive ends in a file"),
+        ValueError("A name in the archive leads out of the folder"),
+        OverflowError("timestamp out of range"),
+    ],
+    ids=lambda failure: failure if isinstance(failure, str) else type(failure).__name__,
+)
+async def test_an_upgrade_that_cannot_bring_a_folder_back_returns_to_the_container_that_has_it(
+    h: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | Exception
+):
+    # Given a guest with two folders in its container, the second of which does not come back.
+    write_databases(h)
+    h.docker.moved_out = tmp_path / "container/home/node"
+    h.docker.moved_out.mkdir(parents=True)
+    for name in ("agents", "state"):
+        (h.agent_dir / name).rename(h.docker.moved_out / name)
+        (h.agent_dir / name).symlink_to(f"/home/node/{name}")
+    bring_back = FakeDocker.bring_back
+    command = docker_cli(tmp_path, tmp_path / "container", h.agent_dir)
+    real = UpgradeDocker(cast("DockerClient", SimpleNamespace(docker_cmd=command)))
+
+    def failing(docker: FakeDocker, reference: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+        if path.name != "state":
+            return bring_back(docker, reference, agent_dir, path)
+        if isinstance(failure, Exception):
+            raise failure
+        return real.bring_back(reference, agent_dir, path)
+
+    monkeypatch.setattr(FakeDocker, "bring_back", failing)
+    monkeypatch.setattr(guest_folder_copies, "_MOST_BYTES", 4096)
+    _ = private_ledger(monkeypatch)
+    # When it is upgraded.
+    await h.executor.process(h.run.id)
+    # Then the old container runs again, with the folder still in it and the link to it, and has lost nothing.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "cutover_failed")
+    assert_rolled_back(h)
+    assert h.docker.preflighted == []
+    assert (h.agent_dir / "state").readlink() == Path("/home/node/state")
+    assert (h.docker.moved_out / "state/openclaw.sqlite").is_file()
+    assert (h.agent_dir / AGENT_DB).is_file()
+    assert sorted(path.name for path in h.agent_dir.iterdir()) == ["agents", "state", "workspace"]
+
+
+@pytest.mark.parametrize("deep", [False, True])
+async def test_an_upgrade_brings_back_what_a_second_link_leads_to_or_returns_to_the_container(
+    h: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool
+):
+    # Given a guest whose link leads to its container only through another one, to a folder of any or of too many levels.
+    write_databases(h)
+    there = tmp_path / "container/home/node/moved"
+    there.parent.mkdir(parents=True)
+    (h.agent_dir / "state").rename(there)
+    if deep:
+        (there / "/".join("d" * (MAX_DEPTH + 1))).mkdir(parents=True)
+    (h.agent_dir / "state").symlink_to("state2")
+    (h.agent_dir / "state2").symlink_to("/home/node/moved")
+    command = docker_cli(tmp_path, tmp_path / "container", h.agent_dir)
+    real = UpgradeDocker(cast("DockerClient", SimpleNamespace(docker_cmd=command)))
+    monkeypatch.setattr(FakeDocker, "bring_back", lambda _self, *given: real.bring_back(*given))
+    _ = private_ledger(monkeypatch)
+    # When it is upgraded.
+    await h.executor.process(h.run.id)
+    # Then the target image was asked about its history, or the old container runs again and still has it.
+    assert h.docker.preflighted == ([] if deep else [NEW_IMAGE])
+    assert h.stored_run.state == ("failed" if deep else "succeeded")
+    assert (h.agent_dir / "state").is_symlink() is deep
+    assert (there / "openclaw.sqlite").is_file()
+    if deep:
+        assert_rolled_back(h)
+    else:
+        assert newest_stamp(h.agent_dir) is not None
+    assert [path.name for path in h.agent_dir.iterdir() if "displaced" in path.name] == []
 
 
 @pytest.mark.parametrize("initial_status", ["running", "stopped"])

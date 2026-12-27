@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -37,6 +37,7 @@ from app.services.storage_runtime.base import (
 from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.local_batch import copy_batch, delete_batch, gone_keys
 from app.services.storage_runtime.local_contained import (
+    listed_file,
     local_publication_id,
     local_version_token,
     lstat_entry,
@@ -49,6 +50,7 @@ from app.services.storage_runtime.local_contained import (
 from app.services.storage_runtime.local_create import (
     delete_contained_entry,
     delete_contained_tree,
+    move_empty_contained_directory,
     publish_complete_file,
     remove_empty_contained_directory,
     write_contained_file,
@@ -143,6 +145,17 @@ class LocalStorageBackend(StorageBackend):
         await self._in_thread(partial(remove_empty_contained_directory, unlisted=unlisted), key, abandon=False)
 
     @override
+    async def move_empty_directory(
+        self, key: str, destination_key: str, *, keep: Collection[str] | None = None
+    ) -> bool:
+        destination = normalize_storage_key(destination_key)
+        return await self._in_thread(
+            lambda root, relative: move_empty_contained_directory(root, relative, destination, keep=keep),
+            key,
+            abandon=False,
+        )
+
+    @override
     async def stat(self, key: str) -> StorageEntry:
         return await self._in_thread(read_entry, key)
 
@@ -200,6 +213,10 @@ class LocalStorageBackend(StorageBackend):
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
         root = self.root
         return await anyio.to_thread.run_sync(lambda: delete_batch(root.resolve(), versions))
+
+    @override
+    async def listed_file(self, key: str) -> StorageVersion | None:
+        return await self._in_thread(listed_file, key)
 
     @override
     async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:

@@ -7,7 +7,6 @@ only exact link from the new run back to the message; 2026.11.13 omits it, and i
 """
 
 import sqlite3
-from compression import zstd
 from dataclasses import dataclass
 from typing import Annotated, ClassVar, Final
 from uuid import UUID
@@ -15,42 +14,51 @@ from uuid import UUID
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StrictBool,
     StringConstraints,
     TypeAdapter,
     ValidationError,
-    field_validator,
 )
 
-from app.core.json_types import JsonValue
 from app.services.openclaw_run_ids import engine_run_id
-from app.services.openclaw_transcript import MAX_EVENT_BYTES, DeliveryMirror, _deadline_handler
+from app.services.openclaw_transcript import DeliveryMirror, StoredEvents, _deadline_handler
 
-MAX_ENTRY_CHARS: Final = 1024 * 1024
+MAX_ENTRY_BYTES: Final = 1024 * 1024
 MAX_RECOVERY_EVENTS: Final = 1000
 READ_SECONDS: Final = 2.0
 _nodes = TypeAdapter(list[tuple[str, str]])
-_rows = TypeAdapter(list[tuple[int, str | None, bytes | None]])
+
+
+def _is_there(value: object) -> bool:
+    return value is not None
+
+
+def _is_set(value: object) -> bool:
+    return value is not None and value is not False
+
+
+# `GuestSession` keeps many events, so none of their fields may be large.
 type _Id = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]
+type _Text = Annotated[str, StringConstraints(max_length=512)]
+type _Flag = Annotated[bool, BeforeValidator(_is_set)]
+type _IsThere = Annotated[bool, BeforeValidator(_is_there)]
 # The run ids of the engine's own turns are read as the message id, whichever attempt ran (``openclaw_run_ids``).
-type _EngineRunId = Annotated[str, AfterValidator(engine_run_id)]
+type _EngineRunId = Annotated[_Text, AfterValidator(engine_run_id)]
 
 
 class _Flags(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    aborted: JsonValue = None
-    error: JsonValue = None
-    yielded: JsonValue = None
-    continuation_pending: JsonValue = Field(default=None, alias="continuationPending")
+    aborted: _Flag = False
+    error: _Flag = False
+    yielded: _Flag = False
+    continuation_pending: _Flag = Field(default=False, alias="continuationPending")
 
     @property
     def clean(self) -> bool:
-        return all(
-            value is None or value is False
-            for value in (self.aborted, self.error, self.yielded, self.continuation_pending)
-        )
+        return not (self.aborted or self.error or self.yielded or self.continuation_pending)
 
 
 class _Run(_Flags):
@@ -60,16 +68,16 @@ class _Run(_Flags):
 
 class _Provenance(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    kind: str
-    source_tool: str | None = Field(default=None, alias="sourceTool")
+    kind: _Text
+    source_tool: _Text | None = Field(default=None, alias="sourceTool")
     run_id: _EngineRunId | None = Field(default=None, alias="runId")
 
 
 class _Message(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    role: str
-    stop_reason: str | None = Field(default=None, alias="stopReason")
-    idempotency_key: str | None = Field(default=None, alias="idempotencyKey")
+    role: _Text
+    stop_reason: _Text | None = Field(default=None, alias="stopReason")
+    idempotency_key: _Text | None = Field(default=None, alias="idempotencyKey")
     provenance: _Provenance | None = None
     run: _Run = Field(default_factory=_Run, alias="__openclaw")
     mirror: DeliveryMirror = Field(default_factory=DeliveryMirror, alias="openclawDeliveryMirror")
@@ -79,9 +87,9 @@ class SessionEvent(BaseModel):
     """The fields of one transcript event that link runs, inputs and replies; message text is never read here."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    type: str
+    type: _Text
     id: _Id
-    parent_id: str | None = Field(default=None, alias="parentId")
+    parent_id: _Text | None = Field(default=None, alias="parentId")
     message: _Message | None = None
 
     @property
@@ -126,17 +134,12 @@ class SessionEntry(BaseModel):
     """The run lifecycle fields of ``session_nodes.entry_json``."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    status: JsonValue = None
-    aborted_last_run: JsonValue = Field(default=None, alias="abortedLastRun")
-    last_run_id: JsonValue = Field(default=None, alias="lastRunId")
-    lifecycle_run_id: JsonValue = Field(default=None, alias="lifecycleRunId")
-    resume_after_restart: JsonValue = Field(default=None, alias="resumeAfterRestart")
-    main_restart_recovery: JsonValue = Field(default=None, alias="mainRestartRecovery")
-
-    @field_validator("last_run_id")
-    @classmethod
-    def _engine_last_run(cls, run_id: JsonValue) -> JsonValue:
-        return engine_run_id(run_id) if isinstance(run_id, str) else run_id
+    status: _Text | None = None
+    aborted_last_run: StrictBool | None = Field(default=None, alias="abortedLastRun")
+    last_run_id: _EngineRunId | None = Field(default=None, alias="lastRunId")
+    lifecycle_run_id: _IsThere = Field(default=False, alias="lifecycleRunId")
+    resume_after_restart: _IsThere = Field(default=False, alias="resumeAfterRestart")
+    main_restart_recovery: _IsThere = Field(default=False, alias="mainRestartRecovery")
 
     @property
     def at_rest(self) -> bool:
@@ -145,9 +148,7 @@ class SessionEntry(BaseModel):
         Before a restarted gateway finishes its startup resume step the entry still shows the pre-restart state: a
         killed run keeps ``lifecycleRunId``, a stopped one keeps its ``resumeAfterRestart`` marker.
         """
-        return (
-            self.lifecycle_run_id is None and self.resume_after_restart is None and self.main_restart_recovery is None
-        )
+        return not (self.lifecycle_run_id or self.resume_after_restart or self.main_restart_recovery)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,19 +172,10 @@ class SuccessfulRecovery:
     event_id: str
 
 
-def _event(plain: str | None, compressed: bytes | None) -> SessionEvent | None:
+def _event(payload: str | bytes) -> SessionEvent | None:
     try:
-        payload = (
-            plain
-            if plain is not None
-            else (
-                zstd.ZstdDecompressor().decompress(compressed, max_length=MAX_EVENT_BYTES + 1)
-                if compressed is not None
-                else b""
-            )
-        )
-        return SessionEvent.model_validate_json(payload) if len(payload) <= MAX_EVENT_BYTES else None
-    except ValidationError, zstd.ZstdError:
+        return SessionEvent.model_validate_json(payload)
+    except ValidationError:
         return None
 
 
@@ -193,15 +185,15 @@ def read_entry(db: sqlite3.Connection, session_key: str) -> tuple[str, SessionEn
     ``None`` when a table is missing or the entry is absent, duplicated, oversized or malformed.
     """
     tables = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_nodes', 'transcript_events')"
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('session_nodes', 'transcript_events') LIMIT 3"
     ).fetchall()
     if len(tables) != 2:
         return None
     nodes = _nodes.validate_python(
         db.execute(
             "SELECT current_session_id, entry_json FROM session_nodes "
-            "WHERE session_key = ? AND length(entry_json) <= ? LIMIT 2",
-            (session_key, MAX_ENTRY_CHARS),
+            "WHERE session_key = ? AND octet_length(current_session_id) <= 512 AND octet_length(entry_json) <= ? LIMIT 2",
+            (session_key, MAX_ENTRY_BYTES),
         ).fetchall()
     )
     if len(nodes) != 1:
@@ -214,20 +206,16 @@ def read_entry(db: sqlite3.Connection, session_key: str) -> tuple[str, SessionEn
 
 
 def read_events(db: sqlite3.Connection, session_id: str) -> tuple[SessionEvent | None, ...]:
-    """The newest ``MAX_RECOVERY_EVENTS`` events of one transcript, as ``GuestSession.events`` holds them.
+    """The newest events of one transcript, as ``GuestSession.events`` holds them.
 
-    Callers anchor every rule on an event inside this window, so a run older than the window is never judged on a partial
-    transcript.
+    They are ``MAX_RECOVERY_EVENTS`` at most, and fewer when `StoredEvents` has no room for all. Callers anchor every rule
+    on an event inside this window, so a run older than the window is never judged on a partial transcript.
     """
-    rows = _rows.validate_python(
-        db.execute(
-            "SELECT seq, CASE WHEN length(event_json) <= ? THEN event_json END, "
-            "CASE WHEN length(event_zstd) <= ? THEN event_zstd END FROM transcript_events "
-            "WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
-            (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_id, MAX_RECOVERY_EVENTS),
-        ).fetchall()
-    )
-    return tuple(_event(plain, compressed) for _, plain, compressed in reversed(rows))
+    keys = db.execute(
+        "SELECT ?, seq FROM transcript_events WHERE session_id = ? AND typeof(seq) = 'integer' ORDER BY seq DESC LIMIT ?",
+        (session_id, session_id, MAX_RECOVERY_EVENTS),
+    ).fetchall()
+    return tuple(_event(payload) for _, _, payload in StoredEvents(db).read(keys))[::-1]
 
 
 def _final_reply(session: GuestSession, run_id: str) -> SessionEvent | None:
@@ -274,12 +262,7 @@ def successful_recovery(db: sqlite3.Connection, session_key: str, message_id: UU
             return None
         session_id, entry = found
         resumed = entry.last_run_id
-        if (
-            entry.status != "done"
-            or entry.aborted_last_run is not False
-            or not entry.at_rest
-            or not isinstance(resumed, str)
-        ):
+        if entry.status != "done" or entry.aborted_last_run is not False or not entry.at_rest or resumed is None:
             return None
         session = GuestSession(entry, read_events(db, session_id))
     except ValidationError:

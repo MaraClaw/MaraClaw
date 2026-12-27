@@ -358,6 +358,14 @@ class S3StorageBackend(S3CopyBackend):
         return results
 
     @override
+    async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
+        """One file is asked for by its own key: listing its folder takes a request per 1000 objects in it."""
+        if len(versions) != 1:
+            return await super().gone_among(versions)
+        key = versions[0].key
+        return frozenset() if await self.exists(key) else frozenset({key})
+
+    @override
     async def stat(self, key: str) -> StorageEntry:
         version = await self.get_version(key)
         if not version.exists:

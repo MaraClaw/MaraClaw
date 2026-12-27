@@ -19,8 +19,7 @@ from app.services.openclaw_recovered_inputs import READ_SECONDS, GuestSession, r
 from app.services.openclaw_run_ids import message_run_ids
 from app.services.openclaw_transcript import _deadline_handler
 
-_names = TypeAdapter(list[tuple[str]])
-_pending = TypeAdapter(list[tuple[str, str | None, str | None]])
+_columns = TypeAdapter(list[tuple[int, str, str, int, str | None, int]])
 
 
 class Interruption(StrEnum):
@@ -29,24 +28,18 @@ class Interruption(StrEnum):
 
 
 def _cancelled_before_start(db: sqlite3.Connection, session_key: str, message_id: UUID) -> bool:
-    columns = _names.validate_python(
-        db.execute("SELECT name FROM pragma_table_info('session_pending_inputs')").fetchall()
-    )
+    columns = _columns.validate_python(db.execute("PRAGMA table_info(session_pending_inputs)").fetchall())
     # Agent schema 42 (2026.11.13) records no end cause, so a cancelled row there does not say why.
-    if ("end_cause",) not in columns:
+    if not any(name == "end_cause" for _, name, *_ in columns):
         return False
-    rows = [
-        row
-        for run_id in message_run_ids(message_id)
-        for row in _pending.validate_python(
-            db.execute(
-                "SELECT state, end_cause, consumed_event_id FROM session_pending_inputs "
-                "WHERE session_key = ? AND run_id = ? AND idempotency_key = ? LIMIT 2",
-                (session_key, run_id, f"{run_id}:user"),
-            ).fetchall()
-        )
-    ]
-    return len(rows) == 1 and rows[0] == ("cancelled", "restart-unrecoverable", None)
+    stopped: list[object] = []
+    for run_id in message_run_ids(message_id):
+        stopped += db.execute(
+            "SELECT state = 'cancelled' AND end_cause = 'restart-unrecoverable' AND consumed_event_id IS NULL "
+            "FROM session_pending_inputs WHERE session_key = ? AND run_id = ? AND idempotency_key = ? LIMIT 2",
+            (session_key, run_id, f"{run_id}:user"),
+        ).fetchall()
+    return stopped == [(1,)]
 
 
 def _killed_while_running(db: sqlite3.Connection, session_key: str, run_id: str) -> bool:

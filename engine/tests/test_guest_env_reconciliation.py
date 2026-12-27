@@ -1,6 +1,5 @@
 """Starts reconcile missing managed variables without replacing current or unverified guests."""
 
-import errno
 import hashlib
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path, PurePosixPath
@@ -27,9 +26,13 @@ from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
 from app.services.guest_identity import AGENT_LABEL
+from app.services.openclaw_update_floor import state_version
 from app.services.storage_runtime.base import StorageEntry
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_mirror import ReconcileReport
+from host_disk_fakes import FLOOR, fake_disk
+from openclaw_update_fakes import write_state_db
+from test_guest_folder_copies import docker_cli
 from test_guest_start_replay import env, ready_guest
 from test_guest_start_safety import Docker
 
@@ -210,7 +213,7 @@ async def test_a_start_brings_back_what_the_guest_moved_into_its_container(
     (directory / "state").symlink_to("/home/node/state")
 
     def copy(
-        _client: object, container: str, agent_dir: Path, path: PurePosixPath, **_options: bool
+        _client: object, container: str, agent_dir: Path, path: PurePosixPath, **_options: object
     ) -> Sequence[PurePosixPath]:
         assert docker.removed == docker.runs == []
         assert (container, agent_dir, path) == ("old", directory, PurePosixPath("state"))
@@ -381,39 +384,63 @@ async def test_a_resumed_guest_gets_back_the_token_its_gateway_runs_with(
     assert (token.read_text(encoding="utf-8"), token.lstat().st_mode & 0o777) == (TOKEN, 0o600)
 
 
-async def test_a_container_stays_while_the_disk_has_no_room_for_a_folder_in_it(
-    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def moved_state(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[AgentManager, Docker, AgentRecord, Path]:
+    """A guest that its next start replaces, with its state in its container and a link to it; that container's files."""
     manager, docker, agent = stopped_guest
     del docker.guests["old"].config.env[-2]
-    directory = manager._agent_dir(agent.id)
+    directory, container = manager._agent_dir(agent.id), tmp_path / "container"
+    write_state_db(container / "home/node", "2026.11.13")
     (directory / "state").symlink_to("/home/node/state")
+    monkeypatch.setattr(docker, "docker_cmd", docker_cli(tmp_path, container, directory), raising=False)
+    _ = fake_disk(monkeypatch, free=2**40)
+    return manager, docker, agent, container
 
-    room = False
 
-    def copy(*_args: object, last: bool) -> Sequence[PurePosixPath]:
-        if room:
-            (directory / "state").unlink()
-            (directory / "state").mkdir()
-            _ = (directory / "state/note").write_text("history", encoding="utf-8")
-            return ()
-        if last:
-            raise OSError(errno.ENOSPC, "Host disk headroom is short")
-        return (PurePosixPath("state"),)
+@pytest.mark.parametrize("why", ["no-room", "no-docker"])
+async def test_a_container_stays_while_a_folder_in_it_cannot_be_copied(
+    moved_state: tuple[AgentManager, Docker, AgentRecord, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    why: str,
+) -> None:
+    manager, docker, agent, _container = moved_state
+    directory = manager._agent_dir(agent.id)
 
-    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", copy)
-
-    with pytest.raises(GuestStartPreflightError) as failed:
-        _ = await manager.start_container(agent)
+    with monkeypatch.context() as broken:
+        if why == "no-room":
+            _ = fake_disk(broken, free=FLOOR + 10)
+        else:
+            broken.setattr(docker, "docker_cmd", [str(tmp_path / "no-such-cli")])
+        with pytest.raises(GuestStartPreflightError) as failed:
+            _ = await manager.start_container(agent)
 
     assert failed.value.code == "runtime_failed"  # which is tried again, unlike a wrong configuration
     assert (agent.status, agent.container_id) == (AgentStatus.ERROR, None)
     assert (list(docker.guests), docker.removed, docker.runs) == (["old"], [], [])
+    assert (directory / "state").readlink() == Path("/home/node/state")
 
-    room = True
     assert await manager.start_container(agent) == "created-1"
     assert docker.removed == ["old"]
-    assert (directory / "state/note").read_text(encoding="utf-8") == "history"
+    assert state_version(directory) == (2026, 11, 13)
+
+
+async def test_a_folder_that_never_fits_does_not_stop_every_start_and_leaves_the_agent_its_history(
+    moved_state: tuple[AgentManager, Docker, AgentRecord, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent, container = moved_state
+    monkeypatch.setattr(guest_folder_copies, "_MOST_BYTES", 256 * 1024)
+    _ = (container / "home/node/state/a-lot").write_bytes(bytes(512 * 1024))
+
+    assert await manager.start_container(agent) == "created-1"
+
+    directory = manager._agent_dir(agent.id)
+    assert (agent.status, docker.removed) == (AgentStatus.RUNNING, ["old"])
+    assert not (directory / "state").is_symlink()
+    assert not (directory / "state/a-lot").exists()
+    assert state_version(directory) == (2026, 11, 13)
 
 
 @pytest.mark.parametrize("container", ["resumed", "recreated", "gone"])
@@ -440,23 +467,16 @@ async def test_a_start_puts_the_folders_of_the_engine_back(
         seen.append((directory / "state/openclaw.sqlite").is_file())
 
     monkeypatch.setattr(guest_start, "_require_state_floor", floor)
-    asked: list[PurePosixPath] = []
-
-    def fail(*given: object, last: bool) -> Sequence[PurePosixPath]:
-        path = given[-1]
-        assert isinstance(path, PurePosixPath)
-        if last:
-            assert container == "recreated"
-        asked.append(path)
-        return [path]
-
-    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", fail)
+    # Docker finds nothing there: a container does not have the other agent's folder.
+    monkeypatch.setattr(docker, "docker_cmd", docker_cli(tmp_path, tmp_path / "container", directory), raising=False)
+    _ = fake_disk(monkeypatch, free=2**40)
 
     assert await manager.start_container(agent) == ("old" if container == "resumed" else "created-1")
 
-    assert set(asked) == (set() if container == "gone" else {PurePosixPath("workspace")})
+    asked = (tmp_path / "calls").read_text(encoding="utf-8").split() if (tmp_path / "calls").exists() else []
+    assert asked == ([] if container == "gone" else ["old:/home/node/custom-state/workspace/."])
     assert (directory / "state/openclaw.sqlite").is_file()
     assert not (directory / "state").is_symlink()
-    assert (directory / "workspace").is_symlink() is (container == "resumed")
+    assert not (directory / "workspace").is_symlink()
     assert list(outside.iterdir()) == []
     assert seen == ([True] if container == "gone" else [])

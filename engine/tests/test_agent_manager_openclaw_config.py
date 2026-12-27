@@ -2,13 +2,14 @@ import json
 import sqlite3
 import sys
 import uuid
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
 from types import SimpleNamespace
-from typing import Any, override
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -36,7 +37,7 @@ from app.services.guest_identity import (
     oauth_doctor_container_name,
 )
 from app.services.guest_limits import GuestLimits
-from app.services.storage_runtime import guest_sqlite
+from app.services.storage_runtime.guest_sqlite import GuestDatabase
 from app.services.tavily.tokens import parse_proxy_token
 from guest_config_fakes import (
     HAND_OFF_FILES,
@@ -44,6 +45,7 @@ from guest_config_fakes import (
     STALE_XAI,
     STATE_DATABASE,
     auth_store_row,
+    guards,
     import_hand_off,
     store_profiles,
     stored_profiles,
@@ -862,23 +864,23 @@ def test_stored_profiles_are_edited_under_a_write_lock_no_other_writer_can_take(
     assert contenders == ["database is locked"]
 
 
-def test_the_edit_of_the_stored_profiles_distrusts_the_guests_schema(tmp_path, monkeypatch) -> None:
+def test_the_edit_of_the_stored_profiles_runs_no_function_of_the_guests_schema(tmp_path, monkeypatch) -> None:
     # Given a store, and a spy on the connection the edit opens.
     write_auth_store(tmp_path, {"version": 1, "profiles": {"xai:default": STALE_XAI}})
-    seen: list[int] = []
+    seen: list[tuple[bool, bool]] = []
+    connect = GuestDatabase.connect
 
-    class Spy(sqlite3.Connection):
-        @override
-        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-            if sql.startswith("SELECT"):
-                seen.append(int(super().execute("PRAGMA trusted_schema").fetchone()[0]))
-            return super().execute(sql, parameters)
+    @contextmanager
+    def spy(database: GuestDatabase, **options: Any) -> Generator[sqlite3.Connection]:
+        with connect(database, **options) as db:
+            seen.append(guards(db))
+            yield db
 
-    monkeypatch.setattr(guest_sqlite, "_Connection", Spy)
+    monkeypatch.setattr(GuestDatabase, "connect", spy)
     # When the stored profiles are edited.
     AgentManager._edit_stored_profiles(tmp_path, lambda _profiles: False)
-    # Then the schema was not trusted for either read: the check that the table exists, and the row.
-    assert seen == [0, 0]
+    # Then its one connection runs no function, and may write.
+    assert seen == [(True, False)]
 
 
 _CURRENT_XAI = {"type": "oauth", "provider": "xai", "access": ROW_ACCESS}
