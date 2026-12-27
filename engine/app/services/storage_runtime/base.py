@@ -528,6 +528,13 @@ class StorageBackend:
             for version in versions
         }
 
+    async def listed_file(self, key: str) -> StorageVersion | None:
+        """The file at ``key`` as a listing of its folder reports it, or None when none shows a file there.
+
+        This default lists the folder. A backend that can ask for one name overrides it.
+        """
+        return (await listed_files(self, [key])).get(key)
+
     async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
         """The keys that hold no file now: what a ``delete_batch_if_match`` that raised had already deleted."""
         keys = [version.key for version in versions]

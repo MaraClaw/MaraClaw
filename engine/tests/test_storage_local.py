@@ -29,6 +29,7 @@ from app.services.storage_runtime.base import (
     StorageReadLimitExceededError,
     StorageVersion,
     WriteCondition,
+    listed_files,
     walk_order,
 )
 from app.services.storage_runtime.bounded import BoundedReader
@@ -924,6 +925,27 @@ async def test_local_write_rewrites_an_existing_file_in_place(tmp_path: Path):
     after = target.stat()
     assert target.read_bytes() == b"short"
     assert (after.st_ino, S_IMODE(after.st_mode)) == (before.st_ino, 0o600)
+
+
+async def test_local_one_file_is_reported_as_the_listing_of_its_folder_reports_it(linked_root: Path):
+    # Given
+    folder = linked_root / "A"
+    _ = (folder / "report.md").write_bytes(b"report")
+    (folder / ".gitkeep").touch()
+    (folder / "deep").mkdir()
+    os.mkfifo(folder / "pipe")
+    backend = LocalStorageBackend(str(linked_root))
+    found: dict[str, bool] = {}
+    # When
+    for name in ("report.md", "pipe", ".gitkeep", "deep", "leak.txt", "up", "REPORT.md", "nowhere", "report.md/x"):
+        key = f"A/{name}"
+        one = await backend.listed_file(key)
+        assert one == (await listed_files(backend, [key])).get(key)
+        found[name] = one is not None
+    # Then
+    assert [name for name, listed in found.items() if listed] == ["report.md", "pipe"]
+    with pytest.raises(StorageLinkRefusedError):
+        _ = await backend.listed_file("A/up/secret.txt")
 
 
 async def test_local_remove_empty_directory_removes_only_an_empty_directory(tmp_path: Path):
