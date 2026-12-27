@@ -55,8 +55,8 @@ class StorageVersion:
     """What a key held when it was read or listed.
 
     Two fields are a fallback's: ``legacy_version`` is the legacy side's copy of a file the primary holds, as
-    ``get_move_source`` pins it. ``legacy_only`` marks a file the legacy side alone held, as ``list_dir``
-    and ``get_move_source`` report it.
+    ``get_move_source`` pins it. ``legacy_only`` marks a file the legacy side alone held, as ``list_dir``,
+    ``get_move_source`` and ``try_delete`` report it.
     """
 
     key: str
@@ -114,6 +114,14 @@ class ConditionalWriteResult:
             and self.current_version is not None
             and not self.current_version.exists
         )
+
+
+@dataclass(frozen=True, slots=True)
+class StoppedDelete:
+    """A delete that raised ``error``, and the file as ``gone_among`` takes it to say whether it was deleted."""
+
+    error: Exception
+    version: StorageVersion
 
 
 def deleted_result(key: str) -> ConditionalWriteResult:
@@ -523,6 +531,19 @@ class StorageBackend:
             return ConditionalWriteResult(ok=True, current_version=current)
         await self.delete(key)
         return deleted_result(current.key)
+
+    async def try_delete(
+        self, key: str, *, condition: WriteCondition | None = None
+    ) -> ConditionalWriteResult | StoppedDelete:
+        """``delete_if_match`` for a caller that records what an interrupted delete did: its failure is returned.
+
+        Only a fallback has more to say than the key. It knows which side held the file from what it asks before it
+        sends the delete; when that question fails, nothing was sent, and the failure is raised.
+        """
+        try:
+            return await self.delete_if_match(key, condition=condition)
+        except Exception as error:
+            return StoppedDelete(error, StorageVersion(key=key, exists=True, is_dir=False))
 
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
         """Delete each key only while it still holds its listed version; one result per key, keyed by storage key.

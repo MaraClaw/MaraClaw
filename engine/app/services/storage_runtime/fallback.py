@@ -14,6 +14,7 @@ from app.services.storage_runtime.base import (
     CopyRequest,
     DownloadedObject,
     MaterializedFile,
+    StoppedDelete,
     StorageBackend,
     StorageConditionalRaceError,
     StorageEntry,
@@ -254,9 +255,21 @@ class FallbackStorageBackend(StorageBackend):
 
     @override
     async def delete_if_match(self, key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
-        if self.promote:
-            await self._promote_file(key)
-        elif await self._local_only(key):
+        return await self._delete(key, condition, stored=await self._primary_serves(key))
+
+    @override
+    async def try_delete(
+        self, key: str, *, condition: WriteCondition | None = None
+    ) -> ConditionalWriteResult | StoppedDelete:
+        stored = await self._primary_serves(key)
+        try:
+            return await self._delete(key, condition, stored=stored)
+        except Exception as error:
+            return StoppedDelete(error, StorageVersion(key=key, exists=True, is_dir=False, legacy_only=not stored))
+
+    async def _delete(self, key: str, condition: WriteCondition | None, *, stored: bool) -> ConditionalWriteResult:
+        """Delete the key on both sides; ``stored`` says whether the primary holds it."""
+        if not stored and not self.promote and await self.fallback.is_file(key):
             return await super().delete_if_match(key, condition=condition)
         copy = await self.fallback.listed_file(key)
         result = await self.primary.delete_if_match(key, condition=condition)
