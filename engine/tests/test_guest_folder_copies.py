@@ -24,6 +24,7 @@ from pywhales import DockerClient
 from app.config import get_settings
 from app.services import guest_folder_copies
 from app.services.docker_capacity import run_docker
+from app.services.guest_environment import AGENT_DB
 from app.services.guest_folder_copies import ContainerFate, bring_back_folders, put_back_with_container
 from app.services.guest_folders import put_back_guest_folders
 from app.services.openclaw_update_docker import UpgradeDocker
@@ -686,6 +687,97 @@ def keep(folder: Path, content: dict[str, str]) -> None:
             _ = (folder / name).write_text(text)
 
 
+# What the guest left in its own folder, what it has in its container, and what has to be there afterwards.
+CHAINS: dict[str, tuple[dict[str, str], dict[str, str], dict[str, str]]] = {
+    "a-second-link": (
+        {"state": "->state2", "state2": "->/opt/st"},
+        {"opt/st/note": "history"},
+        {"state/note": "history", "state2": "/opt/st"},
+    ),
+    "through-another-folder": (
+        {"workspace": "->/opt/ws", "state": "->workspace/st"},
+        {"opt/ws/st/note": "history", "opt/ws/report": "mine"},
+        {"state/note": "history", "workspace/report": "mine"},
+    ),
+    "through-a-link-in-another-folder": (
+        {"workspace": "->/opt/ws", "state": "->workspace/st"},
+        {"opt/ws/st": "->../st", "opt/st/note": "history", "opt/ws/report": "mine"},
+        {"state/note": "history", "workspace/report": "mine", "workspace/st": "../st"},
+    ),
+    "beside-another-folder": (
+        {"workspace": "->/opt/ws", "state": "->workspace/../st", "st/note": "not this one"},
+        {"opt/st/note": "history", "opt/ws/report": "mine"},
+        {"state/note": "history", "st/note": "not this one", "workspace/report": "mine"},
+    ),
+    "from-a-folder-that-comes-back": (
+        {"agents": "->/opt/ag"},
+        {"opt/ag/main": "->../m", "opt/m/agent": "->deeper/a", "opt/m/deeper/a/note": "messages", "opt/ag/b": "mine"},
+        {"agents/main/agent/note": "messages", "agents/b": "mine"},
+    ),
+    "from-a-folder-it-moved-in-its-own": (
+        {"agents": "->a/b/ag", "a/b/ag/main": "->../../../../m", "a/b/ag/note": "mine"},
+        {"home/node/m/note": "messages"},
+        {"agents/main/note": "messages", "agents/note": "mine"},
+    ),
+    "both-the-same-folder": (
+        {"agents": "->/opt/all", "state": "->agents"},
+        {"opt/all/openclaw.sqlite": "history", "opt/all/main/note": "messages"},
+        {
+            "agents/main/note": "messages",
+            "agents/openclaw.sqlite": "history",
+            "state/main/note": "messages",
+            "state/openclaw.sqlite": "history",
+        },
+    ),
+    "both-the-same-folder-in-another": (
+        {"workspace": "->/opt/ws", "agents": "->/opt/ws/all", "state": "->workspace/all"},
+        {"opt/ws/all/openclaw.sqlite": "history", "opt/ws/report": "mine"},
+        {"agents/openclaw.sqlite": "history", "state/openclaw.sqlite": "history", "workspace/report": "mine"},
+    ),
+    "through-a-link-to-the-folder-above": (
+        {"agents/main": "->.", "agents/agent": "->/opt/a", "agents/note": "mine"},
+        {"opt/a/openclaw-agent.sqlite": "messages"},
+        {AGENT_DB: "messages", "agents/agent": "/opt/a", "agents/note": "mine"},
+    ),
+    "through-a-folder-the-engine-clears-away": (
+        {"workspace": "->nothing", MARKER: "->/opt/box", "state": f"->{MARKER}/st"},
+        {"opt/box/st/note": "history"},
+        {"state/note": "history"},
+    ),
+    "into-the-container-and-back": (
+        {"state": "->/opt/back", "kept/note": "history"},
+        {"opt/back": "->/home/node/custom-state/kept"},
+        {"state/note": "history", "kept/note": "history"},
+    ),
+}
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+@pytest.mark.parametrize("chain", CHAINS)
+async def test_a_folder_behind_more_than_one_link_comes_back(
+    client: DockerClient, container: Path, mine: Path, fate: ContainerFate, chain: str
+):
+    here, there, back = CHAINS[chain]
+    keep(mine, here)
+    keep(container, there)
+
+    await start_or_upgrade(client, mine, fate)
+
+    assert tree(mine) == back
+
+
+async def test_a_folder_that_came_back_in_another_is_moved_and_not_copied_again(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path
+):
+    keep(mine, {"workspace": "->/opt/ws", "state": "->workspace/st"})
+    keep(container, {"opt/ws/st/note": "history"})
+
+    await put_back_with_container(client, "stopped", mine)
+
+    assert tree(mine) == {"state/note": "history"}
+    assert (tmp_path / "calls").read_text().split() == ["stopped:/home/node/custom-state/workspace/."]
+
+
 async def test_a_folder_stays_while_docker_fails_to_copy_the_one_before_it(
     client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -808,6 +900,26 @@ async def test_a_failure_of_docker_is_not_taken_for_nothing_by_a_name_in_it(
         await remove(client, mine)
 
     assert tree(mine) == {"state": link}
+
+
+async def test_a_fault_of_the_host_that_hides_a_link_keeps_the_container(
+    client: DockerClient, container: Path, mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The container would go next, and nobody would know that the folder was in it."""
+    _ = move_out(container, mine, "state", {"note": "history"})
+
+    def fails(*_: object, **__: object) -> str:
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "readlink", fails)
+        with pytest.raises(OSError):
+            await remove(client, mine)
+        assert names(mine) == ["state"]
+
+    await remove(client, mine)
+
+    assert tree(mine) == {"state/note": "history"}
 
 
 def ask_once(monkeypatch: pytest.MonkeyPatch) -> None:

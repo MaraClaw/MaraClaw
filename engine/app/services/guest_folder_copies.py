@@ -29,7 +29,7 @@ from app.records.organization_plan import OrganizationWorkspaceDiskBytes
 from app.services.docker_capacity import run_docker
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_environment import GUEST_STATE_PATH
-from app.services.guest_folders import point_link, put_back_guest_folders
+from app.services.guest_folders import OWN_FOLDERS, Copied, follow, point_link, put_back_guest_folders
 from app.services.guest_probe import ProbeChild
 from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.storage_runtime.channel_files import _enter_parent
@@ -230,6 +230,55 @@ def _unpack(archive: IO[bytes], asked: str, folder: Path, room: Reservation, end
             os.symlink(target, path.name, dir_fd=_enter_parent(stack, folder, path, create=False))
 
 
+def _place(agent_dir: Path, copied: Copied, path: PurePosixPath) -> PurePosixPath | None:
+    """Where ``path`` belongs in the copy of the folder it lies in, by the links that lead around in there.
+
+    None when its own folder did not come, or not from there: it is in the agent's folder already, or comes back after
+    this one.
+    """
+    folder = follow(agent_dir, path.parent, copied).folder
+    return folder / path.name if folder is not None and folder.parts[:1] == (copied.name,) else None
+
+
+def _keep_ways(agent_dir: Path, copied: Copied) -> None:
+    """Have a link lead to each of the engine's folders that only the container has once ``copied`` is in its place.
+
+    One that belongs into ``copied`` gets that link there. Whatever ends the work after this, the next try finds the way.
+    """
+    for path in map(PurePosixPath, OWN_FOLDERS):
+        way = follow(agent_dir, path, copied)
+        if way.folder not in (None, PurePosixPath(copied.name)):  # the copy itself is only there once
+            continue
+        if not path.is_relative_to(copied.path):
+            if way.outside is not None and way.links > 1:  # one of them can be that at ``copied.path``
+                point_link(agent_dir, path, str(way.outside))
+        elif way.outside is not None:
+            place = _place(agent_dir, copied, path)
+            if place is not None and not (agent_dir / place).is_file(follow_symlinks=False):
+                point_link(agent_dir, place, str(copied.source / path.relative_to(copied.path)))
+
+
+def _copy_folder(
+    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath, name: str
+) -> Copied | None:
+    """Copy the folder that the link at ``path`` leads to out of ``container``, to ``name`` in the agent's folder.
+
+    None when it leads to no folder.
+    """
+    source = follow(agent_dir, path).outside
+    if source is None:  # it did when it was asked before, so the host hid something then
+        raise OSError("The link does not lead into the container")
+    asked = f"{GUEST_STATE_PATH}/{path}"
+    # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
+    with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
+        if not _copy_out(client, f"{container}:{asked}/.", archive, room):
+            return None
+        _unpack(archive, asked, agent_dir / name, room, monotonic() + _COPY_SECONDS)
+    copied = Copied(path, name, source)
+    _keep_ways(agent_dir, copied)
+    return copied
+
+
 def _lead_to(agent_dir: Path, path: PurePosixPath, name: str) -> None:
     """Make the link at ``path`` lead to ``name`` in the agent's folder, in one step."""
     point_link(agent_dir, path, f"{GUEST_STATE_PATH}/{name}")
@@ -246,18 +295,8 @@ def _name_for(path: PurePosixPath) -> str:
     return f".maraclaw-displaced-{uuid4().hex}-{'-'.join(path.parts).lstrip('.')}"
 
 
-def _bring_back(client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath) -> None:
-    """Copy what the link at ``path`` leads to into the agent's folder and lead the link there, or to nothing."""
-    name, asked = _name_for(path), f"{GUEST_STATE_PATH}/{path}"
-    # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
-    with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
-        if _copy_out(client, f"{container}:{asked}/.", archive, room):
-            try:
-                _unpack(archive, asked, agent_dir / name, room, monotonic() + _COPY_SECONDS)
-            except BaseException:
-                _discard(agent_dir, name)
-                raise
-        _lead_to(agent_dir, path, name)
+def _log_failure(agent_dir: Path, path: PurePosixPath, exc: BaseException) -> None:
+    logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
 
 
 def bring_back_folder(
@@ -276,10 +315,17 @@ def bring_back_folder(
     logged. Answers what `put_back_guest_folders` does afterwards: a folder that came back can hold a link of the same
     kind. Blocks for Docker: run it on the Docker lane.
     """
+    name, copied = _name_for(path), None
     try:
-        _bring_back(client, container, agent_dir, path)
+        try:
+            copied = _copy_folder(client, container, agent_dir, path, name)
+            _lead_to(agent_dir, path, name)
+        except BaseException:
+            copied = None
+            _discard(agent_dir, name)
+            raise
     except _FAILURES as exc:
-        logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
+        _log_failure(agent_dir, path, exc)
         if fate is ContainerFate.PARKED and not isinstance(exc, _WholeContainerError):
             raise
         if fate is ContainerFate.REMOVED and (
@@ -287,7 +333,7 @@ def bring_back_folder(
         ):
             raise
     raises = fate is not ContainerFate.RESUMED
-    return put_back_guest_folders(agent_dir, container_kept=True, raises=raises)
+    return put_back_guest_folders(agent_dir, container_kept=True, copied=copied, raises=raises)
 
 
 async def bring_back_folders(
