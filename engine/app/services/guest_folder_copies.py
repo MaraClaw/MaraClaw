@@ -149,16 +149,19 @@ def _bring_back(client: DockerClient, container: str, agent_dir: Path, path: Pur
 
 
 def bring_back_folder(
-    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath
+    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath, *, last: bool = False
 ) -> Sequence[PurePosixPath]:
     """Copy the folder that the link at ``path`` leads to back from the stopped ``container``.
 
-    One that cannot be copied is logged and keeps its link. Answers what `put_back_guest_folders` does afterwards: a
-    folder that came back can hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
+    One that cannot be copied is logged and keeps its link. When the container goes after this (``last``), a full disk
+    raises `OSError` with ``ENOSPC`` instead, since there may be room later. Answers what `put_back_guest_folders` does
+    afterwards: a folder that came back can hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
     """
     try:
         _bring_back(client, container, agent_dir, path)
     except (ClientNotFoundError, OSError, tarfile.TarError, ValueError, OverflowError) as exc:
+        if last and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise
         logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
     return put_back_guest_folders(agent_dir, container_kept=True)
 
@@ -173,7 +176,11 @@ async def bring_back_folders(
         links = await bring_back(path)
 
 
-async def put_back_with_container(client: DockerClient, container: str, agent_dir: Path) -> None:
-    """`put_back_guest_folders` for a guest whose stopped ``container`` still exists, with the folders it keeps in it."""
+async def put_back_with_container(client: DockerClient, container: str, agent_dir: Path, *, last: bool = False) -> None:
+    """`put_back_guest_folders` for a guest whose stopped ``container`` still exists, with the folders it keeps in it.
+
+    ``last`` says that the container goes after this (see `bring_back_folder`).
+    """
     links = await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, agent_dir, container_kept=True))
-    await bring_back_folders(lambda path: run_docker(bring_back_folder, client, container, agent_dir, path), links)
+    copy = partial(bring_back_folder, client, container, agent_dir, last=last)
+    await bring_back_folders(partial(run_docker, copy), links)

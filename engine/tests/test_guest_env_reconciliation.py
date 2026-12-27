@@ -208,7 +208,9 @@ async def test_a_start_brings_back_what_the_guest_moved_into_its_container(
     directory = manager._agent_dir(agent.id)
     (directory / "state").symlink_to("/home/node/state")
 
-    def copy(_client: object, container: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+    def copy(
+        _client: object, container: str, agent_dir: Path, path: PurePosixPath, **_options: bool
+    ) -> Sequence[PurePosixPath]:
         assert docker.removed == docker.runs == []
         assert (container, agent_dir, path) == ("old", directory, PurePosixPath("state"))
         (directory / "state").unlink()
@@ -404,7 +406,11 @@ async def test_a_start_puts_the_folders_of_the_engine_back(
     monkeypatch.setattr(guest_start, "_require_state_floor", floor)
     asked: list[PurePosixPath] = []
 
-    def fail(_client: object, _container: str, _agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+    def fail(*given: object, last: bool) -> Sequence[PurePosixPath]:
+        path = given[-1]
+        assert isinstance(path, PurePosixPath)
+        if last:
+            assert container == "recreated"
         asked.append(path)
         return [path]
 
