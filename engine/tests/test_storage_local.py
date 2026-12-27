@@ -13,6 +13,7 @@ from pathlib import Path
 from stat import S_IMODE
 from threading import Event, get_ident
 from typing import BinaryIO, override
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -662,6 +663,8 @@ LOCAL_OPERATIONS = (
     "delete",
     "delete_tree",
     "remove_empty_directory",
+    "move_empty_directory",
+    "move_empty_directory_to",
     "stat",
     "get_version",
     "get_version_bounded",
@@ -680,6 +683,11 @@ async def run_local_operation(backend: LocalStorageBackend, operation: str, key:
             return await getattr(backend, operation)(key, 1024)
         case "write_bytes" | "create_bytes_if_absent":
             return await getattr(backend, operation)(key, b"overwritten")
+        case "move_empty_directory":
+            return await backend.move_empty_directory(key, "A/elsewhere")
+        case "move_empty_directory_to":
+            (backend.root / "A" / "empty").mkdir(exist_ok=True)
+            return await backend.move_empty_directory("A/empty", key)
         case "materialize":
             handle = await backend.materialize(key)
             handle.close()
@@ -722,6 +730,7 @@ MISSING_ANSWERS: dict[str, object] = {
     "delete": None,
     "delete_tree": None,
     "remove_empty_directory": None,
+    "move_empty_directory": True,
     "open_local_file": None,
 }
 
@@ -729,7 +738,11 @@ MISSING_ANSWERS: dict[str, object] = {
 @pytest.mark.parametrize("key", ["A/nowhere.txt", "A/nowhere/deeper.txt"])
 @pytest.mark.parametrize(
     "operation",
-    [operation for operation in LOCAL_OPERATIONS if operation not in {"write_bytes", "create_bytes_if_absent"}],
+    [
+        operation
+        for operation in LOCAL_OPERATIONS
+        if operation not in {"write_bytes", "create_bytes_if_absent", "move_empty_directory_to"}
+    ],
 )
 async def test_local_storage_reports_missing_paths_as_missing(
     linked_root: Path, temp_root: Path, operation: str, key: str
@@ -749,7 +762,19 @@ async def test_local_storage_reports_missing_paths_as_missing(
     assert temp_files(temp_root) == []
 
 
-@pytest.mark.parametrize("operation", ["read_bytes", "write_bytes", "get_version", "stat", "list_dir", "delete_tree"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "read_bytes",
+        "write_bytes",
+        "get_version",
+        "stat",
+        "list_dir",
+        "delete_tree",
+        "move_empty_directory",
+        "move_empty_directory_to",
+    ],
+)
 async def test_local_storage_refuses_a_directory_swapped_for_a_link_during_the_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ):
@@ -780,6 +805,121 @@ async def test_local_storage_refuses_a_directory_swapped_for_a_link_during_the_c
     assert [path.name for path in (root / "B").iterdir()] == ["a.txt"]
     assert (root / "B" / "a.txt").read_bytes() == b"other agent"
     assert (root / "A" / "moved" / "a.txt").read_bytes() == b"inside"
+
+
+async def test_local_move_empty_directory_leaves_one_that_holds_more_than_a_placeholder(linked_root: Path):
+    # Given
+    folder = linked_root / "A"
+    for name in ("empty", "kept", "full", "linked", "unsayable", "folders/deep", "taken"):
+        (folder / name).mkdir(parents=True)
+    _ = (folder / "kept/.gitkeep").write_bytes(b"why")
+    _ = (folder / "full/keep.md").write_bytes(b"keep")
+    (folder / "linked/.gitkeep").symlink_to("../../B/secret.txt")
+    _ = (folder / "unsayable/..\\up").write_bytes(b"the only copy")
+    _ = (folder / "file.md").write_bytes(b"file")
+    backend = LocalStorageBackend(str(linked_root))
+    # When
+    moved: dict[str, bool] = {}
+    for name in ("empty", "kept", "full", "linked", "unsayable", "folders", "file.md", "missing", "file.md/x"):
+        moved[name] = await backend.move_empty_directory(f"A/{name}", f"A/to/{name}")
+    onto = await backend.move_empty_directory("A/taken", "A/to/empty")
+    (folder / "own/folder").mkdir(parents=True)
+    (folder / "own/.gitkeep").touch()
+    kept = {
+        name: await backend.move_empty_directory(f"A/{name}", f"A/to/{name}", keep=["folder"])
+        for name in ("own", "full", "linked", "unsayable", "folders")
+    }
+    whole_storage = await backend.move_empty_directory("", "A/to/root")
+    # Then
+    assert [name for name, gone in moved.items() if gone] == ["empty", "kept", "missing", "file.md/x"]
+    assert (onto, whole_storage) == (True, False)
+    assert [name for name, made in kept.items() if made] == ["own"]
+    assert (folder / "own/.gitkeep").exists()
+    assert sorted(str(path.relative_to(folder / "to")) for path in (folder / "to").rglob("*")) == [
+        "empty",
+        "kept",
+        "kept/.gitkeep",
+        "own",
+    ]
+    assert (folder / "to/kept/.gitkeep").read_bytes() == b"why"
+    assert (folder / "full/keep.md").read_bytes() == b"keep"
+    assert (folder / "linked/.gitkeep").is_symlink()
+    assert (folder / "unsayable/..\\up").read_bytes() == b"the only copy"
+    with pytest.raises(NotADirectoryError):
+        _ = await backend.move_empty_directory("A/folders/deep", "A/file.md")
+    assert (folder / "folders/deep").is_dir()
+
+
+async def test_local_move_empty_directory_moves_one_the_guest_removes_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given
+    folder = tmp_path / "A" / "kept"
+    folder.mkdir(parents=True)
+    (folder / ".gitkeep").touch()
+    link = os.link
+
+    def remove_first(source: str, target: str, *, src_dir_fd: int, dst_dir_fd: int, follow_symlinks: bool) -> None:
+        shutil.rmtree(folder)
+        link(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "link", remove_first)
+    # When
+    moved = await LocalStorageBackend(str(tmp_path)).move_empty_directory("A/kept", "A/to")
+    # Then
+    assert moved is True
+    assert [path.name for path in (tmp_path / "A").iterdir()] == ["to"]
+
+
+async def test_local_move_empty_directory_never_replaces_a_placeholder(tmp_path: Path):
+    # Given
+    for name in ("from", "to"):
+        (tmp_path / "A" / name).mkdir(parents=True)
+        _ = (tmp_path / "A" / name / ".gitkeep").write_text(name)
+    # When
+    moved = await LocalStorageBackend(str(tmp_path)).move_empty_directory("A/from", "A/to")
+    # Then
+    assert moved is False
+    assert [(tmp_path / "A" / name / ".gitkeep").read_text() for name in ("from", "to")] == ["from", "to"]
+
+
+async def test_a_directory_the_guest_renames_to_the_destination_keeps_its_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both sides are then one directory, whose `.gitkeep` is the only one."""
+    folder = tmp_path / "A"
+    (folder / "from").mkdir(parents=True)
+    _ = (folder / "from/.gitkeep").write_text("kept")
+    open_directory = local_create.open_directory
+
+    def rename_first(parent: int, name: str, *, create: bool = False) -> int:
+        if create and name == "to":
+            _ = (folder / "from").rename(folder / "to")
+        return open_directory(parent, name, create=create)
+
+    monkeypatch.setattr(local_create, "open_directory", rename_first)
+
+    assert not await LocalStorageBackend(str(tmp_path)).move_empty_directory("A/from", "A/to")
+    assert (folder / "to/.gitkeep").read_text() == "kept"
+
+
+async def test_local_move_empty_directory_goes_on_where_an_earlier_move_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: the guest had taken the right to remove the placeholder at the source away
+    (tmp_path / "A" / "from").mkdir(parents=True)
+    _ = (tmp_path / "A" / "from" / ".gitkeep").write_text("kept")
+    backend = LocalStorageBackend(str(tmp_path))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", Mock(side_effect=PermissionError))
+        with pytest.raises(PermissionError):
+            _ = await backend.move_empty_directory("A/from", "A/to")
+    # When
+    moved = await backend.move_empty_directory("A/from", "A/to")
+    # Then
+    assert moved is True
+    assert [path.name for path in (tmp_path / "A").iterdir()] == ["to"]
+    assert (tmp_path / "A" / "to" / ".gitkeep").read_text() == "kept"
 
 
 async def test_local_materialize_hands_out_an_owned_copy_and_leaves_the_file(tmp_path: Path, temp_root: Path):

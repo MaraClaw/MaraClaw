@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final, override
@@ -462,6 +462,18 @@ class StorageBackend:
         With ``unlisted`` its links and its ``.gitkeep``, which no listing shows, go with it.
         """
         del key, unlisted
+
+    async def move_empty_directory(
+        self, key: str, destination_key: str, *, keep: Collection[str] | None = None
+    ) -> bool:
+        """Make the directory at ``key`` at ``destination_key`` and remove it, unless it holds more than a ``.gitkeep``.
+
+        The ``.gitkeep`` goes along. False says that something stays at ``key``. With ``keep`` the directory itself
+        stays, and is only made at the destination; it may then hold the directories of these names too. Stores without
+        real directories have nothing to move, so of a fallback each side is asked by itself.
+        """
+        del key, destination_key, keep
+        return True
 
     async def stat(self, key: str) -> StorageEntry:
         raise NotImplementedError

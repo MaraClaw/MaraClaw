@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -50,6 +50,7 @@ from app.services.storage_runtime.local_contained import (
 from app.services.storage_runtime.local_create import (
     delete_contained_entry,
     delete_contained_tree,
+    move_empty_contained_directory,
     publish_complete_file,
     remove_empty_contained_directory,
     write_contained_file,
@@ -142,6 +143,17 @@ class LocalStorageBackend(StorageBackend):
     @override
     async def remove_empty_directory(self, key: str, *, unlisted: bool = False) -> None:
         await self._in_thread(partial(remove_empty_contained_directory, unlisted=unlisted), key, abandon=False)
+
+    @override
+    async def move_empty_directory(
+        self, key: str, destination_key: str, *, keep: Collection[str] | None = None
+    ) -> bool:
+        destination = normalize_storage_key(destination_key)
+        return await self._in_thread(
+            lambda root, relative: move_empty_contained_directory(root, relative, destination, keep=keep),
+            key,
+            abandon=False,
+        )
 
     @override
     async def stat(self, key: str) -> StorageEntry:
