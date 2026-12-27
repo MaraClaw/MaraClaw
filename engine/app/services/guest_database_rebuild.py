@@ -166,7 +166,10 @@ def has_login(db: sqlite3.Connection, rules: LoginRules) -> bool:
 
 
 def split_schema(entries: Iterable[Entry]) -> tuple[Entries, Entries, Entries]:
-    """The tables, the virtual tables, and the indexes, views and triggers of a schema."""
+    """The tables, the virtual tables, and the indexes, views and triggers of a schema.
+
+    By what the SQL makes, as SQLite does: the guest can write any type into an entry.
+    """
     tables: Entries = []
     virtual: Entries = []
     others: Entries = []
@@ -178,6 +181,8 @@ def split_schema(entries: Iterable[Entry]) -> tuple[Entries, Entries, Entries]:
                 virtual.append((name, sql))
             case ["CREATE", "INDEX" | "UNIQUE" | "VIEW" | "TRIGGER"]:
                 others.append((table, sql))
+            case ["CREATE", "TABLE"]:
+                tables.append((name, sql))
             case _ if kind == "table":
                 tables.append((name, sql))
             case _:
