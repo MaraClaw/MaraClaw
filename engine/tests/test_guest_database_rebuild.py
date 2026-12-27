@@ -746,6 +746,67 @@ def scrub_copies(root: Path) -> None:
 
 
 @pytest.mark.parametrize("damaged", [True, False])
+def test_a_database_loses_the_copies_of_a_secret_whichever_way_it_is_scrubbed(guest: Path, damaged: bool) -> None:
+    database = guest / STATE_DATABASE
+    servers = {"pool": {"url": "https://pool.example"}, "mine": {"url": "https://mine.example"}}
+    _ = (guest / "openclaw.json").write_text(json.dumps({"mcp": {"servers": servers}}), encoding="utf-8")
+    pool, mine = (
+        f"{name}-{sha256(f'{name}\0{server["url"]}'.encode()).hexdigest()[:16]}" for name, server in servers.items()
+    )
+    plant(
+        database,
+        "INSERT INTO config_machine_state VALUES ('authProfiles.state', '{}', 1), ('AUTHPROFILES.more', '{}', 1)",
+        "CREATE TABLE mcp_oauth_stores(store_key TEXT PRIMARY KEY, store_json TEXT) STRICT",
+        "INSERT INTO mcp_oauth_stores VALUES (':POOL', '{}'), (':POOL-r-1', '{}'), (':MINE', '{}')",
+        "CREATE TABLE secret_store_entries(name TEXT PRIMARY KEY, value TEXT) STRICT",
+        "INSERT INTO secret_store_entries VALUES ('mine', 'my own'), ('copy', ':KEY')",
+        "CREATE TABLE plain(id INTEGER PRIMARY KEY, a, b BLOB, c AS (length(a)) STORED)",
+        "INSERT INTO plain(id, a, b) VALUES (1, ':COPY', CAST(x'00' || ':KEY' || x'ff' AS BLOB)), (2, 7, NULL)",
+        "CREATE TABLE pairs(a TEXT, b INTEGER, PRIMARY KEY (a, b)) STRICT, WITHOUT ROWID",
+        "INSERT INTO pairs VALUES (':KEY', 1), (':LOGIN', 1), (':LOGIN', 2), ('other', 1)",
+        "INSERT INTO messages VALUES (9001, 'an armadillo with :KEY')",
+        "CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', content_rowid='id')",
+        "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')",
+        "CREATE VIRTUAL TABLE own_fts USING fts5(content, n UNINDEXED)",
+        "INSERT INTO own_fts VALUES ('an armadillo with :LOGIN', 1), (':KEY', 2), ('an armadillo', 3)",
+        "DELETE FROM own_fts WHERE n = 2",
+        # What a module the engine lacks keeps in its tables is copied, and cannot be asked for.
+        "CREATE TABLE vectors_rows(a)",
+        "INSERT INTO vectors_rows VALUES (':KEY'), ('kept')",
+        (
+            "INSERT INTO sqlite_master VALUES ('table', 'vectors', 'vectors', 0,"
+            " 'CREATE VIRTUAL TABLE vectors USING vec0(x)')"
+        ),
+        POOL=pool,
+        MINE=mine,
+        COPY=f'{{"a": "{KEY}", "b": "{LOGIN}"}}',
+    )
+    before = database.stat().st_ino
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    assert (database.stat().st_ino == before) is not damaged
+    assert rows(database, "SELECT state_key FROM config_machine_state") == [("update.checkState",)]
+    assert rows(database, "SELECT store_key FROM mcp_oauth_stores") == [(mine,)]
+    assert rows(database, "SELECT * FROM secret_store_entries ORDER BY name") == [("copy", MARKER), ("mine", "my own")]
+    text = f'{{"a": "{MARKER}", "b": "{MARKER}"}}'
+    blob = b"\x00" + MARKER.encode() + b"\xff"
+    assert rows(database, "SELECT * FROM plain") == [(1, text, blob, len(text)), (2, 7, None, 1)]
+    assert rows(database, "SELECT * FROM pairs") == [(MARKER, 1), (MARKER, 2), ("other", 1)]
+    assert rows(database, "SELECT * FROM messages") == [*MESSAGES, (9001, f"an armadillo with {MARKER}")]
+    assert rows(database, "SELECT a FROM vectors_rows") == [(MARKER,), ("kept",)]
+    assert rows(database, "SELECT n FROM own_fts WHERE own_fts MATCH 'armadillo'") == [(1,), (3,)]
+    assert rows(database, "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'armadillo'") == [(9001,)]
+    assert rows(database, "SELECT sql FROM sqlite_master WHERE name = 'vectors'") == [
+        ("CREATE VIRTUAL TABLE vectors USING vec0(x)",)
+    ]
+    for index in ("messages_fts", "own_fts"):
+        change(database, "INSERT INTO TABLE(TABLE) VALUES ('integrity-check')".replace("TABLE", index))
+
+
+@pytest.mark.parametrize("damaged", [True, False])
 @pytest.mark.parametrize(
     "using",
     [
@@ -1239,6 +1300,33 @@ def test_a_table_that_takes_all_memory_does_not_hide_a_copy(
     assert rows(database, "SELECT * FROM messages") == [*MESSAGES, (9001, MARKER)]
 
 
+@pytest.mark.parametrize("damaged", [True, False])
+def test_an_index_that_allows_a_text_once_stays_when_two_texts_become_one(guest: Path, damaged: bool) -> None:
+    # OpenClaw names such an index when it writes, and could not write without it.
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "CREATE TABLE seen(id INTEGER PRIMARY KEY, content TEXT)",
+        "CREATE UNIQUE INDEX once ON seen(content)",
+        "CREATE INDEX by_id ON seen(id, content)",
+        "INSERT INTO seen VALUES (1, ':KEY'), (2, 'other'), (3, ':LOGIN')",
+        "CREATE VIRTUAL TABLE seen_fts USING fts5(content, content='seen', content_rowid='id')",
+        "INSERT INTO seen_fts(seen_fts) VALUES ('rebuild')",
+    )
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT content FROM seen ORDER BY content") == [(MARKER,), ("other",)]
+    change(database, "INSERT INTO seen(content) VALUES ('other') ON CONFLICT(content) DO UPDATE SET id = 9")
+    assert rows(database, "SELECT id FROM seen WHERE content = 'other'") == [(9,)]
+    assert rows(database, "SELECT name FROM sqlite_master WHERE name IN ('once', 'by_id') ORDER BY name") == [
+        ("by_id",),
+        ("once",),
+    ]
+
+
 def test_a_secret_in_the_schema_goes_as_well(guest: Path) -> None:
     database = guest / STATE_DATABASE
     plant(
@@ -1254,6 +1342,17 @@ def test_a_secret_in_the_schema_goes_as_well(guest: Path) -> None:
 
     assert rows(database, "SELECT * FROM labelled") == [(1, "kept"), (2, None)]
     assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
+def test_a_name_that_a_guest_calls_a_secret_stays_in_the_schema(guest: Path) -> None:
+    # Else the table would have another name than OpenClaw has for it.
+    database = guest / STATE_DATABASE
+    change(database, "CREATE TABLE a_table_of_openclaw(a)", "INSERT INTO a_table_of_openclaw VALUES ('kept')")
+    _ = (guest / "openclaw.json").write_text(json.dumps({"env": {"A": "a_table_of_openclaw"}}), encoding="utf-8")
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT * FROM a_table_of_openclaw") == [("kept",)]
 
 
 @pytest.mark.parametrize("damaged", [True, False])

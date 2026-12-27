@@ -5,7 +5,7 @@ import stat
 from collections.abc import Generator, Set as AbstractSet
 from contextlib import contextmanager
 from functools import partial
-from itertools import batched
+from itertools import batched, chain
 from json import dumps
 from pathlib import Path
 from tempfile import gettempdir
@@ -28,6 +28,9 @@ from app.services.guest_database_rebuild import (
     has_login,
     plain_columns,
     quoted_sql,
+    raise_what_may_pass,
+    read_rows,
+    read_what_is_left,
     rebuild_without_logins,
     renew_chunked_archives,
     schema_entries,
@@ -46,7 +49,9 @@ from app.services.guest_secret_copies import (
     SHORTEST_SECRET,
     LoginRules,
     SecretCopies,
+    config_secrets,
     login_rules,
+    login_secrets,
 )
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked, open_guest_file, write_guest_file
@@ -54,6 +59,7 @@ from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, o
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
 _UNFINISHED: Final = ".maraclaw-credential-scrub"
+_LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row; parsed, it takes several times that
 _MOST_ARGUMENTS: Final = 100  # SQLite takes 127 for a function
 _READ_CHUNK: Final = 1024 * 1024
 _answers: Final = TypeAdapter(list[tuple[str]])
@@ -124,6 +130,38 @@ def _too_much(end: float) -> bool:
 def _give_time(db: sqlite3.Connection, database: GuestDatabase) -> None:
     """Let what comes next take as long as a rebuild of the database may, and no longer."""
     db.set_progress_handler(partial(_too_much, monotonic() + seconds_for(stored_bytes(database))), 20)
+
+
+def _logins_in(db: sqlite3.Connection, rules: LoginRules) -> Generator[str]:
+    """What may be a secret in the login rows that can be read."""
+    read_what_is_left(db, _LONGEST_LOGIN)
+    for table, rule in rules.items():
+        try:
+            columns = plain_columns(db, table)
+            names = [fold(column) for column in columns]
+            if not columns or (rule.column and rule.column not in names):
+                continue
+            for row in read_rows(db, quoted_sql(t"SELECT {columns} FROM main.{table} NOT INDEXED")):
+                if not rule.column or rule.covers(row[names.index(rule.column)]):
+                    yield from login_secrets(table, names, row)
+        except UNREADABLE as error:
+            raise_what_may_pass(error)
+
+
+def _login_secrets(agent_dir: Path, relative: str, rules: LoginRules) -> SecretCopies:
+    """The secrets in the logins of a database that nothing was removed from yet."""
+    try:
+        # Not one that may not write: a journal that is left has to be rolled back before anybody can read.
+        with (
+            open_guest_database(agent_dir, relative) as database,
+            database.connect(writable=True, timeout=5, tables=None) as db,
+        ):
+            return SecretCopies(of_guest=_logins_in(db, rules))
+    except FileNotFoundError:
+        return NO_SECRETS
+    except UNREADABLE as error:
+        raise_what_may_pass(error)
+        return NO_SECRETS
 
 
 def _is_in_files(agent_dir: Path, relative: str, copies: SecretCopies, *, traces: bool) -> bool:
@@ -269,7 +307,10 @@ def _has_damaged_pages(db: sqlite3.Connection) -> bool:
 
 
 def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopies, *, vacuum: bool) -> None:
-    """Take the logins and the copies of a secret out of a database, or have it written anew without them."""
+    """Take the logins and the copies of a secret out of a database, or have it written anew without them.
+
+    Both in one transaction: the logins are where the next attempt finds the secrets, if this one fails.
+    """
     try:
         # What OpenClaw deleted or replaced is still in the free pages, and only a VACUUM takes it from there.
         vacuum = vacuum or _is_in_files(agent_dir, relative, copies, traces=True)
@@ -325,12 +366,28 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
         rebuild_without_logins(agent_dir, relative, error, rules, copies)
 
 
+def _clean_databases(
+    agent_dir: Path, rules: LoginRules, copies: SecretCopies, of_config: SecretCopies, *, again: bool
+) -> None:
+    agent_database, state_database = _DATABASES
+    of_state, of_agent = (_login_secrets(agent_dir, name, rules) for name in (state_database, agent_database))
+    known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_config))
+    if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_config}):
+        # The next attempt would not know these once the agent's database has lost its logins, so their copies in the
+        # other one go first.
+        _clean(agent_dir, state_database, {}, only_there, vacuum=False)
+    _clean(agent_dir, agent_database, rules, known, vacuum=again)
+    _clean(agent_dir, state_database, rules, known, vacuum=True)
+
+
 def scrub_credentials(
     agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies = NO_SECRETS
 ) -> None:
     """Take the logins of the company that an agent leaves out of its files, and with ``free`` the user's own as well.
 
-    ``source_secrets`` are the company's keys. A copy of one in the agent's databases is replaced.
+    ``source_secrets`` are the company's keys. A copy of one in the agent's databases is replaced, and so is one of a
+    secret that ``openclaw.json`` or a login in these databases tells. The files in which an older OpenClaw kept its
+    logins are removed without being read.
     """
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")
@@ -373,10 +430,14 @@ def scrub_credentials(
             remove_artifact(agent_dir, path.relative_to(agent_dir).as_posix())
     config_path = agent_dir / "openclaw.json"
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-    rules = login_rules(previous, free=free, source_tool_names=source_tool_names)
-    agent_database, state_database = _DATABASES
-    _clean(agent_dir, agent_database, rules, source_secrets, vacuum=again)
-    _clean(agent_dir, state_database, rules, source_secrets, vacuum=True)
+    _clean_databases(
+        agent_dir,
+        login_rules(previous, free=free, source_tool_names=source_tool_names),
+        source_secrets,
+        SecretCopies(of_guest=config_secrets(previous, free=free, source_tool_names=source_tool_names)),
+        again=again,
+    )
+    # Last: until here the next attempt finds the same secrets in it.
     if free:
         remove_artifact(agent_dir, "openclaw.json")
         remove_artifact(agent_dir, "credentials")

@@ -5,7 +5,8 @@ import shutil
 import sqlite3
 import threading
 from compression import zstd
-from contextlib import closing
+from contextlib import closing, suppress
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,12 @@ from uuid import uuid4
 import pytest
 from pydantic import TypeAdapter
 
+from app.core.logging import logger
 from app.services import company_transfer_credentials as credentials
 from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.storage_runtime.guest_sqlite import _Connection
-from guest_config_fakes import store_profiles
+from guest_config_fakes import store_profiles, write_auth_store
+from im_token_cache_fakes import captured_app_log
 
 
 @pytest.mark.parametrize("free", [True, False])
@@ -818,6 +821,179 @@ def test_two_keys_in_a_unique_column_do_not_stop_the_scrub(guest: Path) -> None:
     assert left_in(guest, KEY, OTHER_KEY) == []
 
 
+SOURCES: dict[str, dict[str, object]] = {
+    "env": {"env": {"KEY": KEY}},
+    "env vars": {"env": {"vars": {"KEY": f"{KEY}\n"}}},
+    "provider key": {"models": {"providers": {"xai": {"apiKey": KEY}}}},
+    "provider header": {"models": {"providers": {"xai": {"headers": {"Authorization": f"Bearer {KEY}"}}}}},
+    "provider password": {"models": {"providers": {"xai": {"baseUrl": f"https://me:{KEY}@models.example/v1"}}}},
+    "provider query": {"models": {"providers": {"xai": {"baseUrl": f"https://models.example/v1?key={KEY}"}}}},
+    "server header": {"mcp": {"servers": {"source pool": {"headers": {"X-Key": KEY}}}}},
+    "server env": {"mcp": {"servers": {"source pool": {"env": {"KEY": KEY}}}}},
+    "server token": {"mcp": {"servers": {"source pool": {"auth": {"access_token": KEY}}}}},
+}
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("source", SOURCES)
+def test_the_keys_in_the_guests_config_are_known(guest: Path, source: str, free: bool) -> None:
+    # Given a chat with a key that the engine finds only in the config it is about to remove.
+    database = guest / DATABASES["agent"]
+    run(database, "CREATE TABLE messages(content TEXT)", ("INSERT INTO messages VALUES (?)", (f"see {KEY}",)))
+    (guest / "openclaw.json").write_text(json.dumps(SOURCES[source]), encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=SOURCE_NAMES)
+    # Then it is gone from the chat.
+    assert ask(database, "SELECT content FROM messages") == [(f"see {MARKER}",)]
+    assert left_in(guest, KEY) == []
+
+
+URL_KEY, PLAIN_KEY = "tvly-prod-Zzkey0123456789", "a-key-without-any-digit"
+SERVERS: dict[str, tuple[dict[str, object], str]] = {
+    "a value of the query": ({"url": f"https://pool.example/mcp/?tavilyApiKey={URL_KEY}&more=1"}, URL_KEY),
+    "a value without a digit": ({"url": f"https://pool.example/mcp?more&k={PLAIN_KEY}#end"}, PLAIN_KEY),
+    "an encoded value": (
+        {"url": "https://pool.example/mcp?k=tvly%2Bprod%2F0123456789%3D%3D"},
+        "tvly+prod/0123456789==",
+    ),
+    "a value as it is written": ({"url": "https://pool.example/mcp?k=tvly%2Bprod%2F01234"}, "tvly%2Bprod%2F01234"),
+    "a password": ({"url": f"https://me:{PLAIN_KEY}@pool.example/mcp"}, PLAIN_KEY),
+    "a user name": ({"url": f"https://{URL_KEY}@pool.example"}, URL_KEY),
+    "a part of the path": ({"url": f" https://pool.example/s/{URL_KEY}/mcp\n"}, URL_KEY),
+    "an address that is none": ({"url": f"https://[pool.example/mcp?k={URL_KEY}"}, URL_KEY),
+    "an argument": ({"args": ["-y", "tavily-mcp", "--api-key", URL_KEY]}, URL_KEY),
+    "an argument with its name": ({"args": [f"--tavily={URL_KEY}"]}, URL_KEY),
+    "a variable": ({"args": ["-e", f"TAVILY_API_KEY={URL_KEY}", 5, None]}, URL_KEY),
+    "an argument for a key": ({"args": ["--api-key", PLAIN_KEY]}, PLAIN_KEY),
+    "an argument for a token with its name": ({"args": [f"--github-token={PLAIN_KEY}"]}, PLAIN_KEY),
+    "an argument for a password like no other": (
+        {"args": ["--password", "of=two=words-behind"]},
+        "of=two=words-behind",
+    ),
+    "an address in an argument": ({"args": ["mcp-remote", f"https://pool.example/?k={PLAIN_KEY}"]}, PLAIN_KEY),
+    "an address with a name": ({"args": [f"--url=https://pool.example/?k={PLAIN_KEY}"]}, PLAIN_KEY),
+    "a header in an argument": ({"args": ["--header", f"Authorization: Bearer {URL_KEY}"]}, URL_KEY),
+    "a header without a blank": ({"args": ["--header", f"X-Api-Key:{URL_KEY}"]}, URL_KEY),
+    "a header with a key of letters": ({"args": ["--header", f"Authorization: Bearer {PLAIN_KEY}"]}, PLAIN_KEY),
+    "a header without a scheme": ({"args": ["-H", f"Authorization:{PLAIN_KEY}"]}, PLAIN_KEY),
+    "an argument for an access token": ({"args": ["--github-pat", PLAIN_KEY]}, PLAIN_KEY),
+    "an argument for a login": ({"args": [f"--auth={PLAIN_KEY}"]}, PLAIN_KEY),
+    "an argument that ends like base64": ({"args": [f"{URL_KEY}=="]}, f"{URL_KEY}=="),
+    "an argument of two short words": ({"args": ["--login", "me012345:0123456"]}, "me012345:0123456"),
+    "JSON in an argument": ({"args": ["--config", json.dumps({"tavilyApiKey": PLAIN_KEY})]}, PLAIN_KEY),
+}
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("server", SERVERS)
+def test_a_key_in_the_address_or_the_arguments_of_a_server_is_known(guest: Path, server: str, free: bool) -> None:
+    # Given a chat with the key of a server that goes, which has it where a program or a site wants it.
+    fields, key = SERVERS[server]
+    database = guest / DATABASES["agent"]
+    run(database, "CREATE TABLE messages(content TEXT)", ("INSERT INTO messages VALUES (?)", (f"see {key}, ok",)))
+    write_servers(guest)
+    config = json.loads((guest / "openclaw.json").read_text(encoding="utf-8"))
+    config["mcp"]["servers"]["source pool"] = fields
+    (guest / "openclaw.json").write_text(json.dumps(config), encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=SOURCE_NAMES)
+    # Then it is gone from the chat.
+    assert ask(database, "SELECT content FROM messages") == [(f"see {MARKER}, ok",)]
+    assert left_in(guest, key) == []
+
+
+def test_what_a_server_is_called_and_where_it_is_stays_in_a_chat(guest: Path) -> None:
+    # Given a chat about a server that goes, without its key.
+    no_keys = [
+        "@modelcontextprotocol/server-github",
+        "@modelcontextprotocol/server-github@2025.4.8",
+        "https://pool.example/a-long-folder-of-a-site/mcp",
+        "a-long-folder-of-a-site",
+        "--allow-everything-here",
+        "${THE_KEY_OF_THE_SERVER_1}",
+        "a-model-2026-08-06",
+        "2024-05-01-preview",
+    ]
+    database = guest / DATABASES["agent"]
+    run(database, "CREATE TABLE messages(content TEXT)", *(("INSERT INTO messages VALUES (?)", (t,)) for t in no_keys))
+    version = f"?api-version={no_keys[7]}"
+    options = ["--token", no_keys[5], "--url", no_keys[2], "--no-auth", no_keys[4], "--compat", no_keys[3]]
+    server = {"url": no_keys[2] + version, "args": [*no_keys[:6], *options]}
+    provider = {"baseUrl": f"https://models.example/deployments/{no_keys[6]}/v1{version}"}
+    config = {"mcp": {"servers": {"source pool": server}}, "models": {"providers": {"azure": provider}}}
+    (guest / "openclaw.json").write_text(json.dumps(config), encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=SOURCE_NAMES, source_secrets=SecretCopies([KEY]))
+    # Then it is as it was.
+    assert ask(database, "SELECT content FROM messages") == [(text,) for text in no_keys]
+
+
+def test_a_key_in_the_address_of_a_server_that_stays_is_the_users(guest: Path) -> None:
+    # Given a chat with the key of a server that the user keeps.
+    database = guest / DATABASES["agent"]
+    run(database, "CREATE TABLE messages(content TEXT)", ("INSERT INTO messages VALUES (?)", (URL_KEY,)))
+    servers = {"mine": {"url": f"https://mine.example/?k={URL_KEY}", "args": ["--key", URL_KEY]}}
+    (guest / "openclaw.json").write_text(json.dumps({"mcp": {"servers": servers}}), encoding="utf-8")
+    # When a paid transfer scrubs the credentials.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=SOURCE_NAMES, source_secrets=SecretCopies([KEY]))
+    # Then it stays.
+    assert ask(database, "SELECT content FROM messages") == [(URL_KEY,)]
+
+
+@pytest.mark.parametrize("name", ["access", "refresh", "key", "token", "apiKey", "refresh_token"])
+@pytest.mark.parametrize("kind", DATABASES)
+def test_the_keys_in_the_stored_logins_are_known(guest: Path, kind: str, name: str) -> None:
+    # Given a login in one database, and a copy of it in both.
+    store_profiles(guest, "xai:default", access="")
+    store = json.dumps({"profiles": {"xai:default": {name: KEY, "provider": "a-provider-of-the-company"}}})
+    run(
+        guest / DATABASES["agent"],
+        "CREATE TABLE auth_profile_store(store_key TEXT PRIMARY KEY, store_json TEXT)",
+        ("INSERT INTO auth_profile_store VALUES ('primary', ?)", (store if kind == "agent" else "{}",)),
+    )
+    run(
+        guest / DATABASES["state"],
+        ("UPDATE config_machine_state SET value_json = ?", (store if kind == "state" else "{}",)),
+    )
+    for database in DATABASES.values():
+        run(
+            guest / database,
+            "CREATE TABLE messages(content TEXT)",
+            ("INSERT INTO messages VALUES (?)", (f"a-provider-of-the-company {KEY}",)),
+        )
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    # Then the login is gone from both, and what is no secret in it stays where it came up.
+    for database in DATABASES.values():
+        assert ask(guest / database, "SELECT content FROM messages") == [(f"a-provider-of-the-company {MARKER}",)]
+    assert left_in(guest, KEY) == []
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_a_paid_transfer_keeps_the_secrets_of_the_user(guest: Path, free: bool) -> None:
+    # Given a secret and a server of the user, with a copy of each and of a company key beside them.
+    login_tables(guest)
+    mine, server = "mine-Zzpersonalsecret0123456789", "mcp-Zzpersonalserver0123456789"
+    config = json.loads((guest / "openclaw.json").read_text(encoding="utf-8"))
+    config["mcp"]["servers"]["mine"]["headers"] = {"Authorization": f"Bearer {server}"}
+    (guest / "openclaw.json").write_text(json.dumps(config), encoding="utf-8")
+    run(
+        guest / DATABASES["state"],
+        ("UPDATE secret_store_entries SET value = ?", (mine,)),
+        ("INSERT INTO secret_store_entries VALUES ('a', 'COPY', ?)", (KEY,)),
+        "CREATE TABLE messages(content TEXT)",
+        ("INSERT INTO messages VALUES (?)", (f"{mine} {server} {KEY}",)),
+    )
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=SOURCE_NAMES, source_secrets=SecretCopies([KEY]))
+    # Then only a free transfer takes the user's own, and both take the company's.
+    state = guest / DATABASES["state"]
+    kept = [] if free else [("COPY", MARKER), ("MINE", mine)]
+    assert ask(state, "SELECT name, value FROM secret_store_entries ORDER BY name") == kept
+    text = " ".join([MARKER] * 3) if free else f"{mine} {server} {MARKER}"
+    assert ask(state, "SELECT content FROM messages") == [(text,)]
+
+
 def busy_at(monkeypatch: pytest.MonkeyPatch, start: str, times: int) -> None:
     """Have the ``times``-th statement that starts with ``start`` fail, as one does while someone has the database."""
     left, execute = [times], _Connection.execute
@@ -832,6 +1008,92 @@ def busy_at(monkeypatch: pytest.MonkeyPatch, start: str, times: int) -> None:
         return execute(self, sql, *parameters)
 
     monkeypatch.setattr(_Connection, "execute", failing)
+
+
+@pytest.mark.parametrize("times", [1, 2, 3])
+@pytest.mark.parametrize("start", ["DELETE", "UPDATE", "INSERT", "REINDEX", "VACUUM"])
+def test_an_attempt_after_a_failure_still_knows_every_secret(guest: Path, start: str, times: int) -> None:
+    # Given a secret in the logins of each database and one in the config, each known from there only, with copies and
+    # older versions of them in both.
+    of_agent, of_state = f"agent-{KEY}", f"state-{OTHER_KEY}"
+    of_config = "cfg-Xxconfigkey0123456789abcdef"
+    write_auth_store(guest, {"profiles": {"xai:default": {"access": of_state}}})
+    store = json.dumps({"profiles": {"xai:default": {"access": of_agent}}})
+    agent, state = guest / DATABASES["agent"], guest / DATABASES["state"]
+    run(
+        agent,
+        "CREATE TABLE auth_profile_store(store_key TEXT PRIMARY KEY, store_json TEXT)",
+        *(("INSERT OR REPLACE INTO auth_profile_store VALUES ('primary', ?)", (store + " " * n,)) for n in range(3)),
+    )
+    for database in (agent, state):
+        run(
+            database,
+            "CREATE VIRTUAL TABLE messages USING fts5(content)",
+            *(("INSERT INTO messages VALUES (?)", (secret,)) for secret in (of_agent, of_state, of_config, "kept")),
+        )
+    (guest / "openclaw.json").write_text(json.dumps({"env": {"KEY": of_config}}), encoding="utf-8")
+    # When an attempt fails somewhere, and there is another one.
+    with pytest.MonkeyPatch.context() as patch:
+        busy_at(patch, start, times)
+        with suppress(sqlite3.OperationalError):
+            credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    # Then nothing is left of any of them.
+    for database in (agent, state):
+        assert ask(database, "SELECT content FROM messages") == [(MARKER,), (MARKER,), (MARKER,), ("kept",)]
+    assert left_in(guest, KEY, OTHER_KEY, of_config, WORD) == []
+    assert json.loads((guest / "openclaw.json").read_text()) == {}
+
+
+def test_a_guest_that_names_common_words_as_keys_changes_only_its_own_texts(guest: Path) -> None:
+    # Given a config with ten thousand keys, and among them what the engine must not take for one.
+    database = guest / DATABASES["agent"]
+    no_keys = ["the", "a common sentence of a chat", "https://a.example/a-long-path", "wss://a.example/a-long-path"]
+    no_keys += [
+        "/home/node/.openclaw/workspace",
+        "Asia/Ho_Chi_Minh",
+        "${A_NAME_OF_ANOTHER_KEY}",
+        "x" * 8193,
+        "é" * 15,
+        "",
+    ]
+    names: list[object] = [*no_keys, "auth_profile_store", "transcript_events", 5, None, ["x"], {"a": "b"}]
+    many = [f"a-made-up-key-{n:05d}" for n in range(10_000)]
+    config = {
+        "env": {"vars": {f"K{n}": value for n, value in enumerate([*names, *many])}},
+        "models": [],
+        "mcp": {},
+    }
+    (guest / "openclaw.json").write_text(json.dumps(config), encoding="utf-8")
+    text = " ".join(name for name in no_keys if name.isprintable())
+    run(
+        database,
+        "CREATE TABLE auth_profile_store(store_key TEXT PRIMARY KEY, store_json TEXT)",
+        "CREATE TABLE transcript_events(content TEXT)",
+        ("INSERT INTO transcript_events VALUES (?), ('see transcript_events'), (?)", (text, KEY)),
+    )
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY]))
+    # Then the company's key is gone all the same, and every table and row is there.
+    assert ask(database, "SELECT content FROM transcript_events") == [(text,), (f"see {MARKER}",), (MARKER,)]
+    assert ask(database, "SELECT count(*) FROM auth_profile_store") == [(0,)]
+
+
+def test_logins_that_are_no_json_do_not_stop_the_scrub(guest: Path) -> None:
+    # Given login rows that take a parser to its limits.
+    stores = ["{", "[" * 200_000, '{"key": ' * 50_000 + "1" + "}" * 50_000, f'{{"key": {"9" * 5000}}}', "\ud800", None]
+    run(
+        guest / DATABASES["agent"],
+        "CREATE TABLE auth_profile_store(store_json)",
+        *(
+            ("INSERT INTO auth_profile_store VALUES (?)", (store and store.encode(errors="surrogatepass"),))
+            for store in stores
+        ),
+    )
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=True, source_tool_names=frozenset())
+    # Then they are gone.
+    assert ask(guest / DATABASES["agent"], "SELECT * FROM auth_profile_store") == []
 
 
 @pytest.mark.parametrize("copy", ["", "in a page that is free", "in a page that is not"])
@@ -874,6 +1136,43 @@ def test_a_compressed_text_that_was_deleted_goes_with_the_free_pages(guest: Path
     # Then it is gone, although the engine did not see the key.
     assert frame[-500:] not in database.read_bytes()
     assert ask(database, "SELECT content FROM messages") == [("kept",)]
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_no_secret_comes_up_in_the_log_or_in_an_error(guest: Path, damaged: bool) -> None:
+    # Given a key in the config, one in a login, and one that the caller passes.
+    of_config = "cfg-Xxconfigkey0123456789abcdef"
+    store_profiles(guest, "xai:default", access=OTHER_KEY)
+    (guest / "openclaw.json").write_text(json.dumps({"env": {"KEY": of_config}}), encoding="utf-8")
+    database = guest / DATABASES["state"]
+    run(
+        database,
+        "CREATE TABLE messages(content TEXT)",
+        ("INSERT INTO messages VALUES (?)", (f"{KEY} {OTHER_KEY} {of_config}",)),
+    )
+    if damaged:
+        run(
+            database,
+            "PRAGMA writable_schema=ON",
+            "CREATE TABLE broken(a)",
+            "UPDATE sqlite_master SET sql = 'CREATE TABLE broken(((' WHERE name = 'broken'",
+        )
+    secrets = SecretCopies([KEY])
+    scrub = partial(
+        credentials.scrub_credentials, guest, free=False, source_tool_names=frozenset(), source_secrets=secrets
+    )
+    # When a scrub fails, and another one gets through.
+    with captured_app_log() as log:
+        with pytest.MonkeyPatch.context() as patch:
+            busy_at(patch, "PRAGMA trusted_schema" if damaged else "VACUUM", 3 if damaged else 1)
+            with pytest.raises(sqlite3.OperationalError) as failed:
+                scrub()
+        logger.opt(exception=failed.value).warning("failed")
+        scrub()
+    # Then neither tells a key, and the keys do not tell themselves.
+    told = f"{log} {failed.value!r} {secrets!r} {secrets}"
+    assert [place for place, key in enumerate((KEY, OTHER_KEY, of_config)) if key[4:] in told] == []
+    assert ask(database, "SELECT content FROM messages") == [(" ".join([MARKER] * 3),)]
 
 
 @pytest.mark.parametrize("rights", [0o000, 0o500])
