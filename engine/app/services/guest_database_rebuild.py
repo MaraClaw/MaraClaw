@@ -26,7 +26,7 @@ from app.services.storage_runtime.channel_files import delete_guest_file, open_g
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
 
 # What SQLite raises for a database it cannot make sense of. Its message can hold a name that is no text, and the schema
-# can have a statement take more memory than there is, which does not pass (see `LIMIT_MEMORY` of the file layer).
+# can have a statement take more memory than there is, which does not pass (see `distrust_schema`).
 UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError, MemoryError)
 # For one of an agent's two databases, beside what its size takes.
 _SECONDS: Final = 60.0

@@ -45,7 +45,7 @@ _ANSWER_SECONDS: Final = 30.0  # for all that is asked of one connection; an ans
 # SQLite writes out the views and generated columns in a statement while it prepares it, before it looks at a time limit.
 # The guest's can each hold the one before twice, which took all memory there is and ended the engine. This limit is for
 # all of SQLite in the process, and can be lowered but not raised again. A row of 64 MB takes a few times its size.
-LIMIT_MEMORY: Final = f"PRAGMA hard_heap_limit={512 * 1024**2}"
+_MEMORY: Final = 512 * 1024**2
 _OPEN_FOLDERS: Final = Path("/proc/self/fd")
 _LAYER_NAME: Final = "maraclaw-guest"
 _CANNOT_OPEN: Final = 14  # SQLITE_CANTOPEN
@@ -422,7 +422,7 @@ def distrust_schema(db: sqlite3.Connection) -> None:
     table: SQLite writes out all the views in a view before it runs a statement, which no limit ends.
     """
     _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
-    _ = db.execute(LIMIT_MEMORY)
+    _ = db.execute(f"PRAGMA hard_heap_limit={_MEMORY}").fetchall()
     _ = db.execute("PRAGMA trusted_schema=OFF")
 
 
@@ -459,7 +459,7 @@ class GuestDatabase:
         After `_ANSWER_SECONDS` SQLite gives up with ``SQLITE_INTERRUPT``. The guest can write a small file whose pages
         lead to each other so often that no search of a table in it ends, and the thread would never come back. A caller
         with another limit sets its own progress handler in place of this one. For the rest see `distrust_schema`. A
-        statement that takes more memory than `LIMIT_MEMORY` fails with `sqlite3.DatabaseError`, like any other the
+        statement that takes more memory than `_MEMORY` fails with `sqlite3.DatabaseError`, like any other the
         guest's schema makes unreadable.
         """
         self._require_files_of_their_own(writable=writable)

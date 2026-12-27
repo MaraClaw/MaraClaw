@@ -28,7 +28,7 @@ from app.core.json_types import is_any_list, is_str_dict, json_loads_value
 from app.services import agent_state_snapshot as snapshots
 from app.services.agent_state_snapshot import AGENT_DB, GUEST_STATE_DIR
 from app.services.host_disk_headroom import reserve_headroom
-from app.services.storage_runtime.guest_sqlite import LIMIT_MEMORY
+from app.services.storage_runtime.guest_sqlite import distrust_schema
 from app.services.workspace_mirror_scope import MAX_DEPTH
 
 ASSET_PAYLOAD: Final = "payload/posix" + GUEST_STATE_DIR
@@ -214,8 +214,7 @@ def _count_payload_entry(member: tarfile.TarInfo, entries: set[str]) -> None:
 def _connect(database: Path, deadline: float) -> sqlite3.Connection:
     connection = sqlite3.connect(f"{database.as_uri()}?mode=ro&immutable=1", uri=True)
     connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), _PROGRESS_STEPS)
-    _ = connection.execute(LIMIT_MEMORY)
-    _ = connection.execute("PRAGMA trusted_schema=OFF")
+    distrust_schema(connection)
     return connection
 
 
