@@ -262,6 +262,21 @@ def test_a_folder_in_one_that_is_moved_back_is_moved_out_of_it(mine: Path, links
     assert contents(mine) == {"state/note": "history"}
 
 
+def test_a_link_in_a_folder_that_is_moved_back_leads_where_it_did(mine: Path):
+    """It counts from the place of that folder, which is another one afterwards."""
+    for folder in ("a/b/ag", "a/b/m"):
+        (mine / folder).mkdir(parents=True)
+    _ = (mine / "a/b/m/note").write_text("messages")
+    link(mine, "a/b/ag/main", "../m")
+    link(mine, "a/b/m/agent", "../../../../agent")
+    link(mine, "agents", "a/b/ag")
+
+    links = put_back_guest_folders(mine, container_kept=True)
+
+    assert [str(path) for path in links] == ["agents/main/agent"]
+    assert contents(mine) == {"agents/main/note": "messages", "agents/main/agent": "/home/node/agent"}
+
+
 def test_the_way_to_a_folder_takes_few_open_files_however_deep_it_is(mine: Path):
     deep = "/".join("d" * 300)
     (mine / deep / "st").mkdir(parents=True)

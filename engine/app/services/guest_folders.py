@@ -197,6 +197,30 @@ def _move_back(agent_dir: Path, parent: int, path: PurePosixPath, link: str, tar
     return True
 
 
+def _lead_straight(agent_dir: Path, path: PurePosixPath, target: PurePosixPath, ways: _Ways) -> None:
+    """Have the links in the folder ``target`` lead to the same from any place, since it is moved to ``path`` next.
+
+    They can count from where they are, and only ``ways`` still knows from where that was if the host fails after the move.
+    """
+    for link, way in ways.items():
+        above = ways.get(link.parent)
+        if not (
+            isinstance(way, Way) and isinstance(above, Way) and above.folder and above.folder.is_relative_to(target)
+        ):
+            continue
+        place, folder = above.folder / link.name, way.folder
+        if folder == place:
+            continue
+        # What stays where it is belongs to another. Only the container can have it for this one as well.
+        if folder is None or folder == target or _stays(folder):
+            straight = way.outside
+        else:
+            inside = path / folder.relative_to(target) if folder.is_relative_to(target) else folder
+            straight = PurePosixPath(GUEST_STATE_PATH) / inside
+        if straight is not None:
+            point_link(agent_dir, place, str(straight))
+
+
 def _moved(ways: _Ways, target: PurePosixPath, path: PurePosixPath) -> None:
     """Have ``ways`` lead to what was in the folder ``target``, which is at ``path`` now."""
     above = target.parts
@@ -246,15 +270,13 @@ def _put_back(agent_dir: Path, path: PurePosixPath, ways: _Ways, *, container_ke
         link = os.readlink(path.name, dir_fd=parent) if stat.S_ISLNK(info.st_mode) else None
         # Behind a second link there is a folder that the guest has a use for there. It is only moved where it would be
         # copied otherwise.
-        if (
-            link is not None
-            and way.folder is not None
-            and (container_kept or follow(agent_dir, path).links == 1)
-            and _move_back(agent_dir, parent, path, link, way.folder)
-        ):
-            logger.warning("[GuestFolders] moved {!a} of guest {} to {}", str(way.folder), agent_dir.name, path)
-            _moved(ways, way.folder, path)
-            return True
+        if link is not None and way.folder is not None and (container_kept or follow(agent_dir, path).links == 1):
+            if container_kept and not _stays(way.folder):
+                _lead_straight(agent_dir, path, way.folder, ways)
+            if _move_back(agent_dir, parent, path, link, way.folder):
+                logger.warning("[GuestFolders] moved {!a} of guest {} to {}", str(way.folder), agent_dir.name, path)
+                _moved(ways, way.folder, path)
+                return True
         if link is not None and outside is not None:
             _keep_link(agent_dir, path, outside)
             return False
