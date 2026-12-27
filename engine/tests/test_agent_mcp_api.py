@@ -168,7 +168,7 @@ async def test_manager_only_with_real_fresh_authorization(
 
 @pytest.mark.parametrize(
     "content",
-    ["{", "[]", '{"mcp":[]}', '{"mcp":{"servers":{"bad":null}}}', '{"mcp":{"servers":{"bad":{"transport":"stdio"}}}}'],
+    ["{", "[]", '{"mcp":[]}', '{"mcp":{"servers":{"bad":null}}}'],
 )
 async def test_invalid_native_config_is_never_overwritten(mcp: MCPHarness, client: httpx.AsyncClient, content: str):
     mcp.path.write_text(content, encoding="utf-8")
@@ -176,6 +176,16 @@ async def test_invalid_native_config_is_never_overwritten(mcp: MCPHarness, clien
     assert response.status_code == 503, response.text
     assert response.json()["detail"]["saved"] is True
     assert mcp.path.read_text(encoding="utf-8") == content
+
+
+async def test_a_server_of_the_guest_that_the_engine_does_not_know_stays_when_another_is_saved(
+    mcp: MCPHarness, client: httpx.AsyncClient
+):
+    _ = mcp.path.write_text('{"mcp":{"servers":{"own":{"transport":"stdio"}}}}', encoding="utf-8")
+    response = await client.post(mcp.url, json={"name": "test", "transport": "sse", "url": "http://mcp"})
+    assert (response.status_code, response.headers["X-MCP-Sync"]) == (201, "applied"), response.text
+    assert mcp.servers()["own"] == {"transport": "stdio"}
+    assert json_object_from(mcp.servers()["test"])["url"] == "http://mcp"
 
 
 async def test_saving_a_server_never_creates_a_config_that_is_not_there(mcp: MCPHarness, client: httpx.AsyncClient):
