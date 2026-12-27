@@ -88,7 +88,9 @@ def seconds_for(size: int) -> float:
 def _code(error: Exception) -> int:
     """SQLite's primary code; 0 for an error that Python raised itself, as it does for SQL with a NUL in it."""
     code: object = getattr(error, "sqlite_errorcode", None)
-    return code & 0xFF if isinstance(code, int) else 0
+    if not isinstance(code, int) or code == sqlite3.SQLITE_IOERR_SHORT_READ:
+        return 0  # the second is of a file that ends in the middle of a page, not of the disk
+    return code & 0xFF
 
 
 def raise_what_may_pass(error: Exception) -> None:

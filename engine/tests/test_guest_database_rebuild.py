@@ -1419,6 +1419,19 @@ def test_a_name_that_a_guest_calls_a_secret_stays_in_the_schema(guest: Path) -> 
     assert rows(database, "SELECT * FROM a_table_of_openclaw") == [("kept",)]
 
 
+@pytest.mark.parametrize("name", [AGENT_DATABASE, STATE_DATABASE])
+def test_a_file_that_ends_in_the_middle_of_a_page_does_not_keep_the_scrub(guest: Path, name: str) -> None:
+    # SQLite calls this an error of the disk for the rest of a long text, and it does not pass.
+    database = guest / name
+    plant(database, "CREATE TABLE IF NOT EXISTS messages(id, content)")
+    plant(database, "INSERT INTO messages VALUES (9001, 'a text and :KEY'), (9002, hex(zeroblob(100000)))")
+    os.truncate(database, database.stat().st_size - 5000)
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT content FROM messages WHERE id = 9001") == [(f"a text and {MARKER}",)]
+
+
 @pytest.mark.parametrize("damaged", [True, False])
 def test_a_secret_over_two_columns_is_not_in_the_file_either(guest: Path, damaged: bool) -> None:
     # A damaged row can have it so, and SQLite keeps the columns of a row side by side.
