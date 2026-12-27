@@ -61,6 +61,7 @@ class Copied(NamedTuple):
     path: PurePosixPath
     name: str
     source: PurePosixPath  # where it is in that container
+    missing: str  # why the copy lacks something of it, if it does
 
 
 class Way(NamedTuple):
@@ -154,8 +155,8 @@ def follow(agent_dir: Path, path: PurePosixPath, copied: Copied | None = None) -
 
 
 def _way(agent_dir: Path, path: PurePosixPath, copied: Copied | None) -> Way:
-    """`follow` for a folder of the engine, which can be in ``copied``."""
-    if copied is None or path.is_relative_to(copied.path):
+    """`follow` for a folder of the engine, which can be in ``copied``, but not all of it when that lacks something."""
+    if copied is None or copied.missing or path.is_relative_to(copied.path):
         return follow(agent_dir, path)
     way = follow(agent_dir, path, copied)
     # The copy itself goes to ``copied.path``, and is there only once.

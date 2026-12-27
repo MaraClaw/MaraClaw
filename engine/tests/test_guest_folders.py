@@ -383,6 +383,34 @@ def test_a_link_in_a_folder_that_is_moved_back_leads_there_also_when_the_host_fa
     assert contents(mine) == after
 
 
+def test_a_link_in_a_folder_that_stays_in_its_place_leads_where_the_guest_had_it_lead(mine: Path):
+    """``agents/main`` leads through it, but the folder is that of ``state``."""
+    (mine / "state/real").mkdir(parents=True)
+    link(mine, "state/main", "real")
+    link(mine, "agents", "state")
+
+    assert put_back_guest_folders(mine, container_kept=True) == []
+
+    assert (mine / "state/main").readlink() == Path("real")
+
+
+def test_a_link_to_the_folder_itself_leads_into_the_container_also_when_the_host_fails_after_the_move(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """``agents`` came in the copy of another folder, and has its messages only once. The container has them twice."""
+    (mine / "copy/ag/agent").mkdir(parents=True)
+    _ = (mine / "copy/ag/agent/note").write_text("messages")
+    link(mine, "copy/ag/main", ".")
+    link(mine, "workspace", "copy")
+    link(mine, "agents", "/opt/ag")
+
+    copied = Copied(PurePosixPath("workspace"), "copy", PurePosixPath("/opt"), "")
+    put_back_but_for(mine, monkeypatch, "agents/main", copied)
+    _ = put_back_guest_folders(mine, container_kept=True)
+
+    assert contents(mine) == {"agents/agent/note": "messages", "agents/main": "/opt/ag"}
+
+
 @pytest.mark.parametrize("container_kept", [True, False])
 @pytest.mark.parametrize("hidden", ["main", "state"])
 def test_no_folder_is_moved_while_the_host_hides_a_link_that_can_lead_through_it(

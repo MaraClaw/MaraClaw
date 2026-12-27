@@ -22,6 +22,7 @@ from time import monotonic
 from typing import IO, Final
 from uuid import uuid4
 
+from anyio import CancelScope, to_thread
 from pywhales import ClientNotFoundError, DockerClient
 
 from app.core.logging import logger
@@ -36,7 +37,7 @@ from app.services.storage_runtime.channel_files import _enter_parent
 from app.services.storage_runtime.local_contained import MAX_DEPTH
 from app.services.workspace_mirror_local import unsettled
 
-# For one folder. A link can lead to anything in the container, also to its whole image.
+# For one copy. A link can lead to anything in the container, also to its whole image.
 _MOST_BYTES: Final = OrganizationWorkspaceDiskBytes.PRO.value
 _MOST_ENTRIES: Final = 500_000
 _COPY_SECONDS: Final = 300.0  # for the copy, and once more for unpacking it
@@ -80,6 +81,8 @@ class _DoesNotFitError(OSError):
 
 # What ends the copy of a folder, but for the end of the engine itself.
 _FAILURES: Final = (OSError, tarfile.TarError, ValueError, OverflowError)
+# Raises one of them, or goes on without what it stands for.
+type _Failed = Callable[[Exception], None]
 
 
 def _check_begin(chunk: bytes) -> None:
@@ -97,7 +100,8 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
     """Write what is at ``source``, the path in a container, to ``archive``. False when nothing is there.
 
     The system of the container follows the links on the way, as it does for the guest. One at the end of the path is
-    copied as it is, so ``/.`` behind it asks for the folder it leads to.
+    copied as it is, so ``/.`` behind it asks for the folder it leads to. What came before a `_DoesNotFitError` is in
+    ``archive``.
     """
     child, late = ProbeChild(), Event()
 
@@ -124,12 +128,14 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
         while chunk := output.read(_CHUNK_BYTES):
             if size == 0:
                 _check_begin(chunk)
+            fits = chunk[: _MOST_BYTES - size]
+            room.resize(len(fits))
+            _ = archive.write(fits)
             size += len(chunk)
             if size > _MOST_BYTES:
                 raise _DoesNotFitError(f"it is larger than {_MOST_BYTES} bytes")
-            room.resize(len(chunk))
-            _ = archive.write(chunk)
-        if process.wait() == 0 and size:
+        code = process.wait()
+        if code == 0 and size:
             return True
         if late.is_set():
             raise _DoesNotFitError(f"copying it took longer than {_COPY_SECONDS:g} seconds")
@@ -143,11 +149,13 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
 def _entries(
     archive: IO[bytes], room: Reservation, end: float, *, files: bool = False
 ) -> Generator[tuple[tarfile.TarFile, tarfile.TarInfo]]:
-    """All that is in the folder ``docker cp`` packed, with names from there on.
+    """All that is in the folder ``docker cp`` packed, with names from there on; nothing when the time was up first.
 
     ``files`` says that the files in it are to be written. One that the archive ends in is not given out.
     """
     size = archive.seek(0, os.SEEK_END)
+    if size == 0:
+        return
     _ = archive.seek(0)
     # ``stream`` keeps no list of what came by: a guest can have millions of empty files.
     try:
@@ -181,16 +189,6 @@ def _entries(
             raise tarfile.ReadError("The archive has no end")
 
 
-def _link_at(first: Path) -> str | None:
-    """What the link at ``first`` says. None when there is something else, or nothing."""
-    try:
-        return str(first.readlink())
-    except OSError as exc:
-        if unsettled(exc):
-            return None
-        raise
-
-
 def _check_depth(entry: tarfile.TarInfo, asked: str) -> None:
     """Refuse what is too deep in the folder that Docker was ``asked`` for: a guest can nest more than either can take.
 
@@ -203,31 +201,52 @@ def _check_depth(entry: tarfile.TarInfo, asked: str) -> None:
         raise _DoesNotFitError("it has a folder with a path too long for docker cp")
 
 
-def _unpack(archive: IO[bytes], asked: str, folder: Path, room: Reservation, end: float) -> None:
-    """Unpack the folder that ``docker cp`` was ``asked`` for and packed.
+def _write_files(archive: IO[bytes], asked: str, folder: Path, room: Reservation, end: float, failed: _Failed) -> None:
+    """Unpack all but the links of the folder that ``docker cp`` packed; nothing when it packed a file.
 
-    A guest chose the names, links and rights in it. A link comes back as a link, and only after everything else, so that
-    nothing is ever written through one. The engine keeps its rights on all of it.
+    A guest chose the names and rights in it. The engine keeps its rights on all of it.
     """
     for packed, entry in _entries(archive, room, end, files=True):
-        if not (entry.isreg() or entry.isdir() or entry.islnk()):
-            continue
-        _check_depth(entry, asked)
-        if not entry.islnk():
-            packed.extract(entry, folder, filter="data")
-        else:
-            name = folder / entry.name
-            name.parent.mkdir(parents=True, exist_ok=True)
-            with suppress(FileNotFoundError):  # the first is that of a link, which comes later, or of a pipe
-                os.link(folder / entry.linkname, name)
+        if entry.isreg() or entry.isdir() or entry.islnk():
+            try:
+                _check_depth(entry, asked)
+                if not entry.islnk():
+                    packed.extract(entry, folder, filter="data")
+                    continue
+                name = folder / entry.name
+                name.parent.mkdir(parents=True, exist_ok=True)
+                with suppress(FileNotFoundError):  # the first is that of a link, which comes later, or of a pipe
+                    os.link(folder / entry.linkname, name)
+            except _FAILURES as exc:
+                if not entry.isdir():
+                    with suppress(OSError):  # nothing of it is there
+                        (folder / entry.name).unlink()
+                failed(exc)
+
+
+def _link_at(first: Path) -> str | None:
+    """What the link at ``first`` says. None when there is something else, or nothing."""
+    try:
+        return str(first.readlink())
+    except OSError as exc:
+        if unsettled(exc):
+            return None
+        raise
+
+
+def _make_links(archive: IO[bytes], asked: str, folder: Path, room: Reservation, end: float, failed: _Failed) -> None:
+    """Make the links of that folder, as links. Only after everything else, so that nothing is written through one."""
     for _, entry in _entries(archive, room, end):
-        target = _link_at(folder / entry.linkname) if entry.islnk() else entry.linkname  # the second name of a link
-        if target is None or not (entry.issym() or entry.islnk()):
-            continue
-        _check_depth(entry, asked)
         path = PurePosixPath(entry.name)
-        with ExitStack() as stack:
-            os.symlink(target, path.name, dir_fd=_enter_parent(stack, folder, path, create=False))
+        try:
+            target = _link_at(folder / entry.linkname) if entry.islnk() else entry.linkname  # the second name of a link
+            if target is None or not (entry.issym() or entry.islnk()):
+                continue
+            _check_depth(entry, asked)
+            with ExitStack() as stack:
+                os.symlink(target, path.name, dir_fd=_enter_parent(stack, folder, path, create=False))
+        except _FAILURES as exc:
+            failed(exc)
 
 
 def _place(agent_dir: Path, copied: Copied, path: PurePosixPath) -> PurePosixPath | None:
@@ -240,43 +259,68 @@ def _place(agent_dir: Path, copied: Copied, path: PurePosixPath) -> PurePosixPat
     return folder / path.name if folder is not None and folder.parts[:1] == (copied.name,) else None
 
 
-def _keep_ways(agent_dir: Path, copied: Copied) -> None:
+def _keep_ways(agent_dir: Path, copied: Copied, failed: _Failed) -> None:
     """Have a link lead to each of the engine's folders that only the container has once ``copied`` is in its place.
 
     One that belongs into ``copied`` gets that link there. Whatever ends the work after this, the next try finds the way.
     """
     for path in map(PurePosixPath, OWN_FOLDERS):
-        way = follow(agent_dir, path, copied)
-        if way.folder not in (None, PurePosixPath(copied.name)):  # the copy itself is only there once
-            continue
-        if not path.is_relative_to(copied.path):
-            if way.outside is not None and way.links > 1:  # one of them can be that at ``copied.path``
-                point_link(agent_dir, path, str(way.outside))
-        elif way.outside is not None:
-            place = _place(agent_dir, copied, path)
-            if place is not None and not (agent_dir / place).is_file(follow_symlinks=False):
-                point_link(agent_dir, place, str(copied.source / path.relative_to(copied.path)))
+        below = path.is_relative_to(copied.path)
+        try:
+            way = follow(agent_dir, path, copied if below or not copied.missing else None)
+            if way.folder not in (None, PurePosixPath(copied.name)):  # the copy itself is only there once
+                continue
+            if not below:
+                if way.outside is not None and way.links > 1:  # one of them can be that at ``copied.path``
+                    point_link(agent_dir, path, str(way.outside))
+            elif way.outside is not None or copied.missing:
+                place = _place(agent_dir, copied, path)
+                if place is not None and not (agent_dir / place).is_file(follow_symlinks=False):
+                    point_link(agent_dir, place, str(copied.source / path.relative_to(copied.path)))
+        except OSError as exc:
+            failed(exc)
 
 
 def _copy_folder(
-    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath, name: str
+    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath, name: str, *, in_part: bool = False
 ) -> Copied | None:
     """Copy the folder that the link at ``path`` leads to out of ``container``, to ``name`` in the agent's folder.
 
-    None when it leads to no folder.
+    None when it leads to no folder. ``in_part`` leaves out what is over a limit or cannot be unpacked. Otherwise that is
+    raised.
     """
     source = follow(agent_dir, path).outside
     if source is None:  # it did when it was asked before, so the host hid something then
         raise OSError("The link does not lead into the container")
-    asked = f"{GUEST_STATE_PATH}/{path}"
+    missing: set[str] = set()  # not the errors: there can be as many as files
+
+    def failed(exc: Exception) -> None:
+        if not in_part or isinstance(exc, DockerCopyError) or (isinstance(exc, OSError) and not unsettled(exc)):
+            raise exc
+        if missing and isinstance(exc, tarfile.ReadError):  # only the end of what came before a limit
+            return
+        # The text of any other error can have names in it that the guest chose.
+        limit = isinstance(exc, _DoesNotFitError)
+        missing.add(str(exc) if limit else f"something in it cannot be unpacked ({type(exc).__name__})")
+
+    folder, asked = agent_dir / name, f"{GUEST_STATE_PATH}/{path}"
     # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
     with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
-        if not _copy_out(client, f"{container}:{asked}/.", archive, room):
-            return None
-        _unpack(archive, asked, agent_dir / name, room, monotonic() + _COPY_SECONDS)
-    copied = Copied(path, name, source)
-    _keep_ways(agent_dir, copied)
-    return copied
+        try:
+            if not _copy_out(client, f"{container}:{asked}/.", archive, room):
+                return None
+        except _DoesNotFitError as exc:
+            failed(exc)
+        end = monotonic() + _COPY_SECONDS
+        for unpack in (_write_files, _make_links):
+            try:
+                unpack(archive, asked, folder, room, end, failed)
+            except _FAILURES as exc:
+                failed(exc)
+    folder.mkdir(exist_ok=True)  # when nothing of it came
+    copied = Copied(path, name, source, ", ".join(sorted(missing)))
+    _keep_ways(agent_dir, copied, failed)
+    return copied._replace(missing=", ".join(sorted(missing)))
 
 
 def _lead_to(agent_dir: Path, path: PurePosixPath, name: str) -> None:
@@ -307,13 +351,12 @@ def bring_back_folder(
     *,
     fate: ContainerFate = ContainerFate.RESUMED,
 ) -> Sequence[PurePosixPath]:
-    """Copy the folder that the link at ``path`` leads to back from the stopped ``container``.
+    """Copy the folder that the link at ``path`` leads to back from the stopped ``container``, whole or not at all.
 
-    One that cannot be copied is logged and keeps its link. Any of `_FAILURES` is raised as well when the container is
-    `ContainerFate.PARKED`. When it is `ContainerFate.REMOVED`, that is only what can pass: `DockerCopyError`, a full disk
-    or another fault of the host. So is one of the host after the copy, for both. A link to the whole container is only
-    logged. Answers what `put_back_guest_folders` does afterwards: a folder that came back can hold a link of the same
-    kind. Blocks for Docker: run it on the Docker lane.
+    One that cannot be copied is logged and keeps its link, and is raised unless the container is `ContainerFate.RESUMED`:
+    any of `_FAILURES`, also when the host failed after the copy. A link to the whole container is only logged. Answers
+    what `put_back_guest_folders` does afterwards: a folder that came back can hold a link of the same kind. Blocks for
+    Docker: run it on the Docker lane.
     """
     name, copied = _name_for(path), None
     try:
@@ -326,20 +369,52 @@ def bring_back_folder(
             raise
     except _FAILURES as exc:
         _log_failure(agent_dir, path, exc)
-        if fate is ContainerFate.PARKED and not isinstance(exc, _WholeContainerError):
-            raise
-        if fate is ContainerFate.REMOVED and (
-            isinstance(exc, DockerCopyError) or (isinstance(exc, OSError) and not unsettled(exc))
-        ):
+        if fate is not ContainerFate.RESUMED and not isinstance(exc, _WholeContainerError):
             raise
     raises = fate is not ContainerFate.RESUMED
     return put_back_guest_folders(agent_dir, container_kept=True, copied=copied, raises=raises)
 
 
+async def _bring_back_what_fits(
+    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath
+) -> Sequence[PurePosixPath]:
+    """`bring_back_folder` for a ``container`` that is removed next, and cannot be kept for a folder that never fits.
+
+    A folder over a limit, or with something in it that cannot be unpacked, comes back as far as it does. The full disk or
+    another fault of the host, or `DockerCopyError`, is raised as `OSError`.
+    """
+    name, leads, copied = _name_for(path), False, None
+
+    def finish() -> Sequence[PurePosixPath]:
+        nonlocal leads
+        _lead_to(agent_dir, path, name)
+        leads = True
+        if copied is not None and copied.missing:
+            logger.warning(
+                "[GuestFolders] brought only a part of {} of guest {} back: {}", path, agent_dir.name, copied.missing
+            )
+        return put_back_guest_folders(agent_dir, container_kept=True, copied=copied, raises=True)
+
+    try:
+        copy = partial(_copy_folder, client, container, agent_dir, path, name, in_part=True)
+        copied = await run_docker(copy)
+        return await GUEST_CONFIG_LANE.run(finish)
+    except BaseException as exc:
+        if not leads:
+            with CancelScope(shield=True):
+                await to_thread.run_sync(_discard, agent_dir, name)
+        if not isinstance(exc, OSError):
+            raise
+        _log_failure(agent_dir, path, exc)
+        if not isinstance(exc, _WholeContainerError):
+            raise
+        return await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, agent_dir, container_kept=True, raises=True))
+
+
 async def bring_back_folders(
     bring_back: Callable[[PurePosixPath], Awaitable[Sequence[PurePosixPath]]], links: Sequence[PurePosixPath]
 ) -> None:
-    """Have ``bring_back`` run `bring_back_folder` for each of ``links``, once, in a Docker slot of its own."""
+    """Have ``bring_back`` bring the folder of each of ``links`` back, once, and of those that it answers."""
     tried: set[PurePosixPath] = set()
     while (path := next((path for path in links if path not in tried), None)) is not None:
         tried.add(path)
@@ -351,8 +426,11 @@ async def put_back_with_container(
 ) -> None:
     """`put_back_guest_folders` for a guest whose stopped ``container`` still exists, with the folders it keeps in it.
 
-    ``fate`` says what becomes of the container after this (see `bring_back_folder`).
+    `OSError` when a folder is not back and the container has to stay for another try, which ``fate`` decides. Each copy
+    has a Docker slot of its own.
     """
     links = await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, agent_dir, container_kept=True))
+    if fate is ContainerFate.REMOVED:
+        return await bring_back_folders(partial(_bring_back_what_fits, client, container, agent_dir), links)
     copy = partial(bring_back_folder, client, container, agent_dir, fate=fate)
-    await bring_back_folders(partial(run_docker, copy), links)
+    return await bring_back_folders(partial(run_docker, copy), links)

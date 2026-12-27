@@ -1,5 +1,6 @@
 """A folder a guest moved into its container, leaving a link, comes back before that container is gone."""
 
+import asyncio
 import errno
 import os
 import re
@@ -9,12 +10,12 @@ import shutil
 import sys
 import tarfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
 from itertools import chain, count, repeat
 from pathlib import Path, PurePosixPath
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -22,7 +23,7 @@ import pytest
 from pywhales import DockerClient
 
 from app.config import get_settings
-from app.services import guest_folder_copies
+from app.services import guest_folder_copies, guest_folders
 from app.services.docker_capacity import run_docker
 from app.services.guest_environment import AGENT_DB
 from app.services.guest_folder_copies import ContainerFate, bring_back_folders, put_back_with_container
@@ -586,6 +587,102 @@ async def test_a_folder_that_does_not_come_back_whole_stays_in_a_container_that_
     assert [line.partition(" back: ")[0] for line in said] == ["[GuestFolders] could not bring state of guest mine"]
 
 
+@pytest.mark.parametrize("file", ["openclaw.sqlite", "openclaw.sqlite-wal"])
+@pytest.mark.parametrize("what", ["link", "link-to-itself", "folder"])
+async def test_what_a_guest_put_where_a_database_belongs_comes_back_as_it_is(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    file: str,
+    what: str,
+):
+    secret = tmp_path / "engine.env"
+    _ = secret.write_text("the engine's")
+    (container / str(tmp_path).lstrip("/")).mkdir(parents=True)
+    _ = (container / str(secret).lstrip("/")).write_text("behind the link")
+    files = {"a-note": "kept", "openclaw.sqlite": "history", "openclaw.sqlite-wal": "newest"}
+    moved = move_out(container, mine, "state", {**files, "z-big": "x" * 2 * MOST})
+    (moved / file).unlink()
+    if what == "link":
+        (moved / file).symlink_to(secret)
+        files[file] = str(secret)
+    elif what == "link-to-itself":
+        (moved / file).symlink_to(file)
+        files[file] = file
+    else:
+        (moved / file).mkdir()
+        files[f"{file}/inner"] = files.pop(file)
+        _ = (moved / file / "inner").write_text(files[f"{file}/inner"])
+    spoil("bytes", client, tmp_path, monkeypatch)
+
+    await remove(client, mine)
+
+    assert tree(mine / "state") == files
+    assert secret.read_text() == "the engine's"
+
+
+@pytest.mark.parametrize("main", ["comes-too-late", "leads-out", "leads-to-what-comes-too-late"])
+async def test_the_database_of_the_agent_comes_back_whatever_leads_to_it(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, main: str
+):
+    too_much = "x" * 2 * MOST
+    if main == "comes-too-late":
+        _ = move_out(container, mine, "agents", {"big": too_much, "main/agent/openclaw-agent.sqlite": "messages"})
+    elif main == "leads-out":
+        moved = move_out(container, mine, "agents", {"z-big": too_much})
+        (moved / "main").symlink_to("/home/node/moved-main")
+        (container / "home/node/moved-main/agent").mkdir(parents=True)
+        _ = (container / "home/node/moved-main/agent/openclaw-agent.sqlite").write_text("messages")
+    else:
+        moved = move_out(
+            container, mine, "agents", {"n-big": too_much, "other/agent/openclaw-agent.sqlite": "messages"}
+        )
+        (moved / "main").symlink_to("other")
+    spoil("bytes", client, tmp_path, monkeypatch)
+
+    await remove(client, mine)
+
+    assert tree(mine) == {AGENT_DB: "messages"}
+
+
+@pytest.mark.parametrize(("code", "keeps"), [(errno.EIO, True), (errno.ENAMETOOLONG, False)])
+async def test_only_a_fault_of_the_host_keeps_a_container_with_a_file_that_cannot_be_written(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    said: list[str],
+    code: int,
+    keeps: bool,
+):
+    """The host can be mended. A name that is too long here is the guest's, and stays too long: all else comes back."""
+    moved = crowd(container, mine)
+    (moved / "a-link").unlink()
+    extract = tarfile.TarFile.extract
+
+    def failing(self: tarfile.TarFile, member: tarfile.TarInfo, folder: Path, **named: Any) -> None:
+        extract(self, member, folder, **named)
+        if member.name == "a-note":
+            _ = (folder / member.name).write_text("ke")
+            raise OSError(code, os.strerror(code), member.name)
+
+    monkeypatch.setattr(tarfile.TarFile, "extract", failing)
+
+    with pytest.raises(OSError) if keeps else nullcontext():
+        await remove(client, mine)
+
+    if keeps:
+        assert (mine / "state").is_symlink()
+        assert names(mine) == ["state"]
+    else:
+        assert tree(mine / "state") == {file: text for file, text in CROWDED.items() if file != "a-note"}
+        ((line),) = said
+        assert "only a part of state of guest mine" in line
+        assert "a-note" not in line
+
+
 @contextmanager
 def few_open_files() -> Generator[None]:
     """Let the engine open fewer files than `DEEP` has levels, as its usual 1,024 are for a deeper folder."""
@@ -613,6 +710,60 @@ async def test_a_folder_of_the_allowed_depth_comes_back_whole(
         await start_or_upgrade(client, mine, fate)
 
     assert tree(mine) == {f"state/{deep}/link": "note", f"state/{deep}/note": "kept"}
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+@pytest.mark.parametrize("what", ["file", "link", "folder"])
+async def test_a_guest_cannot_refuse_every_start_or_fill_the_disk_with_a_deep_folder(
+    client: DockerClient, container: Path, mine: Path, said: list[str], fate: ContainerFate, what: str
+):
+    """The engine would run out of files to open, take that for a fault of the host, and fail to remove its copy."""
+    moved = move_out(container, mine, "state", {"openclaw.sqlite": "history", "openclaw.sqlite-wal": "newest"})
+    (moved / "/".join("d" * MAX_DEPTH) / ("d" if what == "folder" else "")).mkdir(parents=True)
+    match what:
+        case "file":
+            (moved / DEEP).mkdir(parents=True)
+            _ = (moved / DEEP / "note").write_text("too deep")
+        case "link":
+            (moved / f"{'d/' * MAX_DEPTH}d").mkdir()
+            (moved / f"{'d/' * MAX_DEPTH}d/link").symlink_to("/")
+        case _:
+            pass
+
+    for _ in range(3):
+        with few_open_files(), pytest.raises(OSError) if fate is ContainerFate.PARKED else nullcontext():
+            await start_or_upgrade(client, mine, fate)
+
+    assert (names(mine), names(mine.parent)) == (["state"], ["mine"])
+    if fate is ContainerFate.REMOVED:
+        assert tree(mine) == {"state/openclaw.sqlite": "history", "state/openclaw.sqlite-wal": "newest"}
+    else:
+        assert (mine / "state").readlink() == Path("/home/node/moved-state")
+    assert len(said) == (1 if fate is ContainerFate.REMOVED else 3)
+    assert f"deeper than {MAX_DEPTH} levels" in said[0]
+
+
+@pytest.mark.parametrize("levels", [40, 100, 300])
+@pytest.mark.parametrize("fate", ContainerFate)
+async def test_a_database_comes_back_from_any_depth_before_the_container_goes(
+    client: DockerClient, container: Path, mine: Path, fate: ContainerFate, levels: int
+):
+    """It can lie in a folder that the engine would not unpack, behind a link that has the place of `agents/main/agent`."""
+    deep = "/".join("d" * levels)
+    moved = move_out(container, mine, "agents", {f"store/{deep}/openclaw-agent.sqlite": "messages", "a-note": "kept"})
+    (moved / "main").mkdir()
+    (moved / "main/agent").symlink_to(f"../store/{deep}")
+
+    for _ in range(3):
+        fails = fate is ContainerFate.PARKED and levels > MAX_DEPTH
+        with few_open_files(), pytest.raises(OSError) if fails else nullcontext():
+            await start_or_upgrade(client, mine, fate)
+
+    if fate is ContainerFate.REMOVED or levels < MAX_DEPTH:
+        assert tree(mine) == {AGENT_DB: "messages", "agents/a-note": "kept"}
+    else:
+        assert tree(mine) == {"agents": "/home/node/moved-agents"}
+    assert (names(mine), names(mine.parent)) == (["agents"], ["mine"])
 
 
 async def test_a_folder_of_which_docker_sends_no_archive_is_not_taken_for_an_empty_one(
@@ -661,6 +812,31 @@ async def test_a_link_to_the_whole_container_stays_and_refuses_nothing(
     assert tree(mine) == {"credentials": "/", "state/note": "kept"}
     ((line),) = said
     assert "whole container" in line
+
+
+async def test_a_start_that_is_stopped_late_does_not_remove_what_the_link_leads_to_by_then(
+    client: DockerClient, container: Path, mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Nothing leads to the folder in the container any more."""
+    _ = move_out(container, mine, "state", {"openclaw.sqlite": "history"})
+    lead_to, loop, stopped = guest_folder_copies._lead_to, asyncio.get_running_loop(), Event()
+
+    def stop() -> None:
+        _ = running.cancel()
+        stopped.set()
+
+    def late(*given: Any) -> None:
+        lead_to(*given)
+        _ = loop.call_soon_threadsafe(stop)
+        assert stopped.wait(5)
+
+    monkeypatch.setattr(guest_folder_copies, "_lead_to", late)
+    running = asyncio.create_task(remove(client, mine))
+
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert tree(mine) == {"state/openclaw.sqlite": "history"}
 
 
 def nameless(source: str) -> str:
@@ -847,6 +1023,54 @@ async def test_a_folder_that_docker_cannot_name_comes_back(
     assert tree(mine) == {"state/note": "history"}
 
 
+@pytest.fixture
+def short_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have the engine know the PATH_MAX of the fake Docker."""
+    monkeypatch.setattr(guest_folder_copies, "_DOCKER_PATH_MAX", 700, raising=False)
+
+
+@pytest.mark.usefixtures("short_paths")
+@pytest.mark.parametrize("fate", ContainerFate)
+async def test_messages_that_docker_leaves_out_without_a_word_are_not_lost(
+    client: DockerClient, container: Path, mine: Path, fate: ContainerFate
+):
+    """Their path is too long for it from the folder of all agents, and not from their own."""
+    keep(mine, {"agents": "->/opt/ag"})
+    messages = {"openclaw-agent.sqlite": "messages", "openclaw-agent.sqlite-wal": "newest", "login": "kept"}
+    keep(container / "opt/ag/store" / LONG / "st", messages)
+    keep(container, {"opt/ag/main/agent": f"->../store/{LONG}/st"})
+
+    with pytest.raises(OSError) if fate is ContainerFate.PARKED else nullcontext():
+        await start_or_upgrade(client, mine, fate)
+
+    if fate is ContainerFate.REMOVED:
+        assert tree(mine / "agents/main/agent") == messages
+        assert not (mine / "agents/main/agent").is_symlink()
+    else:
+        assert tree(mine) == {"agents": "/opt/ag"}
+
+
+@pytest.mark.usefixtures("short_paths")
+@pytest.mark.parametrize("fate", ContainerFate)
+@pytest.mark.parametrize("fits", [True, False], ids=["fits", "one-byte-too-long"])
+async def test_a_folder_counts_as_whole_only_when_docker_copies_the_longest_name_in_it(
+    client: DockerClient, container: Path, mine: Path, said: list[str], fate: ContainerFate, fits: bool
+):
+    folder = "e" * (200 - fits) + "/" + "e" * (700 - 256 - 200 - len("/home/node/custom-state/state//"))
+    keep(mine, {"state": "->/opt/st"})
+    keep(container / "opt/st" / folder, {"n" * 255: "long", "note": "kept"})
+
+    with pytest.raises(OSError) if fate is ContainerFate.PARKED and not fits else nullcontext():
+        await start_or_upgrade(client, mine, fate)
+
+    whole, part = {f"state/{folder}/{'n' * 255}": "long"}, {f"state/{folder}/note": "kept"}
+    if fits:
+        assert (tree(mine), said) == (whole | part, [])
+    else:
+        assert tree(mine) == (part if fate is ContainerFate.REMOVED else {"state": "/opt/st"})
+        assert len(said) == 1
+
+
 @pytest.mark.parametrize("fate", ContainerFate)
 @pytest.mark.parametrize("name", [f"gone{ODD}", "gone\ufffd", f"file{ODD}"])
 async def test_a_link_to_nothing_goes_whatever_its_name_is(
@@ -922,6 +1146,32 @@ async def test_a_fault_of_the_host_that_hides_a_link_keeps_the_container(
     assert tree(mine) == {"state/note": "history"}
 
 
+@pytest.mark.parametrize("levels", [40, 100, 300])
+async def test_a_deep_database_neither_refuses_every_start_nor_is_lost_beside_what_cannot_be_unpacked(
+    client: DockerClient, container: Path, mine: Path, monkeypatch: pytest.MonkeyPatch, levels: int
+):
+    deep = "/".join("d" * levels)
+    keep(mine, {"agents": "->/opt/ag"})
+    keep(container, {f"opt/ag/a/{deep}/openclaw-agent.sqlite": "messages", f"opt/ag/a/{deep}/login": "kept"})
+    keep(container, {"opt/ag/main/agent": f"->../a/{deep}", "opt/ag/too-long": "a name that the host does not take"})
+    extract = tarfile.TarFile.extract
+
+    def failing(self: tarfile.TarFile, member: tarfile.TarInfo, folder: Path, **named: Any) -> None:
+        if member.name == "too-long":
+            raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), member.name)
+        extract(self, member, folder, **named)
+
+    monkeypatch.setattr(tarfile.TarFile, "extract", failing)
+
+    with few_open_files():
+        await remove(client, mine)
+
+    folder = mine / "agents/main/agent"
+    assert tree(folder) == {"openclaw-agent.sqlite": "messages", "login": "kept"}
+    assert not folder.is_symlink()
+    assert (names(mine), names(mine.parent)) == (["agents"], ["mine"])
+
+
 def ask_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Have the fake Docker give its first answer to a question every time: starting it takes most of a try."""
     copy_out, answers = guest_folder_copies._copy_out, dict[str, tuple[bytes, bytes | OSError]]()
@@ -983,6 +1233,12 @@ def failing_at(at: int, real: Callable[..., Any], calls: Iterator[int]) -> Calla
     return call
 
 
+def clearing_the_way(monkeypatch: pytest.MonkeyPatch, at: int) -> Iterator[int]:
+    calls = count(1)
+    monkeypatch.setattr(guest_folders, "_put_back", failing_at(at, guest_folders._put_back, calls))
+    return calls
+
+
 def looking_at_the_first_name(monkeypatch: pytest.MonkeyPatch, at: int) -> Iterator[int]:
     calls = count(1)
     for name in ("stat", "lstat", "readlink", "link"):
@@ -994,6 +1250,35 @@ def looking_at_the_first_name(monkeypatch: pytest.MonkeyPatch, at: int) -> Itera
 
         monkeypatch.setattr(os, name, call)
     return calls
+
+
+LINKS_ON = {"opt/ag/main": "->../m", "opt/m/agent": "->../a", "opt/a/openclaw-agent.sqlite": "messages"}
+TOO_MUCH = {"opt/ag/a-big": "x" * 2 * MOST, "opt/ag/main/agent/openclaw-agent.sqlite": "messages"}
+
+
+@pytest.mark.parametrize(
+    ("fate", "there"),
+    [(ContainerFate.REMOVED, TOO_MUCH), (ContainerFate.REMOVED, LINKS_ON), (ContainerFate.PARKED, LINKS_ON)],
+    ids=["removed-in-part", "removed-whole", "parked-whole"],
+)
+async def test_no_fault_of_the_host_lets_a_container_go_with_messages_that_only_it_has(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fate: ContainerFate,
+    there: dict[str, str],
+):
+    """``agents`` comes back without them, and the host fails at one folder, before that copy or after it."""
+    keep(container, there)
+    spoil("bytes", client, tmp_path, monkeypatch)
+    ask_once(monkeypatch)
+    tries = after_each_fault(client, mine, monkeypatch, fate, {"agents": "->/opt/ag"}, clearing_the_way)
+
+    lost = [at async for at in tries if not (mine / AGENT_DB).is_file()]
+
+    assert lost == []
 
 
 @pytest.mark.parametrize("kind", [tarfile.REGTYPE, tarfile.SYMTYPE], ids=["file", "link"])
@@ -1009,3 +1294,73 @@ async def test_no_fault_of_the_host_leaves_the_second_name_of_a_file_or_a_link_o
     left_out = [at async for at in tries if "state/second" not in tree(mine)]
 
     assert left_out == []
+
+
+# What the guest left in its own folder, what it has in its container, and what a next try has to bring back.
+WAYS: dict[str, tuple[dict[str, str], dict[str, str], dict[str, str]]] = {
+    "came-too-late": (
+        {"agents": "->/opt/ag"},
+        {"opt/ag/a-big": "x" * 2 * MOST, "opt/ag/main/note": "messages"},
+        {"agents/main/note": "messages"},
+    ),
+    "a-link-in-the-folder": (
+        {"agents": "->/opt/ag"},
+        {"opt/ag/main": "->../m", "opt/m/note": "messages", "opt/ag/other": "mine"},
+        {"agents/main/note": "messages", "agents/other": "mine"},
+    ),
+    "a-link-to-the-folder-itself": (
+        {"agents": "->/opt/ag"},
+        {"opt/ag/main": "->.", "opt/ag/agent/note": "messages", "opt/ag/z-big": "x" * 2 * MOST},
+        {"agents/agent/note": "messages", "agents/main/agent/note": "messages", "agents/main/main": "."},
+    ),
+    "a-link-to-another-part": (
+        {"agents": "->/opt/ag"},
+        {"opt/ag/main": "->z", "opt/ag/n-big": "x" * 2 * MOST, "opt/ag/z/note": "messages"},
+        {"agents/main/note": "messages"},
+    ),
+    "through-the-folder": (
+        {"workspace": "->/opt/ws", "state": "->workspace/st"},
+        {"opt/ws/a-big": "x" * 2 * MOST, "opt/ws/st/note": "history"},
+        {"state/note": "history"},
+    ),
+}
+
+
+@pytest.mark.parametrize("why", ["full-disk", "crash"])
+@pytest.mark.parametrize("chain", WAYS)
+async def test_what_the_container_still_has_is_never_out_of_reach_of_the_next_try(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chain: str,
+    why: str,
+):
+    """Once the folder it lies in, or that led to it, came back, only a link of its own leads there."""
+    here, there, back = WAYS[chain]
+    keep(mine, here)
+    keep(container, there)
+    spoil("bytes", client, tmp_path, monkeypatch)
+    put_back, symlink = guest_folder_copies.put_back_guest_folders, os.symlink
+
+    def crashes(agent_dir: Path, *, container_kept: bool, copied: object = None, **_: Any) -> list[PurePosixPath]:
+        if copied is not None:
+            raise OSError(errno.EIO, "the engine ended here")
+        return put_back(agent_dir, container_kept=container_kept)
+
+    def is_full(target: str, link: str, **named: Any) -> None:
+        if target in ("/opt/ag/main", "/opt/ws/st"):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        symlink(target, link, **named)
+
+    with monkeypatch.context() as broken:
+        if why == "crash":
+            broken.setattr(guest_folder_copies, "put_back_guest_folders", crashes)
+        else:
+            broken.setattr(os, "symlink", is_full)
+        with pytest.raises(OSError):
+            await remove(client, mine)
+    await remove(client, mine)
+
+    assert tree(mine) == back
