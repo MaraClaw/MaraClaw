@@ -18,34 +18,62 @@ from pywhales import DockerClient
 from app.config import get_settings
 from app.services import guest_folder_copies
 from app.services.docker_capacity import run_docker
-from app.services.guest_folder_copies import ContainerFate, put_back_with_container
+from app.services.guest_folder_copies import ContainerFate, bring_back_folders, put_back_with_container
+from app.services.guest_folders import put_back_guest_folders
 from app.services.openclaw_update_docker import UpgradeDocker
 from app.services.workspace_mirror_local import MARKER
 from host_disk_fakes import FLOOR, fake_disk, measured_disk, private_ledger
 
-# Answers as Docker 29 does: it follows the link inside the container, and names the archive after what it leads to.
+# Answers as Docker 29 does: the kernel follows the links on the way, and no more than 40 of them. One at the end of the
+# path is copied as it is, but Docker looks where it leads, in no more than 255 steps. It leaves out what has a path of
+# PATH_MAX bytes or more from the one it was asked for, which is lower here, as is that of a Mac.
 DOCKER = r"""
-import os, sys, tarfile
-root, mine, calls, verb, flag, source, out = sys.argv[1:]
+import contextlib, os, sys, tarfile
+PATH_MAX = 700
+root, mine, calls, verb, source, out = sys.argv[1:]
 with open(calls, "a") as log:
     print(source, file=log)
-assert (verb, flag, out) == ("cp", "--follow-link", "-")
-path = source.removeprefix("stopped:")
-for _ in range(255):
-    here = mine + path[23:] if path.startswith("/home/node/custom-state") else root + path
-    if not os.path.islink(here):
-        break
-    path = os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(here)))
-else:
-    sys.exit(f"Error response from daemon: evalSymlinksInScope: too many links in {path}")
-if os.path.basename(path) == "broken":
+assert (verb, out) == ("cp", "-")
+asked = source.partition(":")[2]
+def host(path):
+    return mine + path[23:] if path.startswith("/home/node/custom-state") else root + path
+def walk(steps=0):
+    path, ahead, links, taken = "/", asked.split("/")[::-1], 0, 0
+    while ahead:
+        step, taken = os.path.normpath(os.path.join(path, ahead.pop())), taken + 1
+        if steps and taken > steps:
+            sys.exit(f"Error response from daemon: evalSymlinksInScope: too many links in {asked}")
+        if not os.path.islink(host(step)) or not (ahead or steps):
+            path = step
+            continue
+        links += 1
+        if not steps and links > 40:
+            sys.exit(f"Error response from daemon: lstat {asked}: too many levels of symbolic links")
+        link = os.readlink(host(step))
+        ahead += link.split("/")[::-1]
+        path = "/" if link.startswith("/") else path
+    return path
+path = walk()
+name = "." if asked.endswith("/.") else os.path.basename(path)
+if "broken" in (name, os.path.basename(path)):
     sys.stdout.buffer.write(b"half of an archive")
     sys.exit("Error response from daemon: mount of the container failed")
-if not os.path.lexists(here):
-    sys.exit(f"Error response from daemon: Could not find the file {path} in container stopped")
-name = os.path.basename(path)
+try:
+    if os.path.islink(host(path)):
+        with contextlib.suppress(FileNotFoundError):
+            os.lstat(host(walk(255)))
+    os.lstat(host(path) + "/." * (name == "."))
+except FileNotFoundError:
+    sys.exit(f"Error response from daemon: Could not find the file {asked} in container stopped")
+except OSError as exc:
+    sys.exit(f"Error response from daemon: lstat {asked}: {exc.strerror.lower()}")
+def pack(item):
+    if len(os.fsencode(asked.removesuffix("/.") + item.name[len(name):])) >= PATH_MAX:
+        return None
+    own = 0 if path == "/" and item.name == "./.dockerenv" else item.uid
+    return item.replace(mtime=int(item.mtime), uid=own, deep=False)
 with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
-    archive.add(here, arcname=name, filter=lambda item: item if name else item.replace(name="/" + item.name))
+    archive.add(host(path), arcname=name, filter=pack)
 """
 
 
@@ -54,6 +82,7 @@ def container(tmp_path: Path) -> Path:
     """The file system of the guest's stopped container."""
     folder = tmp_path / "container"
     (folder / "home/node").mkdir(parents=True)
+    (folder / ".dockerenv").touch()
     return folder
 
 
@@ -64,13 +93,17 @@ def mine(tmp_path: Path) -> Path:
     return folder
 
 
+def docker_cli(tmp_path: Path, container: Path, mine: Path) -> list[str]:
+    """The command of a Docker that has one container, ``stopped``, with the files in ``container``."""
+    script = tmp_path / "docker.py"
+    _ = script.write_text(DOCKER)
+    return [sys.executable, str(script), str(container), str(mine), str(tmp_path / "calls")]
+
+
 @pytest.fixture
 def client(tmp_path: Path, container: Path, mine: Path, monkeypatch: pytest.MonkeyPatch) -> DockerClient:
     _ = private_ledger(monkeypatch)
-    script = tmp_path / "docker.py"
-    _ = script.write_text(DOCKER)
-    command = [sys.executable, str(script), str(container), str(mine), str(tmp_path / "calls")]
-    return cast("DockerClient", SimpleNamespace(docker_cmd=command))
+    return cast("DockerClient", SimpleNamespace(docker_cmd=docker_cli(tmp_path, container, mine)))
 
 
 def move_out(container: Path, mine: Path, name: str, content: dict[str, str]) -> Path:
@@ -315,23 +348,25 @@ def packed(*members: tuple[str, bytes, str]) -> bytes:
 @pytest.mark.parametrize(
     "members",
     [
-        [("s/d", tarfile.SYMTYPE, "{outside}"), ("s/d/planted", tarfile.REGTYPE, "guest")],
-        [("s/d", tarfile.SYMTYPE, "{outside}"), ("s/d/planted", tarfile.DIRTYPE, "")],
-        [("s/d", tarfile.SYMTYPE, "{outside}"), ("s/d/planted", tarfile.SYMTYPE, "/")],
-        [("s/d", tarfile.SYMTYPE, "{outside}"), ("s/d", tarfile.DIRTYPE, "")],
-        [("s/f", tarfile.SYMTYPE, "{outside}/theirs"), ("s/f", tarfile.REGTYPE, "guest")],
-        [("s/f", tarfile.SYMTYPE, "{outside}/theirs"), ("s/g", tarfile.LNKTYPE, "s/f"), ("s/g", tarfile.REGTYPE, "x")],
-        [("s/../../planted", tarfile.REGTYPE, "guest")],
-        [("other/planted", tarfile.REGTYPE, "guest")],
-        [("s/g", tarfile.LNKTYPE, "never/sent")],
+        [("./d", tarfile.SYMTYPE, "{outside}"), ("./d/planted", tarfile.REGTYPE, "guest")],
+        [("./d", tarfile.SYMTYPE, "{outside}"), ("./d/planted", tarfile.DIRTYPE, "")],
+        [("./d", tarfile.SYMTYPE, "{outside}"), ("./d/planted", tarfile.SYMTYPE, "/")],
+        [("./d", tarfile.SYMTYPE, "{outside}"), ("./d", tarfile.DIRTYPE, "")],
+        [("./f", tarfile.SYMTYPE, "{outside}/theirs"), ("./f", tarfile.REGTYPE, "guest")],
+        [("./f", tarfile.SYMTYPE, "{outside}/theirs"), ("./g", tarfile.LNKTYPE, "./f"), ("./g", tarfile.REGTYPE, "x")],
+        [("./../../planted", tarfile.REGTYPE, "guest")],
+        [("/{outside}/planted", tarfile.REGTYPE, "guest")],
+        [("./g", tarfile.LNKTYPE, "./never/sent")],
     ],
 )
+@pytest.mark.parametrize("fate", [ContainerFate.RESUMED, ContainerFate.REMOVED])
 async def test_an_archive_that_no_folder_makes_reaches_nothing_outside(
     client: DockerClient,
     mine: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     members: list[tuple[str, bytes, str]],
+    fate: ContainerFate,
 ):
     """A name can come up twice where the disk of the host takes ``D`` and ``d`` for one, as that of a Mac does."""
     outside = tmp_path / "outside"
@@ -341,14 +376,14 @@ async def test_an_archive_that_no_folder_makes_reaches_nothing_outside(
     _ = (outside / "theirs").write_text("theirs")
     outside.chmod(0o500)
     archive = tmp_path / "archive.tar"
-    links = [(name, kind, value.format(outside=outside)) for name, kind, value in members]
-    _ = archive.write_bytes(packed(("s", tarfile.DIRTYPE, ""), *links))
+    links = [(name.format(outside=outside), kind, value.format(outside=outside)) for name, kind, value in members]
+    _ = archive.write_bytes(packed((".", tarfile.DIRTYPE, ""), *links))
     (mine / "state").symlink_to("/home/node/state")
     sends = "import pathlib, sys; sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())"
     monkeypatch.setattr(client, "docker_cmd", [sys.executable, "-c", sends, str(archive)])
 
     try:
-        await put_back_with_container(client, "stopped", mine)
+        await put_back_with_container(client, "stopped", mine, fate=fate)
 
         assert outside.stat().st_mode & 0o777 == 0o500
         assert tree(outside) == {"theirs": "theirs"}
@@ -375,3 +410,158 @@ async def test_a_docker_slot_is_free_again_between_two_folders(
 
     assert tree(mine) == {"agents/note": "agents", "credentials/note": "credentials", "state/note": "state"}
     assert next(calls) == 3
+
+
+@pytest.fixture
+def said(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What the engine logs of the copies."""
+    lines: list[str] = []
+    logger = SimpleNamespace(warning=lambda text, *given: lines.append(text.format(*given)))
+    monkeypatch.setattr(guest_folder_copies, "logger", logger)
+    return lines
+
+
+async def remove(client: DockerClient, mine: Path) -> None:
+    await put_back_with_container(client, "stopped", mine, fate=ContainerFate.REMOVED)
+
+
+DEEP = "/".join("d" * 300)
+
+
+async def bring_back(client: DockerClient, mine: Path, fate: ContainerFate) -> None:
+    if fate is ContainerFate.PARKED:
+        await upgrade(client, mine)
+    else:
+        await put_back_with_container(client, "stopped", mine, fate=fate)
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+@pytest.mark.parametrize("leads_to", ["a-file/under", "a" * 300, "itself/under"])
+async def test_a_link_that_can_lead_to_nothing_goes_and_refuses_nothing(
+    client: DockerClient, container: Path, mine: Path, fate: ContainerFate, leads_to: str
+):
+    """Docker has another answer for each, and would give it for ever."""
+    _ = (container / "home/node/a-file").write_text("no folder")
+    (container / "home/node/itself").symlink_to("/home/node/itself")
+    (mine / "state").symlink_to(f"/home/node/{leads_to}")
+
+    await bring_back(client, mine, fate)
+
+    assert names(mine) == []
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+async def test_a_link_to_the_whole_container_stays_and_refuses_nothing(
+    client: DockerClient, container: Path, mine: Path, said: list[str], fate: ContainerFate
+):
+    (mine / "credentials").symlink_to("/")
+    _ = move_out(container, mine, "state", {"note": "kept"})
+
+    await put_back_with_container(client, "stopped", mine, fate=fate)
+
+    assert tree(mine) == {"credentials": "/", "state/note": "kept"}
+    ((line),) = said
+    assert "whole container" in line
+
+
+async def start_or_upgrade(client: DockerClient, mine: Path, fate: ContainerFate) -> None:
+    """All that a start or an upgrade does to put the folders back."""
+    if fate is not ContainerFate.PARKED:
+        return await put_back_with_container(client, "stopped", mine, fate=fate)
+    links = put_back_guest_folders(mine, container_kept=True)
+    docker = UpgradeDocker(client)
+    return await bring_back_folders(lambda path: run_docker(docker.bring_back, "stopped", mine, path), links)
+
+
+def keep(folder: Path, content: dict[str, str]) -> None:
+    """Lay out ``content`` in ``folder``; what starts with ``->`` is a link."""
+    for name, text in content.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        if text.startswith("->"):
+            (folder / name).symlink_to(text[2:])
+        else:
+            _ = (folder / name).write_text(text)
+
+
+# A byte that is not UTF-8, or on a Mac, whose disk takes none, one that stands for it.
+ODD = "\x01" if sys.platform == "darwin" else os.fsdecode(b"\xff")
+# More than the PATH_MAX of the fake Docker.
+LONG = "/".join(["e" * 240] * 3)
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+@pytest.mark.parametrize(
+    ("link", "there"),
+    [
+        ("/opt/via", {"opt/via": f"->/opt/st{ODD}", f"opt/st{ODD}/note": "history"}),
+        ("/opt/via", {"opt/via": f"->/opt/d{ODD}/st", f"opt/d{ODD}/st/note": "history"}),
+        (f"/opt/st{ODD}", {f"opt/st{ODD}/note": "history"}),
+        (
+            "/opt/via",
+            {"opt/via": f"->/opt/st{ODD}", f"opt/st{ODD}/note": "history", "opt/st\ufffd/note": "not this one"},
+        ),
+        ("/opt/st\ufffd", {"opt/st\ufffd/note": "history"}),
+        ("/opt/via", {"opt/via": f"->/opt/{DEEP}", f"opt/{DEEP}/note": "history"}),
+        ("/opt/via", {"opt/via": f"->/opt/{LONG}/st", f"opt/{LONG}/st/note": "history"}),
+        ("/home/node/状态", {"home/node/状态/note": "history"}),
+        ("/home/node/данные", {"home/node/данные/note": "history"}),
+    ],
+    ids=[
+        "name",
+        "folder-above",
+        "own-link",
+        "other-folder-of-that-name",
+        "really-that-name",
+        "too-many-steps",
+        "too-long-a-path",
+        "chinese",
+        "russian",
+    ],
+)
+async def test_a_folder_that_docker_cannot_name_comes_back(
+    client: DockerClient, container: Path, mine: Path, fate: ContainerFate, link: str, there: dict[str, str]
+):
+    keep(mine, {"state": f"->{link}"})
+    keep(container, there)
+
+    await start_or_upgrade(client, mine, fate)
+
+    assert tree(mine) == {"state/note": "history"}
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+@pytest.mark.parametrize("name", [f"gone{ODD}", "gone\ufffd", f"file{ODD}"])
+async def test_a_link_to_nothing_goes_whatever_its_name_is(
+    client: DockerClient, container: Path, mine: Path, fate: ContainerFate, name: str
+):
+    keep(mine, {"state": f"->/opt/{name}"})
+    keep(container, {f"opt/file{ODD}": "no folder"})
+
+    await start_or_upgrade(client, mine, fate)
+
+    assert names(mine) == []
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+async def test_a_long_way_to_the_whole_container_is_no_folder_either(
+    client: DockerClient, container: Path, mine: Path, said: list[str], fate: ContainerFate
+):
+    keep(mine, {"credentials": "->/opt/via"})
+    keep(container, {"opt/via": f"->/opt/{DEEP}/up", f"opt/{DEEP}/up": "->/"})
+
+    await start_or_upgrade(client, mine, fate)
+
+    assert tree(mine) == {"credentials": "/opt/via"}
+    ((line),) = said
+    assert "whole container" in line
+
+
+async def test_a_folder_with_a_file_named_as_that_of_docker_is_not_taken_for_the_whole_container(
+    client: DockerClient, container: Path, mine: Path
+):
+    keep(mine, {"state": f"->/opt/st{ODD}"})
+    keep(container, {f"opt/st{ODD}/.dockerenv": "", f"opt/st{ODD}/note": "history"})
+
+    await remove(client, mine)
+
+    assert tree(mine) == {"state/.dockerenv": "", "state/note": "history"}

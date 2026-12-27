@@ -31,6 +31,8 @@ from app.services.guest_identity import AGENT_LABEL
 from app.services.storage_runtime.base import StorageEntry
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_mirror import ReconcileReport
+from host_disk_fakes import fake_disk
+from test_guest_folder_copies import docker_cli
 from test_guest_start_replay import env, ready_guest
 from test_guest_start_safety import Docker
 
@@ -441,23 +443,16 @@ async def test_a_start_puts_the_folders_of_the_engine_back(
         seen.append((directory / "state/openclaw.sqlite").is_file())
 
     monkeypatch.setattr(guest_start, "_require_state_floor", floor)
-    asked: list[PurePosixPath] = []
-
-    def fail(*given: object, fate: ContainerFate) -> Sequence[PurePosixPath]:
-        path = given[-1]
-        assert isinstance(path, PurePosixPath)
-        if fate is ContainerFate.REMOVED:
-            assert container == "recreated"
-        asked.append(path)
-        return [path]
-
-    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", fail)
+    # Docker finds nothing there: a container does not have the other agent's folder.
+    monkeypatch.setattr(docker, "docker_cmd", docker_cli(tmp_path, tmp_path / "container", directory), raising=False)
+    _ = fake_disk(monkeypatch, free=2**40)
 
     assert await manager.start_container(agent) == ("old" if container == "resumed" else "created-1")
 
-    assert set(asked) == (set() if container == "gone" else {PurePosixPath("workspace")})
+    asked = (tmp_path / "calls").read_text(encoding="utf-8").split() if (tmp_path / "calls").exists() else []
+    assert asked == ([] if container == "gone" else ["old:/home/node/custom-state/workspace/."])
     assert (directory / "state/openclaw.sqlite").is_file()
     assert not (directory / "state").is_symlink()
-    assert (directory / "workspace").is_symlink() is (container == "resumed")
+    assert not (directory / "workspace").is_symlink()
     assert list(outside.iterdir()) == []
     assert seen == ([True] if container == "gone" else [])

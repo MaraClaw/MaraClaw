@@ -7,13 +7,15 @@ is stopped. What becomes of the container then says what may stay behind in it: 
 
 import errno
 import os
+import re
 import shutil
 import subprocess
 import tarfile
 from collections.abc import Awaitable, Callable, Generator, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from enum import Enum, auto
 from functools import partial
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
 from threading import Timer
@@ -40,8 +42,16 @@ _COPY_SECONDS: Final = 300.0  # for the copy, and once more for unpacking it
 _BLOCK_BYTES: Final = 4096  # what even an empty file or folder takes on the disk
 _STEP: Final = 1024  # entries for which that room is held at a time
 _CHUNK_BYTES: Final = 4 * 1024 * 1024
-# What Docker answers when the link leads nowhere, or only to itself.
-_NOTHING_THERE: Final = (b"Could not find the file", b"too many links")
+# What Docker answers when the link leads nowhere, only to itself, or below something that is no folder. It would answer
+# the same for ever, so it does not count as a failure of Docker. It also looks where a link in the place of a file leads,
+# and takes fewer steps for that than the system does. Only the first line of the daemon says so: a name that the guest
+# chose can have more lines in it.
+_NOTHING_THERE: Final = re.compile(
+    rb"(?:(?!Error response from daemon: )[^\n]*\n)*Error response from daemon: "
+    rb"(?:Could not find the file |evalSymlinksInScope: too many links in "
+    rb"|lstat .*: (?:not a directory|too many levels of symbolic links|file name too long)\Z)",
+    re.DOTALL,
+)
 
 
 class ContainerFate(Enum):
@@ -52,11 +62,30 @@ class ContainerFate(Enum):
     REMOVED = auto()  # it goes next
 
 
+# What ends the copy of a folder, but for the end of the engine itself.
+_FAILURES: Final = (ClientNotFoundError, OSError, tarfile.TarError, ValueError, OverflowError)
+
+
+def _check_begin(chunk: bytes) -> None:
+    """Refuse an archive that begins with ``chunk`` when it is of the whole container."""
+    entry = None
+    with suppress(*_FAILURES), tarfile.TarFile(fileobj=BytesIO(chunk)) as packed:
+        _ = packed.next()
+        entry = packed.next()
+    # Docker puts this file of its own first there. It belongs to root, so the guest cannot make one.
+    if entry is not None and (entry.name, entry.uid) == ("./.dockerenv", 0):
+        raise OSError("The link leads to the whole container")
+
+
 def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reservation) -> bool:
-    """Write what is at ``source``, the path in a container, to ``archive``. False when nothing is there."""
+    """Write what is at ``source``, the path in a container, to ``archive``. False when nothing is there.
+
+    The system of the container follows the links on the way, as it does for the guest. One at the end of the path is
+    copied as it is, so ``/.`` behind it asks for the folder it leads to.
+    """
     child = ProbeChild()
     with TemporaryFile() as errors, ExitStack() as stack:
-        command = [*(str(part) for part in client.docker_cmd), "cp", "--follow-link", source, "-"]
+        command = [*(str(part) for part in client.docker_cmd), "cp", source, "-"]
         process = child.spawn(command, stdout=subprocess.PIPE, stderr=errors)
         output: IO[bytes] | None = None if process is None else process.stdout
         if process is None or output is None:
@@ -69,8 +98,8 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
         deadline.start()
         size = 0
         while chunk := output.read(_CHUNK_BYTES):
-            if size == 0 and chunk.startswith(b"/"):  # the first name in the archive, which is not a path otherwise
-                raise OSError("The link leads to the whole container")
+            if size == 0:
+                _check_begin(chunk)
             size += len(chunk)
             if size > _MOST_BYTES:
                 raise OSError(errno.EFBIG, "The folder in the container is too large")
@@ -79,35 +108,31 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
         if process.wait() == 0:
             return True
         _ = errors.seek(0)
-        said = errors.read(4096)
-        if any(answer in said for answer in _NOTHING_THERE):
+        said = errors.read(16384).strip()  # more than the longest path that Docker can name in it
+        if size == 0 and _NOTHING_THERE.match(said):
             return False
-        raise OSError(f"docker cp failed: {said.decode(errors='replace').strip()}")
+        raise OSError(f"docker cp failed: {said.decode(errors='replace')}")
 
 
 def _entries(
     archive: IO[bytes], room: Reservation, end: float, *, size: int = 0
 ) -> Generator[tuple[tarfile.TarFile, tarfile.TarInfo]]:
-    """All that is in the folder ``docker cp`` packed, with names from there on; nothing when it packed a file.
+    """All that is in the folder ``docker cp`` packed, with names from there on.
 
     ``size`` is that of the archive when the files in it are to be written.
     """
     _ = archive.seek(0)
     # ``stream`` keeps no list of what came by: a guest can have millions of empty files.
     with tarfile.TarFile(fileobj=archive, stream=True) as packed:
-        entry = packed.next()
-        if entry is None or not entry.isdir():
-            return
-        root = PurePosixPath(entry.name)
 
         def inside(name: str) -> str:
-            path = PurePosixPath(name).relative_to(root)
-            if ".." in path.parts:
+            path = PurePosixPath(name)
+            if path.is_absolute() or ".." in path.parts:
                 raise ValueError("A name in the archive leads out of the folder")
             return path.as_posix()
 
         count = 0
-        while entry is not None:
+        while (entry := packed.next()) is not None:
             if count > _MOST_ENTRIES or monotonic() >= end:
                 raise OSError(errno.EFBIG, "The folder in the container has too much in it")
             if count % _STEP == 0:
@@ -115,11 +140,10 @@ def _entries(
             count += 1
             linkname = inside(entry.linkname) if entry.islnk() else entry.linkname
             yield packed, entry.replace(name=inside(entry.name), linkname=linkname, deep=False)
-            entry = packed.next()
 
 
 def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> None:
-    """Unpack the folder that ``docker cp`` packed; nothing when it packed a file.
+    """Unpack the folder that ``docker cp`` packed.
 
     A guest chose the names, links and rights in it. A link comes back as a link, and only after everything else, so that
     nothing is ever written through one. The engine keeps its rights on all of it.
@@ -152,7 +176,7 @@ def _bring_back(client: DockerClient, container: str, agent_dir: Path, path: Pur
     copy = agent_dir / name
     # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
     with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
-        if _copy_out(client, f"{container}:{GUEST_STATE_PATH}/{path}", archive, room):
+        if _copy_out(client, f"{container}:{GUEST_STATE_PATH}/{path}/.", archive, room):
             try:
                 _unpack(archive, copy, room, monotonic() + _COPY_SECONDS)
             except BaseException:
@@ -177,7 +201,7 @@ def bring_back_folder(
     """
     try:
         _bring_back(client, container, agent_dir, path)
-    except (ClientNotFoundError, OSError, tarfile.TarError, ValueError, OverflowError) as exc:
+    except _FAILURES as exc:
         if fate is not ContainerFate.RESUMED and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
             raise
         logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
