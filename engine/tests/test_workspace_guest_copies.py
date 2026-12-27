@@ -1,5 +1,6 @@
 """A change storage made while the guest's own copy stayed is recorded, and is still reported as not finished."""
 
+import errno
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
@@ -292,6 +293,26 @@ async def test_a_destination_another_change_fills_is_not_recorded_as_moved_there
     assert effects.operations == []
 
 
+@pytest.mark.usefixtures("effects")
+async def test_files_that_stayed_are_named_when_their_folders_cannot_be_removed_either(
+    build: Callable[..., Awaitable[World]], monkeypatch: pytest.MonkeyPatch
+):
+    stays, goes = f"{FOLDER}/a.md", f"{FOLDER}/deep/b.md"
+    world = await build(stays, goes, "reports/dir/new.md")
+    act = world.primary.after_delete
+    assert act is not None
+    world.primary.after_delete = lambda key: act(key) if key.endswith(stays) else None
+
+    async def refuse(_self: LocalStorageBackend, key: str, *, unlisted: bool = False) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied", key)
+
+    monkeypatch.setattr(LocalStorageBackend, "remove_empty_directory", refuse)
+
+    result = await world.move("reports/dir", "workspace", overwrite=True)
+
+    assert (result.ok, result.rejected_paths) == (False, [stays])
+
+
 type Change = Callable[[World], Awaitable[WorkspaceWriteResult]]
 CHANGES: dict[str, Change] = {
     "service delete": lambda world: world.delete(FOLDER, "service"),
@@ -368,6 +389,31 @@ async def test_a_file_with_a_name_no_listing_can_say_is_never_deleted(
 
     assert result.ok is True
     assert [path.read_bytes() for path in hidden] == [b"the only copy"] * 2
+
+
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
+@pytest.mark.parametrize("stays", [False, True], ids=["all gone", "one file stays"])
+async def test_an_empty_folder_that_cannot_be_removed_changes_nothing_about_the_files(
+    build: Callable[..., Awaitable[World]],
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Change,
+    stays: bool,
+):
+    """The guest can take the rights on its folders away. Every file is settled by then."""
+    world = await build(f"{FOLDER}/deep/a.md")
+    if not stays:
+        world.primary.after_delete = None
+
+    async def refuse(_self: LocalStorageBackend, key: str, *, unlisted: bool = False) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied", key)
+
+    monkeypatch.setattr(LocalStorageBackend, "remove_empty_directory", refuse)
+
+    result = await change(world)
+
+    assert (result.ok, result.rejected_paths) == (not stays, [f"{FOLDER}/deep/a.md"] if stays else [])
+    assert effects.operations[0][1] in {"delete", "move_source"}
 
 
 @pytest.mark.usefixtures("effects")

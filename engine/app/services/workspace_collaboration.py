@@ -703,7 +703,13 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
     versions = await _collect_tree_versions(storage, move.source_key)
     replaced, replaced_text = TreeOutcome([], []), RevisionText(omitted=True)
     if destination_is_dir:
-        replaced = await delete_storage_tree(storage, move.destination_key)
+        replaced = await _delete_files(
+            storage, move.destination_key, await _collect_tree_versions(storage, move.destination_key)
+        )
+        # A folder that stays could have the name of a moved file. When files stayed, the answer names those.
+        stayed = await _tidy_folders(storage, move.destination_key, replaced, unlisted=True)
+        if not replaced.rejected and replaced.error is None:
+            replaced = replace(replaced, error=stayed)
     elif destination_exists:
         # Without a mirror the fallback copies a file only the guest holds into its primary when it is first read. That
         # has to happen before the listing, whose version the delete goes by.
@@ -720,25 +726,27 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
         return FolderMove(replaced, replaced_text, None)
     moved = await _move_storage_tree(storage, versions, move)
     if versions:
-        moved = await _without_empty_folders(storage, move.source_key, moved, unlisted=False)
+        _ = await _tidy_folders(storage, move.source_key, moved, unlisted=False)
     # No storage call makes a folder, so one without a file is not at the destination, and this is the only one there is.
     return FolderMove(replaced, replaced_text, moved)
 
 
-async def _without_empty_folders(
+async def _tidy_folders(
     storage: StorageBackend, root_key: str, outcome: TreeOutcome, *, unlisted: bool
-) -> TreeOutcome:
-    """``outcome`` of a delete or move, once the folders it emptied at and under ``root_key`` are removed as well.
+) -> Exception | None:
+    """Remove the folders a delete or move emptied at and under ``root_key``, unless it stopped halfway.
 
-    One that did not finish leaves them as they are. A failure here ends it like one of a batch, so that the caller
-    still records the files.
+    Every file is settled by then, so a failure here does not undo or fail the change. It is logged and returned: the
+    guest can, for one, take the engine's rights on its folders away.
     """
-    if outcome.unreached is None and outcome.error is None:
-        try:
-            await _remove_empty_folders(storage, root_key, unlisted=unlisted)
-        except Exception as error:
-            return _stopped("removing the empty folders of", root_key, replace(outcome, error=error))
-    return outcome
+    if outcome.unreached is not None or outcome.error is not None:
+        return None
+    try:
+        await _remove_empty_folders(storage, root_key, unlisted=unlisted)
+    except Exception as error:
+        logger.warning(f"Empty folders at {root_key} were left: {type(error).__name__}: {error}")
+        return error
+    return None
 
 
 async def _remove_empty_folders(storage: StorageBackend, key: str, *, unlisted: bool) -> None:
@@ -856,7 +864,8 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
     The folders this leaves empty go too, on local disk and in the guest's own copy.
     """
     outcome = await _delete_files(storage, root_key, await _collect_tree_versions(storage, root_key))
-    return await _without_empty_folders(storage, root_key, outcome, unlisted=True)
+    _ = await _tidy_folders(storage, root_key, outcome, unlisted=True)
+    return outcome
 
 
 async def delete_storage_file(storage: StorageBackend, key: str, expected_token: str | None) -> TreeOutcome:

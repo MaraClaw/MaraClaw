@@ -560,30 +560,13 @@ async def test_an_empty_file_storage_cannot_speak_for_reaches_the_table(
     assert [row for row in rows if row[1] != "move_destination"] == stored
 
 
-@pytest.mark.parametrize("through", ["service", "http"])
-async def test_a_folder_whose_empty_folders_cannot_be_removed_is_still_recorded_as_deleted(
-    workspace: Build, effects: Effects, stopped_delete: StoppedDelete, through: str
-):
-    # The third listing looks for the folders the deleted files left empty; the first two found the files.
-    agent_id, storage = workspace(dict.fromkeys(FEW, b"x"), ("list", 3))
-
-    await stopped_delete(agent_id, through)
-
-    assert storage.files == {}
-    assert sorted(effects.operations) == [(path, "delete") for path in (FEW if through == "service" else [SOURCE])]
-    assert effects.invalidated == [(SOURCE,)]
-
-
-async def test_a_folder_whose_empty_folders_cannot_be_removed_is_still_recorded_as_moved(
-    workspace: Build, effects: Effects
-):
-    agent_id, _ = workspace(dict.fromkeys(FEW, b"x"), ("list", 3))
+async def test_a_folder_is_not_moved_over_one_whose_folders_cannot_be_removed(workspace: Build, effects: Effects):
+    # One of them could have the name of a moved file. The first four listings find the files of both folders.
+    old = [path.replace("workspace", "archive") for path in FEW]
+    agent_id, storage = workspace(dict.fromkeys([*FEW, *old], b"x"), ("list", 5))
 
     with pytest.raises(OSError, match="stopped answering: list"):
-        _ = await move(agent_id, SOURCE, DESTINATION, overwrite=False)
+        _ = await move(agent_id, SOURCE, "archive", overwrite=True)
 
-    assert sorted(effects.operations) == sorted(
-        [(path, "move_source") for path in FEW]
-        + [(path.replace(SOURCE, DESTINATION), "move_destination") for path in FEW]
-    )
-    assert effects.invalidated == [(SOURCE, DESTINATION)]
+    assert sorted(storage.files) == sorted(f"{agent_id}/{path}" for path in FEW)
+    assert sorted(effects.operations) == [(path, "delete") for path in sorted(old)]
