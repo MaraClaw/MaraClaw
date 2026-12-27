@@ -1,6 +1,8 @@
 import json
+import os
 import shutil
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -8,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from app.services import company_transfer_credentials as credentials
+from guest_config_fakes import store_profiles
 
 
 @pytest.mark.parametrize("free", [True, False])
@@ -116,6 +119,23 @@ def test_a_link_at_the_guest_config_does_not_stop_the_scrub(
     assert theirs.read_text(encoding="utf-8") == '{"env": {"OTHER_API_KEY": "secret"}}'
 
 
+@pytest.mark.parametrize("does", ["SELECT RAISE(ABORT, 'no')", "INSERT INTO kept SELECT OLD.value_json"])
+def test_a_trigger_of_the_guest_neither_stops_the_scrub_nor_keeps_the_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, does: str
+) -> None:
+    root = tmp_path / str(uuid4())
+    store_profiles(root, "xai:default", access="the-login")
+    database = root / "state/openclaw.sqlite"
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("CREATE TABLE kept(value TEXT)")
+        _ = db.execute(f"CREATE TRIGGER mine BEFORE DELETE ON config_machine_state BEGIN {does}; END")
+    monkeypatch.setattr(credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / root.name / "k")
+
+    credentials.scrub_credentials(root, free=False, source_tool_names=frozenset())
+
+    assert b"the-login" not in database.read_bytes()
+
+
 def test_credential_cleanup_refuses_symlinked_parent(tmp_path: Path) -> None:
     # Given guest storage reached through a symlink to someone else's directory.
     real = tmp_path / "real"
@@ -128,23 +148,6 @@ def test_credential_cleanup_refuses_symlinked_parent(tmp_path: Path) -> None:
         credentials.scrub_credentials(linked, free=True, source_tool_names=frozenset())
     # Then the outside credential has not been touched.
     assert (real / "openclaw.json").read_text() == '{"secret":"untouched"}'
-
-
-def test_credential_cleanup_refuses_nested_symlink(tmp_path: Path) -> None:
-    # Given a symlink below the owned agent root pointing to another guest's data.
-    outside = tmp_path / "outside"
-    guest = outside / "main/agent"
-    guest.mkdir(parents=True)
-    profile = guest / "auth-profiles.json"
-    profile.write_text("retained outside secret")
-    root = tmp_path / str(uuid4())
-    root.mkdir()
-    (root / "agents").symlink_to(outside, target_is_directory=True)
-    # When cleanup reaches that untrusted descendant.
-    with pytest.raises(OSError, match="symlinked"):
-        credentials.scrub_credentials(root, free=True, source_tool_names=frozenset())
-    # Then it does not delete data outside the owned root.
-    assert profile.read_text() == "retained outside secret"
 
 
 def test_credential_cleanup_refuses_symlinked_secret_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -202,6 +205,10 @@ def agent_database(root: Path) -> Path:
 
 def guest_database(root: Path, kind: str) -> Path:
     return agent_database(root) if kind == "agent" else state_database(root)
+
+
+def guest_database_path(root: Path, kind: str) -> Path:
+    return root / ("agents/main/agent/openclaw-agent.sqlite" if kind == "agent" else "state/openclaw.sqlite")
 
 
 PROFILE_ROWS = {
@@ -325,53 +332,138 @@ def test_credential_scrub_skips_a_state_database_without_the_profile_table(guest
 
 
 @pytest.mark.parametrize("free", [True, False])
-def test_credential_cleanup_refuses_symlinked_state_database(tmp_path: Path, free: bool) -> None:
-    # Given a state database that is a symlink to someone else's database.
-    outside = state_database(tmp_path / "outside")
-    root = tmp_path / str(uuid4())
-    (root / "state").mkdir(parents=True)
-    (root / "state/openclaw.sqlite").symlink_to(outside)
-    # When cleanup reaches that database.
-    with pytest.raises(OSError, match="symlinked"):
-        credentials.scrub_credentials(root, free=free, source_tool_names=frozenset())
-    # Then the other database keeps its profile store row.
-    with closing(sqlite3.connect(outside)) as db:
-        assert db.execute("SELECT count(*) FROM config_machine_state").fetchone() == (3,)
+@pytest.mark.parametrize("name", ["agents", "agents/main/agent", "state", "credentials"])
+def test_a_link_at_a_folder_neither_stops_the_scrub_nor_leads_it_out(guest: Path, name: str, free: bool) -> None:
+    # Given a guest that linked a folder of its own to the same folder of another agent.
+    other = guest.parent / "other"
+    databases = {kind: guest_database(other, kind) for kind in PROFILE_ROWS}
+    for relative in ("agents/main/agent/auth-profiles.json", "credentials/oauth.json", *CONVERGENCE_COPIES.values()):
+        (other / relative).parent.mkdir(parents=True, exist_ok=True)
+        (other / relative).write_text("retained outside", encoding="utf-8")
+    before = {path: path.read_bytes() for path in other.rglob("*") if path.is_file()}
+    (guest / name).parent.mkdir(parents=True, exist_ok=True)
+    (guest / name).symlink_to(other / name, target_is_directory=True)
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then the link is gone and the other agent keeps every file and row.
+    assert not (guest / name).is_symlink()
+    assert {path: path.read_bytes() for path in other.rglob("*") if path.is_file()} == before
+    for kind, database in databases.items():
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute(PROFILE_ROWS[kind]).fetchone() == (1,)
 
 
-def test_credential_cleanup_refuses_symlinked_state_directory(tmp_path: Path) -> None:
-    # Given a state directory that is a symlink to another guest's state, with a database copy in it.
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    copy = outside / "openclaw.sqlite.pre-startup-migration-1.bak"
-    copy.write_text("retained outside copy")
-    root = tmp_path / str(uuid4())
-    root.mkdir()
-    (root / "state").symlink_to(outside, target_is_directory=True)
-    # When cleanup reaches that untrusted descendant.
-    with pytest.raises(OSError, match="symlinked"):
-        credentials.scrub_credentials(root, free=True, source_tool_names=frozenset())
-    # Then it does not delete data outside the owned root.
-    assert copy.read_text() == "retained outside copy"
-
-
-@pytest.mark.parametrize("sidecar", SIDECARS)
 @pytest.mark.parametrize("kind", ["agent", "state"])
-def test_credential_cleanup_refuses_symlinked_database_sidecar(guest: Path, kind: str, sidecar: str) -> None:
-    # Given a guest database whose SQLite sidecar was replaced by a symlink to someone else's file.
+def test_the_scrub_reaches_the_logins_of_a_folder_the_guest_moved_away(guest: Path, kind: str) -> None:
+    # Given a guest that moved a database folder elsewhere in its own folder and left a link.
+    folder = guest_database(guest, kind).parent
+    folder.rename(guest / "moved")
+    folder.symlink_to("/home/node/custom-state/moved")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    # Then the folder is back in its place, without the logins.
+    assert not (guest / "moved").exists()
+    with closing(sqlite3.connect(guest_database_path(guest, kind))) as db:
+        assert db.execute(PROFILE_ROWS[kind]).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("what", ["link", "folder", "pipe"])
+@pytest.mark.parametrize("suffix", ["", *SIDECARS])
+@pytest.mark.parametrize("kind", ["agent", "state"])
+def test_what_is_no_file_at_a_database_does_not_stop_the_scrub(
+    guest: Path, kind: str, suffix: str, what: str, free: bool
+) -> None:
+    # Given a guest whose database, or a file SQLite keeps beside it, is a link to someone else's file or no file.
     database = guest_database(guest, kind)
+    planted = database.with_name(f"{database.name}{suffix}")
+    planted.unlink(missing_ok=True)
     outside = guest.parent / "outside.bin"
     outside.write_bytes(b"retained outside bytes")
-    link = database.with_name(f"{database.name}{sidecar}")
-    link.symlink_to(outside)
-    # When cleanup reaches that database.
-    with pytest.raises(OSError, match="symlinked"):
-        credentials.scrub_credentials(guest, free=True, source_tool_names=frozenset())
-    # Then the file behind the link is byte-identical and the database keeps its rows.
+    if what == "link":
+        planted.symlink_to(outside)
+    elif what == "pipe":
+        os.mkfifo(planted)
+    else:
+        planted.mkdir()
+        (planted / "copy").write_text("a login", encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then it is gone, the file behind the link is byte-identical and a database that is left has no logins.
+    assert not planted.is_symlink()
+    assert not planted.is_dir()
+    assert not planted.is_fifo()
     assert outside.read_bytes() == b"retained outside bytes"
-    link.unlink()
-    with closing(sqlite3.connect(database)) as db:
-        assert db.execute(PROFILE_ROWS[kind]).fetchone() == (1,)
+    if suffix:
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute(PROFILE_ROWS[kind]).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("kind", ["agent", "state"])
+def test_the_scrub_removes_a_database_that_is_none(guest: Path, kind: str, free: bool) -> None:
+    # Given a guest that wrote something else where one of its databases belongs, which no OpenClaw can open either.
+    database = guest_database(guest, kind)
+    database.write_bytes(b"a login, but no database " * 400)
+    database.with_name(f"{database.name}-wal").write_bytes(b"a login")
+    other = guest_database(guest, "agent" if kind == "state" else "state")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then nothing of it is left, and the scrub went on to the other database.
+    assert list(database.parent.glob(f"{database.name}*")) == []
+    with closing(sqlite3.connect(other)) as db:
+        assert db.execute(PROFILE_ROWS["agent" if kind == "state" else "state"]).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("config", ['{"env": {"KEY": "a key"', '{"env": {"KEY": "a key"}, // mine\n}', '["a key"]', ""])
+def test_the_scrub_removes_a_config_that_cannot_be_read(guest: Path, config: str, free: bool) -> None:
+    # Given a config whose keys the engine cannot tell from the rest of it.
+    (guest / "openclaw.json").write_text(config, encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then nothing of it is left, and the guest gets a new one.
+    assert list(guest.iterdir()) == []
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_the_scrub_removes_what_was_moved_out_of_the_way(guest: Path, free: bool) -> None:
+    # Given a folder a guest had put at its config, which a config write moved aside, and one that is still there.
+    (guest / ".maraclaw-displaced-0123-openclaw.json").mkdir()
+    (guest / ".maraclaw-displaced-0123-openclaw.json/copy").write_text("a key", encoding="utf-8")
+    (guest / "openclaw.json").mkdir()
+    (guest / "openclaw.json/copy").write_text("a key", encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then neither is left.
+    assert list(guest.iterdir()) == []
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize(
+    "name", ["openclaw.json", ".maraclaw-gateway-key", "openclaw.json.bak", "credentials/oauth.json"]
+)
+def test_the_scrub_never_waits_at_a_pipe(guest: Path, name: str, free: bool) -> None:
+    # Given a pipe, which a reader opens only once somebody writes to it, where the guest had one of its files.
+    pipe = guest / name
+    pipe.parent.mkdir(exist_ok=True)
+    os.mkfifo(pipe)
+    # When the credentials are scrubbed.
+    scrub = threading.Thread(
+        target=credentials.scrub_credentials,
+        args=(guest,),
+        kwargs={"free": free, "source_tool_names": frozenset()},
+        daemon=True,
+    )
+    scrub.start()
+    scrub.join(10)
+    waits = scrub.is_alive()
+    if waits:
+        os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        scrub.join(10)
+    # Then it finished by itself, and the pipe is gone.
+    assert not waits
+    assert not pipe.exists()
 
 
 @pytest.mark.parametrize("sidecar", SIDECARS)
@@ -385,3 +477,21 @@ def test_credential_scrub_clears_a_database_beside_regular_sidecars(guest: Path,
     # Then the profile rows are gone.
     with closing(sqlite3.connect(database)) as db:
         assert db.execute(PROFILE_ROWS[kind]).fetchone() == (0,)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root needs no rights")
+@pytest.mark.parametrize("name", ["credentials", ".maraclaw-displaced-0123-agents", "openclaw.json"])
+@pytest.mark.parametrize("closed", [".", "a", "a/b"])
+def test_a_folder_without_rights_does_not_stop_the_scrub(guest: Path, name: str, closed: str) -> None:
+    # Given a folder of the guest that nobody may enter, or one in it, beside a link to one that is not its own.
+    outside = guest.parent / "outside"
+    outside.mkdir(mode=0o500)
+    (guest / name / "a/b").mkdir(parents=True)
+    (guest / name / "a/b/copy").write_text("a login", encoding="utf-8")
+    (guest / name / "a/link").symlink_to(outside, target_is_directory=True)
+    (guest / name / closed).chmod(0)
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=True, source_tool_names=frozenset())
+    # Then it is gone, and the folder behind the link is as it was.
+    assert not (guest / name).exists()
+    assert outside.stat().st_mode & 0o777 == 0o500

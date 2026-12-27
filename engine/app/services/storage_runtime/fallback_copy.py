@@ -13,6 +13,7 @@ from app.services.storage_runtime.base import (
     destination_conflict_result,
     kept_result,
 )
+from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.storage_runtime.upload_source import open_upload_source
 
 
@@ -86,6 +87,11 @@ async def _copy_legacy(primary: StorageBackend, legacy: StorageBackend, copy: Co
         if isinstance(admitted, ConditionalWriteResult):
             return admitted
         written = await _publish(primary, admitted, file.path)
+    except StorageKeyPendingError as error:
+        if error.sent:
+            raise
+        # Another change holds the destination, which a copy inside the primary answers in the same way.
+        return destination_conflict_result(copy.destination_key, exists=True)
     finally:
         file.close()  # an owned temporary copy goes away whatever the primary said
     if written.ok:

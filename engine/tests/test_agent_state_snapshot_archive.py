@@ -6,7 +6,7 @@ import io
 import sqlite3
 import tarfile
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import IO
 
@@ -16,6 +16,7 @@ from app.services import agent_state_snapshot as snapshots, agent_state_snapshot
 from app.services.agent_state_snapshot import AGENT_DB, ARCHIVE_NAME
 from app.services.agent_state_snapshot_archive import SnapshotRejectedError, check_backup_report, inspect_archive
 from app.services.host_disk_headroom import Reservation
+from guest_config_fakes import endless_columns, memory_is_limited
 from host_disk_fakes import FLOOR, FakeDisk, fake_disk, room_left
 from state_snapshot_fakes import (
     STATE_ASSET,
@@ -321,6 +322,18 @@ def test_a_check_that_fails_without_an_error_code_rejects_the_archive_instead_of
     monkeypatch.setattr(archives, "_connect", lambda _database, _deadline: _Broken())
     with pytest.raises(SnapshotRejectedError, match="could not be checked"):
         _inspect(tmp_path, archive)
+
+
+@memory_is_limited
+def test_a_database_whose_check_takes_all_memory_is_rejected_instead_of_ending_the_engine(tmp_path: Path) -> None:
+    state = openclaw_state(tmp_path / "state")
+    with closing(sqlite3.connect(state / AGENT_DB)) as db, db:
+        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+        _ = db.execute("PRAGMA writable_schema=ON")
+        for statement in ("DROP TABLE session_nodes", *endless_columns("session_nodes", "entry_json")):
+            _ = db.execute(statement)
+    with pytest.raises(SnapshotRejectedError, match="could not be checked"):
+        _inspect(tmp_path, write_archive(tmp_path / "out" / ARCHIVE_NAME, state))
 
 
 def _unfinished_member(path: Path, name: str, size: int = 4096) -> Path:

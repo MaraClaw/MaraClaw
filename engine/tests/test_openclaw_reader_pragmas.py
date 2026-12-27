@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -89,6 +89,12 @@ def test_the_stored_oauth_profile_reader_opens_with_the_guest_schema_untrusted(
                     )
                 )
             return self.db.execute(sql)
+
+        def setconfig(self, option: int, enable: bool) -> bool:
+            return self.db.setconfig(option, enable)
+
+        def set_progress_handler(self, handler: Callable[[], bool], steps: int) -> None:
+            self.db.set_progress_handler(handler, steps)
 
         def close(self) -> None:
             self.db.close()

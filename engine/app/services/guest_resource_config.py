@@ -1,11 +1,13 @@
+import os
 import stat
-from pathlib import Path
+from json import dumps
+from pathlib import Path, PurePosixPath
 from typing import Final, NotRequired, TypedDict
 
 from pydantic import TypeAdapter
 
 from app.core.json_types import JsonObject, is_json_object, json_loads_object, json_object_from, str_list_from_row
-from app.services.storage_runtime.channel_files import lstat_guest_path, read_guest_file
+from app.services.storage_runtime.channel_files import _DIRECTORY, lstat_guest_path, read_guest_file, set_aside
 
 _MAX_CONFIG_BYTES: Final = 16 * 1024 * 1024
 
@@ -112,7 +114,7 @@ def _normalized_skill_dir(directory: str) -> str:
 
 
 def has_guest_config(path: Path) -> bool:
-    """Whether the guest has a config file. A link it planted there is not one: the next write replaces it."""
+    """Whether the guest has a config file. A link or a folder it put there is none: the next write replaces it."""
     try:
         return stat.S_ISREG(lstat_guest_path(path.parent, path.name).st_mode)
     except FileNotFoundError:
@@ -130,6 +132,27 @@ def stored_guest_config(path: Path) -> bytes | None:
         if has_guest_config(path):
             raise
         return None
+
+
+def set_unreadable_config_aside(path: Path) -> None:
+    """Move a config that the engine cannot read aside, for the next write to begin a new one. Only while no guest runs.
+
+    Every start reads it, so one broken file would keep the guest from ever starting again. OpenClaw itself takes some
+    that the engine does not, such as one with comments: what was in it waits for the guest beside the new one. A file
+    the disk does not give (`OSError`) stays, for that can pass.
+    """
+    try:
+        if (stored := stored_guest_config(path)) is None:
+            return
+        _ = preserve_guest_resources(path, {})
+        # All of it, also what the platform replaces and an empty file: `agent_mcp_config.read_config` reads it as it is.
+        _ = dumps(json_loads_object(stored), allow_nan=False)
+    except ValueError:
+        folder = os.open(path.parent, _DIRECTORY)
+        try:
+            set_aside(folder, folder, PurePosixPath(path.name))
+        finally:
+            os.close(folder)
 
 
 def preserve_guest_resources(path: Path, generated: JsonObject) -> JsonObject:

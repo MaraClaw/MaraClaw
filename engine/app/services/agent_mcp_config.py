@@ -48,6 +48,7 @@ def server_summary(name: str, server: JsonObject) -> MCPServerSummary:
 
 
 def read_config(path: Path) -> JsonObject:
+    """The guest's config. A server of the guest's own can be one the engine does not know, and is left as it is."""
     try:
         stored = stored_guest_config(path)
         if stored is None:
@@ -56,10 +57,8 @@ def read_config(path: Path) -> JsonObject:
         mcp = config.get("mcp", {})
         if not is_json_object(mcp) or not is_json_object(servers := mcp.get("servers", {})):
             raise HTTPException(409, detail="mcp_config_invalid")
-        for name, entry in servers.items():
-            if name == "__proto__" or not is_json_object(entry):
-                raise HTTPException(409, detail="mcp_config_invalid")
-            _ = parse_server(entry)
+        if not all(is_json_object(entry) for entry in servers.values()):
+            raise HTTPException(409, detail="mcp_config_invalid")
         return config
     except ValueError:
         raise HTTPException(409, detail="mcp_config_invalid") from None

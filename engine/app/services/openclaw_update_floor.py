@@ -30,7 +30,7 @@ evidence, and the gateway's own exit 78 and exit 1 and the cutover preflight are
 import re
 import sqlite3
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -42,7 +42,8 @@ from app.core.json_types import is_str_dict, json_as_str, json_loads_value, obje
 from app.core.logging import logger
 from app.services.agent_state_snapshot import CONTAINER_TMP, STATE_DBS, run_one_off
 from app.services.agent_state_snapshot_restore import banner_version, parse_version
-from app.services.storage_runtime.channel_files import open_guest_file, read_guest_file
+from app.services.storage_runtime.channel_files import read_guest_file
+from app.services.storage_runtime.guest_sqlite import open_guest_database
 
 type Version = tuple[int, ...]
 
@@ -73,17 +74,8 @@ def version_text(version: Version) -> str:
 
 @contextmanager
 def _read_only(agent_dir: Path, relative: str) -> Generator[sqlite3.Connection]:
-    """The agent's database at ``relative``, opened read-only through a descriptor contained in ``agent_dir``."""
-    with open_guest_file(agent_dir, relative) as (descriptor, _stamp):
-        uri = (
-            f"file:/proc/self/fd/{descriptor}?mode=ro"
-            if Path("/proc/self/fd").is_dir()
-            else f"{(agent_dir / relative).as_uri()}?mode=ro"
-        )
-        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
-            _ = db.execute("PRAGMA query_only=ON")
-            _ = db.execute("PRAGMA trusted_schema=OFF")
-            yield db
+    with open_guest_database(agent_dir, relative) as database, database.connect() as db:
+        yield db
 
 
 def state_version(agent_dir: Path) -> Version | None:

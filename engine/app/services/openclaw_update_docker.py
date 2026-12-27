@@ -9,9 +9,10 @@ and never borrows anyio's default worker threads.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 from pywhales import DockerClient
@@ -19,6 +20,7 @@ from pywhales.exceptions import NoSuchContainer, NoSuchImage
 
 from app.config import get_settings
 from app.services.agent_resource_pressure_docker import GuestInspection, inspect_guests
+from app.services.guest_folder_copies import bring_back_folder
 from app.services.guest_identity import AGENT_LABEL, GUEST_STOP_TIMEOUT_SECONDS
 from app.services.guest_image import image_repository, is_local_reference
 from app.services.guest_probe import probe_guest
@@ -32,6 +34,7 @@ class ContainerInfo:
     name: str
     image_id: str
     agent_id: str | None
+    env: tuple[str, ...] = field(default=(), repr=False)  # it holds the guest's secrets
 
 
 _DIGEST_LINE = re.compile(r"^Digest: (sha256:[0-9a-f]{64})$")
@@ -99,6 +102,7 @@ class UpgradeDocker:
             name=name,
             image_id=image,
             agent_id=(config.labels or {}).get(AGENT_LABEL) if config is not None else None,
+            env=tuple(config.env or ()) if config is not None else (),
         )
 
     def openclaw_version(self, image: str, agent_id: UUID) -> Version:
@@ -130,6 +134,9 @@ class UpgradeDocker:
 
     def start(self, reference: str) -> None:
         _ = self.client.container.start(reference)
+
+    def bring_back(self, reference: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]:
+        return bring_back_folder(self.client, reference, agent_dir, path, last=True)
 
     def set_restart(self, reference: str, policy: str) -> None:
         self.client.container.update(reference, restart=policy)

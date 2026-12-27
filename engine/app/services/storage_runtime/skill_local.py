@@ -67,7 +67,7 @@ def fingerprint(base: Path, path: Path) -> str | None:
                         f"skills/{path.name} is not in a folder of the agent's own"
                     ) from error
                 line, below = "gone", []  # it changed under the walk, so it can match no earlier digest
-            digest.update(f"{rel}\0{line}\n".encode())
+            digest.update(f"{rel}\0{line}\n".encode(errors="surrogateescape"))
             pending.extend(f"{rel}/{name}" for name in sorted(below, reverse=True))
     except (FolderTooDeepError, StorageReadLimitExceededError) as too_much:
         raise SkillFilesConflictError(f"skills/{path.name} holds too much to compare: {too_much}") from too_much

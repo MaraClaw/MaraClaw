@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from app.core.logging import logger
 from app.records.channel_media import StoredFile
-from app.services.openclaw_transcript import _open_contained
 from app.services.storage_runtime.base import StorageReadLimitExceededError
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -66,6 +65,17 @@ def _enter_parent(stack: ExitStack, root: Path, path: PurePosixPath, *, create: 
         directory = os.open(part, _DIRECTORY, dir_fd=directory)
         stack.callback(os.close, directory)
     return directory
+
+
+@contextmanager
+def _open_contained(root: Path, relative: PurePosixPath) -> Generator[int]:
+    with ExitStack() as stack:
+        directory = _enter_parent(stack, root, relative, create=False)
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Expected a regular guest file")
+        yield fd
 
 
 def _read_bounded(fd: int, limit: int) -> bytes:
@@ -256,20 +266,45 @@ def write_guest_file(
         return stage.publish(expected=expected, require_absent=require_absent, mode=mode)
 
 
-def drop_guest_link(root: Path, relative: str) -> os.stat_result | None:
-    """Remove a symlink the guest planted at a file only the engine writes; its `lstat`, or None when there is none.
+def guest_file_blocked(root: Path, relative: str) -> bool:
+    """Whether the guest put something that is no regular file, a link or a folder, where the engine keeps a file."""
+    try:
+        return not stat.S_ISREG(lstat_guest_path(root, relative).st_mode)
+    except FileNotFoundError:
+        return False
 
-    Refusing the link there would fail every later write until somebody cleaned the folder. Only the link goes: what it
-    points at is neither read nor touched. A symlink at a folder on the way still raises `OSError`.
+
+def set_aside(root: int, parent: int, path: PurePosixPath) -> None:
+    """Move what is at ``path``, in its open folder ``parent``, to a name of its own in the agent's folder ``root``."""
+    try:
+        os.rmdir(path.name, dir_fd=parent)  # an empty folder holds nothing to keep
+    except OSError:
+        aside = f".maraclaw-displaced-{uuid4().hex}-{'-'.join(path.parts).lstrip('.')}"
+        os.rename(path.name, aside, src_dir_fd=parent, dst_dir_fd=root)
+        logger.warning("[GuestFiles] Moved what a guest had put at {} aside to {}", path, aside)
+
+
+def make_way(root: Path, relative: str) -> os.stat_result | None:
+    """Clear the place of a file only the engine writes; the `lstat` of what was there, None for a file or nothing.
+
+    Refusing what the guest put there would fail every later write until somebody cleaned the folder. A link goes, and
+    what it points at is neither read nor touched. Anything else, such as a folder, is moved aside with what the guest
+    has in it. A symlink at a folder on the way still raises `OSError`.
     """
     path = _relative(relative)
     with suppress(FileNotFoundError), ExitStack() as stack:
-        directory = _enter_parent(stack, root, path, create=False)
-        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        parent = _enter_parent(stack, root, path, create=False)
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode):
+            return None
         if stat.S_ISLNK(info.st_mode):
-            os.unlink(path.name, dir_fd=directory)
+            os.unlink(path.name, dir_fd=parent)
             logger.warning("[GuestFiles] Removed a link guest {} had put at {}", root.name, relative)
-            return info
+        else:
+            directory = os.open(root, _DIRECTORY)
+            stack.callback(os.close, directory)
+            set_aside(directory, parent, path)
+        return info
     return None
 
 

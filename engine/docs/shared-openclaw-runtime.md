@@ -506,6 +506,14 @@ id (at most the longest alias plus one character), never emits a raw prefix, res
 after a sequence gap from a dropped delta, withholds appends, whether or not an alias needs redacting, until the next
 snapshot or the authoritative `done`.
 
+The same field tells the model how to return a generated file: a line `MEDIA:/home/node/custom-state/workspace/<path>`
+(`openclaw_channel_media.channel_input`). Up to 2026.12.20 OpenClaw explained such lines in every turn. 2026.12.21 does
+so only in a turn that has a chat channel, and the adapter's `agent` request names none, so without the engine's own line
+the model is not told how to return a file. A side question and a goal go through `chat.send`, which gives the
+conversation the `webchat` channel: goal turns, their continuations and the ordinary turns after a side question still
+carry OpenClaw's explanation (lab, 2026-12-26). A goal turn gets only that one, because `chat.send` refuses
+`extraSystemPrompt` for a goal start.
+
 The adapter sends the user's text as `message`, with the operator scopes of the shared token. For such a caller OpenClaw
 would run `/new` and `/reset` (any case, optional trailing text) itself: no model call happens and the model context
 of that conversation's own session key is dropped, while the engine's history, `openclaw.json` and the workspace stay.
@@ -919,6 +927,11 @@ After the commit the accepting process runs `answer_side_question`:
 
 A guest below OpenClaw 2026.12.18 is sent nothing (`gateway_outdated`): 2026.12.17 answers a side question without the
 agent's instructions and ignores its timeout. OpenClaw's own words for a failure go to the log, never to the chat.
+
+OpenClaw 2026.12.21 refuses a side question when the chat's history leaves no room for it, and its words ask for
+`/compact`, which no chat member can run. The adapter recognises them (`side_chat_too_large`), and the chat gets "This
+chat is too long for a side question. Send your question as a normal message." In a lab (2026-12-26, mock provider,
+six messages of 65,000 characters each) the side question was refused and the next ordinary turn was answered.
 
 A process that shuts down hands its open question to the recovery pass by setting `expires_at` to now; one that dies
 leaves it to expire after 420 seconds (`EXPIRY_SECONDS`). The `chat_side_question` worker loop answers expired rows with

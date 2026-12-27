@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Awaitable, Container, Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -18,6 +18,7 @@ from typing import assert_never
 from app.core.logging import logger
 from app.dao.workspace_dao import workspace_edit_lock_dao, workspace_file_revision_dao
 from app.records.workspace import WorkspaceEditLockRecord, WorkspaceFileRevisionRecord
+from app.services.guest_folders import OWN_FOLDERS
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
@@ -29,6 +30,8 @@ from app.services.storage_runtime.base import (
     WriteCondition,
     listed_files,
 )
+from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.workspace_locking import WorkspaceLockLostError, check_workspace_lock, workspace_locks
 
 USER_AUTOSAVE_MERGE_SECONDS = 60
@@ -40,6 +43,17 @@ PROTECTED_WORKSPACE_FILES = frozenset({TASKS_SNAPSHOT_FILE, "soul.md"})
 MAX_REVISION_TEXT_BYTES = 512 * 1024
 _COPY_STAYED = "the agent's own copy changed or could not be removed, and is still there"
 MAX_NAMED_REJECTED_PATHS = 50
+# Operations that are recorded even when neither side of the change has any text.
+_RECORDED_WITHOUT_TEXT = frozenset(
+    {
+        "delete",
+        "delete_unconfirmed",
+        "move_source",
+        "move_source_unconfirmed",
+        "move_destination",
+        "move_destination_unconfirmed",
+    }
+)
 BINARY_REVISION_EXTENSIONS = {
     ".7z",
     ".avif",
@@ -175,7 +189,7 @@ async def record_revision(
     after_content = after_content.replace("\x00", "") if after_content is not None else None
     before = before_content or ""
     after = after_content or ""
-    if before == after and operation not in {"delete", "move_source", "move_destination"} and not content_omitted:
+    if before == after and operation not in _RECORDED_WITHOUT_TEXT and not content_omitted:
         return None
 
     group_key = None
@@ -317,47 +331,29 @@ async def delete_workspace_file(
     if not storage_is_file and not storage_is_dir and not await storage.exists(storage_key):
         return WorkspaceWriteResult(False, normalized, f"File not found: {normalized}")
     before = await read_revision_text(storage, storage_key) if storage_is_file else RevisionText()
-    failure: WorkspaceWriteResult | None = None
-    tree: TreeOutcome | None = None
     async with workspace_locks(agent_id, [normalized]):
         if storage_is_dir:
-            tree = await delete_storage_tree(storage, storage_key)
-            failure = tree_failure(agent_id, "deleting", normalized, tree)
+            before = RevisionText(omitted=True)
+            outcome = await delete_storage_tree(storage, storage_key)
+            failure = tree_failure(agent_id, "deleting", normalized, outcome)
         else:
-            delete_result = await storage.delete_if_match(
-                storage_key,
-                condition=WriteCondition(version_token=expected_version_token)
-                if expected_version_token is not None
-                else None,
-            )
-            failure = delete_failure(normalized, delete_result)
-            if failure is not None and not delete_result.copy_stayed:
+            outcome = await delete_storage_file(storage, storage_key, expected_version_token)
+            failure = delete_failure(normalized, outcome)
+            if failure is not None and not outcome.done:
                 return failure
-    if tree is not None:
-        revision = await _record_each_file(
-            agent_id,
-            [(key.removeprefix(f"{agent_id}/"), "delete") for key in tree.done],
-            actor_type=actor_type,
-            actor_id=actor_id,
-            session_id=session_id,
-        )
-    else:
-        revision = await record_revision(
-            agent_id=agent_id,
-            path=normalized,
-            operation="delete",
-            actor_type=actor_type,
-            actor_id=actor_id,
-            before_content=before.text,
-            after_content=None,
-            session_id=session_id,
-            content_omitted=before.omitted,
-        )
+    revision = await _record_each_file(
+        agent_id,
+        _delete_entries(agent_id, outcome),
+        actor_type=actor_type,
+        actor_id=actor_id,
+        session_id=session_id,
+        before=before,
+    )
     from app.services.agent_context_cache import invalidate_for_workspace_paths
 
     await invalidate_for_workspace_paths(agent_id, normalized)
-    if tree is not None and tree.error is not None:
-        raise tree.error
+    if outcome.error is not None:
+        raise outcome.error
     if failure is not None:
         return failure
     return WorkspaceWriteResult(
@@ -368,11 +364,11 @@ async def delete_workspace_file(
     )
 
 
-def delete_failure(path: str, result: ConditionalWriteResult) -> WorkspaceWriteResult | None:
-    """The failed result for a file that is still there, else ``None``; with ``copy_stayed`` the caller records it too."""
-    if result.ok:
+def delete_failure(path: str, outcome: TreeOutcome) -> WorkspaceWriteResult | None:
+    """The failed result for one file that is still there, else ``None``; the caller also records one that is ``done``."""
+    if not outcome.rejected:
         return None
-    stayed = f": storage no longer holds it, but {_COPY_STAYED}" if result.copy_stayed else ""
+    stayed = f": storage no longer holds it, but {_COPY_STAYED}" if outcome.done else ""
     return WorkspaceWriteResult(False, path, f"Conflict detected while deleting {path}{stayed}")
 
 
@@ -454,31 +450,35 @@ async def move_workspace_path(
     match outcome:
         case WorkspaceWriteResult():
             return outcome
-        case TreeOutcome(error=error) as tree:
-            failure = tree_failure(agent_id, "moving", source_normalized, tree)
-            source_prefix = f"{agent_id}/{source_normalized}/"
-            entries: list[tuple[str, str]] = []
-            for key in tree.done:
-                rel = key.removeprefix(source_prefix)
-                entries.append((f"{source_normalized}/{rel}", "move_source"))
-                entries.append((f"{destination_normalized}/{rel}", "move_destination"))
-            entries.extend(
-                (f"{destination_normalized}/{key.removeprefix(source_prefix)}", "move_destination")
-                for key in tree.copied
-            )
+        case FolderMove(replaced=replaced, replaced_text=replaced_text, moved=moved):
             revision = await _record_each_file(
                 agent_id,
-                entries,
+                _delete_entries(agent_id, replaced),
                 actor_type=actor_type,
                 actor_id=actor_id,
                 session_id=session_id,
+                before=replaced_text,
             )
+            if moved is None:
+                touched = (destination_normalized,)
+                failure = tree_failure(agent_id, "replacing", destination_normalized, replaced)
+                error = replaced.error
+            else:
+                failure = tree_failure(agent_id, "moving", source_normalized, moved)
+                error = moved.error
+                revision = await _record_each_file(
+                    agent_id,
+                    _move_entries(agent_id, source_normalized, destination_normalized, moved),
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    session_id=session_id,
+                )
         case FileMove() as published:
             source_revision = (
                 await record_revision(
                     agent_id=agent_id,
                     path=source_normalized,
-                    operation="move_source",
+                    operation=published.source.operation,
                     actor_type=actor_type,
                     actor_id=actor_id,
                     before_content=published.source_before.text,
@@ -486,21 +486,26 @@ async def move_workspace_path(
                     session_id=session_id,
                     content_omitted=published.source_before.omitted,
                 )
-                if published.source in (SourceFate.REMOVED, SourceFate.COPY_STAYED)
+                if published.source.operation is not None
                 else None
             )
-            destination_revision = await record_revision(
-                agent_id=agent_id,
-                path=destination_normalized,
-                operation="move_destination",
-                actor_type=actor_type,
-                actor_id=actor_id,
-                before_content=published.destination_before.text,
-                after_content=published.destination_after.text,
-                session_id=session_id,
-                content_omitted=published.destination_before.omitted or published.destination_after.omitted,
+            destination_revision = (
+                await record_revision(
+                    agent_id=agent_id,
+                    path=destination_normalized,
+                    operation="move_destination" if published.landed else "move_destination_unconfirmed",
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    before_content=published.destination_before.text,
+                    after_content=published.destination_after.text,
+                    session_id=session_id,
+                    content_omitted=published.destination_before.omitted or published.destination_after.omitted,
+                )
+                if published.landed is not False
+                else None
             )
             revision = destination_revision or source_revision
+            error = published.error
             match published.source:
                 case SourceFate.REMOVED:
                     left = ""
@@ -514,10 +519,13 @@ async def move_workspace_path(
                         f"storage did not confirm that {source_normalized} was removed. "
                         "Check both files before trying again"
                     )
+                case SourceFate.KEPT:
+                    left = f"storage did not confirm that {source_normalized} was removed, and it is still there"
                 case _:
                     assert_never(published.source)
             if left:
-                cause = "Storage failed" if published.source is SourceFate.UNCONFIRMED else "Conflict detected"
+                stopped = published.source in (SourceFate.UNCONFIRMED, SourceFate.KEPT)
+                cause = "Storage failed" if stopped else "Conflict detected"
                 failure = WorkspaceWriteResult(
                     False,
                     source_normalized,
@@ -558,22 +566,40 @@ class ResolvedMove:
 
 
 class SourceFate(Enum):
-    """What became of a moved file's source after its copy was published."""
+    """What became of a moved file's source: ``KEPT`` is one storage failed to remove, or whose copy failed."""
 
     REMOVED = auto()
     COPY_STAYED = auto()
     CHANGED = auto()
     UNCONFIRMED = auto()
+    KEPT = auto()
+
+    @property
+    def operation(self) -> str | None:
+        """The revision this leaves at the source; ``None`` when the move did not take the file away."""
+        match self:
+            case SourceFate.REMOVED | SourceFate.COPY_STAYED:
+                return "move_source"
+            case SourceFate.UNCONFIRMED:
+                return "move_source_unconfirmed"
+            case SourceFate.CHANGED | SourceFate.KEPT:
+                return None
 
 
 @dataclass(frozen=True, slots=True)
 class FileMove:
-    """A file now published at its destination, and what is left of its source."""
+    """A file now published at its destination, and what is left of its source.
+
+    ``error`` is the storage failure that ended the copy. ``landed`` then says whether the destination holds it all the
+    same, or is ``None`` when that cannot be told. The caller records it, drops its caches and then raises the error.
+    """
 
     source_before: RevisionText
     destination_before: RevisionText
     destination_after: RevisionText
     source: SourceFate
+    landed: bool | None = True
+    error: Exception | None = None
 
 
 def _destination_exists(destination: str) -> WorkspaceWriteResult:
@@ -612,8 +638,17 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     # The copy holds the source's bytes, so its text is taken here: a read that fails after the move would report a
     # finished move as failed, with nothing recorded.
     destination_after = await read_revision_text(storage, move.source_key, stored_as=move.destination_key)
+    listed = await _listed_file(storage, move.source_key)
     request = CopyRequest(source_version, move.destination_key, destination_version)
-    copied = (await storage.copy_batch_if_match([request]))[move.source_key]
+    try:
+        copied = (await storage.copy_batch_if_match([request]))[move.source_key]
+    except Exception as error:
+        logger.error(f"Storage failed while moving {move.source_key}: {error!r}")
+        landed = await _learnt_after_failure(
+            move.destination_key,
+            _holds_copy(storage, move.destination_key, source_version, destination_version, destination_after),
+        )
+        return FileMove(source_before, destination_before, destination_after, SourceFate.KEPT, landed, error)
     if not copied.ok:
         if not copied.destination_conflict:
             return WorkspaceWriteResult(False, move.source, f"Conflict detected while moving {move.source}")
@@ -623,7 +658,14 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     except Exception as error:
         # The destination is published by now, so the caller still records what it held before.
         logger.error(f"Move left {move.source_key} unsettled: {type(error).__name__}: {error}")
-        source = SourceFate.UNCONFIRMED
+        gone = await _learnt_after_failure(move.source_key, storage.gone_among([listed]))
+        if gone is None:
+            source = SourceFate.UNCONFIRMED
+        elif move.source_key not in gone:
+            source = SourceFate.KEPT
+        else:  # and the guest's copy, which goes after the answer that never came, is still there
+            copy = source_version.legacy_version
+            source = SourceFate.COPY_STAYED if copy is not None and copy.exists else SourceFate.REMOVED
     else:
         source = (
             SourceFate.REMOVED if removed.ok else SourceFate.COPY_STAYED if removed.copy_stayed else SourceFate.CHANGED
@@ -631,32 +673,101 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     return FileMove(source_before, destination_before, destination_after, source)
 
 
-async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | TreeOutcome:
-    """Move a folder file by file; what it replaces at the destination is removed once its own files are listed."""
+async def _holds_copy(
+    storage: StorageBackend, key: str, source: StorageVersion, replaced: StorageVersion, text: RevisionText
+) -> bool | None:
+    """Whether ``key`` holds the copy a failed call was to put over ``replaced``; ``None`` when that cannot be told.
+
+    A version id changes with every write. An ETag may only name the bytes, so the same bytes written again leave it as
+    it was. A new version is the copy when it has the source's size and ``text``, or its ETag when the file is binary or
+    large and has no text here. One that has not may be another file, or one written over the copy.
+    """
+    now = await storage.get_version(key)
+    if not now.exists or now.is_dir:
+        return False
+    same = now.size == source.size and await read_revision_text(storage, key) == text
+    if now.token == replaced.token:
+        return None if same and not now.version_id else False
+    known = not text.omitted or (now.etag != "" and now.etag == source.etag)
+    return True if same and known else None
+
+
+async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
+    """Move a folder file by file, once its own files are listed and what it replaces at the destination is removed.
+
+    A file at the destination that changed since it was read stays, and then nothing is moved.
+    """
     destination_exists = await storage.exists(move.destination_key)
     destination_is_dir = await storage.is_dir(move.destination_key)
     if (destination_exists or destination_is_dir) and not move.overwrite:
         return _destination_exists(move.destination)
     versions = await _collect_tree_versions(storage, move.source_key)
-    try:
-        if destination_is_dir:
-            await storage.delete_tree(move.destination_key)
-        elif destination_exists:
-            deleted = await storage.delete_if_match(
-                move.destination_key,
-                condition=WriteCondition(version_token=move.expected_destination_token)
-                if move.expected_destination_token is not None
-                else None,
-            )
-            if deleted.copy_stayed:
-                from app.services.agent_context_cache import invalidate_for_workspace_paths
-
-                await invalidate_for_workspace_paths(move.agent_id, move.destination)
-            if not deleted.ok:
+    replaced, replaced_text = TreeOutcome([], []), RevisionText(omitted=True)
+    if destination_is_dir:
+        replaced = await _delete_files(
+            storage, move.destination_key, await _collect_tree_versions(storage, move.destination_key)
+        )
+        # A folder that stays could have the name of a moved file. When files stayed, the answer names those.
+        stayed = await _tidy_folders(storage, move.destination_key, replaced, unlisted=True)
+        if not replaced.rejected and replaced.error is None:
+            replaced = replace(replaced, error=stayed)
+    elif destination_exists:
+        # Without a mirror the fallback copies a file only the guest holds into its primary when it is first read. That
+        # has to happen before the listing, whose version the delete goes by.
+        _ = await storage.get_version(move.destination_key)
+        # Listed like a folder's files: ``gone_among`` tells a file only the guest holds by its listed version.
+        listed = await listed_files(storage, [move.destination_key])
+        if move.expected_destination_token is not None:
+            version = await storage.get_version(move.destination_key)
+            if version.token != move.expected_destination_token:
                 return _replace_conflict(move.destination)
+        replaced_text = await read_revision_text(storage, move.destination_key)
+        replaced = await _delete_files(storage, move.destination_key, list(listed.values()))
+    if replaced.rejected or replaced.unreached is not None or replaced.error is not None:
+        return FolderMove(replaced, replaced_text, None)
+    moved = await _move_storage_tree(storage, versions, move)
+    if versions:
+        _ = await _tidy_folders(storage, move.source_key, moved, unlisted=False)
+    # No storage call makes a folder, so one without a file is not at the destination, and this is the only one there is.
+    return FolderMove(replaced, replaced_text, moved)
+
+
+async def _tidy_folders(
+    storage: StorageBackend, root_key: str, outcome: TreeOutcome, *, unlisted: bool
+) -> Exception | None:
+    """Remove the folders a delete or move emptied at and under ``root_key``, unless it stopped halfway.
+
+    Every file is settled by then, so a failure here does not undo or fail the change. It is logged and returned: the
+    guest can, for one, take the engine's rights on its folders away.
+    """
+    if outcome.unreached is not None or outcome.error is not None:
+        return None
+    try:
+        await _remove_empty_folders(storage, root_key, unlisted=unlisted)
     except Exception as error:
-        return _stopped("replacing", move.destination_key, TreeOutcome([], [], error=error))
-    return await _move_storage_tree(storage, versions, move)
+        logger.warning(f"Empty folders at {root_key} were left: {type(error).__name__}: {error}")
+        return error
+    return None
+
+
+async def _remove_empty_folders(storage: StorageBackend, key: str, *, unlisted: bool) -> None:
+    """Remove every empty folder at and under ``key``, deepest first, while the workspace lock holds.
+
+    A batch delete takes listed files only. On disk their folders stay, and one of them would refuse a moved file of
+    the same name. So do the ``.gitkeep`` and the links no listing shows, which go with a deleted folder (``unlisted``)
+    but not with one that was moved: they are not at its destination. A fallback removes its primary's folders only, so
+    the guest's own disk is asked by itself. The engine's own folders stay: it makes them with a container, so a guest
+    that is running would go without.
+    """
+    if isinstance(storage, FallbackStorageBackend):
+        await _remove_empty_folders(storage.primary, key, unlisted=unlisted)
+        await _remove_empty_folders(storage.fallback, key, unlisted=unlisted)
+        return
+    for entry in await storage.list_dir(key):
+        if entry.is_dir:
+            await _remove_empty_folders(storage, entry.key, unlisted=unlisted)
+    if key.partition("/")[2] not in OWN_FOLDERS and not _lock_lost():
+        await storage.remove_empty_directory(key, unlisted=unlisted)
 
 
 @dataclass(frozen=True, slots=True)
@@ -668,15 +779,57 @@ class TreeOutcome:
     ``copied`` files are at a move's destination although their source is not in ``done``. ``unreached`` files were not
     attempted because the workspace lock was lost; it is ``None`` when the lock held to the end. ``error`` is the
     storage failure that ended the operation. The batch it hit may have landed in part, so storage is asked what
-    became of it; when it cannot say, that batch is in neither list. The caller records what is known, drops its
-    caches and then raises the error.
+    became of it. When it cannot say, a delete's files are in ``unconfirmed`` (a move's are in ``copied`` too) and a
+    copy's are in ``copies_unconfirmed``. The caller records all of these, drops its caches and then raises the error.
     """
 
     done: list[str]
     rejected: list[str]
     copied: list[str] = field(default_factory=list)
+    unconfirmed: list[str] = field(default_factory=list)
+    copies_unconfirmed: list[str] = field(default_factory=list)
     unreached: int | None = None
     error: Exception | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FolderMove:
+    """A folder move: what became of the files it replaces, removed first, and of the files it moved after that.
+
+    ``replaced_text`` is the text of a single file the folder took the place of; a replaced folder's files are not
+    read. ``moved`` is ``None`` when the destination could not be cleared, so nothing was moved.
+    """
+
+    replaced: TreeOutcome
+    replaced_text: RevisionText
+    moved: TreeOutcome | None
+
+
+def _delete_entries(agent_id: uuid.UUID, tree: TreeOutcome) -> list[tuple[str, str]]:
+    """The (path, operation) of each file a delete removed, and of each it may have removed."""
+    prefix = f"{agent_id}/"
+    return [
+        (key.removeprefix(prefix), operation)
+        for keys, operation in ((tree.done, "delete"), (tree.unconfirmed, "delete_unconfirmed"))
+        for key in keys
+    ]
+
+
+def _move_entries(agent_id: uuid.UUID, source: str, destination: str, tree: TreeOutcome) -> list[tuple[str, str]]:
+    """The (path, operation) of each end of a moved file, and of each end storage could not vouch for."""
+    prefix = f"{agent_id}/{source}/"
+    both_ends = [(source, "move_source"), (destination, "move_destination")]
+    return [
+        (f"{folder}/{key.removeprefix(prefix)}", operation)
+        for keys, ends in (
+            (tree.done, both_ends),
+            (tree.copied, [(destination, "move_destination")]),
+            (tree.unconfirmed, [(source, "move_source_unconfirmed")]),
+            (tree.copies_unconfirmed, [(destination, "move_destination_unconfirmed")]),
+        )
+        for key in keys
+        for folder, operation in ends
+    ]
 
 
 def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutcome) -> WorkspaceWriteResult | None:
@@ -707,8 +860,40 @@ def tree_failure(agent_id: uuid.UUID, action: str, path: str, outcome: TreeOutco
 
 
 async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOutcome:
-    """Delete every file under ``root_key`` with batch deletes of at most 1000 files, each still at its listed version."""
-    versions = await _collect_tree_versions(storage, root_key)
+    """Delete every file under ``root_key`` with batch deletes of at most 1000 files, each still at its listed version.
+
+    The folders this leaves empty go too, on local disk and in the guest's own copy.
+    """
+    outcome = await _delete_files(storage, root_key, await _collect_tree_versions(storage, root_key))
+    _ = await _tidy_folders(storage, root_key, outcome, unlisted=True)
+    return outcome
+
+
+async def delete_storage_file(storage: StorageBackend, key: str, expected_token: str | None) -> TreeOutcome:
+    """Delete one file, still at ``expected_token`` when that is given, and report it as a folder's files are."""
+    listed = await _listed_file(storage, key)
+    condition = WriteCondition(version_token=expected_token) if expected_token is not None else None
+    outcome = TreeOutcome([], [])
+    try:
+        deleted = await storage.delete_if_match(key, condition=condition)
+    except Exception as error:
+        stopped = replace(outcome, error=error)
+        if isinstance(error, StorageKeyPendingError) and not error.sent:
+            return stopped  # another change holds the file, and what becomes of it is that one's to record
+        return await _delete_stopped(storage, key, [listed], stopped)
+    _settle_deletes(outcome, {key: deleted})
+    return outcome
+
+
+async def _listed_file(storage: StorageBackend, key: str) -> StorageVersion:
+    """One file as its folder's listing reports it: ``gone_among`` tells a file only the guest holds by that version.
+
+    What no listing shows (``.gitkeep``) is on local disk, where the key is enough.
+    """
+    return (await listed_files(storage, [key])).get(key, StorageVersion(key=key, exists=True, is_dir=False))
+
+
+async def _delete_files(storage: StorageBackend, root_key: str, versions: Sequence[StorageVersion]) -> TreeOutcome:
     outcome = TreeOutcome([], [])
     for start in range(0, len(versions), BATCH_KEY_LIMIT):
         chunk = versions[start : start + BATCH_KEY_LIMIT]
@@ -717,11 +902,21 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
         try:
             results = await storage.delete_batch_if_match(chunk)
         except Exception as error:
-            gone = await _learnt_after_failure(root_key, storage.gone_among(chunk))
-            outcome.done.extend(version.key for version in chunk if version.key in gone)
-            return _stopped("deleting", root_key, replace(outcome, error=error))
+            return await _delete_stopped(storage, root_key, chunk, replace(outcome, error=error))
         _settle_deletes(outcome, results)
     return outcome
+
+
+async def _delete_stopped(
+    storage: StorageBackend, root_key: str, versions: Sequence[StorageVersion], outcome: TreeOutcome
+) -> TreeOutcome:
+    """``outcome`` with what became of ``versions``, whose delete ended in its ``error``."""
+    gone = await _learnt_after_failure(root_key, storage.gone_among(versions))
+    if gone is None:
+        outcome.unconfirmed.extend(version.key for version in versions)
+    else:
+        outcome.done.extend(version.key for version in versions if version.key in gone)
+    return _stopped("deleting", root_key, outcome)
 
 
 async def _move_storage_tree(
@@ -750,15 +945,21 @@ async def _move_storage_tree(
         except Exception as error:
             destinations = listed_files(storage, [request.destination_key for request in requests])
             held = await _learnt_after_failure(move.destination_key, destinations)
-            outcome.copied.extend(request.source.key for request in requests if request.destination_key in held)
+            if held is None:
+                outcome.copies_unconfirmed.extend(version.key for version in chunk)
+            else:
+                outcome.copied.extend(request.source.key for request in requests if request.destination_key in held)
             return _stopped("moving", move.source_key, replace(outcome, error=error))
         landed = [version for version in chunk if copies[version.key].ok]
         try:
             deletes = await storage.delete_batch_if_match(landed) if landed else {}
         except Exception as error:
             gone = await _learnt_after_failure(move.source_key, storage.gone_among(landed))
+            if gone is None:
+                outcome.unconfirmed.extend(version.key for version in landed)
             for version in landed:
-                (outcome.done if version.key in gone else outcome.copied).append(version.key)
+                deleted = gone is not None and version.key in gone
+                (outcome.done if deleted else outcome.copied).append(version.key)
             return _stopped("moving", move.source_key, replace(outcome, error=error))
         outcome.rejected.extend(version.key for version in chunk if not copies[version.key].ok)
         _settle_deletes(outcome, deletes)
@@ -774,13 +975,13 @@ def _settle_deletes(outcome: TreeOutcome, results: Mapping[str, ConditionalWrite
             outcome.rejected.append(key)
 
 
-async def _learnt_after_failure(key: str, question: Awaitable[Container[str]]) -> Container[str]:
-    """What storage says of a batch that raised, or nothing when it cannot answer: the first error is the one to raise."""
+async def _learnt_after_failure[Answer](key: str, question: Awaitable[Answer]) -> Answer | None:
+    """What storage says of a call that raised, or ``None`` when it cannot answer: the first error is the one to raise."""
     try:
         return await question
     except Exception as error:
-        logger.error(f"Storage could not say what the failed batch did to {key}: {type(error).__name__}: {error}")
-        return ()
+        logger.error(f"Storage could not say what the failed call did to {key}: {type(error).__name__}: {error}")
+        return None
 
 
 def _stopped(action: str, key: str, outcome: TreeOutcome) -> TreeOutcome:
@@ -795,9 +996,11 @@ async def _record_each_file(
     actor_type: str,
     actor_id: uuid.UUID | None,
     session_id: str | None,
+    before: RevisionText = RevisionText(omitted=True),
 ) -> WorkspaceFileRevisionRecord | None:
     """One revision per (path, operation), written in order on purpose: a folder must not open a pool's worth of
-    connections at once. A tree's files are not read back, so these carry no content and say so. Returns the last one."""
+    connections at once. A tree's files are not read back, so these carry no content and say so, unless the caller
+    read the one file there was (``before``). Returns the last one."""
     last: WorkspaceFileRevisionRecord | None = None
     for path, operation in entries:
         last = (
@@ -807,10 +1010,10 @@ async def _record_each_file(
                 operation=operation,
                 actor_type=actor_type,
                 actor_id=actor_id,
-                before_content=None,
+                before_content=before.text,
                 after_content=None,
                 session_id=session_id,
-                content_omitted=True,
+                content_omitted=before.omitted,
             )
             or last
         )

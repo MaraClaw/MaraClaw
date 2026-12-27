@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import closing, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -43,7 +43,6 @@ from app.services.chatgpt_subscription import (
     AUTH_KIND_CHATGPT_SUBSCRIPTION,
     ensure_fresh_access_token as ensure_chatgpt_token,
 )
-from app.services.company_transfer_credentials import guest_database
 from app.services.docker_capacity import DockerBusyError, run_docker
 from app.services.gogcli_persistence import restore_gogcli_state
 from app.services.grok_oauth import XAI_OAUTH_CLIENT_ID
@@ -56,6 +55,8 @@ from app.services.guest_environment import (
     guest_environment,
     tavily_proxy_environment,
 )
+from app.services.guest_folder_copies import put_back_with_container
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
     OAUTH_DOCTOR_LABEL,
@@ -77,7 +78,12 @@ from app.services.guest_providers import (
     guest_provider_placeholder,
     resolve_guest_endpoints,
 )
-from app.services.guest_resource_config import has_guest_config, preserve_guest_resources, stored_guest_config
+from app.services.guest_resource_config import (
+    has_guest_config,
+    preserve_guest_resources,
+    set_unreadable_config_aside,
+    stored_guest_config,
+)
 from app.services.llm import get_model_api_key
 from app.services.llm.reasoning import guest_thinking_level
 from app.services.openclaw_gateway_config import (
@@ -92,11 +98,13 @@ from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageLinkRefusedError, StorageReadLimitExceededError
 from app.services.storage_runtime.channel_files import (
     delete_guest_file,
-    drop_guest_link,
+    guest_file_blocked,
     lstat_guest_path,
+    make_way,
     open_guest_stage,
     read_guest_file,
 )
+from app.services.storage_runtime.guest_sqlite import open_guest_database
 from app.services.storage_runtime.local_contained import contained_parent
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
@@ -527,10 +535,11 @@ class AgentManager:
         """Write JSON below the agent's folder. False when the file already has the same bytes.
 
         The guest writes in that folder too, and a link it planted there would put this agent's keys into another
-        agent's files. One at the file is replaced by the file, one at a folder above is refused with ``OSError``.
+        agent's files. Whatever is at the file makes way for it (`make_way`); a link at a folder above raises
+        ``OSError``.
         """
         body = json.dumps(data, indent=2).encode()
-        planted = drop_guest_link(agent_dir, relative)
+        planted = make_way(agent_dir, relative)
         try:
             current = lstat_guest_path(agent_dir, relative)
         except FileNotFoundError:
@@ -553,12 +562,7 @@ class AgentManager:
         A profile that is not a JSON object is not a stored login.
         """
         try:
-            database = guest_database(agent_dir, _STATE_DATABASE)
-            if database is None:
-                return {}
-            with closing(sqlite3.connect(f"{database.absolute().as_uri()}?mode=ro", uri=True)) as conn:
-                _ = conn.execute("PRAGMA query_only=ON")
-                _ = conn.execute("PRAGMA trusted_schema=OFF")
+            with open_guest_database(agent_dir, _STATE_DATABASE) as database, database.connect(timeout=5) as conn:
                 cursor = conn.execute(
                     "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
                 )
@@ -718,7 +722,8 @@ class AgentManager:
         )
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
-            if has_guest_config(path) and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
+            kept = _guest_config_fingerprints.get(str(agent.id)) == fingerprint
+            if kept and has_guest_config(path):
                 logger.info(
                     "[OpenClaw] keeping existing guest config for {}; turn model {} travels in the RPC",
                     agent.id,
@@ -745,7 +750,7 @@ class AgentManager:
         """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop.
 
         The company catalog is read here, fresh, because the lane threads have no database access. So are the MCP
-        servers, which are only written again when the guest had put a link in the config's place.
+        servers, which are only written again when the guest had put a link or a folder in the config's place.
         """
         from app.services.agent_mcp_sync import sync_mcp_config
         from app.services.enterprise_llm import company_provider_catalog
@@ -753,13 +758,13 @@ class AgentManager:
         catalog = await company_provider_catalog(agent.tenant_id)
 
         def write() -> tuple[bool, Path | None]:
-            linked = (self._agent_dir(agent.id) / "openclaw.json").is_symlink()
-            return linked, self.write_guest_config(
+            blocked = guest_file_blocked(self._agent_dir(agent.id), "openclaw.json")
+            return blocked, self.write_guest_config(
                 agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
             )
 
-        linked, path = await GUEST_CONFIG_LANE.run(write)
-        if linked and path is not None:
+        blocked, path = await GUEST_CONFIG_LANE.run(write)
+        if blocked and path is not None:
             _ = await sync_mcp_config(agent.id, path)
         return path
 
@@ -901,8 +906,20 @@ class AgentManager:
         # migration adds skill_library to tools.deny once, when it finds skill_workshop denied. The guest config writer
         # drops the guest's tools block on every rewrite and the gateway never adds the entry again, so without it here
         # the model can still call skill_library (2026.12.5 offers the tool as well).
+        # intent is denied because its reminders cross users: OpenClaw 2026.12.21 loads memory-core beside Knowledge, and
+        # that plugin adds the tool. A reminder is kept per agent and sender, and OpenClaw sees every platform user as the
+        # same sender, so one saved in a user's goal turn is put into the next goal turn of another user that names its
+        # trigger. In all other turns the tool refuses to save.
         config["tools"] = {
-            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create", "skill_library"],
+            "deny": [
+                "web_search",
+                "web_fetch",
+                "skill_workshop",
+                "automations",
+                "sessions_create",
+                "skill_library",
+                "intent",
+            ],
             "web": {
                 "search": {
                     "enabled": False,
@@ -1051,6 +1068,13 @@ class AgentManager:
             try:
                 for guest in guests:
                     await run_docker(partial(client.container.stop, guest.id, time=GUEST_STOP_TIMEOUT_SECONDS))
+                    try:
+                        await put_back_with_container(client, guest.id, self._agent_dir(agent.id), last=True)
+                    except OSError as exc:
+                        _clear_runtime(original, agent)
+                        raise GuestStartPreflightError(
+                            "Guest folders could not be put back", code="runtime_failed"
+                        ) from exc
                     _ = await run_docker(type(client.container).remove, client.container, [guest.id])
                 guest_resolutions.drop(agent.id)
                 agent.container_id = None
@@ -1058,6 +1082,7 @@ class AgentManager:
                     agent_dir, container_envs, gogcli_volumes = await self._apply_guest_state(
                         agent,
                         models,
+                        container_env=[entry for guest in guests if guest.config for entry in guest.config.env or []],
                         rehydrate=rehydrate,
                         reconcile_mcp=reconcile_mcp,
                         client=client,
@@ -1339,17 +1364,17 @@ class AgentManager:
     def _edit_stored_profiles(agent_dir: Path, edit: Callable[[dict[str, object]], bool]) -> None:
         """Rewrite a stopped guest's stored auth profiles in one write transaction of its state database.
 
-        The database is opened with the refusals of the credential scrub (a symlinked database or sidecar) and without
-        trusting its schema. ``edit`` changes the profiles in place and answers whether it did; only then is the row
-        written back, with a new ``updated_at_ms``. A store that is not a JSON object with a ``profiles`` object is
-        left untouched and raises ``ValueError`` (``RecursionError`` for one nested too deeply to parse). No database,
-        no auth store table in it, or no store row, leaves nothing to edit.
+        A symlinked database or sidecar raises ``OSError`` (`open_guest_database`). ``edit`` changes the profiles in
+        place and answers whether it did; only then is the row written back, with a new ``updated_at_ms``. A store that
+        is not a JSON object with a ``profiles`` object is left untouched and raises ``ValueError`` (``RecursionError``
+        for one nested too deeply to parse). No database, no auth store table in it, or no store row, leaves nothing to
+        edit.
         """
-        database = guest_database(agent_dir, _STATE_DATABASE)
-        if database is None:
-            return
-        with closing(sqlite3.connect(database, timeout=_AUTH_STORE_LOCK_SECONDS)) as conn:
-            _ = conn.execute("PRAGMA trusted_schema=OFF")
+        with (
+            suppress(FileNotFoundError),
+            open_guest_database(agent_dir, _STATE_DATABASE) as database,
+            database.connect(writable=True, timeout=_AUTH_STORE_LOCK_SECONDS) as conn,
+        ):
             _ = conn.execute("BEGIN IMMEDIATE")
             with conn:
                 has_table = object_call(
@@ -1439,11 +1464,14 @@ class AgentManager:
 
     def _rehearse_guest_state(self, agent: AgentRecord, models: _GuestModels) -> None:
         """Run the failure-prone state steps in a scratch tree so preparation errors never reach the live one."""
-        live_config = stored_guest_config(self._agent_dir(agent.id) / "openclaw.json")
+        live_config = None
+        with suppress(StorageReadLimitExceededError):  # the start begins a new one in place of it
+            live_config = stored_guest_config(self._agent_dir(agent.id) / "openclaw.json")
         with tempfile.TemporaryDirectory(prefix="maraclaw-guest-stage-") as scratch:
             stage = Path(scratch)
             if live_config is not None:
                 _ = (stage / "openclaw.json").write_bytes(live_config)
+                set_unreadable_config_aside(stage / "openclaw.json")
             config = self._generate_openclaw_config(
                 agent,
                 models.primary,
@@ -1462,15 +1490,20 @@ class AgentManager:
         rehydrate: bool,
         client: DockerClient,
         guest_image: str,
+        container_env: Collection[str] = (),
         reconcile_mcp: bool = False,
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         """Write the guest's mounted state; every old owned writer must already be stopped.
+
+        What the old guest left in the way of a folder or a secret of the engine is put right first
+        (`put_back_guest_folders`, `restore_gateway_secrets`, which reads the old container's ``container_env``).
 
         Rehydrating restores the agent's state snapshot first when the host has no OpenClaw state, with
         ``guest_image``, the image the guest will run. A start that keeps the state as it is writes none of it from
         storage, so it only refuses, before anything is written, while an unfinished skill replacement left the guest's
         own files half changed; it settles nothing.
         """
+        await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, self._agent_dir(agent.id)))
         if rehydrate:
             from app.services.agent_materialize import pull_durable_state
             from app.services.agent_state_snapshot_restore import restore_agent_state
@@ -1485,16 +1518,20 @@ class AgentManager:
 
             agent_dir = self._agent_dir(agent.id)
             await GUEST_CONFIG_LANE.run(partial(refuse_half_replaced_skills, agent_dir))
+        from app.services.openclaw_keys import restore_gateway_secrets
+
+        await restore_gateway_secrets(agent, agent_dir, container_env)
         # Each blocking step is its own lane call: none holds a thread or the agent scope across the database await.
-        linked = await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
-        if rehydrate or reconcile_mcp or linked:
+        replaced = await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
+        if rehydrate or reconcile_mcp or replaced:
             from app.services.agent_mcp_sync import sync_mcp_config
 
             _ = await sync_mcp_config(agent.id, agent_dir / "openclaw.json")
         return await GUEST_CONFIG_LANE.run(partial(self._prepare_guest_state, agent, models, agent_dir))
 
     def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> bool:
-        """Write the config of a guest about to start. True when it replaced a link, so it lacks the MCP servers."""
+        """Write the config of a guest about to start. True when it had none the engine could read, so the new one lacks
+        the MCP servers."""
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             config = self._generate_openclaw_config(
@@ -1502,9 +1539,10 @@ class AgentManager:
             )
             agent_dir.mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
-            linked = path.is_symlink()
+            set_unreadable_config_aside(path)
+            is_new = not has_guest_config(path)
             self._atomic_write_json(agent_dir, path.name, preserve_guest_resources(path, config))
-            return linked
+            return is_new
 
     def _prepare_guest_state(
         self, agent: AgentRecord, models: _GuestModels, agent_dir: Path

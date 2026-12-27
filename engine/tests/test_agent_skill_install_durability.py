@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import tracemalloc
 import uuid
@@ -257,6 +258,16 @@ def test_the_digest_kept_in_a_journal_is_the_same_after_an_upgrade(tmp_path: Pat
     ]
 
     assert fingerprint(tmp_path, folder) == hashlib.sha256("".join(f"{line}\n" for line in lines).encode()).hexdigest()
+
+
+def test_the_digest_of_a_guests_skill_takes_a_link_that_is_no_text(tmp_path: Path) -> None:
+    (tmp_path / "skill").mkdir()
+    digests: set[str | None] = set()
+    for target in (b"\xff", b"\xfe"):
+        (tmp_path / "skill/link").symlink_to(os.fsdecode(target))
+        digests.add(fingerprint(tmp_path, tmp_path / "skill"))
+        (tmp_path / "skill/link").unlink()
+    assert len(digests) == 2
 
 
 def test_the_digest_of_a_guests_skill_gives_up_on_more_bytes_than_a_workspace_holds(

@@ -19,6 +19,7 @@ from app.services.storage_runtime.local_contained import (
     entry_identity,
     entry_unchanged,
     local_version_stamp,
+    open_directory,
     refuse_if_link,
     token_digest,
     token_stamp,
@@ -213,8 +214,32 @@ def delete_contained_entry(root: Path, relative: str) -> None:
             os.unlink(name, dir_fd=directory)
 
 
-def remove_empty_contained_directory(root: Path, relative: str) -> None:
-    """`rmdir` the directory at `relative` while it is empty; a missing, non-empty or plain-file entry stays."""
+def _drop_placeholders(parent: int, name: str) -> None:
+    """Remove the links and the `.gitkeep` in the directory `name`, unless it holds anything else.
+
+    That can be a file with a name no storage key can say. No listing shows it, so whoever deletes the directory does
+    not know of it.
+    """
+    directory = open_directory(parent, name)
+    try:
+        with os.scandir(directory) as scanner:
+            entries = list(scanner)
+        if all(
+            entry.is_symlink() or (entry.name == ".gitkeep" and entry.is_file(follow_symlinks=False))
+            for entry in entries
+        ):
+            for entry in entries:
+                os.unlink(entry.name, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def remove_empty_contained_directory(root: Path, relative: str, *, unlisted: bool = False) -> None:
+    """`rmdir` the directory at `relative` while it is empty; a missing, non-empty or plain-file entry stays.
+
+    With `unlisted`, one that holds only links and a `.gitkeep` is emptied first. A file that appears meanwhile stays,
+    and so does the directory then.
+    """
     with suppress(FileNotFoundError, NotADirectoryError), contained_parent(root, relative) as (directory, name):
         if name == ".":
             return  # the storage root itself is never removed
@@ -223,6 +248,8 @@ def remove_empty_contained_directory(root: Path, relative: str) -> None:
             raise StorageLinkRefusedError
         if not stat.S_ISDIR(mode):
             return
+        if unlisted:
+            _drop_placeholders(directory, name)
         try:
             os.rmdir(name, dir_fd=directory)
         except OSError as error:

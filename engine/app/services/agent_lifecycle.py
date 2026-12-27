@@ -45,7 +45,6 @@ async def persist_agent_runtime(agent: AgentRecord) -> AgentRecord:
             "container_id": agent.container_id,
             "container_port": agent.container_port,
             "last_active_at": agent.last_active_at,
-            "api_key_hash": agent.api_key_hash,
         },
     )
 

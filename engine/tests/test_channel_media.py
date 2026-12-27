@@ -261,19 +261,19 @@ async def test_channel_input_attaches_the_projections_files_in_ordinal_order(mat
         "see files\n\nAttached files available to ordinary file tools:\n"
         f"/home/node/custom-state/{first.path}\n/home/node/custom-state/{second.path}"
     )
-    assert instruction == ""
+    assert "MEDIA:/home/node/custom-state/workspace/" in instruction
 
 
 @pytest.mark.parametrize("zalo", [False, True])
-async def test_zalo_instruction_follows_the_projection_even_without_attachments(materialized, zalo):
+async def test_every_turn_is_told_how_to_return_a_file(materialized, zalo):
+    """OpenClaw explains `MEDIA:` only in a turn that has a chat channel, and an `agent` request names none."""
     agent = AgentRecord(id=uuid4(), name="Media", creator_id=uuid4())
     message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="no files")
     content, instruction = await openclaw_channel_media.channel_input(
         agent, message, TurnInput(None, False, zalo, zalo, ())
     )
     assert (content, materialized) == ("no files", [])
-    assert ("MEDIA:/home/node/custom-state/workspace/" in instruction) is zalo
-    assert (instruction == "") is not zalo
+    assert "MEDIA:/home/node/custom-state/workspace/" in instruction
 
 
 async def test_a_locked_guest_database_leaves_the_rpc_text_as_the_reply(local_media):

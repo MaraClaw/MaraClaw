@@ -227,12 +227,14 @@ def test_repository_strips_only_the_tag(reference: str, repository: str):
 
 
 @pytest.mark.parametrize("owner", ["deadbeef-0000-4000-8000-000000000001", None])
-def test_inspect_carries_the_full_owner_label(monkeypatch: pytest.MonkeyPatch, owner: str | None) -> None:
+def test_inspect_carries_the_full_owner_label_and_the_environment(
+    monkeypatch: pytest.MonkeyPatch, owner: str | None
+) -> None:
     # Given the SDK's inspected container metadata, with or without an owner label.
     client = DockerClient()
     labels = {"maraclaw.agent_id": owner} if owner is not None else None
     container = SimpleNamespace(
-        id="guest-id", name="legacy-name", image=PULLED_ID, config=SimpleNamespace(labels=labels)
+        id="guest-id", name="legacy-name", image=PULLED_ID, config=SimpleNamespace(labels=labels, env=["KEY=secret"])
     )
     monkeypatch.setattr(client.container, "inspect", lambda _ref: container)
     # When the adapter captures rollback metadata.
@@ -240,6 +242,9 @@ def test_inspect_carries_the_full_owner_label(monkeypatch: pytest.MonkeyPatch, o
     # Then the executor receives the complete label rather than inferring ownership from its name.
     assert info is not None
     assert info.agent_id == owner
+    # And the environment, for the secrets only the container may still hold, which no log of the metadata shows.
+    assert info.env == ("KEY=secret",)
+    assert "secret" not in repr(info)
 
 
 def test_preflight_is_one_confined_one_off_container_of_the_target_image(tmp_path: Path) -> None:

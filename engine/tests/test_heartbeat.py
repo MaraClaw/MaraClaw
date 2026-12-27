@@ -14,6 +14,7 @@ from tests.llm_retry_fakes import install_provider_health, trip
 from tests.test_background_llm import BackgroundClient
 
 from app.records.agent import AgentRecord
+from app.runtime.tasks import loop_progress
 from app.services import heartbeat
 from app.services.llm.provider_health import Admission, is_unavailable, model_key
 from app.services.llm.retry_policy import LLMHTTPError
@@ -710,6 +711,9 @@ class _TickHarness:
             match self.reconcile_mode:
                 case "hang":
                     _ = await asyncio.Event().wait()
+                case "exempt":  # as the scrub of a transferred agent is, in the loop that owns the transfers
+                    with loop_progress().exempt():
+                        _ = await asyncio.Event().wait()
                 case "slow_cancel":
                     try:
                         _ = await asyncio.Event().wait()
@@ -1242,7 +1246,7 @@ async def test_hung_candidate_read_goes_stale_without_cancelling_the_loop(
     await heartbeat.drain_heartbeat_tasks(grace_seconds=1)
 
 
-@pytest.mark.parametrize("mode", ["hang", "raise"])
+@pytest.mark.parametrize("mode", ["hang", "exempt", "raise"])
 async def test_stopped_container_reconciliation_neither_blocks_nor_counts_as_progress(
     tick: _TickHarness, worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -1258,7 +1262,7 @@ async def test_stopped_container_reconciliation_neither_blocks_nor_counts_as_pro
     # And so did the next one, with no second reconciliation beside a parked one
     await worker_http.pacing.step(BUDGET + 1)
     await worker_http.ready(expected=True)
-    assert len(tick.reconciles) == (1 if mode == "hang" else 2)
+    assert len(tick.reconciles) == (2 if mode == "raise" else 1)
     # When selection then fails past the budget while reconciliation is parked or failing
     tick.fail = "candidates"
     await worker_http.pacing.step(BUDGET + 1)

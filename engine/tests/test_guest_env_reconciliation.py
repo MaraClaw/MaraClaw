@@ -1,7 +1,9 @@
 """Starts reconcile missing managed variables without replacing current or unverified guests."""
 
-from collections.abc import AsyncGenerator
-from pathlib import Path
+import errno
+import hashlib
+from collections.abc import AsyncGenerator, Sequence
+from pathlib import Path, PurePosixPath
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -10,9 +12,17 @@ from pywhales.components.container.models import ContainerConfig, Mount
 
 from app.core.domain.agents import AgentStatus
 from app.core.json_types import JsonObject
+from app.dao.agent_dao import agent_dao
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
-from app.services import agent_manager as module, agent_materialize, agent_mcp_config
+from app.services import (
+    agent_manager as module,
+    agent_materialize,
+    agent_mcp_config,
+    guest_folder_copies,
+    guest_start,
+    openclaw_keys,
+)
 from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
@@ -166,16 +176,62 @@ async def test_a_link_at_the_key_file_neither_stops_a_start_nor_gives_the_guest_
     assert outside.read_text(encoding="utf-8") == "not a guest credential"
 
 
-@pytest.mark.parametrize("refusal", ["missing-image", "unsafe-key-file"])
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_a_guest_whose_config_the_engine_cannot_read_starts_with_a_new_one(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], recreated: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent = stopped_guest
+    if recreated:
+        del docker.guests["old"].config.env[-2]
+    saved: JsonObject = {"transport": "sse", "url": "https://mcp.invalid/sse"}
+    record = encrypted_record(agent.id, "saved", saved)
+    monkeypatch.setattr(agent_mcp_server_dao, "list_for_agent", AsyncMock(return_value=[record]))
+    directory = manager._agent_dir(agent.id)
+    _ = (directory / "openclaw.json").write_text('{"gateway": {}, // my own note\n}', encoding="utf-8")
+
+    assert await manager.start_container(agent) == ("created-1" if recreated else "old")
+
+    assert agent.status == AgentStatus.RUNNING
+    config = agent_mcp_config.read_config(directory / "openclaw.json")
+    assert "agents" in config
+    assert agent_mcp_config.config_servers(config) == {"saved": saved}
+    (aside,) = directory.glob(".maraclaw-displaced-*-openclaw.json")
+    assert "my own note" in aside.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_a_start_brings_back_what_the_guest_moved_into_its_container(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], recreated: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent = stopped_guest
+    if recreated:
+        del docker.guests["old"].config.env[-2]
+    directory = manager._agent_dir(agent.id)
+    (directory / "state").symlink_to("/home/node/state")
+
+    def copy(
+        _client: object, container: str, agent_dir: Path, path: PurePosixPath, **_options: bool
+    ) -> Sequence[PurePosixPath]:
+        assert docker.removed == docker.runs == []
+        assert (container, agent_dir, path) == ("old", directory, PurePosixPath("state"))
+        (directory / "state").unlink()
+        (directory / "state").mkdir()
+        _ = (directory / "state/note").write_text("history", encoding="utf-8")
+        return ()
+
+    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", copy)
+
+    assert await manager.start_container(agent) == ("created-1" if recreated else "old")
+
+    assert (directory / "state/note").read_text(encoding="utf-8") == "history"
+
+
 async def test_missing_environment_preserves_original_when_preflight_fails(
-    stopped_guest: tuple[AgentManager, Docker, AgentRecord], refusal: str
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord],
 ) -> None:
     manager, docker, agent = stopped_guest
     del docker.guests["old"].config.env[-2]
-    if refusal == "missing-image":
-        docker.image_present = False
-    else:
-        (manager._agent_dir(agent.id) / ".maraclaw-gateway-key").mkdir()
+    docker.image_present = False
 
     with pytest.raises(GuestStartPreflightError) as failure:
         await manager.start_container(agent)
@@ -184,3 +240,223 @@ async def test_missing_environment_preserves_original_when_preflight_fails(
     assert agent.container_id == "old"
     assert docker.guests["old"].state.status == "exited"
     assert docker.removed == docker.runs == []
+
+
+KEY = "oc-the-key-of-this-agent"
+TOKEN = "old-test-token"
+
+
+def lose(path: Path, how: str, outside: Path) -> None:
+    """Leave a guest without the file at ``path``, in one of the ways it can bring that about itself."""
+    path.unlink(missing_ok=True)
+    match how:
+        case "link":
+            _ = outside.write_text("theirs", encoding="utf-8")
+            path.symlink_to(outside)
+        case "folder":
+            path.mkdir()
+        case "other-content":
+            _ = path.write_text("oc-something-else", encoding="utf-8")
+        case "unreadable":
+            _ = path.write_text("oc-something-else", encoding="utf-8")
+            path.chmod(0)
+        case _:
+            assert how == "missing"
+
+
+@pytest.fixture
+def keyed_guest(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch
+) -> tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]]:
+    """A stopped guest with its key, and the writes to its database row."""
+    manager, docker, agent = stopped_guest
+    agent.api_key_hash = hashlib.sha256(KEY.encode()).hexdigest()
+    docker.guests["old"].config.env.append(f"MARACLAW_GATEWAY_API_KEY={KEY}")
+    directory = manager._agent_dir(agent.id)
+    _ = (directory / ".maraclaw-gateway-key").write_text(KEY, encoding="utf-8")
+    _ = (directory / ".openclaw-gateway-token").write_text(TOKEN, encoding="utf-8")
+    writes: list[dict[str, object]] = []
+
+    async def update(*, db_obj: AgentRecord, obj_in: dict[str, object]) -> AgentRecord:
+        writes.append(obj_in)
+        return db_obj
+
+    monkeypatch.setattr(agent_dao, "update", update)
+    return manager, docker, agent, writes
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+@pytest.mark.parametrize("how", ["link", "folder", "other-content", "unreadable", "missing"])
+async def test_a_guest_that_lost_its_key_gets_it_back_at_its_next_start(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+    tmp_path: Path,
+    how: str,
+    recreated: bool,
+) -> None:
+    manager, docker, agent, writes = keyed_guest
+    key = manager._agent_dir(agent.id) / ".maraclaw-gateway-key"
+    lose(key, how, tmp_path / "outside")
+    if recreated:
+        docker.guests["old"].config.env = [f"MARACLAW_GATEWAY_API_KEY={KEY}"]
+
+    assert await manager.start_container(agent) == ("created-1" if recreated else "old")
+
+    assert (key.read_text(encoding="utf-8"), key.lstat().st_mode & 0o777) == (KEY, 0o600)
+    assert writes == []
+    if recreated:
+        envs = docker.runs[0]["envs"]
+        assert isinstance(envs, dict)
+        assert envs["MARACLAW_GATEWAY_API_KEY"] == KEY
+
+
+@pytest.mark.parametrize("container", ["stopped", "gone"])
+async def test_a_key_that_is_nowhere_left_is_replaced_by_a_new_one(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    container: str,
+) -> None:
+    manager, docker, agent, writes = keyed_guest
+    dropped: list[UUID] = []
+    monkeypatch.setattr(openclaw_keys, "drop_cached_agent", dropped.append)
+    key = manager._agent_dir(agent.id) / ".maraclaw-gateway-key"
+    lose(key, "link", tmp_path / "outside")
+    _ = docker.guests["old"].config.env.pop()
+    if container == "gone":
+        docker.guests.clear()
+
+    _ = await manager.start_container(agent)
+
+    new = key.read_text(encoding="utf-8")
+    assert new.startswith("oc-")
+    assert new != KEY
+    assert writes == [{"api_key_hash": hashlib.sha256(new.encode()).hexdigest()}]
+    assert dropped == [agent.id]
+    ((envs),) = [run["envs"] for run in docker.runs]
+    assert isinstance(envs, dict)
+    assert envs["MARACLAW_GATEWAY_API_KEY"] == new
+    assert (tmp_path / "outside").read_text(encoding="utf-8") == "theirs"
+
+
+async def test_a_regenerated_key_reaches_a_guest_that_is_stopped_and_started(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+) -> None:
+    manager, docker, agent, writes = keyed_guest
+    agent.api_key_hash = hashlib.sha256(b"oc-regenerated").hexdigest()
+    _ = (manager._agent_dir(agent.id) / ".maraclaw-gateway-key").write_text("oc-regenerated", encoding="utf-8")
+
+    assert await manager.start_container(agent) == "created-1"
+
+    envs = docker.runs[0]["envs"]
+    assert isinstance(envs, dict)
+    assert envs["MARACLAW_GATEWAY_API_KEY"] == "oc-regenerated"
+    assert writes == []
+
+
+async def test_an_agent_without_a_key_gets_none(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]],
+) -> None:
+    """A company transfer takes the key away; only a manager gives the agent another."""
+    manager, docker, agent, writes = keyed_guest
+    agent.api_key_hash = None
+    key = manager._agent_dir(agent.id) / ".maraclaw-gateway-key"
+    key.unlink()
+
+    assert await manager.start_container(agent) == "old"
+
+    assert not key.exists()
+    assert writes == docker.runs == []
+
+
+@pytest.mark.parametrize("how", ["link", "folder", "missing"])
+async def test_a_resumed_guest_gets_back_the_token_its_gateway_runs_with(
+    keyed_guest: tuple[AgentManager, Docker, AgentRecord, list[dict[str, object]]], tmp_path: Path, how: str
+) -> None:
+    manager, _docker, agent, _writes = keyed_guest
+    token = manager._agent_dir(agent.id) / ".openclaw-gateway-token"
+    lose(token, how, tmp_path / "outside")
+
+    assert await manager.start_container(agent) == "old"
+
+    assert (token.read_text(encoding="utf-8"), token.lstat().st_mode & 0o777) == (TOKEN, 0o600)
+
+
+async def test_a_container_stays_while_the_disk_has_no_room_for_a_folder_in_it(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent = stopped_guest
+    del docker.guests["old"].config.env[-2]
+    directory = manager._agent_dir(agent.id)
+    (directory / "state").symlink_to("/home/node/state")
+
+    room = False
+
+    def copy(*_args: object, last: bool) -> Sequence[PurePosixPath]:
+        if room:
+            (directory / "state").unlink()
+            (directory / "state").mkdir()
+            _ = (directory / "state/note").write_text("history", encoding="utf-8")
+            return ()
+        if last:
+            raise OSError(errno.ENOSPC, "Host disk headroom is short")
+        return (PurePosixPath("state"),)
+
+    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", copy)
+
+    with pytest.raises(GuestStartPreflightError) as failed:
+        _ = await manager.start_container(agent)
+
+    assert failed.value.code == "runtime_failed"  # which is tried again, unlike a wrong configuration
+    assert (agent.status, agent.container_id) == (AgentStatus.ERROR, None)
+    assert (list(docker.guests), docker.removed, docker.runs) == (["old"], [], [])
+
+    room = True
+    assert await manager.start_container(agent) == "created-1"
+    assert docker.removed == ["old"]
+    assert (directory / "state/note").read_text(encoding="utf-8") == "history"
+
+
+@pytest.mark.parametrize("container", ["resumed", "recreated", "gone"])
+async def test_a_start_puts_the_folders_of_the_engine_back(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    container: str,
+) -> None:
+    manager, docker, agent = stopped_guest
+    directory, outside = manager._agent_dir(agent.id), tmp_path / "another-agent"
+    outside.mkdir()
+    (directory / "moved").mkdir()
+    _ = (directory / "moved/openclaw.sqlite").write_bytes(b"")
+    (directory / "state").symlink_to("/home/node/custom-state/moved")
+    (directory / "workspace").symlink_to(outside)
+    if container == "recreated":
+        del docker.guests["old"].config.env[-2]
+    elif container == "gone":
+        docker.guests.clear()
+    seen: list[bool] = []
+
+    async def floor(*_: object) -> None:
+        seen.append((directory / "state/openclaw.sqlite").is_file())
+
+    monkeypatch.setattr(guest_start, "_require_state_floor", floor)
+    asked: list[PurePosixPath] = []
+
+    def fail(*given: object, last: bool) -> Sequence[PurePosixPath]:
+        path = given[-1]
+        assert isinstance(path, PurePosixPath)
+        if last:
+            assert container == "recreated"
+        asked.append(path)
+        return [path]
+
+    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", fail)
+
+    assert await manager.start_container(agent) == ("old" if container == "resumed" else "created-1")
+
+    assert set(asked) == (set() if container == "gone" else {PurePosixPath("workspace")})
+    assert (directory / "state/openclaw.sqlite").is_file()
+    assert not (directory / "state").is_symlink()
+    assert (directory / "workspace").is_symlink() is (container == "resumed")
+    assert list(outside.iterdir()) == []
+    assert seen == ([True] if container == "gone" else [])

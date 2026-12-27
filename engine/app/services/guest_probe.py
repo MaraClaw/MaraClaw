@@ -2,6 +2,7 @@
 
 import subprocess
 import threading
+from typing import IO
 
 from pywhales import ClientNotFoundError, DockerClient
 
@@ -19,12 +20,18 @@ class ProbeChild:
         self._process: subprocess.Popen[bytes] | None = None
         self._killed: bool = False
 
-    def spawn(self, command: list[str]) -> subprocess.Popen[bytes] | None:
+    def spawn(
+        self,
+        command: list[str],
+        *,
+        stdout: int | IO[bytes] = subprocess.DEVNULL,
+        stderr: int | IO[bytes] = subprocess.DEVNULL,
+    ) -> subprocess.Popen[bytes] | None:
         with self._lock:
             if self._killed:
                 return None
             self._process = subprocess.Popen(  # noqa: S603 - trusted SDK prefix and inspected container ID, no shell.
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr
             )
             return self._process
 

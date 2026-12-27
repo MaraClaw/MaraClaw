@@ -54,7 +54,7 @@ async def copy_managed_batch(
         refused = [relative for relative in unsent if relative != in_flight or outcome is Outcome.REJECTED]
         await _record(claim, landed, [*rejected, *refused])
         if outcome is Outcome.UNKNOWN:
-            raise StorageKeyPendingError from exc
+            raise StorageKeyPendingError(sent=True) from exc
         raise
     await _record(claim, landed, rejected)
     return results

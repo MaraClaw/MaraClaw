@@ -31,6 +31,7 @@ from app.config import get_settings
 from app.core.logging import logger
 from app.core.thread_slots import SlotsBusyError, SlotsClosedError
 from app.services.agent_setup_lock import agent_flock, drain_on_cancel
+from app.services.guest_environment import AGENT_DB, STATE_DB
 from app.services.guest_io import GUEST_IO_LANE
 from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.storage_runtime.base import StorageBackend, StorageVersion
@@ -42,8 +43,6 @@ from app.services.workspace_mirror_scope import LocalFile, in_scope, walk_local
 PREFIX: Final = "state-snapshots"
 GUEST_STATE_DIR: Final = "/home/node/custom-state"
 CONTAINER_TMP: Final = "/tmp"  # noqa: S108 - a path inside the one-off container, never the host's temp directory
-AGENT_DB: Final = "agents/main/agent/openclaw-agent.sqlite"
-STATE_DB: Final = "state/openclaw.sqlite"
 STATE_DBS: Final = (AGENT_DB, STATE_DB)
 ARCHIVE_NAME: Final = "snapshot.tar.gz"
 ROLE_LABEL: Final = "maraclaw.state-snapshot"

@@ -31,6 +31,8 @@ from app.services.guest_admission import (
 )
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
+from app.services.guest_folder_copies import put_back_with_container
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
     GuestSnapshot,
@@ -40,8 +42,10 @@ from app.services.guest_identity import (
 from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
+from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.llm.router import load_agent_model_bundle
 from app.services.openclaw_convergence import remove_convergence_copies
+from app.services.openclaw_keys import restore_gateway_secrets
 from app.services.openclaw_update_floor import image_version, newest_stamp, schema_versions, version_text
 from app.services.openclaw_update_preflight import schema_targets
 
@@ -80,6 +84,16 @@ def _restart_image(inspected: GuestSnapshot, agent: AgentRecord, agent_dir: Path
     if image is None or image == "":
         raise GuestStartPreflightError("Guest image is missing from inspection", code="runtime_failed")
     return image
+
+
+async def _put_state_right(client: DockerClient, agent: AgentRecord, agent_dir: Path, inspected: GuestSnapshot) -> None:
+    """Give a stopped guest back the folders and secrets it put something else in place of, before it is resumed."""
+    config = inspected.config
+    try:
+        await put_back_with_container(client, inspected.id, agent_dir)
+        await restore_gateway_secrets(agent, agent_dir, config.env or [] if config is not None else [])
+    except OSError as exc:
+        raise GuestStartPreflightError("Guest secrets could not be restored", code="runtime_failed") from exc
 
 
 async def _require_state_floor(client: DockerClient, agent: AgentRecord, agent_dir: Path, image: str) -> None:
@@ -269,6 +283,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                 raise GuestStartPreflightError("Guest is not in a resumable state")
             resume = state.status in ("exited", "created")
             if resume and any(mount.destination == GUEST_STATE_PATH for mount in guest.mounts or []):
+                await _put_state_right(client, agent, manager._agent_dir(agent.id), guest)
                 layer_blocked = await layer_caused_block(agent)
                 image = await run_docker(
                     partial(_restart_image, guest, agent, manager._agent_dir(agent.id), layer_blocked=layer_blocked),
@@ -314,6 +329,10 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     )
                     if limits_differ(host_config, target):
                         await _apply_limits(client, agent, guest.id, target)
+                if resume:
+                    await GUEST_CONFIG_LANE.run(
+                        partial(set_unreadable_config_aside, manager._agent_dir(agent.id) / "openclaw.json")
+                    )
                 await restore_existing_guest(manager, agent, running=not resume)
                 agent.container_id = guest.id
                 port = next(
@@ -335,6 +354,8 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     await run_docker(client.container.start, guest.id)
         else:
             image = agent.openclaw_image_id or settings.MARACLAW_OPENCLAW_IMAGE
+            # Before the floor reads the state, which a link can hide from it.
+            await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, manager._agent_dir(agent.id)))
             await _require_state_floor(client, agent, manager._agent_dir(agent.id), image)
             reference = await manager.replace_container(
                 agent, image=image, create_only=True, operation_id=start_operation_id.get()

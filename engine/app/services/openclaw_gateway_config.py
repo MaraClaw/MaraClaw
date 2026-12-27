@@ -5,12 +5,14 @@ import secrets
 import stat
 from contextlib import suppress
 from pathlib import Path
+from typing import Final
 from uuid import uuid4
 
 from app.config import get_settings
 from app.core.json_types import JsonObject
 from app.services.service_contracts import GatewayResourceProfile, OpenClawGateway
-from app.services.storage_runtime.channel_files import drop_guest_link
+from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.channel_files import make_way, open_guest_stage, read_guest_file
 
 _ADAPTER = Path(__file__).resolve().parents[2] / "connectors" / "openclaw-dispatcher" / "gateway-rpc.mjs"
 _LEGACY_BOOTSTRAP = b"""# Bootstrap
@@ -26,6 +28,8 @@ There is no extra founding ritual file for this agent.
 
 Use `SOUL.md` and `IDENTITY.md`.
 """
+GATEWAY_AUTH_FILENAME: Final = ".openclaw-gateway-token"
+_MAX_SECRET_BYTES: Final = 4096
 _RETIRED_LIMIT = 1024
 _retired_dirs: dict[str, None] = {}
 
@@ -73,24 +77,36 @@ def forget_native_retirement(agent_dir: Path) -> None:
     _ = _retired_dirs.pop(str(agent_dir), None)
 
 
-def ensure_gateway_token(agent_dir: Path) -> str:
-    """Reuse the Gateway token; a link the guest planted there is replaced by a new token, never followed."""
-    _ = drop_guest_link(agent_dir, ".openclaw-gateway-token")
-    directory = _open_directory(agent_dir)
+def read_gateway_secret(agent_dir: Path, name: str) -> str:
+    """The secret the engine keeps at ``name`` in an agent's folder, "" when there is none.
+
+    The guest can write there too: whatever is no file makes way (`make_way`), and what the engine cannot read, or is
+    no line of text, is none.
+    """
+    _ = make_way(agent_dir, name)
     try:
-        fd = os.open(".openclaw-gateway-token", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-        with os.fdopen(fd, "r+", encoding="utf-8") as stream:
-            value = stream.read().strip()
-            if value:
-                return value
-            value = secrets.token_urlsafe(32)
-            stream.seek(0)
-            stream.write(value)
-            stream.truncate()
-            os.fchmod(stream.fileno(), 0o600)
-            return value
-    finally:
-        os.close(directory)
+        secret = read_guest_file(agent_dir, name, _MAX_SECRET_BYTES).decode("utf-8").strip()
+    except FileNotFoundError, PermissionError, StorageReadLimitExceededError, UnicodeDecodeError:
+        return ""
+    return secret if secret.isprintable() else ""
+
+
+def write_gateway_secret(agent_dir: Path, name: str, secret: str) -> None:
+    """Write a secret only the agent's own guest may read, never through what the guest put there (`make_way`)."""
+    _ = make_way(agent_dir, name)
+    with open_guest_stage(agent_dir, name) as stage:
+        os.fchmod(stage.stream.fileno(), 0o600)
+        _ = stage.stream.write(secret.encode())
+        _ = stage.publish(mode=0o600, keep_mode=False)
+
+
+def ensure_gateway_token(agent_dir: Path) -> str:
+    """Reuse the Gateway token; a missing one, or anything else the guest put there, is replaced by a new one."""
+    token = read_gateway_secret(agent_dir, GATEWAY_AUTH_FILENAME)
+    if not token:
+        token = secrets.token_urlsafe(32)
+        write_gateway_secret(agent_dir, GATEWAY_AUTH_FILENAME, token)
+    return token
 
 
 def gateway_config_block(gateway_token: str, resources_profile: GatewayResourceProfile | None = None) -> JsonObject:
@@ -166,7 +182,7 @@ def prepare_native_gateway_files(agent_dir: Path) -> Path:
     directory = _open_directory(agent_dir)
     try:
         if not _has_exact_contents(directory, ".maraclaw-rpc.mjs", source):
-            _ = drop_guest_link(agent_dir, ".maraclaw-rpc.mjs")
+            _ = make_way(agent_dir, ".maraclaw-rpc.mjs")
             _atomic_write(directory, ".maraclaw-rpc.mjs", source, 0o600)
         if str(agent_dir) in _retired_dirs:
             return agent_dir / ".maraclaw-rpc.mjs"

@@ -31,7 +31,7 @@ from app.core.logging import logger, new_trace_id
 from app.core.tool_types import ToolDefinition
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
-from app.runtime.tasks import AdmissionClosedError, TaskAdmission, cancel_tasks, loop_progress
+from app.runtime.tasks import AdmissionClosedError, TaskAdmission, cancel_tasks, leave_loop_progress, loop_progress
 from app.services import token_tracker
 from app.services.llm.base import LLMClient, LLMError
 from app.services.llm.finish import FINISH_PROTOCOL_REMINDER, FINISH_TOOL_NAME, find_finish_call, parse_tool_arguments
@@ -618,6 +618,7 @@ async def _report_tick_error(error: Exception) -> None:
 async def _reconcile_stopped_containers() -> None:
     from app.services.agent_stops import reconcile_stopped_containers
 
+    leave_loop_progress()
     _ = new_trace_id()
     try:
         await reconcile_stopped_containers(datetime.now(UTC))

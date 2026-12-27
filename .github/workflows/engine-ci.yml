@@ -184,6 +184,14 @@ jobs:
         # The artifact replaces the Dockerfile's docling-models stage, so the build downloads no weights; the image's
         # scripts/verify_docling.py checks it against the image's lock and pins before converting offline.
         run: docker build --build-context "docling-models=$RUNNER_TEMP/docling-models" --tag maraclaw-engine:ci .
+      - name: Test the guest databases with the SQLite of the image
+        # The other jobs run on uv's Python, whose SQLite takes no file layer: these tests are skipped there, or read by
+        # path. Only this step tells whether a new base image still keeps a guest out of other agents' databases.
+        run: |
+          docker run --rm --user maraclaw --entrypoint sh maraclaw-engine:ci -ec '
+            python -c "from app.services.storage_runtime import guest_sqlite as g; assert g._layer, \"no file layer\""
+            python -m pytest -q -p no:cacheprovider tests/test_guest_sqlite.py
+          '
       - name: Boot the image against PostgreSQL and Redis
         env:
           SMOKE_DATABASE_URL: postgresql://image_smoke:image_smoke@host.docker.internal:5432/image_smoke

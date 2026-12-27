@@ -7,27 +7,27 @@ rolled forward. A mutation is always journaled before it happens.
 
 Every Docker CLI call takes one slot of the Docker lane at background priority and holds it for that call only, so
 interactive guest starts keep their place during an upgrade. Every step that reads or copies the guest's files (the
-state stamp, the snapshot copy and its restore and drop, the preflight's staging, the convergence cleanup) runs on the
-guest I/O lane (``guest_io.py``), never on a shared worker, and a cancelled worker waits for that thread before the
-workspace lock is released. A full lane queue, on either lane, refuses a call before it runs, so repeating a refused
-call never replays a mutation. Before the run is journaled in ``cutover``, and in post-success cleanup, a refusal skips
-the pass: the run, or the leftover artifact, is picked up by the next one. Once journaled, a step waits the refusal
-out with capped backoff. When a Docker call's attempts are spent the cutover is rolled back at once as
-``cutover_failed``. A thread lane that keeps refusing, the guest I/O lane for a file step, is pressure and no verdict:
-the refusal propagates, the run stays in ``cutover`` with its journal, this pass undoes and starts nothing more, and
-the next pass rolls it back like an interrupted run. A rollback whose own attempts are spent leaves the run in
-``cutover`` the same way, and a refusal never marks a run published or ``rollback_failed``.
+state stamp, the folders put back, the snapshot copy and its restore and drop, the preflight's staging, the convergence
+cleanup) runs on the guest I/O lane (``guest_io.py``), and the secrets are put back on the guest config lane, never on a
+shared worker, and a cancelled worker waits for that thread before the workspace lock is released. A full lane queue, on
+any lane, refuses a call before it runs, so repeating a refused call never replays a mutation. Before the run is
+journaled in ``cutover``, and in post-success cleanup, a refusal skips the pass: the run, or the leftover artifact, is
+picked up by the next one. Once journaled, a step waits the refusal out with capped backoff. When a Docker call's
+attempts are spent the cutover is rolled back at once as ``cutover_failed``. A thread lane that keeps refusing is
+pressure and no verdict: the refusal propagates, the run stays in ``cutover`` with its journal, this pass undoes and
+starts nothing more, and the next pass rolls it back like an interrupted run. A rollback whose own attempts are spent
+leaves the run in ``cutover`` the same way, and a refusal never marks a run published or ``rollback_failed``.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Protocol
 from uuid import UUID
@@ -51,11 +51,14 @@ from app.services.agent_setup_lock import (
     setup_workspace_lock,
 )
 from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
+from app.services.guest_folder_copies import bring_back_folders
+from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.guest_image import is_local_reference
 from app.services.guest_io import GUEST_IO_LANE
 from app.services.guest_readiness import READY_TIMEOUT_SECONDS
 from app.services.openclaw_convergence import remove_convergence_copies
+from app.services.openclaw_keys import restore_gateway_secrets
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_floor import Version, newest_stamp, version_text
 from app.services.openclaw_update_preflight import Outcome, Staged, Verdict, decide, discard, read_output, stage
@@ -98,6 +101,7 @@ class UpgradeDockerAdapter(Protocol):
     def rename(self, reference: str, name: str) -> None: ...
     def remove(self, reference: str) -> None: ...
     def start(self, reference: str) -> None: ...
+    def bring_back(self, reference: str, agent_dir: Path, path: PurePosixPath) -> Sequence[PurePosixPath]: ...
     def ready(self, reference: str, timeout: float) -> bool: ...
     def openclaw_version(self, image: str, agent_id: UUID) -> Version: ...
     def preflight(self, image: str, agent_id: UUID, staged: Staged) -> str: ...
@@ -134,6 +138,7 @@ class _Plan:
     parked: str
     target: str
     old_port: int | None
+    old_env: tuple[str, ...] = field(repr=False)
 
     def journal(self, new_id: str | None = None) -> RunJournal:
         journal = RunJournal(
@@ -279,6 +284,7 @@ class UpgradeExecutor:
             parked=f"{canonical}-prev-{str(run.id)[:8]}",
             target=target.image,
             old_port=agent.container_port,
+            old_env=old.env,
         )
         if not await self.store.begin_cutover(run.id, plan.journal()):
             return
@@ -302,6 +308,14 @@ class UpgradeExecutor:
         await self._docker(self.docker.set_restart, plan.old_id, "no", journaled=True)
         await self._docker(self.docker.stop, plan.old_id, journaled=True)
         await self._docker(self.docker.rename, plan.old_id, plan.parked, journaled=True)
+        # The replacement is made from the agent's folder alone, and a rollback starts the old container again.
+        links = await self._files(partial(put_back_guest_folders, plan.agent_dir, container_kept=True), journaled=True)
+        await bring_back_folders(
+            lambda path: self._docker(self.docker.bring_back, plan.old_id, plan.agent_dir, path, journaled=True), links
+        )
+        await _until_admitted(
+            lambda: restore_gateway_secrets(agent, plan.agent_dir, plan.old_env), SlotsBusyError, journaled=True
+        )
         _ = await self._files(commit_snapshot, plan.agent_dir, run.id, journaled=True)
         await self._preflight(run, plan)
         replacement = replace(agent, container_id=None)

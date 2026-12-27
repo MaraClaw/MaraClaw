@@ -23,6 +23,7 @@ from app.services.storage_runtime.base import (
 from app.services.storage_runtime.bounded import BoundedReader
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from materialize_fixtures import temp_files, temp_root
@@ -985,6 +986,32 @@ async def test_fallback_batch_copy_replaces_a_primary_destination_with_a_legacy_
     assert await primary.read_bytes("t/report") == b"legacy draft"
     assert not await primary.exists("s/draft")
     assert await legacy.read_bytes("s/draft") == b"legacy draft"
+    assert temp_files(temp_root) == []
+
+
+@pytest.mark.parametrize("replaces", [False, True])
+@pytest.mark.parametrize("sent", [False, True])
+async def test_fallback_batch_copy_tells_a_destination_another_change_holds_from_a_lost_answer(
+    tmp_path: Path, temp_root: Path, monkeypatch: pytest.MonkeyPatch, replaces: bool, sent: bool
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await legacy.write_bytes("s/draft", b"legacy draft")
+    if replaces:
+        await primary.write_bytes("t/report", b"yesterday's report")
+    request = await copy_request(storage)
+
+    async def held(*_: object, **__: object) -> ConditionalWriteResult:
+        raise StorageKeyPendingError(sent=sent)
+
+    monkeypatch.setattr(primary, "write_source_if_match" if replaces else "create_file_if_absent", held)
+
+    if sent:
+        with pytest.raises(StorageKeyPendingError):
+            _ = await storage.copy_batch_if_match([request])
+    else:
+        # As a copy inside the primary answers, so the other files of the batch still get their turn.
+        result = (await storage.copy_batch_if_match([request]))["s/draft"]
+        assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
     assert temp_files(temp_root) == []
 
 

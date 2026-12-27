@@ -1,4 +1,4 @@
-"""Durable authorization epoch for one web-visible native session."""
+"""Durable authorization epoch for one web-visible native session, and the replies read for it."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import TypeAdapter
 
 from app.core.json_types import uuid_from_row, uuid_from_row_opt
+from app.records.chat_attachment import ChatAttachment
 
 _cursor = TypeAdapter(dict[str, int])
 
@@ -36,3 +37,19 @@ class OpenClawReplyBinding:
             uuid_from_row(row["user_id"]),
             _cursor.validate_python(row["cursor"]),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptReply:
+    id: str
+    run_id: str
+    """The engine message id when the reply belongs to an attempt of a native turn, else the guest's own run id."""
+    text: str
+    run_terminal: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyMedia:
+    text: str
+    attachments: tuple[ChatAttachment, ...]
+    pending: bool

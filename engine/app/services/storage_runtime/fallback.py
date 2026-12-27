@@ -161,9 +161,9 @@ class FallbackStorageBackend(StorageBackend):
         await self.fallback.delete_tree(key)
 
     @override
-    async def remove_empty_directory(self, key: str) -> None:
+    async def remove_empty_directory(self, key: str, *, unlisted: bool = False) -> None:
         # Writes land in the primary, so only directories the primary holds can be this backend's leftovers.
-        await self.primary.remove_empty_directory(key)
+        await self.primary.remove_empty_directory(key, unlisted=unlisted)
 
     @override
     async def stat(self, key: str) -> StorageEntry:

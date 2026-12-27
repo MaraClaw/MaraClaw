@@ -4,11 +4,10 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import time
 from collections.abc import Callable, Generator, Sequence
 from compression import zstd
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -17,7 +16,10 @@ from typing import ClassVar, override
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictInt, TypeAdapter, ValidationError
 
 from app.records.chat_attachment import ChatAttachment
+from app.records.openclaw_reply_binding import ReplyMedia, TranscriptReply
 from app.services.openclaw_run_ids import engine_run_id
+from app.services.storage_runtime.channel_files import open_guest_file
+from app.services.storage_runtime.guest_sqlite import GuestDatabase, open_guest_database
 
 PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
@@ -35,8 +37,7 @@ _WRAPPED_MEDIA = re.compile(
 )
 _rows = TypeAdapter(list[tuple[str, int, str | None, bytes | None]])
 _cells = TypeAdapter(list[tuple[str | None]])
-_DATABASE = PurePosixPath("agents/main/agent/openclaw-agent.sqlite")
-_WAL = PurePosixPath("agents/main/agent/openclaw-agent.sqlite-wal")
+_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 
 
 class _TextBlock(BaseModel):
@@ -100,26 +101,10 @@ class _GoalEntry(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class TranscriptReply:
-    id: str
-    run_id: str
-    """The engine message id when the reply belongs to an attempt of a native turn, else the guest's own run id."""
-    text: str
-    run_terminal: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class TranscriptRow:
     session_id: str
     seq: int
     event: TranscriptReply | None
-
-
-@dataclass(frozen=True, slots=True)
-class ReplyMedia:
-    text: str
-    attachments: tuple[ChatAttachment, ...]
-    pending: bool
 
 
 @dataclass(slots=True)
@@ -162,21 +147,6 @@ class SessionGoalUnreadableError(Exception):
 type GoalRead = SessionGoal | SessionGoalUnreadableError | None
 
 
-@contextmanager
-def _open_contained(root: Path, relative: PurePosixPath) -> Generator[int]:
-    with ExitStack() as stack:
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        stack.callback(os.close, directory)
-        for part in relative.parts[:-1]:
-            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            stack.callback(os.close, directory)
-        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        stack.callback(os.close, fd)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("Expected a regular guest file")
-        yield fd
-
-
 @dataclass(frozen=True, slots=True)
 class FileStamp:
     device: int
@@ -187,7 +157,7 @@ class FileStamp:
 
 @dataclass(frozen=True, slots=True)
 class TranscriptHint:
-    """Change hint for one agent database: the open descriptors of the main file and its ``-wal``."""
+    """Change hint for one agent database: the stamps of the main file and its ``-wal``."""
 
     database: FileStamp
     wal: FileStamp | None
@@ -199,8 +169,7 @@ class TranscriptQuery:
     after: dict[str, int]
 
 
-def _stamp(fd: int) -> FileStamp:
-    info = os.fstat(fd)
+def _stamp(info: os.stat_result) -> FileStamp:
     return FileStamp(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
@@ -211,21 +180,15 @@ def _deadline_handler(seconds: float) -> Callable[[], int]:
 
 @dataclass(frozen=True, slots=True)
 class TranscriptSource:
-    """Contained descriptors for one agent database; valid only inside :func:`open_transcript`."""
+    """One agent database in its open folder; valid only inside :func:`open_transcript`."""
 
     hint: TranscriptHint
-    uri: str
+    database: GuestDatabase
 
     @contextmanager
     def connect(self) -> Generator[sqlite3.Connection]:
-        """The one way the engine opens a guest database to read it: short-lived, no writes, schema not trusted.
-
-        ``query_only`` refuses every write; ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema
-        (views, triggers, generated columns, CHECK constraints) calls from running unless SQLite marks them safe.
-        """
-        with closing(sqlite3.connect(self.uri, uri=True, timeout=1)) as db:
-            _ = db.execute("PRAGMA query_only=ON")
-            _ = db.execute("PRAGMA trusted_schema=OFF")
+        """A short-lived connection that refuses writes and does not trust the guest's schema."""
+        with self.database.connect() as db:
             yield db
 
     def read(
@@ -300,19 +263,11 @@ class TranscriptSource:
 
 @contextmanager
 def open_transcript(root: Path) -> Generator[TranscriptSource]:
-    with ExitStack() as stack:
-        database = stack.enter_context(_open_contained(root, _DATABASE))
-        try:
-            wal: int | None = stack.enter_context(_open_contained(root, _WAL))
-        except FileNotFoundError:
-            wal = None
-        hint = TranscriptHint(_stamp(database), None if wal is None else _stamp(wal))
-        uri = (
-            f"file:/proc/self/fd/{database}?mode=ro"
-            if Path("/proc/self/fd").is_dir()
-            else f"{(root / _DATABASE).as_uri()}?mode=ro"
-        )
-        yield TranscriptSource(hint, uri)
+    with open_guest_database(root, _DATABASE) as database:
+        main, wal = database.stat(), database.stat("-wal")
+        if main is None:
+            raise FileNotFoundError(_DATABASE)
+        yield TranscriptSource(TranscriptHint(_stamp(main), None if wal is None else _stamp(wal)), database)
 
 
 def read_session_goals(agent_dir: Path, session_keys: Sequence[str]) -> dict[str, GoalRead]:
@@ -416,7 +371,7 @@ def recover_media(root: Path, text: str, strict: bool = False) -> ReplyMedia:
                 if strict:
                     raise ReplyMediaError("foreign_media_path")
                 continue
-            with _open_contained(root, PurePosixPath(ref.path)):
+            with open_guest_file(root, ref.path):
                 pass
         except FileNotFoundError:
             if strict:

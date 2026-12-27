@@ -1,0 +1,418 @@
+"""Write an agent's SQLite database anew, without its logins, when the login rows cannot be deleted in it.
+
+The guest owns the file. It may have damaged a page, broken the schema or given a login table another shape, and then
+every attempt to delete the rows fails in the same way. The chat history beside them can mostly still be read, so it is
+copied into a new database, table by table, and the old one goes with the logins in it.
+"""
+
+import os
+import shutil
+import sqlite3
+from collections.abc import Generator, Sequence
+from contextlib import ExitStack, closing, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from string.templatelib import Template
+from tempfile import TemporaryDirectory, gettempdir
+from time import monotonic
+from typing import Final, TypeIs, final
+
+from pydantic import TypeAdapter
+
+from app.config import get_settings
+from app.core.logging import logger
+from app.services import host_disk_headroom
+from app.services.storage_runtime.channel_files import delete_guest_file, open_guest_stage
+from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
+
+# What SQLite raises for a database it cannot make sense of. Its message can hold a name that is no text, and the schema
+# can have a statement take more memory than there is, which does not pass (see `LIMIT_MEMORY` of the file layer).
+UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError, MemoryError)
+# For one of an agent's two databases, beside what its size takes.
+_SECONDS: Final = 60.0
+_BYTES_PER_SECOND: Final = 10_000_000  # of a slow disk
+_SHARE: Final = 0.75
+_SPARE_BYTES: Final = 64 * 1024 * 1024
+_LONGEST_ROW: Final = 64 * 1024 * 1024
+_LONGEST_SCHEMA: Final = 64 * 1024 * 1024
+_COPY_CHUNK: Final = 1024 * 1024
+_LOGIN_TABLE: Final = b"auth_profile_store"
+_STATE_TABLE: Final = b"config_machine_state"
+_STATE_KEY: Final = b"state_key"
+_LOGIN_KEY: Final = "authProfiles.store"
+_MAY_PASS: Final = frozenset(
+    {
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_FULL,
+        sqlite3.SQLITE_CANTOPEN,
+        sqlite3.SQLITE_PERM,
+    }
+)
+_SCHEMA: Final = (
+    "SELECT rowid, CAST(type AS TEXT), CAST(name AS TEXT), CAST(sql AS TEXT) FROM sqlite_master "
+    "WHERE type IS NOT NULL AND name IS NOT NULL AND sql IS NOT NULL ORDER BY rowid"
+)
+_names: Final = TypeAdapter(tuple[str | tuple[str, ...], ...])
+_entry: Final = TypeAdapter(tuple[int, str, str, str])
+_columns: Final = TypeAdapter(list[tuple[object, str, object, object, object, object, int]])
+_keys: Final = TypeAdapter(list[tuple[object, object, str, int, str, int]])
+_setting: Final = TypeAdapter(tuple[int | str])
+
+
+def stored_bytes(database: GuestDatabase) -> int:
+    """What a database takes on the disk. The guest can have a file of any length whose pages are not there."""
+    files = [info for info in map(database.stat, ("", "-wal")) if info is not None]
+    return sum(min(info.st_size, info.st_blocks * 512) for info in files)
+
+
+def seconds_for(size: int) -> float:
+    """How long writing a database of ``size`` bytes anew may take: longer than an honest one needs, but not for ever."""
+    return _SECONDS + size / _BYTES_PER_SECOND
+
+
+def _code(error: Exception) -> int:
+    """SQLite's primary code; 0 for an error that Python raised itself, as it does for SQL with a NUL in it."""
+    code: object = getattr(error, "sqlite_errorcode", None)
+    return code & 0xFF if isinstance(code, int) else 0
+
+
+def _raise_what_may_pass(error: Exception) -> None:
+    """Raise ``error`` for the next attempt, unless that one would end so too, as after a limit that interrupted it."""
+    if _code(error) in _MAY_PASS:
+        raise error
+
+
+def _fold(name: str) -> bytes:
+    """A name as SQLite compares it: only the letters of ASCII are the same in both cases."""
+    return name.encode().lower()
+
+
+def _sql(template: Template) -> str:
+    """SQL with names in it that a guest chose, each quoted; several become a list, ``:values`` a parameter for each."""
+    parts = [template.strings[0]]
+    places = zip(_names.validate_python(template.values), template.interpolations, template.strings[1:], strict=True)
+    for names, place, text in places:
+        listed = (names,) if isinstance(names, str) else names
+        quoted = ("?" if place.format_spec == "values" else '"' + name.replace('"', '""') + '"' for name in listed)
+        parts += ", ".join(quoted), text
+    return "".join(parts)
+
+
+def _no_select(action: int, *_rest: str | None) -> int:
+    return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_SELECT else sqlite3.SQLITE_OK
+
+
+def _no_logins_view(action: int, name: str | None, *_rest: str | None) -> int:
+    """No view with the name of a login table: OpenClaw makes none, and would read a login that the guest shows in it."""
+    logins = action == sqlite3.SQLITE_CREATE_VIEW and name is not None and _fold(name) in {_LOGIN_TABLE, _STATE_TABLE}
+    return sqlite3.SQLITE_DENY if logins else sqlite3.SQLITE_OK
+
+
+def _is_row(row: object) -> TypeIs[tuple[object, ...]]:
+    return isinstance(row, tuple)
+
+
+def _read(old: sqlite3.Connection, query: str, parameters: tuple[str, ...] = ()) -> Generator[tuple[object, ...]]:
+    """Every row that comes before an error.
+
+    Python's cursor looks one row ahead, and drops the one it holds when that fails. This asks for it once more.
+    """
+    seen = 0
+    try:
+        try:
+            for row in filter(_is_row, old.execute(query, parameters)):
+                yield row
+                seen += 1
+        except UNREADABLE:
+            yield from filter(_is_row, old.execute(f"{query} LIMIT 1 OFFSET {seen}", parameters))
+            raise
+    except sqlite3.OperationalError as error:
+        if _code(error) != sqlite3.SQLITE_FULL:
+            raise
+        raise sqlite3.DatabaseError("a page has a number beyond the end of the database") from error
+
+
+@final
+class _Bounds:
+    """Until when, and up to which size of the new file, a table is copied.
+
+    SQLite evaluates what the guest wrote into its schema, and follows pages of it that may lead to each other. Each
+    table and each index gets `_SHARE` of what is left. That is more than an honest one takes, also one that is nearly
+    all of the database and is written from both ends, and leaves some for the next.
+    """
+
+    def __init__(self, file: Path, most: int, seconds: float) -> None:
+        self._file = file
+        self._most = most
+        self._floor = get_settings().HOST_DISK_HEADROOM_BYTES
+        self._end = monotonic() + seconds
+        self._until = self._full = 0.0
+
+    def share(self) -> None:
+        now, size = monotonic(), self._file.stat().st_size
+        self._until = now + (self._end - now) * _SHARE
+        self._full = size + (self._most - size) * _SHARE
+
+    def spent(self) -> bool:
+        return monotonic() >= self._until or self._file.stat().st_size >= self._full
+
+    def late(self) -> bool:
+        """`spent` for a write, a second later: SQLite undoes a whole transaction whose write is interrupted."""
+        return monotonic() >= self._until + 1
+
+    def short(self) -> bool:
+        """`late` for an index: SQLite sorts its rows in files without a name, so only the disk shows their size."""
+        return self.late() or host_disk_headroom.disk_usage(self._file.parent).free < self._floor
+
+
+@dataclass(frozen=True, slots=True)
+class _Copy:
+    old: sqlite3.Connection
+    new: sqlite3.Connection
+    bounds: _Bounds
+
+    def fill(self, entries: Sequence[tuple[str, str, str]]) -> str:
+        """Write all that ``entries`` name but the logins, and say how much of it could not be written."""
+        self._set_up()
+        tables: list[tuple[str, str]] = []
+        virtual: list[tuple[str, str]] = []
+        others: list[str] = []
+        for kind, name, sql in entries:
+            if _fold(name).startswith(b"sqlite_"):
+                continue  # SQLite makes these itself
+            match sql.upper().split(maxsplit=2)[:2]:
+                case ["CREATE", "VIRTUAL"]:
+                    virtual.append((name, sql))
+                case ["CREATE", "INDEX" | "UNIQUE" | "VIEW" | "TRIGGER"]:
+                    others.append(sql)
+                case _ if kind == "table":
+                    tables.append((name, sql))
+                case _:
+                    continue
+        # A virtual table keeps its rows in tables named after it. One for the logins goes with those: OpenClaw makes
+        # an ordinary table there.
+        logins = tuple(_fold(name) + b"_" for name, _ in virtual if _fold(name) in {_LOGIN_TABLE, _STATE_TABLE})
+        tables = [(name, sql) for name, sql in tables if not _fold(name).startswith(logins)]
+        lost = sum(not self._table(name, sql) for name, sql in tables)
+        self._sequences()
+        for name, sql in virtual:
+            if _fold(name) + b"_" not in logins:
+                self._virtual_table(name, sql)
+        self.new.set_progress_handler(self.bounds.short, 20)
+        self.new.set_authorizer(_no_logins_view)
+        written = 0
+        for sql in others:
+            self.bounds.share()
+            # One that fails would do so again. If the disk stays full, publishing the database fails as well.
+            with suppress(*UNREADABLE):
+                _ = self.new.execute(sql)
+                written += 1
+        return (
+            f"{lost} of {len(tables)} tables lost rows, "
+            f"{len(others) - written} of {len(others)} indexes, views and triggers were left out"
+        )
+
+    def _set_up(self) -> None:
+        self.bounds.share()
+        self.old.set_progress_handler(self.bounds.spent, 20)
+        self.new.set_progress_handler(self.bounds.late, 1000)
+        _ = self.new.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _LONGEST_ROW)
+        for option in (
+            sqlite3.SQLITE_DBCONFIG_DEFENSIVE,
+            sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER,
+            sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY,
+        ):
+            _ = self.new.setconfig(option, False)
+        for pragma in (
+            "trusted_schema=OFF",
+            "ignore_check_constraints=ON",
+            "synchronous=OFF",
+            "cache_spill=1",  # as soon as the cache is full, so that the size of the file says how much was written
+        ):
+            _ = self.new.execute(f"PRAGMA {pragma}")
+        for name in ("page_size", "encoding", "auto_vacuum", "user_version", "application_id"):
+            try:
+                (value,) = _setting.validate_python(self.old.execute(f"PRAGMA {name}").fetchone())
+                _ = self.new.execute(f"PRAGMA {name}='{value}'")
+            except UNREADABLE as error:
+                _raise_what_may_pass(error)
+
+    def _make(self, sql: str) -> None:
+        """Make a table, but none that fills itself: with ``AS SELECT``, which SQLite never writes into a schema."""
+        self.new.set_authorizer(_no_select)
+        try:
+            _ = self.new.execute(sql)
+        finally:
+            self.new.set_authorizer(None)
+
+    def _table(self, name: str, sql: str) -> bool:
+        """Make the table and copy its rows without the logins; False when some could not be read."""
+        self.bounds.share()
+        if sql.upper().split(maxsplit=2)[:2] != ["CREATE", "TABLE"]:
+            return False
+        try:
+            self._make(sql)
+            # Not by SQLite's functions of these names: a table of the guest can have the same one.
+            rows = self.new.execute(_sql(t"PRAGMA main.table_xinfo({name})")).fetchall()
+            # The order in which a table without a rowid keeps its rows. Of another table this says nothing.
+            order = self.new.execute(_sql(t"PRAGMA main.index_xinfo({name})")).fetchall()
+        except UNREADABLE as error:
+            _raise_what_may_pass(error)
+            return False
+        columns = {_fold(column): (column, hidden) for _, column, *_, hidden in _columns.validate_python(rows)}
+        state_key = columns.get(_STATE_KEY)
+        if _fold(name) == _LOGIN_TABLE or (_fold(name) == _STATE_TABLE and state_key is None):
+            return True
+        names = tuple(column for column, hidden in columns.values() if not hidden)  # SQLite generates the others
+        back = ", ".join(
+            _sql(t"{column} COLLATE {collation}") + ("" if descending else " DESC")
+            for _, _, column, descending, collation, key in _keys.validate_python(order)
+            if key
+        )
+        # A column may have a name that SQLite has for the rowid, which then goes by its other ones only.
+        rowid = next((alias for alias in ("rowid", "_rowid_", "oid") if alias.encode() not in columns), None)
+        if not order and rowid is not None:
+            names, back = (rowid, *names), _sql(t"{rowid} DESC")
+        return self._rows(name, names, back, state_key[0] if state_key and _fold(name) == _STATE_TABLE else None)
+
+    def _rows(self, table: str, columns: tuple[str, ...], back: str, state_key: str | None = None) -> bool:
+        """Copy the rows from the first on, and in the order ``back`` when that ends at a page nobody can read."""
+        # Not by an index, which can be damaged where the table is not.
+        read = _sql(t"SELECT {columns} FROM {table} NOT INDEXED")
+        logins = () if state_key is None else (_LOGIN_KEY,)
+        if state_key is not None:
+            # The new table may compare its keys in another way than the old one, which the schema can define twice.
+            read += _sql(t" WHERE rtrim(CAST({state_key} AS TEXT)) COLLATE NOCASE IS NOT ?")
+        write = _sql(t"INSERT OR IGNORE INTO {table} ({columns}) VALUES ({columns:values})")
+        for order in ("", f" ORDER BY {back}") if back else ("",):
+            try:
+                _ = self.new.executemany(write, _read(self.old, read + order, logins))
+            except UNREADABLE as error:
+                _raise_what_may_pass(error)
+                self.new.commit()
+                if _code(error) == sqlite3.SQLITE_INTERRUPT:
+                    break
+            else:
+                self.new.commit()
+                return True
+        return False
+
+    def _sequences(self) -> None:
+        """Copy the last number of each AUTOINCREMENT table; so far the new ones have that of their highest row."""
+        self.bounds.share()
+        try:
+            _ = self.new.execute("DELETE FROM sqlite_sequence")
+        except UNREADABLE as error:  # there is none without such a table
+            _raise_what_may_pass(error)
+        else:
+            _ = self._rows("sqlite_sequence", ("rowid", "name", "seq"), "rowid DESC")
+
+    def _virtual_table(self, name: str, sql: str) -> None:
+        """Write the entry of a virtual table by hand, as SQLite's own ``.dump`` does: the engine may lack its module."""
+        self.bounds.share()
+        try:
+            _ = self.new.execute("PRAGMA writable_schema=ON")
+            _ = self.new.execute("INSERT INTO sqlite_master VALUES ('table', ?, ?, 0, ?)", (name, name, sql))
+            # SQLite reads the schema anew after this, and refuses all of it for an entry it cannot read.
+            _ = self.new.execute("PRAGMA writable_schema=RESET")
+            _ = self.new.execute("SELECT 1 FROM sqlite_master").fetchall()
+            self.new.commit()
+        except UNREADABLE as error:
+            _raise_what_may_pass(error)
+            self.new.rollback()
+
+
+def _text(raw: bytes) -> str:
+    return raw.decode(errors="replace")
+
+
+def _read_schema(old: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    """The type, the name and the SQL of every entry of the schema that can be read."""
+    old.text_factory = _text
+    _ = old.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _LONGEST_ROW)
+    _ = old.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)  # with it, SQLite ignores the next line
+    _ = old.execute("PRAGMA writable_schema=ON")
+    with suppress(*UNREADABLE):
+        # A malformed entry fails the first statement that needs the schema. The next ones do without that entry.
+        _ = old.execute("SELECT 1 FROM sqlite_master").fetchall()
+    found: dict[int, tuple[str, str, str]] = {}
+    room = _LONGEST_SCHEMA  # entries can share the pages their SQL is on, and be longer than the file
+    for order in ("", " DESC"):
+        try:
+            for row in _read(old, _SCHEMA + order):
+                rowid, kind, name, sql = _entry.validate_python(row)
+                found[rowid] = kind, name, sql
+                room -= len(name) + len(sql)
+                if room < 0:
+                    break
+            break
+        except UNREADABLE as error:
+            _raise_what_may_pass(error)
+    return [entry for _, entry in sorted(found.items())]
+
+
+def _rebuild(
+    stack: ExitStack, old: sqlite3.Connection, entries: Sequence[tuple[str, str, str]], size: int
+) -> tuple[Path, str]:
+    """The new file, which goes with ``stack``, and what is not in it."""
+    most = 2 * size + _SPARE_BYTES  # a VACUUM takes twice the size as well
+    room = stack.enter_context(host_disk_headroom.reserve_headroom(Path(gettempdir()), most))
+    folder = stack.enter_context(TemporaryDirectory(prefix="maraclaw-guest-database-"))
+    file = Path(folder) / "rebuilt.sqlite"
+    with closing(sqlite3.connect(file)) as new:
+        lost = _Copy(old, new, _Bounds(file, most, seconds_for(size))).fill(entries)
+    room.resize(0)
+    return file, lost
+
+
+def _remove(agent_dir: Path, relative: str, *suffixes: str) -> None:
+    for suffix in suffixes:
+        with suppress(FileNotFoundError):
+            delete_guest_file(agent_dir, f"{relative}{suffix}")
+
+
+def _publish(agent_dir: Path, relative: str, rebuilt: Path) -> None:
+    with (
+        host_disk_headroom.reserve_headroom(agent_dir, rebuilt.stat().st_size),
+        rebuilt.open("rb") as source,
+        open_guest_stage(agent_dir, relative) as stage,
+    ):
+        shutil.copyfileobj(source, stage.stream, _COPY_CHUNK)
+        stage.stream.flush()
+        os.fsync(stage.stream.fileno())
+        # Before the new file is in its place: SQLite would replay an old ``-wal`` into it.
+        _remove(agent_dir, relative, *SIDECARS)
+        _ = stage.publish(mode=0o600, keep_mode=False)
+
+
+def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception) -> None:
+    """Replace the database at ``relative`` by one with everything in it that can be read, except the logins.
+
+    ``error`` is what kept them from being deleted. One that may pass by itself, because somebody has the database open
+    or the disk is full, is raised again for the next attempt. Otherwise this ends: a database with nothing to read in
+    it is removed, and a table that takes too long, or grows too large, goes without its other rows. The damaged file is
+    not kept, since it may still hold a login. Only while no container runs on ``agent_dir``.
+    """
+    if _code(error) == sqlite3.SQLITE_FULL:
+        # SQLite says so of a page number beyond the end of the database as well. This raises if it is the disk.
+        host_disk_headroom.require_headroom(agent_dir)
+    elif _code(error) in _MAY_PASS:
+        raise error
+    # With these the guest could keep out a reader, which can do without: one is only an index, and a journal that the
+    # failed attempt could not roll back is of no use to a connection that may not write.
+    _remove(agent_dir, relative, "-shm", "-journal")
+    with ExitStack() as stack:
+        with open_guest_database(agent_dir, relative) as database, database.connect() as old:
+            entries = _read_schema(old)
+            rebuilt = _rebuild(stack, old, entries, stored_bytes(database)) if entries else None
+        if rebuilt is None:
+            _remove(agent_dir, relative, *SIDECARS, "")
+            logger.warning(
+                "[CompanyTransfer] removed {} of guest {}: nothing in it can be read", relative, agent_dir.name
+            )
+            return
+        file, lost = rebuilt
+        _publish(agent_dir, relative, file)
+    logger.warning("[CompanyTransfer] rebuilt {} of guest {} without its logins: {}", relative, agent_dir.name, lost)

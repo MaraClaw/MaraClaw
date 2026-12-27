@@ -141,7 +141,7 @@ class AgentStartDAO:
     async def publish(self, db: DbConnection, operation: AgentStartOperation, agent: AgentRecord) -> bool:
         row = await db.fetchone(
             "UPDATE agents a SET status=%(status)s::agent_status_enum,container_id=%(container)s,container_port=%(port)s,"
-            "last_active_at=now(),api_key_hash=%(key)s,updated_at=now(),"
+            "last_active_at=now(),updated_at=now(),"
             # The engine owns heartbeat: every published start re-enables it for non-system agents.
             "heartbeat_enabled=(a.heartbeat_enabled OR (NOT o.billing_resume AND a.is_system IS NOT TRUE)) "
             "FROM agent_start_operations o WHERE a.id=%(id)s AND o.agent_id=a.id "
@@ -153,7 +153,6 @@ class AgentStartDAO:
                 "status": agent.status,
                 "container": agent.container_id,
                 "port": agent.container_port,
-                "key": agent.api_key_hash,
             },
         )
         if row is None:

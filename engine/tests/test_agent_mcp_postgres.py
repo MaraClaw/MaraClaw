@@ -1,6 +1,6 @@
 import json
+import os
 from dataclasses import replace
-from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -121,16 +121,16 @@ async def test_last_deletion_tombstone_survives_stale_snapshot_and_regeneration(
     assert (await client.post(mcp.url, json=_SERVERS[0])).status_code == 201
     stale = mcp.config()
     json_object_from(json_object_from(stale["mcp"])["servers"])["unmanaged"] = {"url": "https://keep.test"}
-    replace_file = Path.replace
+    replace_file = os.replace
 
-    def fail_replace(_path: Path, _target: Path) -> Path:
+    def fail_replace(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk unavailable")
 
-    monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr(os, "replace", fail_replace)
     response = await client.delete(mcp.url + "/http")
     assert response.status_code == 503
     assert response.json()["detail"]["saved"] is True
-    monkeypatch.setattr(Path, "replace", replace_file)
+    monkeypatch.setattr(os, "replace", replace_file)
     row = await mcp.db.fetchone("SELECT definition_ciphertext FROM agent_mcp_servers WHERE name='http'")
     assert row == {"definition_ciphertext": None}
     mcp.path.write_text(json.dumps(stale))
@@ -145,19 +145,19 @@ async def test_last_deletion_tombstone_survives_stale_snapshot_and_regeneration(
 async def test_apply_failure_commits_desired_state_and_retry_recovers(
     mcp: MCPHarness, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    replace_file = Path.replace
+    replace_file = os.replace
 
-    def fail(_path: Path, _target: Path) -> Path:
+    def fail(*_args: object, **_kwargs: object) -> None:
         raise OSError("secret-path")
 
-    monkeypatch.setattr(Path, "replace", fail)
+    monkeypatch.setattr(os, "replace", fail)
     response = await client.post(mcp.url, json=_SERVERS[0])
     assert response.status_code == 503
     assert response.json()["detail"]["saved"] is True
     assert mcp.servers() == {}
     assert [item["name"] for item in (await client.get(mcp.url)).json()["servers"]] == ["http"]
     assert len(await agent_mcp_server_dao.list_for_agent(mcp.agent.id)) == 1
-    monkeypatch.setattr(Path, "replace", replace_file)
+    monkeypatch.setattr(os, "replace", replace_file)
     response = await client.patch(mcp.url + "/http", json={"enabled": True})
     assert response.status_code == 200
     assert response.headers["X-MCP-Sync"] == "applied"

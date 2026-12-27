@@ -48,6 +48,7 @@ NOTHING_YET: Final = "There is nothing in this chat to ask about yet. Send a nor
 ALREADY_OPEN: Final = "Your previous side question is still being answered. Ask again after its answer."
 NEEDS_UPDATE: Final = "This agent needs an update before it can answer side questions. Send it as a normal message."
 TOO_LONG: Final = "The answer took too long. Ask again, or send it as a normal message."
+CHAT_TOO_LARGE: Final = "This chat is too long for a side question. Send your question as a normal message."
 ASK_AGAIN: Final = "The agent could not answer this side question. Please ask again."
 QUESTION_MAX_CHARS: Final = 200
 
@@ -193,6 +194,8 @@ async def _answer_text(record: ChatSideQuestionRecord, agent: AgentRecord, answe
     logger.warning("[SideQuestion] {} got no answer: {} {}", record.id, answer.code, answer.text[:200])
     if answer.code in _UPDATE_CODES:
         return NEEDS_UPDATE
+    if answer.code == "side_chat_too_large":
+        return CHAT_TOO_LARGE
     return TOO_LONG if answer.code in _TIMEOUT_CODES else ASK_AGAIN
 
 

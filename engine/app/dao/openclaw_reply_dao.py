@@ -9,8 +9,7 @@ from app.dao.base import BaseDAO
 from app.db.types import as_jsonb
 from app.records.chat import ChatMessageRecord
 from app.records.chat_attachment import chat_attachments_adapter
-from app.records.openclaw_reply_binding import OpenClawReplyBinding
-from app.services.openclaw_transcript import ReplyMedia, TranscriptReply
+from app.records.openclaw_reply_binding import OpenClawReplyBinding, ReplyMedia, TranscriptReply
 
 AGENT_PAGE = 20
 RECEIPT_PAGE = 20

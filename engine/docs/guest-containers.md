@@ -31,8 +31,8 @@ replace. A single owned running guest is reused without rewriting its workspace,
 configuration or credentials. An owned `exited` or `created` guest is started in
 place, after its limits are brought to the current [target](#guest-limits), unless its
 container layer alone blocks the [workspace disk quota](#workspace-disk-quota) or it
-is missing an engine-managed [environment variable](#guest-environment). In those
-cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
+is missing an engine-managed [environment variable](#guest-environment) or holds a gateway
+key that was replaced. In those cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
 two consecutive successful [bootstrap-aware probes](#bootstrap-handshake) within
 a 240-second bound. Conflicting ownership, multiple owned guests or an
 unresumable state fail rather than replacing a guest. A guest in Docker state `restarting` is on its
@@ -111,8 +111,9 @@ If a stopped guest is missing a managed key and has the expected writable host s
 bind, the engine recreates it with the current environment and reuses that directory.
 An environment-only recreation does not restore files from storage, so it keeps local
 edits and still applies the saved MCP configuration. Quota recovery remains unchanged.
-Values that changed, variables that were removed, and image-only defaults do not trigger
-replacement. Files outside the mounted state directory are not carried over. A running
+A replaced gateway key does the same, so a key a manager regenerated reaches the guest at its
+next Stop and Start. Other values that changed, variables that were removed, and image-only
+defaults do not trigger replacement. Files outside the mounted state directory are not carried over. A running
 guest is never replaced by Start, and a Docker restart outside the engine does not apply
 this check. A legacy guest whose state mount masks skills still requires an explicit update.
 
@@ -148,9 +149,8 @@ leftover files are deleted and no doctor runs, so a leftover file is never impor
 guest started without them is fine). The doctor never replaces a stored profile, so the
 engine first removes just the stale profiles from the `authProfiles.store` row of
 `state/openclaw.sqlite` (one write transaction with a short lock wait and a new
-`updated_at_ms`, no VACUUM; other profiles, keys and rows are untouched). It opens the
-database with the credential scrub's refusals of a symlinked database or sidecar and without
-trusting its schema; a store that cannot be edited (those refusals, a locked database, a store
+`updated_at_ms`, no VACUUM; other profiles, keys and rows are untouched). It refuses a
+symlinked database or sidecar and does not trust the database's schema; a store that cannot be edited (those refusals, a locked database, a store
 that is not a JSON object with a `profiles` object, one nested too deeply to parse) fails the
 import before the doctor runs and leaves the store untouched. A state database that has no
 `config_machine_state` table has nothing to edit: the import goes on to the doctor as for a state with no
@@ -239,7 +239,7 @@ begins a start operation, stops only the container (the agent
 row keeps `running`; `stop_agent_guest` is not used, so personal WhatsApp and Zalo
 connections stay), releases the lock and runs the start at background priority; its resume
 performs the import, on the same container unless that start has to recreate the guest
-(a writable-layer quota block or a missing engine-managed key), which gives it a new
+(a writable-layer quota block, a missing engine-managed key or a replaced gateway key), which gives it a new
 container id. While the container is stopped a
 claim gets `guest_unavailable` and is released to `pending` with its backoff, and the
 pending start operation keeps the runtime-loss notice away. A busy guest (a turn, claim,
@@ -270,6 +270,61 @@ N guests needs N minutes or more. This is the one admin-triggered exception to "
 engine does not restart arbitrary idle
 agents".
 
+### What A Guest Put In The Engine's Way
+
+A guest can write in its whole state directory, so an agent can remove, replace or link what
+the engine keeps there. The engine never follows such a link, since it may lead into another
+agent's directory, and it does not let one block the agent:
+
+- **Files only the engine writes** (`openclaw.json`, the login hand-off files,
+  `.openclaw-gateway-token`, `.maraclaw-gateway-key`, `.maraclaw-rpc.mjs`). The next write
+  removes a link. A folder there is moved aside to `.maraclaw-displaced-<id>-<name>` in the
+  same directory, where the agent can still read or delete it. A replaced `openclaw.json` also
+  gets the saved MCP servers back.
+- **An `openclaw.json` the engine cannot read**: broken or empty JSON, comments, a number that is
+  not finite, a section of another shape than OpenClaw's, or more than 16 MiB. Every start reads
+  that file, so at the next start or upgrade it is moved aside like the folder above, and the
+  guest gets a new one with the saved MCP servers. What else the agent had set there waits in the
+  moved file. A company transfer removes it, since it can hold keys. A file the disk fails to read
+  stays, and the start is tried again.
+- **Folders** (`workspace`, `.openclaw`, `credentials`, `agents`, `agents/main`,
+  `agents/main/agent`, `state`, `gogcli`, `gogcli/data`). They are put back only at the next
+  start, resume or company transfer, while no guest runs. A folder the agent had moved elsewhere
+  in its own directory, leaving a link to it, is moved back with its contents. Any other link is
+  removed. What a link leads to can be inside the guest's container, though, so while the stopped
+  container still exists (a resume, a recreation, an upgrade) the engine first copies that folder
+  back into the agent's directory with `docker cp`. The copy may take 3 GiB, 500,000 entries and 5
+  minutes, unpacking it 5 minutes more, and both must leave the host its [disk
+  headroom](agent-state-snapshots.md#host-disk-headroom). When it fails, or the link leads to the
+  whole file system, the engine logs `[GuestFolders] could not bring` and the link stays until the
+  container is replaced; an upgrade then usually rolls back. When only the disk is too full, a
+  recreation or an upgrade fails instead of removing the container that holds the folder: a start
+  is retried (`runtime_failed`), an upgrade rolls back (`cutover_failed`). A file is moved aside
+  like the folder above. When a file or a link out of the directory had taken the place of
+  `workspace` in S3 mode, the [mirror](workspace-mirror.md) restores the files from storage
+  instead of deleting them there.
+- **Rights.** The guest runs as the engine's user, so it can take the engine's rights on its own
+  files away. At the next start, upgrade or company transfer the engine gets them back on the
+  folders above, on `openclaw.json` and on both databases.
+- **Databases.** A company transfer has to delete the logins in the agent's two databases. When a
+  database is damaged or altered so that they cannot be deleted, or its pages lead to each other
+  without end, the engine writes it anew with everything that can still be read, except the
+  logins. That may take a minute, and for a large database as much longer as a slow disk needs. It
+  also takes free space of twice the size of the database; without that the cleanup is tried again
+  later. The log names the database, how many of its tables lost rows and how many indexes, views
+  and triggers were left out. A view with the name of a login table always is. One with nothing
+  readable in it is removed. Everywhere else the engine waits at most 30 seconds for an answer, and
+  gives SQLite at most 512 MiB of memory for all agents together. A database that takes more is
+  unreadable to it.
+- **The gateway key.** The database holds only its hash, so a lost key comes back from the
+  environment of the stopped container. When that container is gone or holds another key, the
+  start mints a new one and the old one stops working, as after
+  `POST /api/agents/{id}/api-key`. An agent that has no key, because a company transfer took it,
+  gets none.
+
+An [upgrade](openclaw-updates.md) puts folders and secrets back as a resume does, once it has
+stopped the old container and before it copies the state.
+
 ### Guest Image Before Admission
 
 After preparation succeeds, and before aggregate admission, the ownership check and
@@ -281,7 +336,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.20`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.21`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -432,7 +487,7 @@ and moves `workspace/skills/maraclaw-sync` outside loaded skills into
 `.maraclaw-retired-sync-*`, preserving modified skill contents. Only the exact
 former generated `BOOTSTRAP.md` is replaced with neutral SOUL/IDENTITY guidance;
 user, template and empty variants remain unchanged. Directory and artifact opens
-refuse symlinks. Regenerated config omits the old hooks and model-poll heartbeat;
+refuse symlinks; what the guest put at the adapter itself is [cleared away](#what-a-guest-put-in-the-engines-way). Regenerated config omits the old hooks and model-poll heartbeat;
 the Gateway token/API key, OAuth profiles, Tavily configuration and guest-owned
 MCP/skill/plugin resources keep their independent lifecycle. No sibling guest
 image change is required for this transport retirement.
@@ -1196,6 +1251,16 @@ write while that marker stays, so the gateway never adds the entry again (lab, 2
 write `dispatch_action` answered `Unknown tool id: skill_library`; after it, and after a stop and start, `tool_search`
 found the tool and `dispatch_action` reached its argument validation. A 2026.12.5 guest has the tool in every phase).
 
+`intent` is in `tools.deny` because its reminders cross users. OpenClaw 2026.12.21 loads its memory-core plugin beside
+Knowledge (2026.12.20 kept it off when Knowledge held the memory slot), and that plugin adds the tool: the model saves a
+reminder with trigger words, and OpenClaw puts it into a later turn that contains one of them. A reminder belongs to the
+agent and a sender, and OpenClaw sees every platform user as the same sender. In a lab guest on 2026.12.21 without the
+entry (2026-12-26, mock provider) the tool refused to save in an ordinary chat turn (`authenticated channel and sender
+identity is unavailable for this turn`), but a reminder saved in one user's goal turn was put into another user's goal
+turn that named its trigger word, and `intent({ action: "list" })` showed it in another user's ordinary chat turn. With
+the entry the model does not have the tool. 2026.12.20 does not have it either, so the entry does nothing on a guest that
+has not been upgraded.
+
 On a running guest these keys, like `gateway.controlUi.enabled`, hot-apply when the engine replaces
 `openclaw.json`: no gateway restart (lab: same process, `RestartCount` 0). While a turn is in flight OpenClaw
 defers the whole batch (the plugin entry waits for retained work) and applies it by itself once the guest is idle,
@@ -1245,7 +1310,11 @@ loses. The pin does not touch the fallback for an unavailable model or a provide
 150,000 prompt tokens and whose prompt cache has expired sends the model a shortened view of its history (at most
 64,000 bytes or 8% of the context window, whichever is smaller) with a pointer to `sessions_history` and
 `sessions_search`. The transcript keeps everything. 2026.12.17 did this only on a model switch (both read from the
-packages, not run). `false` would turn it off, and the idle summaries with it.
+packages, not run). `false` would turn it off, and the idle summaries with it. Since 2026.12.21 the view may fill 8% of
+the window (320,000 bytes for 1,000,000 tokens), after an expired cache and after a model switch alike, but older tool
+calls and results are added only while it stays within 64,000 bytes, and a history above 64,000 bytes that holds them is
+still shortened (read from the source, not run). The engine does not set `agents.defaults.contextHandoff`, whose
+`maxBytes` would lower the 8% again.
 
 Swarm is not pinned. The engine generates no `tools.swarm`, so `sessions_spawn` with `collect: true` works (lab,
 2026.12.1: accepted; with `tools.swarm` set to `false` the same call is refused with `sessions_spawn parameter "collect"

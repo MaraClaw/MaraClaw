@@ -1116,6 +1116,8 @@ test("an invalid or tokenless goal_pause request fails as a goal_control line wi
 
 const answerLine = (result, text, code) => ({version:1, kind:"side_answer", messageId, result, text, code});
 const sideServer = {bootId:"boot-1", version:"2026.12.18"};
+// OpenClaw 2026.12.21's words when the chat leaves no room for a side question.
+const chatTooLarge = "This chat is too large for the side question. Run /compact in the source chat, then ask again.";
 const sideStarted = {payload:{runId:messageId, status:"started"}};
 const sideResult = (payload) => ({event:"chat.side_result", payload:{kind:"btw", runId:messageId, question:"why?", ...payload}});
 const chatEnd = (state, payload = {}) => ({event:"chat", payload:{runId:messageId, state, ...payload}});
@@ -1176,6 +1178,7 @@ test("side_question fails with a code on a refusal, an empty or missing answer o
     [{payload:{runId:messageId, status:"ok"}}, "invalid_side_response", ""],
     [{payload:{runId:"other", status:"started"}}, "invalid_side_response", ""],
     [{...sideStarted, events:[sideResult({text:"nothing is saved", isError:true})]}, "side_failed", "nothing is saved"],
+    [{...sideStarted, events:[sideResult({text:chatTooLarge, isError:true})]}, "side_chat_too_large", chatTooLarge],
     [{...sideStarted, events:[sideResult({text:"  "})]}, "side_empty", ""],
     [{...sideStarted, events:[sideResult({})]}, "side_empty", ""],
     [{...sideStarted, events:[chatEnd("final")]}, "side_unanswered", ""],

@@ -26,6 +26,7 @@ from app.services import chat_side_question as side
 from app.services.chat_side_question import (
     ALREADY_OPEN,
     ASK_AGAIN,
+    CHAT_TOO_LARGE,
     NEEDS_UPDATE,
     NOTHING_YET,
     TOO_LONG,
@@ -244,6 +245,7 @@ async def test_a_provider_chat_gets_its_answer_through_the_relay(desk: Desk) -> 
         ("openclaw_update_in_progress", NEEDS_UPDATE),
         ("total_timeout", TOO_LONG),
         ("exec_timeout", TOO_LONG),
+        ("side_chat_too_large", CHAT_TOO_LARGE),
         ("side_failed", ASK_AGAIN),
         ("guest_unavailable", ASK_AGAIN),
     ],

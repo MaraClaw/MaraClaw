@@ -36,6 +36,7 @@ from app.services.guest_identity import (
     oauth_doctor_container_name,
 )
 from app.services.guest_limits import GuestLimits
+from app.services.storage_runtime import guest_sqlite
 from app.services.tavily.tokens import parse_proxy_token
 from guest_config_fakes import (
     HAND_OFF_FILES,
@@ -178,7 +179,15 @@ def test_generate_openclaw_config_confines_session_tools_to_the_current_conversa
 
     # Then
     assert config["tools"] == {
-        "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create", "skill_library"],
+        "deny": [
+            "web_search",
+            "web_fetch",
+            "skill_workshop",
+            "automations",
+            "sessions_create",
+            "skill_library",
+            "intent",
+        ],
         "web": {"search": {"enabled": False}, "fetch": {"enabled": False}},
         "sessions": {"visibility": "self"},
         "toolSearch": {
@@ -857,7 +866,6 @@ def test_the_edit_of_the_stored_profiles_distrusts_the_guests_schema(tmp_path, m
     # Given a store, and a spy on the connection the edit opens.
     write_auth_store(tmp_path, {"version": 1, "profiles": {"xai:default": STALE_XAI}})
     seen: list[int] = []
-    connect = sqlite3.connect
 
     class Spy(sqlite3.Connection):
         @override
@@ -866,7 +874,7 @@ def test_the_edit_of_the_stored_profiles_distrusts_the_guests_schema(tmp_path, m
                 seen.append(int(super().execute("PRAGMA trusted_schema").fetchone()[0]))
             return super().execute(sql, parameters)
 
-    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=Spy, **kwargs))
+    monkeypatch.setattr(guest_sqlite, "_Connection", Spy)
     # When the stored profiles are edited.
     AgentManager._edit_stored_profiles(tmp_path, lambda _profiles: False)
     # Then the schema was not trusted for either read: the check that the table exists, and the row.
@@ -1059,30 +1067,6 @@ async def test_replace_container_deletes_leftover_hand_off_files_without_running
     assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
 
 
-@pytest.mark.parametrize("linked", ["agents", "credentials"])
-@pytest.mark.parametrize("state", ["no login", "stale login"])
-async def test_replace_container_starts_with_the_login_the_guest_had_when_a_link_blocks_the_hand_off(
-    monkeypatch, tmp_path, linked, state
-) -> None:
-    # Given a guest that put a link where the engine writes a hand-off file; only a running guest can remove it again.
-    docker_client = RecordingDockerClient()
-    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
-    if state == "stale login":
-        write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
-    before = stored_profiles(agent_dir)
-    elsewhere = tmp_path / "other agent"
-    elsewhere.mkdir()
-    (agent_dir / linked).symlink_to(elsewhere, target_is_directory=True)
-    # When the guest is created.
-    assert await manager.replace_container(agent) == "container-1234567890"
-    # Then only the gateway ran, with the login it had, no login file beside it and none in the other folder.
-    ((gateway_args, _gateway_kwargs),) = docker_client.run_calls
-    assert gateway_args[1] == ["openclaw", "gateway"]
-    assert stored_profiles(agent_dir) == before
-    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
-    assert list(elsewhere.iterdir()) == []
-
-
 def _importing_doctor(monkeypatch, docker_client, agent_dir) -> list[set[str]]:
     """Make the fake client's doctor import like the real one; answers the profiles the store held at each run."""
     stored_at_run: list[set[str]] = []
@@ -1128,6 +1112,30 @@ async def test_replace_container_replaces_a_stale_login_before_the_gateway(monke
     assert profile["access"] == ROW_ACCESS
     assert "refresh" not in profile
     assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+
+
+@pytest.mark.parametrize("linked", ["agents", "credentials"])
+@pytest.mark.parametrize("state", ["no login", "stale login"])
+async def test_replace_container_imports_the_login_after_clearing_a_link_out_of_the_way_of_the_hand_off(
+    monkeypatch, tmp_path, linked, state
+) -> None:
+    # Given a guest that put a link where the engine writes a hand-off file.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    if state == "stale login":
+        write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    elsewhere = tmp_path / "other agent"
+    elsewhere.mkdir()
+    (agent_dir / linked).symlink_to(elsewhere, target_is_directory=True)
+    stored_at_run = _importing_doctor(monkeypatch, docker_client, agent_dir)
+    # When the guest is created.
+    assert await manager.replace_container(agent) == "container-1234567890"
+    # Then the login is the row's current one, and nothing was written in the other folder.
+    assert stored_at_run == [set()]
+    assert stored_profiles(agent_dir)[XAI_OAUTH_PROFILE_ID]["access"] == ROW_ACCESS
+    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+    assert not (agent_dir / linked).is_symlink()
+    assert list(elsewhere.iterdir()) == []
 
 
 async def test_replace_container_gives_the_stale_login_back_when_the_doctor_fails_and_still_starts_the_gateway(
@@ -1335,7 +1343,7 @@ async def test_start_container_writes_openclaw_config_at_state_root_and_passes_e
         inspect_result=SimpleNamespace(
             id="stale-container",
             name=f"maraclaw-agent-{str(agent_id)[:8]}",
-            config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}),
+            config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}, env=None),
             host_config=SimpleNamespace(port_bindings={}),
             state=None,
             mounts=None,
@@ -1355,6 +1363,7 @@ async def test_start_container_writes_openclaw_config_at_state_root_and_passes_e
         creator_id=uuid.uuid4(),
         primary_model_id=None,
         gogcli_enabled=False,
+        api_key_hash=None,
         setup_pending=False,
         tenant_id=None,
         is_system=False,
@@ -1442,6 +1451,7 @@ async def test_start_container_refreshes_native_memory_config(monkeypatch, tmp_p
         creator_id=uuid.uuid4(),
         primary_model_id=None,
         gogcli_enabled=False,
+        api_key_hash=None,
         setup_pending=False,
         tenant_id=None,
         is_system=False,
@@ -1484,6 +1494,7 @@ async def test_start_container_returns_none_when_pywhales_client_is_missing(monk
         creator_id=uuid.uuid4(),
         primary_model_id=None,
         gogcli_enabled=False,
+        api_key_hash=None,
         setup_pending=False,
         tenant_id=None,
         is_system=False,
@@ -1511,7 +1522,7 @@ async def test_stop_container_clears_status_and_container_id_when_container_miss
         inspect_result=SimpleNamespace(
             id="missing-container",
             name="legacy-name",
-            config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}),
+            config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}, env=None),
             host_config=SimpleNamespace(port_bindings={}),
             state=None,
             mounts=None,
@@ -1546,7 +1557,7 @@ async def test_remove_container_clears_only_container_id_when_container_missing(
         inspect_result=SimpleNamespace(
             id="missing-container",
             name="legacy-name",
-            config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}),
+            config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}, env=None),
             host_config=SimpleNamespace(port_bindings={}),
             state=None,
             mounts=None,

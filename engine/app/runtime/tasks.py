@@ -207,6 +207,11 @@ def loop_progress() -> LoopProgress:
     return _loop_progress.get() or LoopProgress(math.inf, monotonic)
 
 
+def leave_loop_progress() -> None:
+    """Called first in a child task of a budgeted loop: `loop_progress` is inert in it, so it cannot pass for the loop."""
+    _ = _loop_progress.set(None)
+
+
 @dataclass(frozen=True, slots=True)
 class RestartPolicy:
     """How a supervised required loop is restarted.
