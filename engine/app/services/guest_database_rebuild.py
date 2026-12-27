@@ -8,7 +8,7 @@ copied into a new database, table by table, and the old one goes with the logins
 import os
 import shutil
 import sqlite3
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,9 +36,9 @@ _SPARE_BYTES: Final = 64 * 1024 * 1024
 _LONGEST_ROW: Final = 64 * 1024 * 1024
 _LONGEST_SCHEMA: Final = 64 * 1024 * 1024
 _COPY_CHUNK: Final = 1024 * 1024
-_LOGIN_TABLE: Final = b"auth_profile_store"
-_STATE_TABLE: Final = b"config_machine_state"
-_STATE_KEY: Final = b"state_key"
+_LOGIN_TABLE: Final = "auth_profile_store"
+_STATE_TABLE: Final = "config_machine_state"
+_STATE_KEY: Final = "state_key"
 _LOGIN_KEY: Final = "authProfiles.store"
 _MAY_PASS: Final = frozenset(
     {
@@ -51,11 +51,13 @@ _MAY_PASS: Final = frozenset(
     }
 )
 _SCHEMA: Final = (
-    "SELECT rowid, CAST(type AS TEXT), CAST(name AS TEXT), CAST(sql AS TEXT) FROM sqlite_master "
-    "WHERE type IS NOT NULL AND name IS NOT NULL AND sql IS NOT NULL ORDER BY rowid"
+    "SELECT rowid, CAST(type AS TEXT), CAST(name AS TEXT), COALESCE(CAST(tbl_name AS TEXT), ''), CAST(sql AS TEXT) "
+    "FROM sqlite_master WHERE type IS NOT NULL AND name IS NOT NULL AND sql IS NOT NULL ORDER BY rowid"
 )
+type Entry = tuple[str, str, str, str]  # of the schema: the type, the name, the name of the table, the SQL
+type Entries = list[tuple[str, str]]  # the name of each table, or of the table it is for, and the SQL
 _names: Final = TypeAdapter(tuple[str | tuple[str, ...], ...])
-_entry: Final = TypeAdapter(tuple[int, str, str, str])
+_entry: Final = TypeAdapter(tuple[int, Entry])
 _columns: Final = TypeAdapter(list[tuple[object, str, object, object, object, object, int]])
 _keys: Final = TypeAdapter(list[tuple[object, object, str, int, str, int]])
 _setting: Final = TypeAdapter(tuple[int | str])
@@ -84,9 +86,9 @@ def raise_what_may_pass(error: Exception) -> None:
         raise error
 
 
-def fold(name: str) -> bytes:
+def fold(name: str) -> str:
     """A name as SQLite compares it: only the letters of ASCII are the same in both cases."""
-    return name.encode().lower()
+    return name.encode().lower().decode()
 
 
 def quoted_sql(template: Template) -> str:
@@ -134,6 +136,26 @@ def read_rows(old: sqlite3.Connection, query: str, parameters: tuple[str, ...] =
         raise sqlite3.DatabaseError("a page has a number beyond the end of the database") from error
 
 
+def split_schema(entries: Iterable[Entry]) -> tuple[Entries, Entries, Entries]:
+    """The tables, the virtual tables, and the indexes, views and triggers of a schema."""
+    tables: Entries = []
+    virtual: Entries = []
+    others: Entries = []
+    for kind, name, table, sql in entries:
+        if fold(name).startswith("sqlite_"):
+            continue  # SQLite makes these itself
+        match sql.upper().split(maxsplit=2)[:2]:
+            case ["CREATE", "VIRTUAL"]:
+                virtual.append((name, sql))
+            case ["CREATE", "INDEX" | "UNIQUE" | "VIEW" | "TRIGGER"]:
+                others.append((table, sql))
+            case _ if kind == "table":
+                tables.append((name, sql))
+            case _:
+                continue
+    return tables, virtual, others
+
+
 @final
 class _Bounds:
     """Until when, and up to which size of the new file, a table is copied.
@@ -173,37 +195,23 @@ class _Copy:
     new: sqlite3.Connection
     bounds: _Bounds
 
-    def fill(self, entries: Sequence[tuple[str, str, str]]) -> str:
+    def fill(self, entries: Iterable[Entry]) -> str:
         """Write all that ``entries`` name but the logins, and say how much of it could not be written."""
         self._set_up()
-        tables: list[tuple[str, str]] = []
-        virtual: list[tuple[str, str]] = []
-        others: list[str] = []
-        for kind, name, sql in entries:
-            if fold(name).startswith(b"sqlite_"):
-                continue  # SQLite makes these itself
-            match sql.upper().split(maxsplit=2)[:2]:
-                case ["CREATE", "VIRTUAL"]:
-                    virtual.append((name, sql))
-                case ["CREATE", "INDEX" | "UNIQUE" | "VIEW" | "TRIGGER"]:
-                    others.append(sql)
-                case _ if kind == "table":
-                    tables.append((name, sql))
-                case _:
-                    continue
+        tables, virtual, others = split_schema(entries)
         # A virtual table keeps its rows in tables named after it. One for the logins goes with those: OpenClaw makes
         # an ordinary table there.
-        logins = tuple(fold(name) + b"_" for name, _ in virtual if fold(name) in {_LOGIN_TABLE, _STATE_TABLE})
+        logins = tuple(f"{fold(name)}_" for name, _ in virtual if fold(name) in {_LOGIN_TABLE, _STATE_TABLE})
         tables = [(name, sql) for name, sql in tables if not fold(name).startswith(logins)]
         lost = sum(not self._table(name, sql) for name, sql in tables)
         self._sequences()
         for name, sql in virtual:
-            if fold(name) + b"_" not in logins:
+            if f"{fold(name)}_" not in logins:
                 self._virtual_table(name, sql)
         self.new.set_progress_handler(self.bounds.short, 20)
         self.new.set_authorizer(_no_logins_view)
         written = 0
-        for sql in others:
+        for _, sql in others:
             self.bounds.share()
             # One that fails would do so again. If the disk stays full, publishing the database fails as well.
             with suppress(*UNREADABLE):
@@ -272,7 +280,7 @@ class _Copy:
             if key
         )
         # A column may have a name that SQLite has for the rowid, which then goes by its other ones only.
-        rowid = next((alias for alias in ("rowid", "_rowid_", "oid") if alias.encode() not in columns), None)
+        rowid = next((alias for alias in ("rowid", "_rowid_", "oid") if alias not in columns), None)
         if not order and rowid is not None:
             names, back = (rowid, *names), quoted_sql(t"{rowid} DESC")
         return self._rows(name, names, back, state_key[0] if state_key and fold(name) == _STATE_TABLE else None)
@@ -328,23 +336,31 @@ def _text(raw: bytes) -> str:
     return raw.decode(errors="replace")
 
 
-def _read_schema(old: sqlite3.Connection) -> list[tuple[str, str, str]]:
-    """The type, the name and the SQL of every entry of the schema that can be read."""
+def read_what_is_left(old: sqlite3.Connection, longest: int) -> None:
+    """Have ``old`` answer for all of a damaged database that it can read, but for no row of more than ``longest``."""
     old.text_factory = _text
-    _ = old.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _LONGEST_ROW)
+    _ = old.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, longest)
     _ = old.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)  # with it, SQLite ignores the next line
     _ = old.execute("PRAGMA writable_schema=ON")
     with suppress(*UNREADABLE):
         # A malformed entry fails the first statement that needs the schema. The next ones do without that entry.
         _ = old.execute("SELECT 1 FROM sqlite_master").fetchall()
-    found: dict[int, tuple[str, str, str]] = {}
+
+
+def schema_entries(db: sqlite3.Connection, order: str = "") -> Iterator[tuple[int, Entry]]:
+    """Each entry of the schema after its rowid; raises at one that cannot be read."""
+    return (_entry.validate_python((rowid, entry)) for rowid, *entry in read_rows(db, _SCHEMA + order))
+
+
+def _read_schema(old: sqlite3.Connection) -> list[Entry]:
+    """Every entry of the schema that can be read."""
+    found: dict[int, Entry] = {}
     room = _LONGEST_SCHEMA  # entries can share the pages their SQL is on, and be longer than the file
     for order in ("", " DESC"):
         try:
-            for row in read_rows(old, _SCHEMA + order):
-                rowid, kind, name, sql = _entry.validate_python(row)
-                found[rowid] = kind, name, sql
-                room -= len(name) + len(sql)
+            for rowid, entry in schema_entries(old, order):
+                found[rowid] = entry
+                room -= sum(map(len, entry))
                 if room < 0:
                     break
             break
@@ -353,9 +369,7 @@ def _read_schema(old: sqlite3.Connection) -> list[tuple[str, str, str]]:
     return [entry for _, entry in sorted(found.items())]
 
 
-def _rebuild(
-    stack: ExitStack, old: sqlite3.Connection, entries: Sequence[tuple[str, str, str]], size: int
-) -> tuple[Path, str]:
+def _rebuild(stack: ExitStack, old: sqlite3.Connection, entries: Iterable[Entry], size: int) -> tuple[Path, str]:
     """The new file, which goes with ``stack``, and what is not in it."""
     most = 2 * size + _SPARE_BYTES  # a VACUUM takes twice the size as well
     room = stack.enter_context(host_disk_headroom.reserve_headroom(Path(gettempdir()), most))
@@ -405,6 +419,7 @@ def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception) -> 
     _remove(agent_dir, relative, "-shm", "-journal")
     with ExitStack() as stack:
         with open_guest_database(agent_dir, relative) as database, database.connect(tables=None) as old:
+            read_what_is_left(old, _LONGEST_ROW)
             entries = _read_schema(old)
             rebuilt = _rebuild(stack, old, entries, stored_bytes(database)) if entries else None
         if rebuilt is None:
