@@ -536,6 +536,24 @@ def test_a_large_database_gets_the_time_that_its_size_takes(
     assert rows(database, "SELECT * FROM messages") == MESSAGES
 
 
+def test_the_log_tells_how_many_indexes_and_views_were_left_out(guest: Path) -> None:
+    database = guest / STATE_DATABASE
+    change(
+        database,
+        "CREATE INDEX kept ON messages(content)",
+        "CREATE INDEX unknown ON messages(id)",
+        "UPDATE sqlite_master SET sql = 'CREATE INDEX unknown ON messages(guests_own(id))' WHERE name = 'unknown'",
+    )
+    break_schema(database)
+
+    with captured_app_log() as log:
+        scrub(guest)
+
+    assert rows(database, "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL") == [("kept",)]
+    (warning,) = log
+    assert "1 of 2 indexes, views and triggers" in warning
+
+
 @memory_is_limited
 @pytest.mark.parametrize("table", ["config_machine_state", "messages_by_day"])
 @pytest.mark.parametrize("endless_table", [endless_view, endless_columns])

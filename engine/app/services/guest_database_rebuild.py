@@ -172,8 +172,8 @@ class _Copy:
     new: sqlite3.Connection
     bounds: _Bounds
 
-    def fill(self, entries: Sequence[tuple[str, str, str]]) -> tuple[int, int]:
-        """Write all that ``entries`` name but the logins; how many tables lost rows, and how many there are."""
+    def fill(self, entries: Sequence[tuple[str, str, str]]) -> str:
+        """Write all that ``entries`` name but the logins, and say how much of it could not be written."""
         self._set_up()
         tables: list[tuple[str, str]] = []
         virtual: list[tuple[str, str]] = []
@@ -200,12 +200,17 @@ class _Copy:
             if _fold(name) + b"_" not in logins:
                 self._virtual_table(name, sql)
         self.new.set_progress_handler(self.bounds.short, 20)
+        written = 0
         for sql in others:
             self.bounds.share()
             # One that fails would do so again. If the disk stays full, publishing the database fails as well.
             with suppress(*UNREADABLE):
                 _ = self.new.execute(sql)
-        return lost, len(tables)
+                written += 1
+        return (
+            f"{lost} of {len(tables)} tables lost rows, "
+            f"{len(others) - written} of {len(others)} indexes, views and triggers were left out"
+        )
 
     def _set_up(self) -> None:
         self.bounds.share()
@@ -345,16 +350,16 @@ def _read_schema(old: sqlite3.Connection) -> list[tuple[str, str, str]]:
 
 def _rebuild(
     stack: ExitStack, old: sqlite3.Connection, entries: Sequence[tuple[str, str, str]], size: int
-) -> tuple[Path, int, int]:
-    """The new file, which goes with ``stack``, how many tables lost rows and how many there are."""
+) -> tuple[Path, str]:
+    """The new file, which goes with ``stack``, and what is not in it."""
     most = 2 * size + _SPARE_BYTES  # a VACUUM takes twice the size as well
     room = stack.enter_context(host_disk_headroom.reserve_headroom(Path(gettempdir()), most))
     folder = stack.enter_context(TemporaryDirectory(prefix="maraclaw-guest-database-"))
     file = Path(folder) / "rebuilt.sqlite"
     with closing(sqlite3.connect(file)) as new:
-        lost, tables = _Copy(old, new, _Bounds(file, most, seconds_for(size))).fill(entries)
+        lost = _Copy(old, new, _Bounds(file, most, seconds_for(size))).fill(entries)
     room.resize(0)
-    return file, lost, tables
+    return file, lost
 
 
 def _remove(agent_dir: Path, relative: str, *suffixes: str) -> None:
@@ -403,12 +408,6 @@ def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception) -> 
                 "[CompanyTransfer] removed {} of guest {}: nothing in it can be read", relative, agent_dir.name
             )
             return
-        file, lost, tables = rebuilt
+        file, lost = rebuilt
         _publish(agent_dir, relative, file)
-    logger.warning(
-        "[CompanyTransfer] rebuilt {} of guest {} without its logins: {} of {} tables lost rows",
-        relative,
-        agent_dir.name,
-        lost,
-        tables,
-    )
+    logger.warning("[CompanyTransfer] rebuilt {} of guest {} without its logins: {}", relative, agent_dir.name, lost)
