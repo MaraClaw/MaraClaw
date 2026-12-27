@@ -97,6 +97,9 @@ def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, 
                 if vacuum:
                     end = monotonic() + seconds_for(stored_bytes(database))
                     db.set_progress_handler(partial(_too_much, end), 20)
+                    # OpenClaw asks an index for the row, and the guest can have it lead to a row with another name.
+                    # A VACUUM copies the index as it is.
+                    _ = db.execute(f"REINDEX main.{table}")
                     # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
                     _ = db.execute("VACUUM")
     except FileNotFoundError:

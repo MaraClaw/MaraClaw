@@ -633,6 +633,28 @@ def test_a_table_that_takes_all_memory_costs_only_itself(
     assert rows(database, "SELECT * FROM messages") == MESSAGES
 
 
+def test_an_index_that_knows_the_login_by_its_name_does_not_lead_to_it(guest: Path) -> None:
+    """The row has another name in the table. OpenClaw asks the index, and a VACUUM copies that as it is."""
+    database = guest / STATE_DATABASE
+    login = "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
+    change(
+        database,
+        "UPDATE config_machine_state SET state_key = 'buthProfiles.store' WHERE state_key = 'authProfiles.store'",
+    )
+    ((index,),) = rows(database, "SELECT rootpage FROM sqlite_master WHERE type = 'index'")
+    assert isinstance(index, int)
+    raw = database.read_bytes()
+    at = raw.index(b"buthProfiles.store", (index - 1) * 4096, index * 4096)
+    _ = database.write_bytes(raw[:at] + b"a" + raw[at + 1 :])
+    with closing(sqlite3.connect(database)) as db:
+        assert LOGIN in str(db.execute(login).fetchone())
+
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+
+    assert rows(database, login) == []
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
 def endless(monkeypatch: pytest.MonkeyPatch) -> str:
     """Every look at the clock takes a second."""
     monkeypatch.setattr("app.services.guest_database_rebuild.monotonic", Ticks())
