@@ -34,6 +34,7 @@ from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_probe import ProbeChild
 from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.storage_runtime.channel_files import _enter_parent
+from app.services.storage_runtime.local_contained import MAX_DEPTH
 from app.services.workspace_mirror_local import unsettled
 
 # For one folder. A link can lead to anything in the container, also to its whole image.
@@ -43,6 +44,9 @@ _COPY_SECONDS: Final = 300.0  # for the copy, and once more for unpacking it
 _BLOCK_BYTES: Final = 4096  # what even an empty file or folder takes on the disk
 _STEP: Final = 1024  # entries for which that room is held at a time
 _CHUNK_BYTES: Final = 4 * 1024 * 1024
+# From this length on Docker leaves out what has such a path, counted from the one it was asked for, and says nothing.
+_DOCKER_PATH_MAX: Final = 4096
+_LONGEST_NAME: Final = 255
 # What Docker answers when the link leads nowhere, only to itself, or below something that is no folder. It would answer
 # the same for ever, so it does not count as a failure of Docker. It also looks where a link in the place of a file leads,
 # and takes fewer steps for that than the system does. Only the first line of the daemon says so: a name that the guest
@@ -184,16 +188,31 @@ def _link_at(first: Path) -> str | None:
         raise
 
 
-def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> None:
-    """Unpack the folder that ``docker cp`` packed.
+def _check_depth(entry: tarfile.TarInfo, asked: str) -> None:
+    """Refuse what is too deep in the folder that Docker was ``asked`` for: a guest can nest more than either can take.
+
+    The engine has each folder open that something it writes or removes is in. Docker can have left out anything that is
+    in a folder with a path so long that the longest name does not fit behind it.
+    """
+    if len(PurePosixPath(entry.name).parts) - int(not entry.isdir()) > MAX_DEPTH:
+        raise _DoesNotFitError(f"it has folders nested deeper than {MAX_DEPTH} levels")
+    if entry.isdir() and len(os.fsencode(f"{asked}/{entry.name}/")) + _LONGEST_NAME >= _DOCKER_PATH_MAX:
+        raise _DoesNotFitError("it has a folder with a path too long for docker cp")
+
+
+def _unpack(archive: IO[bytes], asked: str, folder: Path, room: Reservation, end: float) -> None:
+    """Unpack the folder that ``docker cp`` was ``asked`` for and packed.
 
     A guest chose the names, links and rights in it. A link comes back as a link, and only after everything else, so that
     nothing is ever written through one. The engine keeps its rights on all of it.
     """
     for packed, entry in _entries(archive, room, end, files=True):
-        if entry.isreg() or entry.isdir():
+        if not (entry.isreg() or entry.isdir() or entry.islnk()):
+            continue
+        _check_depth(entry, asked)
+        if not entry.islnk():
             packed.extract(entry, folder, filter="data")
-        elif entry.islnk():
+        else:
             name = folder / entry.name
             name.parent.mkdir(parents=True, exist_ok=True)
             with suppress(FileNotFoundError):  # the first is that of a link, which comes later, or of a pipe
@@ -202,6 +221,7 @@ def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> 
         target = _link_at(folder / entry.linkname) if entry.islnk() else entry.linkname  # the second name of a link
         if target is None or not (entry.issym() or entry.islnk()):
             continue
+        _check_depth(entry, asked)
         path = PurePosixPath(entry.name)
         with ExitStack() as stack:
             os.symlink(target, path.name, dir_fd=_enter_parent(stack, folder, path, create=False))
@@ -215,17 +235,27 @@ def _lead_to(agent_dir: Path, path: PurePosixPath, name: str) -> None:
         os.replace(f"{name}.link", path.name, src_dir_fd=parent, dst_dir_fd=parent)
 
 
+def _discard(agent_dir: Path, name: str) -> None:
+    """Remove the copy ``name``. It is no deeper than `MAX_DEPTH`, so this opens few folders at a time."""
+    shutil.rmtree(agent_dir / name, ignore_errors=True)
+    if os.path.lexists(agent_dir / name):
+        logger.warning("[GuestFolders] could not remove the copy {} of guest {}", name, agent_dir.name)
+
+
+def _name_for(path: PurePosixPath) -> str:
+    return f".maraclaw-displaced-{uuid4().hex}-{'-'.join(path.parts).lstrip('.')}"
+
+
 def _bring_back(client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath) -> None:
     """Copy what the link at ``path`` leads to into the agent's folder and lead the link there, or to nothing."""
-    name = f".maraclaw-displaced-{uuid4().hex}-{'-'.join(path.parts).lstrip('.')}"
-    copy = agent_dir / name
+    name, asked = _name_for(path), f"{GUEST_STATE_PATH}/{path}"
     # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
     with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
-        if _copy_out(client, f"{container}:{GUEST_STATE_PATH}/{path}/.", archive, room):
+        if _copy_out(client, f"{container}:{asked}/.", archive, room):
             try:
-                _unpack(archive, copy, room, monotonic() + _COPY_SECONDS)
+                _unpack(archive, asked, agent_dir / name, room, monotonic() + _COPY_SECONDS)
             except BaseException:
-                shutil.rmtree(copy, ignore_errors=True)
+                _discard(agent_dir, name)
                 raise
         _lead_to(agent_dir, path, name)
 

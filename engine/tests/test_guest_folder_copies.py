@@ -2,9 +2,11 @@
 
 import errno
 import os
+import resource
 import sys
 import tarfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
 from itertools import count
@@ -21,6 +23,7 @@ from app.services.docker_capacity import run_docker
 from app.services.guest_folder_copies import ContainerFate, bring_back_folders, put_back_with_container
 from app.services.guest_folders import put_back_guest_folders
 from app.services.openclaw_update_docker import UpgradeDocker
+from app.services.storage_runtime.local_contained import MAX_DEPTH
 from app.services.workspace_mirror_local import MARKER
 from host_disk_fakes import FLOOR, fake_disk, measured_disk, private_ledger
 
@@ -425,7 +428,33 @@ async def remove(client: DockerClient, mine: Path) -> None:
     await put_back_with_container(client, "stopped", mine, fate=ContainerFate.REMOVED)
 
 
+@contextmanager
+def few_open_files() -> Generator[None]:
+    """Let the engine open fewer files than `DEEP` has levels, as its usual 1,024 are for a deeper folder."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    os.close(free := os.open("/", os.O_RDONLY))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (free + 100, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
 DEEP = "/".join("d" * 300)
+
+
+@pytest.mark.parametrize("fate", ContainerFate)
+async def test_a_folder_of_the_allowed_depth_comes_back_whole(
+    client: DockerClient, container: Path, mine: Path, fate: ContainerFate
+):
+    deep = "/".join("d" * MAX_DEPTH)
+    moved = move_out(container, mine, "state", {f"{deep}/note": "kept"})
+    (moved / deep / "link").symlink_to("note")
+
+    with few_open_files():
+        await start_or_upgrade(client, mine, fate)
+
+    assert tree(mine) == {f"state/{deep}/link": "note", f"state/{deep}/note": "kept"}
 
 
 async def bring_back(client: DockerClient, mine: Path, fate: ContainerFate) -> None:
