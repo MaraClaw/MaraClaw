@@ -6,9 +6,10 @@ copied into a new database, table by table, and the old one goes with the logins
 """
 
 import os
+import re
 import shutil
 import sqlite3
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence, Set as AbstractSet
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from itertools import takewhile
@@ -23,7 +24,7 @@ from pydantic import TypeAdapter
 from app.config import get_settings
 from app.core.logging import logger
 from app.services import host_disk_headroom
-from app.services.guest_secret_copies import LOGIN_TABLES, LoginRules
+from app.services.guest_secret_copies import LOGIN_TABLES, LoginRules, SecretCopies
 from app.services.storage_runtime.channel_files import delete_guest_file, open_guest_stage
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
 
@@ -39,6 +40,11 @@ _SPARE_BYTES: Final = 64 * 1024 * 1024
 _LONGEST_ROW: Final = 64 * 1024 * 1024
 _LONGEST_SCHEMA: Final = 64 * 1024 * 1024
 _COPY_CHUNK: Final = 1024 * 1024
+# OpenClaw has two kinds of full-text index: one with its own texts, in ``<name>_content``, and one of the texts in the
+# table that ``content`` names. The words of both are in tables that only SQLite's module can write.
+_FULL_TEXT: Final = re.compile(r"CREATE\s+VIRTUAL\s+TABLE\s.*?\bUSING\s+fts5\b", re.IGNORECASE | re.DOTALL).match
+_OF_ANOTHER_TABLE: Final = re.compile(r"\bcontent\s*=\s*['\"`\[]?\w", re.IGNORECASE).search
+_INDEX_PARTS: Final = ("data", "idx", "docsize", "config")
 _MAY_PASS: Final = frozenset(
     {
         sqlite3.SQLITE_BUSY,
@@ -190,6 +196,72 @@ def split_schema(entries: Iterable[Entry]) -> tuple[Entries, Entries, Entries]:
             case _:
                 continue
     return tables, virtual, others
+
+
+def tell_secrets(db: sqlite3.Connection, copies: SecretCopies) -> None:
+    """Give ``db`` the functions that replace a secret in the bytes of a value, and find a trace of one."""
+    db.create_function("maraclaw_clean", 1, copies.without)
+    db.create_function("maraclaw_traced", 1, copies.traced)
+
+
+@dataclass(frozen=True, slots=True)
+class FullTextIndex:
+    """An index of words. A text that changed behind it leaves its words there until it is made anew."""
+
+    name: str
+    sql: str
+
+    @classmethod
+    def among(cls, virtual: Entries) -> list[FullTextIndex]:
+        return [cls(name, sql) for name, sql in virtual if _FULL_TEXT(sql)]
+
+    @property
+    def parts(self) -> tuple[str, ...]:
+        """The tables with its words, which are not to be changed by hand."""
+        return tuple(f"{self.name}_{part}" for part in _INDEX_PARTS)
+
+    @property
+    def content(self) -> str:
+        return f"{self.name}_content"
+
+    def is_outdated(self, db: sqlite3.Connection, changed: AbstractSet[str]) -> bool:
+        """Whether a text behind it is among the ``changed`` tables, or it has words of a secret for another reason.
+
+        It keeps those of a deleted text until it merges its parts, and of one that was changed without telling it.
+        ``db`` has to know the secrets (`tell_secrets`).
+        """
+        own = {fold(table) for table in (self.content, *self.parts)}
+        if not own.isdisjoint(changed) or (changed and _OF_ANOTHER_TABLE(self.sql)):
+            return True
+        data, *_ = self.parts
+        if not plain_columns(db, data):
+            return False
+        find = quoted_sql(t"SELECT 1 FROM main.{data} NOT INDEXED WHERE maraclaw_traced(CAST(block AS BLOB)) LIMIT 1")
+        return db.execute(find).fetchone() is not None
+
+    def renew(self, db: sqlite3.Connection) -> bool:
+        """Make it anew from the texts; False when it is empty instead, as it is without them or their tokenizer.
+
+        Raises when the time is up in a transaction, which SQLite then has undone as a whole.
+        """
+        started = db.in_transaction
+        try:
+            _ = db.execute(quoted_sql(t"INSERT INTO main.{self.name}({self.name}) VALUES ('rebuild')"))
+        except UNREADABLE as error:
+            raise_what_may_pass(error)
+            if started and not db.in_transaction:
+                raise
+            self.empty(db)
+            return False
+        return True
+
+    def empty(self, db: sqlite3.Connection) -> None:
+        """Take every word out of it by hand, and leave what SQLite's module writes for an index without one."""
+        data, words, sizes, _ = self.parts
+        for table in (data, words, sizes):
+            if plain_columns(db, table):
+                _ = db.execute(quoted_sql(t"DELETE FROM main.{table}"))
+        _ = db.execute(quoted_sql(t"INSERT OR REPLACE INTO main.{data} VALUES (1, x''), (10, zeroblob(7))"))
 
 
 @final
