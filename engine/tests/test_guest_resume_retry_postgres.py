@@ -85,7 +85,7 @@ async def test_transient_resume_when_due_recovers_same_operation_and_container(
     directory = reconciler.agent_manager._agent_dir(original.id)
     directory.mkdir()
     config = directory / "openclaw.json"
-    config.write_bytes(b"retained configuration")
+    config.write_bytes(b'{"meta": {"note": "retained configuration"}}')
     starts: list[str] = []
 
     def start(reference: str) -> None:
@@ -125,7 +125,7 @@ async def test_transient_resume_when_due_recovers_same_operation_and_container(
     }
     assert starts == probes == ["same-owned-id"] * 2
     assert guest.host_config.memory == 20
-    assert config.read_bytes() == b"retained configuration"
+    assert config.read_bytes() == b'{"meta": {"note": "retained configuration"}}'
     assert docker.runs == docker.removed == []
 
 
