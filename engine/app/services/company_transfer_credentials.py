@@ -86,6 +86,10 @@ def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, 
             # What SQLite made of the schema, not its entries: the guest can write one that only SQLite knows as a table.
             # And not by SQLite's functions for it: a table of the guest can have the name of one.
             if db.execute(f"PRAGMA main.table_xinfo({table})").fetchone():
+                if db.execute(f"PRAGMA main.index_info({table})").fetchone():
+                    # It names the key of a table without a rowid, and says nothing of another table. Such a one is not
+                    # OpenClaw's, and in it SQLite can find a row by an index although a statement says NOT INDEXED.
+                    raise sqlite3.DatabaseError(f"{table} has no rowid")
                 db.set_authorizer(partial(_in_table_only, table))
                 with db:
                     _ = db.execute(statement)

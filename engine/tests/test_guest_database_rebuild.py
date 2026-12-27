@@ -328,6 +328,26 @@ def test_an_index_that_does_not_know_the_login_does_not_hide_it(guest: Path) -> 
     assert rows(database, "SELECT * FROM messages") == MESSAGES
 
 
+def test_an_index_that_sqlite_uses_all_the_same_does_not_hide_the_login(guest: Path) -> None:
+    # ``NOT INDEXED`` changes nothing for a table without a rowid.
+    database = guest / STATE_DATABASE
+    change(
+        database,
+        "DROP TABLE config_machine_state",
+        "CREATE TABLE config_machine_state(id INTEGER PRIMARY KEY, state_key TEXT, value_json TEXT) WITHOUT ROWID",
+        "CREATE INDEX by_key ON config_machine_state(state_key)",
+        "INSERT INTO config_machine_state VALUES (1, 'authProfiles.store', 'zzloginmarker0123456789'), (2, 'more', '')",
+        "CREATE TABLE other(a TEXT PRIMARY KEY)",
+        "UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE tbl_name = 'other' AND"
+        " type = 'index') WHERE name = 'by_key'",
+    )
+
+    scrub(guest)
+
+    assert rows(database, "SELECT state_key FROM config_machine_state") == [("more",)]
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
 def test_a_view_in_place_of_a_login_table_goes(guest: Path) -> None:
     # OpenClaw would go on with what it shows, wherever the guest keeps that.
     for name in (AGENT_DATABASE, STATE_DATABASE):
