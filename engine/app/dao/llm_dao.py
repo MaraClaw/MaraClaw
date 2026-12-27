@@ -134,10 +134,16 @@ class LLMModelDAO(BaseDAO[LLMModelRecord]):
         `list_enabled` raises `StoredCredentialError` for one tampered row; a caller that cannot let one bad row take
         every other row down (the guest config catalog) uses this and gets a warning per skipped row instead.
         """
+        return await self._readable("enabled = TRUE AND tenant_id = %(tenant_id)s", tenant_id)
+
+    async def list_readable(self, *, tenant_id: UUID) -> Sequence[LLMModelRecord]:
+        """`list_enabled_readable`, with the rows that are turned off."""
+        return await self._readable("tenant_id = %(tenant_id)s", tenant_id)
+
+    async def _readable(self, condition: str, tenant_id: UUID) -> Sequence[LLMModelRecord]:
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM llm_models "
-                "WHERE enabled = TRUE AND tenant_id = %(tenant_id)s ORDER BY id ASC",
+                f"SELECT {self._select_list()} FROM llm_models WHERE {condition} ORDER BY id ASC",
                 {"tenant_id": tenant_id},
             )
         readable: list[LLMModelRecord] = []
