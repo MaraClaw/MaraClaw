@@ -88,6 +88,7 @@ def queued(monkeypatch: pytest.MonkeyPatch, *items: TransferCleanupRecord) -> li
         ("connector_cleanup_pending", ("retry", "connector_cleanup_pending")),
         (SnapshotDeleteError("storage failed"), ("retry", "snapshot_delete_failed")),
         (OSError("disk failed"), ("retry", "OSError")),
+        (MemoryError(), ("retry", "MemoryError")),
         ("docker_unavailable", ("defer",)),
         (WorkspaceLockTimeoutError("workspace busy"), ("defer",)),
         (DockerBusyError(), ("defer",)),

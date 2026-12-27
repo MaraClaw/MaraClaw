@@ -148,6 +148,7 @@ async def reconcile_transfer_cleanup(intents: Sequence[TransferCleanupRecord] | 
             RuntimeError,
             OSError,
             sqlite3.Error,
+            MemoryError,
             ValueError,
             HTTPException,
             OpenClawUpdateGateError,
