@@ -1,5 +1,6 @@
 """Starts reconcile missing managed variables without replacing current or unverified guests."""
 
+import errno
 import hashlib
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path, PurePosixPath
@@ -378,6 +379,41 @@ async def test_a_resumed_guest_gets_back_the_token_its_gateway_runs_with(
     assert await manager.start_container(agent) == "old"
 
     assert (token.read_text(encoding="utf-8"), token.lstat().st_mode & 0o777) == (TOKEN, 0o600)
+
+
+async def test_a_container_stays_while_the_disk_has_no_room_for_a_folder_in_it(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent = stopped_guest
+    del docker.guests["old"].config.env[-2]
+    directory = manager._agent_dir(agent.id)
+    (directory / "state").symlink_to("/home/node/state")
+
+    room = False
+
+    def copy(*_args: object, last: bool) -> Sequence[PurePosixPath]:
+        if room:
+            (directory / "state").unlink()
+            (directory / "state").mkdir()
+            _ = (directory / "state/note").write_text("history", encoding="utf-8")
+            return ()
+        if last:
+            raise OSError(errno.ENOSPC, "Host disk headroom is short")
+        return (PurePosixPath("state"),)
+
+    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", copy)
+
+    with pytest.raises(GuestStartPreflightError) as failed:
+        _ = await manager.start_container(agent)
+
+    assert failed.value.code == "runtime_failed"  # which is tried again, unlike a wrong configuration
+    assert (agent.status, agent.container_id) == (AgentStatus.ERROR, None)
+    assert (list(docker.guests), docker.removed, docker.runs) == (["old"], [], [])
+
+    room = True
+    assert await manager.start_container(agent) == "created-1"
+    assert docker.removed == ["old"]
+    assert (directory / "state/note").read_text(encoding="utf-8") == "history"
 
 
 @pytest.mark.parametrize("container", ["resumed", "recreated", "gone"])

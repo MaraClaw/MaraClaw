@@ -1068,7 +1068,13 @@ class AgentManager:
             try:
                 for guest in guests:
                     await run_docker(partial(client.container.stop, guest.id, time=GUEST_STOP_TIMEOUT_SECONDS))
-                    await put_back_with_container(client, guest.id, self._agent_dir(agent.id))
+                    try:
+                        await put_back_with_container(client, guest.id, self._agent_dir(agent.id), last=True)
+                    except OSError as exc:
+                        _clear_runtime(original, agent)
+                        raise GuestStartPreflightError(
+                            "Guest folders could not be put back", code="runtime_failed"
+                        ) from exc
                     _ = await run_docker(type(client.container).remove, client.container, [guest.id])
                 guest_resolutions.drop(agent.id)
                 agent.container_id = None
