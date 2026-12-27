@@ -18,7 +18,7 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
-from threading import Timer
+from threading import Event, Timer
 from time import monotonic
 from typing import IO, Final
 from uuid import uuid4
@@ -67,6 +67,10 @@ class DockerCopyError(OSError):
     """Docker copied nothing, or broke off. The container still has it all for the next try."""
 
 
+class _DoesNotFitError(OSError):
+    """A copy is over a limit, or something is in its way. Its text says what, with no name in it that the guest chose."""
+
+
 # What ends the copy of a folder, but for the end of the engine itself.
 _FAILURES: Final = (OSError, tarfile.TarError, ValueError, OverflowError)
 
@@ -88,7 +92,12 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
     The system of the container follows the links on the way, as it does for the guest. One at the end of the path is
     copied as it is, so ``/.`` behind it asks for the folder it leads to.
     """
-    child = ProbeChild()
+    child, late = ProbeChild(), Event()
+
+    def give_up() -> None:
+        late.set()
+        child.kill()
+
     with TemporaryFile() as errors, ExitStack() as stack:
         try:
             command = [*(str(part) for part in client.docker_cmd), "cp", source, "-"]
@@ -101,7 +110,7 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
         stack.callback(output.close)
         stack.callback(process.wait)
         stack.callback(child.kill)
-        deadline = Timer(_COPY_SECONDS, child.kill)
+        deadline = Timer(_COPY_SECONDS, give_up)
         stack.callback(deadline.cancel)
         deadline.start()
         size = 0
@@ -110,11 +119,13 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
                 _check_begin(chunk)
             size += len(chunk)
             if size > _MOST_BYTES:
-                raise OSError(errno.EFBIG, "The folder in the container is too large")
+                raise _DoesNotFitError(f"it is larger than {_MOST_BYTES} bytes")
             room.resize(len(chunk))
             _ = archive.write(chunk)
         if process.wait() == 0 and size:
             return True
+        if late.is_set():
+            raise _DoesNotFitError(f"copying it took longer than {_COPY_SECONDS:g} seconds")
         _ = errors.seek(0)
         said = errors.read(16384).strip()  # more than the longest path that Docker can name in it
         if size == 0 and _NOTHING_THERE.match(said):
@@ -146,8 +157,10 @@ def _entries(
     with packed:
         count = 0
         while (entry := packed.next()) is not None:
-            if count > _MOST_ENTRIES or monotonic() >= end:
-                raise OSError(errno.EFBIG, "The folder in the container has too much in it")
+            if count > _MOST_ENTRIES:
+                raise _DoesNotFitError(f"it has more than {_MOST_ENTRIES} entries")
+            if monotonic() >= end:
+                raise _DoesNotFitError(f"unpacking it took longer than {_COPY_SECONDS:g} seconds")
             if packed.offset > size:
                 raise tarfile.ReadError("The archive ends in a file")
             if count % _STEP == 0:
