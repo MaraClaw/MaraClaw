@@ -34,6 +34,7 @@ from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_probe import ProbeChild
 from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.storage_runtime.channel_files import _enter_parent
+from app.services.workspace_mirror_local import unsettled
 
 # For one folder. A link can lead to anything in the container, also to its whole image.
 _MOST_BYTES: Final = OrganizationWorkspaceDiskBytes.PRO.value
@@ -160,6 +161,16 @@ def _entries(
             raise tarfile.ReadError("The archive has no end")
 
 
+def _link_at(first: Path) -> str | None:
+    """What the link at ``first`` says. None when there is something else, or nothing."""
+    try:
+        return str(first.readlink())
+    except OSError as exc:
+        if unsettled(exc):
+            return None
+        raise
+
+
 def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> None:
     """Unpack the folder that ``docker cp`` packed.
 
@@ -167,13 +178,16 @@ def _unpack(archive: IO[bytes], folder: Path, room: Reservation, end: float) -> 
     nothing is ever written through one. The engine keeps its rights on all of it.
     """
     for packed, entry in _entries(archive, room, end, files=True):
-        if entry.isreg() or entry.isdir() or (entry.islnk() and (folder / entry.linkname).is_file()):
+        if entry.isreg() or entry.isdir():
             packed.extract(entry, folder, filter="data")
+        elif entry.islnk():
+            name = folder / entry.name
+            name.parent.mkdir(parents=True, exist_ok=True)
+            with suppress(FileNotFoundError):  # the first is that of a link, which comes later, or of a pipe
+                os.link(folder / entry.linkname, name)
     for _, entry in _entries(archive, room, end):
-        target = entry.linkname
-        if entry.islnk() and (first := folder / target).is_symlink():  # the second name of a link
-            target = str(first.readlink())
-        elif not entry.issym():
+        target = _link_at(folder / entry.linkname) if entry.islnk() else entry.linkname  # the second name of a link
+        if target is None or not (entry.issym() or entry.islnk()):
             continue
         path = PurePosixPath(entry.name)
         with ExitStack() as stack:
