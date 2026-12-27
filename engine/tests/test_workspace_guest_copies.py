@@ -562,6 +562,7 @@ def store_in_s3(world: World, wire: S3Server, monkeypatch: pytest.MonkeyPatch, g
 FILE_CHANGES: dict[str, Change] = {
     "service delete": lambda world: world.delete(NOTES, "service"),
     "http delete": lambda world: world.delete(NOTES, "http"),
+    "move": lambda world: world.move(NOTES, ELSEWHERE),
 }
 
 
@@ -572,6 +573,7 @@ FILE_CHANGES: dict[str, Change] = {
         ("service delete", True, {"HEAD": 3, "LIST": 1, "GET": 1, "DELETE": 1}),
         ("http delete", True, {"HEAD": 3, "LIST": 1, "GET": 1, "DELETE": 1}),
         ("service delete", False, {"HEAD": 3, "LIST": 1, "GET": 1, "DELETE": 1}),
+        ("move", True, {"HEAD": 3, "LIST": 3, "GET": 2, "COPY": 1, "DELETEOBJECTS": 1}),
     ],
 )
 async def test_a_single_file_is_deleted_or_moved_without_listing_the_files_beside_it(

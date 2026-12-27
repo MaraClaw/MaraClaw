@@ -639,7 +639,6 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     # The copy holds the source's bytes, so its text is taken here: a read that fails after the move would report a
     # finished move as failed, with nothing recorded.
     destination_after = await read_revision_text(storage, move.source_key, stored_as=move.destination_key)
-    listed = await _listed_file(storage, move.source_key)
     request = CopyRequest(source_version, move.destination_key, destination_version)
     try:
         copied = (await storage.copy_batch_if_match([request]))[move.source_key]
@@ -659,7 +658,7 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
     except Exception as error:
         # The destination is published by now, so the caller still records what it held before.
         logger.error(f"Move left {move.source_key} unsettled: {type(error).__name__}: {error}")
-        gone = await _learnt_after_failure(move.source_key, storage.gone_among([listed]))
+        gone = await _learnt_after_failure(move.source_key, storage.gone_among([source_version]))
         if gone is None:
             source = SourceFate.UNCONFIRMED
         elif move.source_key not in gone:
@@ -716,7 +715,6 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
         # Without a mirror the fallback copies a file only the guest holds into its primary when it is first read. That
         # has to happen before the listing, whose version the delete goes by.
         _ = await storage.get_version(move.destination_key)
-        # Listed like a folder's files: ``gone_among`` tells a file only the guest holds by its listed version.
         listed = await listed_files(storage, [move.destination_key])
         if move.expected_destination_token is not None:
             version = await storage.get_version(move.destination_key)
@@ -882,14 +880,6 @@ async def delete_storage_file(storage: StorageBackend, key: str, expected_token:
         return await _delete_stopped(storage, key, [deleted.version], stopped)
     _settle_deletes(outcome, {key: deleted})
     return outcome
-
-
-async def _listed_file(storage: StorageBackend, key: str) -> StorageVersion:
-    """One file as its folder's listing reports it: ``gone_among`` tells a file only the guest holds by that version.
-
-    What no listing shows (``.gitkeep``) is on local disk, where the key is enough.
-    """
-    return (await listed_files(storage, [key])).get(key, StorageVersion(key=key, exists=True, is_dir=False))
 
 
 async def _delete_files(storage: StorageBackend, root_key: str, versions: Sequence[StorageVersion]) -> TreeOutcome:
