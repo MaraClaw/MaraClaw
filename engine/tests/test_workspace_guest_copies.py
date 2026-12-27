@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import override
+from typing import Literal, override
 
 import pytest
 
@@ -327,6 +327,26 @@ async def test_what_no_listing_shows_goes_with_a_deleted_folder_and_stays_when_a
     assert (world.guest / FOLDER / "deep/link").is_symlink() is moved
     assert (world.guest / FOLDER).exists() is moved
     assert (other / "notes.md").read_bytes() == b"theirs"
+
+
+@pytest.mark.usefixtures("effects")
+@pytest.mark.parametrize("change", [*CHANGES.values(), "overwrite"], ids=[*CHANGES, "overwrite"])
+async def test_a_file_with_a_name_no_listing_can_say_is_never_deleted(
+    build: Callable[..., Awaitable[World]], change: Change | Literal["overwrite"]
+):
+    """The mirror cannot copy such a file either, so the guest's disk has the only one there is."""
+    world = await build(f"{FOLDER}/a.md", "reports/dir/new.md")
+    world.primary.after_delete = None
+    hidden = [world.guest / FOLDER / "plans " / "q4.md", world.guest / FOLDER / "deep" / "..\\up"]
+    for path in hidden:
+        path.parent.mkdir()
+        _ = path.write_bytes(b"the only copy")
+    (world.guest / FOLDER / "deep/.gitkeep").touch()
+
+    result = await (world.move("reports/dir", "workspace", overwrite=True) if change == "overwrite" else change(world))
+
+    assert result.ok is True
+    assert [path.read_bytes() for path in hidden] == [b"the only copy"] * 2
 
 
 @pytest.mark.usefixtures("effects")

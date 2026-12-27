@@ -15,7 +15,6 @@ from uuid import uuid4
 
 from app.services.storage_runtime.base import StorageLinkRefusedError
 from app.services.storage_runtime.local_contained import (
-    _listed_names,
     contained_parent,
     entry_identity,
     entry_unchanged,
@@ -215,19 +214,22 @@ def delete_contained_entry(root: Path, relative: str) -> None:
             os.unlink(name, dir_fd=directory)
 
 
-def _drop_unlisted(parent: int, name: str, relative: str) -> None:
-    """Empty the directory `name` of what `list_dir` never shows, unless it shows something in it."""
+def _drop_placeholders(parent: int, name: str) -> None:
+    """Remove the links and the `.gitkeep` in the directory `name`, unless it holds anything else.
+
+    That can be a file with a name no storage key can say. No listing shows it, so whoever deletes the directory does
+    not know of it.
+    """
     directory = open_directory(parent, name)
     try:
         with os.scandir(directory) as scanner:
-            held = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in scanner]
-        if _listed_names(directory, relative):
-            return
-        for entry, is_dir in held:
-            if is_dir:
-                shutil.rmtree(entry, dir_fd=directory)
-            else:
-                os.unlink(entry, dir_fd=directory)
+            entries = list(scanner)
+        if all(
+            entry.is_symlink() or (entry.name == ".gitkeep" and entry.is_file(follow_symlinks=False))
+            for entry in entries
+        ):
+            for entry in entries:
+                os.unlink(entry.name, dir_fd=directory)
     finally:
         os.close(directory)
 
@@ -235,8 +237,8 @@ def _drop_unlisted(parent: int, name: str, relative: str) -> None:
 def remove_empty_contained_directory(root: Path, relative: str, *, unlisted: bool = False) -> None:
     """`rmdir` the directory at `relative` while it is empty; a missing, non-empty or plain-file entry stays.
 
-    With `unlisted`, a directory `list_dir` shows nothing in is emptied first. A file that appears meanwhile stays, and
-    so does the directory then.
+    With `unlisted`, one that holds only links and a `.gitkeep` is emptied first. A file that appears meanwhile stays,
+    and so does the directory then.
     """
     with suppress(FileNotFoundError, NotADirectoryError), contained_parent(root, relative) as (directory, name):
         if name == ".":
@@ -247,7 +249,7 @@ def remove_empty_contained_directory(root: Path, relative: str, *, unlisted: boo
         if not stat.S_ISDIR(mode):
             return
         if unlisted:
-            _drop_unlisted(directory, name, relative)
+            _drop_placeholders(directory, name)
         try:
             os.rmdir(name, dir_fd=directory)
         except OSError as error:

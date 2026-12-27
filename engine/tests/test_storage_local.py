@@ -941,25 +941,30 @@ async def test_local_remove_empty_directory_removes_only_an_empty_directory(tmp_
     assert (tmp_path / "A" / "full" / "keep.md").read_bytes() == b"keep"
 
 
-async def test_local_remove_empty_directory_takes_what_no_listing_shows_only_when_it_shows_nothing(linked_root: Path):
+async def test_local_remove_empty_directory_takes_links_and_placeholders_only_when_nothing_else_is_there(
+    linked_root: Path,
+):
     # Given
     hidden, shown = linked_root / "A" / "hidden", linked_root / "A" / "shown"
     for folder in (hidden, shown):
         folder.mkdir()
         _ = (folder / ".gitkeep").write_bytes(b"")
         (folder / "link").symlink_to("../../B", target_is_directory=True)
-        (folder / "..\\up").mkdir()
-        _ = (folder / "..\\up" / "x").write_bytes(b"in a folder no key can name")
     _ = (shown / "keep.md").write_bytes(b"keep")
+    unsayable = linked_root / "A" / "unsayable" / "..\\up"
+    unsayable.mkdir(parents=True)
+    _ = (unsayable / "x").write_bytes(b"in a folder no key can name")
+    (unsayable.parent / ".gitkeep").touch()
     backend = LocalStorageBackend(str(linked_root))
     # When
     await backend.remove_empty_directory("A/hidden")
-    assert len(list(hidden.iterdir())) == 3
-    for key in ("A/hidden", "A/shown", "A/missing", ""):
+    assert len(list(hidden.iterdir())) == 2
+    for key in ("A/hidden", "A/shown", "A/unsayable", "A/missing", ""):
         await backend.remove_empty_directory(key, unlisted=True)
     # Then
     assert not hidden.exists()
-    assert sorted(path.name for path in shown.iterdir()) == ["..\\up", ".gitkeep", "keep.md", "link"]
+    assert sorted(path.name for path in shown.iterdir()) == [".gitkeep", "keep.md", "link"]
+    assert (unsayable / "x").read_bytes() == b"in a folder no key can name"
     assert (linked_root / "B" / "secret.txt").read_bytes() == b"other agent"
 
 

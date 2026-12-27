@@ -441,7 +441,7 @@ class StorageBackend:
     async def remove_empty_directory(self, key: str, *, unlisted: bool = False) -> None:
         """Remove the directory at ``key`` only while it is empty; stores without real directories have none.
 
-        With ``unlisted`` it only has to list nothing, and what no listing shows goes with it.
+        With ``unlisted`` its links and its ``.gitkeep``, which no listing shows, go with it.
         """
         del key, unlisted
 
