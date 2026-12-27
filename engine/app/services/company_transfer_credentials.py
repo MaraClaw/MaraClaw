@@ -143,8 +143,12 @@ def _too_much(end: float) -> bool:
 
 
 def _give_time(db: sqlite3.Connection, database: GuestDatabase) -> None:
-    """Let what comes next take as long as a rebuild of the database may, and no longer."""
-    db.set_progress_handler(partial(_too_much, monotonic() + seconds_for(stored_bytes(database))), 20)
+    """Let what comes next take as long as a database of twice the size may, and no longer.
+
+    What is not done by then is done by the rebuild, which has to leave out what it finds no time for. So on a slow host
+    that is not to get a healthy database.
+    """
+    db.set_progress_handler(partial(_too_much, monotonic() + seconds_for(2 * stored_bytes(database))), 20)
 
 
 def _logins_in(db: sqlite3.Connection, rules: LoginRules) -> Generator[str]:

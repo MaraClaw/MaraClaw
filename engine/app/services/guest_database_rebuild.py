@@ -36,7 +36,7 @@ from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, d
 UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError, MemoryError)
 # For one of an agent's two databases, beside what its size takes.
 _SECONDS: Final = 60.0
-_BYTES_PER_SECOND: Final = 10_000_000  # of a slow disk
+_BYTES_PER_SECOND: Final = 2_000_000  # of a slow host; it was seen to take 2.9 million, with two hundred secrets
 _SHARE: Final = 0.75
 _SPARE_SECONDS: Final = 10.0  # for the few entries without which OpenClaw could not use the rest
 _SPARE_BYTES: Final = 64 * 1024 * 1024
@@ -76,12 +76,12 @@ _setting: Final = TypeAdapter(tuple[int | str])
 
 def stored_bytes(database: GuestDatabase) -> int:
     """What a database takes on the disk. The guest can have a file of any length whose pages are not there."""
-    files = [info for info in map(database.stat, ("", "-wal")) if info is not None]
+    files = [info for info in map(database.stat, ("", *SIDECARS)) if info is not None]
     return sum(min(info.st_size, info.st_blocks * 512) for info in files)
 
 
 def seconds_for(size: int) -> float:
-    """How long writing a database of ``size`` bytes anew may take: longer than an honest one needs, but not for ever."""
+    """How long writing a database of ``size`` bytes anew may take: longer than an honest one needs, but not forever."""
     return _SECONDS + size / _BYTES_PER_SECOND
 
 

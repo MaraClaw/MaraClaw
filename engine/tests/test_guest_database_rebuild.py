@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import sqlite3
 from collections.abc import Callable, Iterable
 from compression import zstd
@@ -618,6 +619,50 @@ def test_a_large_database_gets_the_time_that_its_size_takes(
 
     assert (database.stat().st_ino == before) is not damaged
     assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
+class SlowHost:
+    """A clock that goes on by a little each time that somebody looks at it, as SQLite does for each piece of work."""
+
+    def __init__(self) -> None:
+        self.looks = 0
+        self.step = 0.0
+
+    def __call__(self) -> float:
+        self.looks += 1
+        return self.looks * self.step
+
+
+@pytest.mark.parametrize(("damaged", "times"), [(False, 1.5), (True, 1.1)])
+def test_a_slow_host_costs_a_large_database_neither_a_row_nor_its_index(
+    guest: Path, monkeypatch: pytest.MonkeyPatch, damaged: bool, times: float
+) -> None:
+    # Given a host on which the scrub takes ``times`` as long as the size of the database says.
+    clock, database = SlowHost(), guest / STATE_DATABASE
+    for module in (credentials, rebuild):
+        monkeypatch.setattr(module, "monotonic", clock)
+    monkeypatch.setattr(rebuild, "_SECONDS", 0)
+    monkeypatch.setattr(rebuild, "_BYTES_PER_SECOND", 1)
+    plant(
+        database,
+        "CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', content_rowid='id')",
+        "INSERT INTO messages VALUES (9001, 'an armadillo with :KEY')",
+        "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')",
+    )
+    if damaged:
+        break_schema(database)
+    shutil.copytree(guest, other := guest.with_name("other"))
+    scrub_copies(other)
+    before = database.stat()
+    clock.step, clock.looks = times * before.st_size / clock.looks, 0
+    # When the credentials are scrubbed.
+    with captured_app_log() as log:
+        scrub_copies(guest)
+    # Then every row is there, and the index leads to it.
+    assert (database.stat().st_ino == before.st_ino) is not damaged
+    assert rows(database, "SELECT * FROM messages") == [*MESSAGES, (9001, f"an armadillo with {MARKER}")]
+    assert rows(database, "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'armadillo'") == [(9001,)]
+    assert "0 of 1 virtual tables" in "".join(log) if damaged else log == []
 
 
 def test_the_log_tells_how_many_indexes_and_views_were_left_out(guest: Path) -> None:
