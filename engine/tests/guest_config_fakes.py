@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Self
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -46,6 +46,19 @@ STALE_XAI = {
     "expires": 1,
     "clientId": "client",
 }
+
+
+class CallsInThisProcess:
+    """`IsolatedCalls` without the other process, for a test that replaces something which that one would not see."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        """There is no process to end."""
+
+    def call[**P, T](self, _seconds: float, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+        return function(*args, **kwargs)
 
 
 @dataclass(slots=True)

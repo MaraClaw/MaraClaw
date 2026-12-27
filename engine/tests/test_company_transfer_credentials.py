@@ -19,8 +19,13 @@ from app.core.logging import logger
 from app.services import company_transfer_credentials as credentials
 from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.storage_runtime.guest_sqlite import _Connection
-from guest_config_fakes import store_profiles, write_auth_store
+from guest_config_fakes import CallsInThisProcess, store_profiles, write_auth_store
 from im_token_cache_fakes import captured_app_log
+
+
+@pytest.fixture(autouse=True)
+def in_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(credentials, "IsolatedCalls", CallsInThisProcess)
 
 
 @pytest.mark.parametrize("free", [True, False])

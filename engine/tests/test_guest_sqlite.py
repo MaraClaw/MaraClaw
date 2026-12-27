@@ -27,6 +27,7 @@ from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_datab
 from guest_config_fakes import (
     ENDLESS_FUNCTION,
     STATE_DATABASE,
+    CallsInThisProcess,
     another_process,
     auth_store_row,
     endless_columns,
@@ -143,6 +144,8 @@ def test_a_writer_never_changes_another_agents_database(
     before = _files(theirs)
     database = STATE_DATABASE if writer == "login-edit" else AGENT_DATABASE
     done = _swap_at_connect(monkeypatch, mine, theirs, database.split("/")[0] if whole_folder else database)
+    # The scrub opens it in a process of its own, where nothing would swap it.
+    monkeypatch.setattr("app.services.company_transfer_credentials.IsolatedCalls", CallsInThisProcess)
 
     with suppress(OSError, sqlite3.Error):  # refusing is as good as working on this agent's own database
         _write(writer, mine)

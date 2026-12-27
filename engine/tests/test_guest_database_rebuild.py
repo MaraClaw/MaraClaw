@@ -29,6 +29,7 @@ from app.services.guest_secret_copies import MARKER, SecretCopies, login_rules
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
 from guest_config_fakes import (
     STATE_DATABASE,
+    CallsInThisProcess,
     endless_columns,
     endless_view,
     memory_is_limited,
@@ -45,6 +46,11 @@ WORDS = "yycompanykey0123456789abcdef"
 OPAQUE = '{"a": "short"}'  # a login in which nothing looks like a secret, so that only its key tells what it is
 ROWS = TypeAdapter(list[tuple[object, ...]])
 MESSAGES = [(n, f"message {n:05d} " + "x" * 200) for n in range(1, 3001)]
+
+
+@pytest.fixture(autouse=True)
+def in_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(credentials, "IsolatedCalls", CallsInThisProcess)
 
 
 @pytest.fixture

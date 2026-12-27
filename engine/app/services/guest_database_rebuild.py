@@ -685,6 +685,11 @@ def _remove(agent_dir: Path, relative: str, *suffixes: str) -> None:
             delete_guest_file(agent_dir, f"{relative}{suffix}")
 
 
+def remove_database(agent_dir: Path, relative: str) -> None:
+    """Remove a database and all that SQLite keeps beside it, which can hold the same rows."""
+    _remove(agent_dir, relative, *SIDECARS, "")
+
+
 def _publish(agent_dir: Path, relative: str, rebuilt: Path) -> None:
     with (
         host_disk_headroom.reserve_headroom(agent_dir, rebuilt.stat().st_size),
@@ -711,7 +716,7 @@ def _replace(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCo
                 _rebuild(stack, old, entries, stored_bytes(database), rules, copies, bare=bare) if entries else None
             )
         if rebuilt is None:
-            _remove(agent_dir, relative, *SIDECARS, "")
+            remove_database(agent_dir, relative)
             logger.error(
                 "[CompanyTransfer] removed {} of guest {}: {}",
                 relative,

@@ -2,6 +2,7 @@ import os
 import shutil
 import sqlite3
 import stat
+from collections import Counter
 from collections.abc import Generator, Set as AbstractSet
 from contextlib import contextmanager
 from functools import partial
@@ -10,7 +11,7 @@ from json import dumps
 from pathlib import Path
 from tempfile import gettempdir
 from time import monotonic
-from typing import Final
+from typing import Final, final
 
 from pydantic import TypeAdapter
 
@@ -31,7 +32,9 @@ from app.services.guest_database_rebuild import (
     raise_what_may_pass,
     read_rows,
     read_what_is_left,
+    rebuild_bare,
     rebuild_without_logins,
+    remove_database,
     renew_chunked_archives,
     schema_entries,
     seconds_for,
@@ -53,6 +56,7 @@ from app.services.guest_secret_copies import (
     login_rules,
     login_secrets,
 )
+from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked, open_guest_file, write_guest_file
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
@@ -64,6 +68,10 @@ _LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row; parsed, it takes several t
 _MOST_ARGUMENTS: Final = 100  # SQLite takes 127 for a function
 _READ_CHUNK: Final = 1024 * 1024
 _answers: Final = TypeAdapter(list[tuple[str]])
+# How many times `seconds_for` a call for one database may take. Each of its steps ends by itself after one or two of
+# them, so only a call that is stuck in one is killed.
+_READING: Final = 2
+_WRITING: Final = 10
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -164,8 +172,6 @@ def _login_secrets(agent_dir: Path, relative: str, rules: LoginRules) -> SecretC
             database.connect(writable=True, timeout=5, tables=None) as db,
         ):
             return SecretCopies(of_guest=_logins_in(db, rules))
-    except FileNotFoundError:
-        return NO_SECRETS
     except UNREADABLE as error:
         raise_what_may_pass(error)
         return NO_SECRETS
@@ -365,26 +371,96 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
         if _is_in_files(agent_dir, relative, copies, traces=False):
             # The guest can hide a table or a row from SQLite, but not from the one that reads the file.
             raise sqlite3.DatabaseError("a copy of a secret is left")
-    except FileNotFoundError:
-        # What a database the guest removed has left beside it can still hold a login.
-        for suffix in SIDECARS:
-            remove_artifact(agent_dir, f"{relative}{suffix}")
     except UNREADABLE as error:
         rebuild_without_logins(agent_dir, relative, error, rules, copies)
+
+
+@final
+class _Databases:
+    """The two databases of an agent. No statement runs over what the guest wrote in them but in a child process.
+
+    The first process that one of them costs has it written anew in its bare form, and the second has it removed. So a
+    scrub ends, after two lost processes for each at most.
+    """
+
+    def __init__(self, agent_dir: Path, calls: IsolatedCalls) -> None:
+        self._agent_dir = agent_dir
+        self._calls = calls
+        self._lost: Counter[str] = Counter()
+
+    def secrets(self, relative: str, rules: LoginRules) -> SecretCopies:
+        """What only the logins in a database tell; nothing when it gets stuck, since those rows go all the same."""
+        seconds = self._seconds(relative)
+        if seconds is None:
+            return NO_SECRETS
+        try:
+            return self._calls.call(_READING * seconds, _login_secrets, self._agent_dir, relative, rules)
+        except LostCallError as error:
+            self._got_stuck(relative, error)
+            return NO_SECRETS
+
+    def clean(
+        self, relative: str, rules: LoginRules, copies: SecretCopies, *, vacuum: bool, keep: bool = False
+    ) -> None:
+        """`_clean` a database, or remove what one that the guest removed has left beside it, which can hold a login.
+
+        With ``keep`` one that would be removed is left to the next call.
+        """
+        seconds = self._seconds(relative)
+        if seconds is None:
+            remove_database(self._agent_dir, relative)
+            return
+        call, limit = self._calls.call, _WRITING * seconds
+        if not self._lost[relative]:
+            try:
+                call(limit, _clean, self._agent_dir, relative, rules, copies, vacuum=vacuum)
+            except LostCallError as error:
+                self._got_stuck(relative, error)
+            else:
+                return
+        if self._lost[relative] == 1:
+            try:
+                call(limit, rebuild_bare, self._agent_dir, relative, rules, copies)
+            except LostCallError as error:
+                self._got_stuck(relative, error)
+            else:
+                return
+        if not keep:
+            remove_database(self._agent_dir, relative)
+            logger.error(
+                "[CompanyTransfer] removed {} of guest {}: it cost two processes", relative, self._agent_dir.name
+            )
+
+    def _seconds(self, relative: str) -> float | None:
+        """`seconds_for` a database, None when there is none."""
+        try:
+            with open_guest_database(self._agent_dir, relative) as database:
+                return seconds_for(stored_bytes(database))
+        except FileNotFoundError:
+            return None
+
+    def _got_stuck(self, relative: str, error: LostCallError) -> None:
+        logger.warning(
+            "[CompanyTransfer] lost the process for {} of guest {}: {}", relative, self._agent_dir.name, error
+        )
+        self._lost[relative] += 1
+        _remove_all(self._agent_dir, f"{Path(relative).parent}/{_STAGED}")
 
 
 def _clean_databases(
     agent_dir: Path, rules: LoginRules, copies: SecretCopies, of_config: SecretCopies, *, again: bool
 ) -> None:
     agent_database, state_database = _DATABASES
-    of_state, of_agent = (_login_secrets(agent_dir, name, rules) for name in (state_database, agent_database))
-    known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_config))
-    if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_config}):
-        # The next attempt would not know these once the agent's database has lost its logins, so their copies in the
-        # other one go first.
-        _clean(agent_dir, state_database, {}, only_there, vacuum=False)
-    _clean(agent_dir, agent_database, rules, known, vacuum=again)
-    _clean(agent_dir, state_database, rules, known, vacuum=True)
+    with IsolatedCalls() as calls:
+        databases = _Databases(agent_dir, calls)
+        of_state, of_agent = (databases.secrets(name, rules) for name in (state_database, agent_database))
+        known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_config))
+        if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_config}):
+            # The next attempt would not know these once the agent's database has lost its logins, so their copies in
+            # the other one go first. Nor would it know what only that one tells, once it is removed.
+            databases.clean(state_database, {}, only_there, vacuum=False, keep=True)
+        databases.clean(agent_database, rules, known, vacuum=again)
+        databases.clean(state_database, rules, known, vacuum=True)
 
 
 def scrub_credentials(
