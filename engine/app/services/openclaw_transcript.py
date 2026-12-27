@@ -14,7 +14,9 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated, ClassVar, override
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     FailFast,
     Field,
@@ -35,6 +37,7 @@ from app.services.storage_runtime.guest_sqlite import GuestDatabase, open_guest_
 PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 MAX_READ_BYTES = 64 * 1024 * 1024  # of the events in one answer, where a page of the largest would take 200 MB
+_MAX_NOTE_CHARS = 32 * 1024  # which leave the 500 for a chat, once it has replaced the names of models in them
 _MEDIA = re.compile(r"(?m)(?:^|(?<=\s))MEDIA:\s*([^\r\n]+)")
 # A line that is only one directive in emphasis or a code span is the directive too (OpenClaw 2026.12.18). The first
 # branch takes a whole fenced block, so an example inside one stays text.
@@ -116,13 +119,21 @@ class GoalStatus(StrEnum):
     COMPLETE = "complete"
 
 
+def _short(moment: object) -> object:
+    return moment if isinstance(moment, int | float) or (isinstance(moment, str) and len(moment) <= 64) else None
+
+
+def _cut_note(note: str) -> str:
+    return note[:_MAX_NOTE_CHARS]
+
+
 class _Goal(BaseModel):
     id: str = Field(min_length=1, max_length=512)
     status: GoalStatus
-    updated_at: JsonValue = Field(default=None, alias="updatedAt")
+    updated_at: Annotated[int | float | str | None, BeforeValidator(_short)] = Field(default=None, alias="updatedAt")
     continuation_turns: StrictInt = Field(default=0, alias="continuationTurns")
     tokens_used: StrictInt = Field(default=0, alias="tokensUsed")
-    last_status_note: str | None = Field(default=None, alias="lastStatusNote")
+    last_status_note: Annotated[str, AfterValidator(_cut_note)] | None = Field(default=None, alias="lastStatusNote")
 
 
 class _GoalEntry(BaseModel):
@@ -156,7 +167,7 @@ class SessionGoal:
 
     id: str
     status: GoalStatus
-    updated_at: JsonValue
+    updated_at: int | float | str | None
     continuation_turns: int
     tokens_used: int
     last_status_note: str | None

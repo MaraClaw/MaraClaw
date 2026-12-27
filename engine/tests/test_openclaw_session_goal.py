@@ -100,6 +100,30 @@ def test_the_update_stamp_is_kept_as_stored(tmp_path: Path, stamp: object) -> No
     assert found.updated_at == stamp
 
 
+@pytest.mark.parametrize("stamp", [[[]] * 1000, "9" * 1000], ids=["no-time", "longer-than-a-time"])
+def test_a_stamp_unlike_any_of_openclaw_is_not_kept(tmp_path: Path, stamp: object) -> None:
+    with closing(guest(tmp_path)) as db:
+        put(db, KEY, {"goal": goal(updatedAt=stamp)})
+
+        found = read_session_goals(tmp_path, [KEY])[KEY]
+
+    assert found == SessionGoal("goal-1", GoalStatus.ACTIVE, None, 3, 2500, "halfway")
+
+
+def test_no_more_of_a_note_is_kept_than_a_chat_could_ever_show(tmp_path: Path) -> None:
+    """A chat cuts it to 500 characters after it has replaced the names of models, each of at most 256 characters."""
+    note = "".join(f"{n:07} " for n in range(100_000))
+    with closing(guest(tmp_path)) as db:
+        put(db, KEY, {"goal": goal(lastStatusNote=note)})
+
+        found = read_session_goals(tmp_path, [KEY])[KEY]
+
+    assert isinstance(found, SessionGoal)
+    assert found.last_status_note is not None
+    assert note.startswith(found.last_status_note)
+    assert 500 * 256 // 8 <= len(found.last_status_note) <= 100_000
+
+
 def test_a_goal_without_a_note_counters_or_stamp_reads_with_defaults(tmp_path: Path) -> None:
     bare = without(goal(pausedAt=1_765_000_009_000), "lastStatusNote", "continuationTurns", "tokensUsed", "updatedAt")
     with closing(guest(tmp_path)) as db:
