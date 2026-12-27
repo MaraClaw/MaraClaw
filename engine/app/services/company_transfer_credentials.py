@@ -84,7 +84,8 @@ def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, 
         ):
             _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # they are the guest's, and could refuse
             # What SQLite made of the schema, not its entries: the guest can write one that only SQLite knows as a table.
-            if db.execute("SELECT 1 FROM pragma_table_xinfo(?) LIMIT 1", (table,)).fetchone():
+            # And not by SQLite's functions for it: a table of the guest can have the name of one.
+            if db.execute(f"PRAGMA main.table_xinfo({table})").fetchone():
                 db.set_authorizer(partial(_in_table_only, table))
                 with db:
                     _ = db.execute(statement)

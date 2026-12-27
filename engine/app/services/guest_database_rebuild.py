@@ -54,15 +54,10 @@ _SCHEMA: Final = (
     "SELECT rowid, CAST(type AS TEXT), CAST(name AS TEXT), CAST(sql AS TEXT) FROM sqlite_master "
     "WHERE type IS NOT NULL AND name IS NOT NULL AND sql IS NOT NULL ORDER BY rowid"
 )
-# The order in which a table without a rowid keeps its rows.
-_KEY: Final = (
-    'SELECT x.name, x.coll, x."desc" FROM pragma_index_list(?) AS i, pragma_index_xinfo(i.name) AS x '
-    "WHERE i.origin = 'pk' AND x.\"key\" ORDER BY x.seqno"
-)
 _names: Final = TypeAdapter(tuple[str | tuple[str, ...], ...])
 _entry: Final = TypeAdapter(tuple[int, str, str, str])
-_columns: Final = TypeAdapter(list[tuple[str, int]])
-_keys: Final = TypeAdapter(list[tuple[str, str, int]])
+_columns: Final = TypeAdapter(list[tuple[object, str, object, object, object, object, int]])
+_keys: Final = TypeAdapter(list[tuple[object, object, str, int, str, int]])
 _setting: Final = TypeAdapter(tuple[int | str])
 
 
@@ -259,24 +254,26 @@ class _Copy:
             return False
         try:
             self._make(sql)
-            rows = self.new.execute("SELECT name, hidden FROM pragma_table_xinfo(?)", (name,)).fetchall()
-            no_rowid = self.new.execute("SELECT 1 FROM pragma_table_list(?) WHERE wr", (name,)).fetchall()
-            key = self.new.execute(_KEY, (name,)).fetchall() if no_rowid else []
+            # Not by SQLite's functions of these names: a table of the guest can have the same one.
+            rows = self.new.execute(_sql(t"PRAGMA main.table_xinfo({name})")).fetchall()
+            # The order in which a table without a rowid keeps its rows. Of another table this says nothing.
+            order = self.new.execute(_sql(t"PRAGMA main.index_xinfo({name})")).fetchall()
         except UNREADABLE as error:
             _raise_what_may_pass(error)
             return False
-        columns = {_fold(column): (column, hidden) for column, hidden in _columns.validate_python(rows)}
+        columns = {_fold(column): (column, hidden) for _, column, *_, hidden in _columns.validate_python(rows)}
         state_key = columns.get(_STATE_KEY)
         if _fold(name) == _LOGIN_TABLE or (_fold(name) == _STATE_TABLE and state_key is None):
             return True
         names = tuple(column for column, hidden in columns.values() if not hidden)  # SQLite generates the others
         back = ", ".join(
             _sql(t"{column} COLLATE {collation}") + ("" if descending else " DESC")
-            for column, collation, descending in _keys.validate_python(key)
+            for _, _, column, descending, collation, key in _keys.validate_python(order)
+            if key
         )
         # A column may have a name that SQLite has for the rowid, which then goes by its other ones only.
         rowid = next((alias for alias in ("rowid", "_rowid_", "oid") if alias.encode() not in columns), None)
-        if not key and rowid is not None:
+        if not order and rowid is not None:
             names, back = (rowid, *names), _sql(t"{rowid} DESC")
         return self._rows(name, names, back, state_key[0] if state_key and _fold(name) == _STATE_TABLE else None)
 

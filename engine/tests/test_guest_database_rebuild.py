@@ -294,6 +294,9 @@ def test_an_altered_login_table_keeps_no_row(guest: Path, statements: tuple[str,
         "UPDATE sqlite_master SET type = 'TABLE' WHERE name IN ('auth_profile_store', 'config_machine_state')",
         "UPDATE sqlite_master SET type = CAST(type AS BLOB) WHERE type = 'table'",
         "UPDATE sqlite_master SET name = CAST(name AS BLOB) WHERE type = 'table'",
+        # A table stands for SQLite's function of the same name, and this one can be asked in the same way.
+        "CREATE VIRTUAL TABLE pragma_table_xinfo USING fts5(a)",
+        "CREATE VIRTUAL TABLE pragma_table_list USING fts5(a)",
     ],
 )
 def test_a_login_table_that_a_search_of_the_schema_misses_keeps_no_row(guest: Path, hide: str) -> None:
@@ -343,6 +346,27 @@ def test_a_view_in_place_of_a_login_table_goes(guest: Path) -> None:
     for name in (AGENT_DATABASE, STATE_DATABASE):
         assert rows(guest / name, "SELECT * FROM seen") == [("kept",)]
         assert rows(guest / name, "SELECT name FROM sqlite_master WHERE type = 'view'") == [("seen",)]
+
+
+def test_tables_with_the_names_of_sqlites_functions_cost_no_rows(guest: Path) -> None:
+    database = guest / STATE_DATABASE
+    names = ("pragma_table_xinfo", "pragma_table_list", "pragma_index_list", "pragma_index_xinfo")
+    change(
+        database,
+        "ALTER TABLE messages RENAME TO first",
+        *(f"CREATE TABLE {name}(name, hidden, wr, origin, key, coll, seqno)" for name in names),
+        "CREATE TABLE messages(id INTEGER PRIMARY KEY, content TEXT)",
+        "INSERT INTO messages SELECT * FROM first",
+        "CREATE TABLE pairs(a TEXT, b TEXT, PRIMARY KEY (b DESC, a)) WITHOUT ROWID",
+        "INSERT INTO pairs VALUES ('1', '2')",
+    )
+    break_schema(database)
+
+    scrub(guest)
+
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+    assert rows(database, "SELECT * FROM pairs") == [("1", "2")]
+    assert rows(database, "SELECT state_key FROM config_machine_state") == [("update.checkState",)]
 
 
 @pytest.mark.parametrize("suffix", ["", "-wal"])
