@@ -414,6 +414,18 @@ class _Connection(sqlite3.Connection):
         super().close()
 
 
+def distrust_schema(db: sqlite3.Connection) -> None:
+    """Have the schema of a guest's database neither take the engine's memory nor reach out of the database.
+
+    ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema (views, triggers, generated columns, CHECK
+    constraints) calls from running unless SQLite marks them safe. Views are off altogether, also one with the name of a
+    table: SQLite writes out all the views in a view before it runs a statement, which no limit ends.
+    """
+    _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
+    _ = db.execute(LIMIT_MEMORY)
+    _ = db.execute("PRAGMA trusted_schema=OFF")
+
+
 @dataclass(frozen=True, slots=True)
 class GuestDatabase:
     """A database in an open folder of a guest; valid only inside `open_guest_database`."""
@@ -446,12 +458,9 @@ class GuestDatabase:
 
         After `_ANSWER_SECONDS` SQLite gives up with ``SQLITE_INTERRUPT``. The guest can write a small file whose pages
         lead to each other so often that no search of a table in it ends, and the thread would never come back. A caller
-        with another limit sets its own progress handler in place of this one. A statement that takes more memory than
-        `LIMIT_MEMORY` fails with `sqlite3.DatabaseError`, like any other the guest's schema makes unreadable.
-
-        ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema (views, triggers, generated columns,
-        CHECK constraints) calls from running unless SQLite marks them safe. Views are off altogether, also one with the
-        name of a table: SQLite writes out all the views in a view before it runs a statement, which no limit ends.
+        with another limit sets its own progress handler in place of this one. For the rest see `distrust_schema`. A
+        statement that takes more memory than `LIMIT_MEMORY` fails with `sqlite3.DatabaseError`, like any other the
+        guest's schema makes unreadable.
         """
         self._require_files_of_their_own(writable=writable)
         path = self.path if _layer is None else _OPEN_FOLDERS / str(self.folder) / self.path.name
@@ -463,13 +472,12 @@ class GuestDatabase:
         ):
             if _layer is None:
                 self._require_same_folder()
+            distrust_schema(db)
             # A writer keeps the database to itself, which takes no ``-shm``. SQLite deletes that file by the name the
             # first connection of the process gave it. A reader's names a descriptor, which may since have been closed
             # and lead to another agent's folder.
-            _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON")
-            _ = db.execute(LIMIT_MEMORY)
-            _ = db.execute("PRAGMA trusted_schema=OFF")
-            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
+            # Its answer is read, because SQLite runs no VACUUM while a statement still has a row to give.
+            _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON").fetchall()
             end = monotonic() + _ANSWER_SECONDS
             db.set_progress_handler(lambda: monotonic() >= end, 1000)
             try:
