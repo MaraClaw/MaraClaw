@@ -250,6 +250,27 @@ async def test_a_moved_file_only_the_guest_holds_is_not_recorded_as_gone_while_i
     assert effects.operations == [(ELSEWHERE, "move_destination")]
 
 
+async def test_a_moved_file_is_not_said_to_be_gone_while_the_guest_still_has_its_copy(
+    build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch
+):
+    """The guest's copy goes once the primary has answered, and here that answer is lost."""
+    world = await build(NOTES)
+    world.primary.after_delete = None
+    delete = world.primary.delete_batch_if_match
+
+    async def lose_the_answer(versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+        _ = await delete(versions)
+        raise OSError("storage stopped answering")
+
+    monkeypatch.setattr(world.primary, "delete_batch_if_match", lose_the_answer)
+
+    result = await world.move(NOTES, ELSEWHERE)
+
+    assert (result.ok, "own copy" in result.message) == (False, True)
+    assert ((world.guest / NOTES).is_file(), world.stored) == (True, [ELSEWHERE])
+    assert effects.operations == [(NOTES, "move_source"), (ELSEWHERE, "move_destination")]
+
+
 @pytest.mark.parametrize("folder", [False, True])
 async def test_a_destination_another_change_fills_is_not_recorded_as_moved_there(
     build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch, folder: bool

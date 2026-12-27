@@ -660,8 +660,11 @@ async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWr
         gone = await _learnt_after_failure(move.source_key, storage.gone_among([listed]))
         if gone is None:
             source = SourceFate.UNCONFIRMED
-        else:
-            source = SourceFate.REMOVED if move.source_key in gone else SourceFate.KEPT
+        elif move.source_key not in gone:
+            source = SourceFate.KEPT
+        else:  # and the guest's copy, which goes after the answer that never came, is still there
+            copy = source_version.legacy_version
+            source = SourceFate.COPY_STAYED if copy is not None and copy.exists else SourceFate.REMOVED
     else:
         source = (
             SourceFate.REMOVED if removed.ok else SourceFate.COPY_STAYED if removed.copy_stayed else SourceFate.CHANGED
