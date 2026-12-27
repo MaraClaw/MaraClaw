@@ -353,3 +353,13 @@ def endless_columns(name: str, *columns: str) -> tuple[str, ...]:
     table = f"CREATE TABLE {name}({', '.join([*parts, *(f'{column} TEXT AS (g59)' for column in columns)])})"
     entry = "UPDATE sqlite_master SET sql = 'TABLE' WHERE name = 'NAME'"
     return f"CREATE TABLE {name}(a)", entry.replace("TABLE", table).replace("NAME", name)
+
+
+def write_schema(db: sqlite3.Connection, name: str, sql: str) -> None:
+    """Have the list of tables say this about ``name``, which SQLite would not let everybody create."""
+    _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+    _ = db.execute("PRAGMA writable_schema=ON")
+    try:
+        _ = db.execute("UPDATE sqlite_schema SET sql = ? WHERE name = ?", (sql, name))
+    except sqlite3.OperationalError:
+        pytest.skip("This SQLite does not let anybody write to the list of tables")

@@ -33,6 +33,7 @@ from guest_config_fakes import (
     plant_journal_with_nothing_to_roll_back,
     repeat_rows,
     store_profiles,
+    write_schema,
 )
 
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
@@ -597,6 +598,29 @@ def test_a_table_that_takes_all_memory_is_only_unreadable(
 
     assert state_version(mine) is None
     assert state_version(theirs) is not None
+
+
+def test_a_schema_that_sqlite_cannot_name_in_text_is_only_unreadable(agents: tuple[Path, Path]) -> None:
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        write_schema(db, "schema_meta", "CREATE nothing")
+        _ = db.execute("UPDATE sqlite_schema SET name = CAST(x'ff41' AS TEXT) WHERE name = 'schema_meta'")
+
+    assert state_version(mine) is None
+
+
+def test_a_connection_that_gets_no_memory_is_only_a_database_that_cannot_be_read(
+    agents: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another guest's database can hold all that SQLite may take while this one is opened."""
+
+    def refuse(*_args: object, **_options: object) -> sqlite3.Connection:
+        raise MemoryError
+
+    mine, _ = agents
+    monkeypatch.setattr(guest_sqlite.sqlite3, "connect", refuse)
+
+    assert state_version(mine) is None
 
 
 @pytest.mark.parametrize("writable", [False, True])

@@ -466,24 +466,26 @@ class GuestDatabase:
         path = self.path if _layer is None else _OPEN_FOLDERS / str(self.folder) / self.path.name
         layer = "" if _layer is None else f"&vfs={_LAYER_NAME}"
         uri = f"{path.as_uri()}?mode={'rw' if writable else 'ro'}{layer}"
-        with (
-            self._without_a_refused_journal(),
-            closing(sqlite3.connect(uri, uri=True, timeout=timeout, factory=_Connection)) as db,
-        ):
-            if _layer is None:
-                self._require_same_folder()
-            distrust_schema(db)
-            # A writer keeps the database to itself, which takes no ``-shm``. SQLite deletes that file by the name the
-            # first connection of the process gave it. A reader's names a descriptor, which may since have been closed
-            # and lead to another agent's folder.
-            # Its answer is read, because SQLite runs no VACUUM while a statement still has a row to give.
-            _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON").fetchall()
-            end = monotonic() + _ANSWER_SECONDS
-            db.set_progress_handler(lambda: monotonic() >= end, 1000)
-            try:
+        try:
+            with (
+                self._without_a_refused_journal(),
+                closing(sqlite3.connect(uri, uri=True, timeout=timeout, factory=_Connection)) as db,
+            ):
+                if _layer is None:
+                    self._require_same_folder()
+                distrust_schema(db)
+                # A writer keeps the database to itself, which takes no ``-shm``. SQLite deletes that file by the name
+                # the first connection of the process gave it. A reader's names a descriptor, which may since have been
+                # closed and lead to another agent's folder.
+                # Its answer is read, because SQLite runs no VACUUM while a statement still has a row to give.
+                _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON").fetchall()
+                end = monotonic() + _ANSWER_SECONDS
+                db.set_progress_handler(lambda: monotonic() >= end, 1000)
                 yield db
-            except MemoryError as error:  # as Python calls that failure of SQLite, which no caller expects
-                raise sqlite3.DatabaseError("a statement took too much memory") from error
+        except MemoryError as error:  # as Python calls that failure of SQLite, which no caller expects
+            raise sqlite3.DatabaseError("SQLite got no more memory") from error
+        except UnicodeDecodeError as error:  # from a message of SQLite with a name that the guest chose
+            raise sqlite3.DatabaseError("SQLite gave an error that is no text") from error
 
     @contextmanager
     def _without_a_refused_journal(self) -> Generator[None]:
