@@ -309,9 +309,13 @@ agent's directory, and it does not let one block the agent:
 - **Databases.** A company transfer has to delete the logins in the agent's two databases. When a
   database is damaged or altered so that they cannot be deleted, or its pages lead to each other
   without end, the engine writes it anew with everything that can still be read, except the
-  logins. The log names the database and how many of its tables lost rows. One with nothing
-  readable in it is removed. Everywhere else the engine waits at most 30 seconds for an answer
-  and then takes the database for unreadable.
+  logins. That may take a minute, and for a large database as much longer as a slow disk needs. It
+  also takes free space of twice the size of the database; without that the cleanup is tried again
+  later. The log names the database, how many of its tables lost rows and how many indexes, views
+  and triggers were left out. A view with the name of a login table always is. One with nothing
+  readable in it is removed. Everywhere else the engine waits at most 30 seconds for an answer, and
+  gives SQLite at most 512 MiB of memory for all agents together. A database that takes more is
+  unreadable to it.
 - **The gateway key.** The database holds only its hash, so a lost key comes back from the
   environment of the stopped container. When that container is gone or holds another key, the
   start mints a new one and the old one stops working, as after
