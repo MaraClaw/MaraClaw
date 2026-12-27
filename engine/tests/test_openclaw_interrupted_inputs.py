@@ -22,7 +22,7 @@ import pytest
 
 from app.services.openclaw_guest_reads import GuestReadError, Turn, TurnRead, read_turns
 from app.services.openclaw_interrupted_inputs import Interruption
-from app.services.openclaw_recovered_inputs import MAX_ENTRY_CHARS, MAX_RECOVERY_EVENTS
+from app.services.openclaw_recovered_inputs import MAX_ENTRY_BYTES, MAX_RECOVERY_EVENTS
 
 FIXTURE = Path(__file__).parent / "fixtures" / "openclaw_2026_12_1_schema.sql"
 AGENT_DB = "agents/main/agent/openclaw-agent.sqlite"
@@ -904,7 +904,7 @@ def test_agent_schema_42_without_an_end_cause_is_not_settled_and_raises_nothing(
         "not json",
         "[]",
         '"killed"',
-        K_STOPPED.entry[:-1] + ',"padding":"' + "x" * MAX_ENTRY_CHARS + '"}',
+        K_STOPPED.entry[:-1] + ',"padding":"' + "x" * MAX_ENTRY_BYTES + '"}',
     ],
     ids=["text", "array", "string", "oversize"],
 )

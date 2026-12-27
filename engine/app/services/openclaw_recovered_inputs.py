@@ -26,7 +26,7 @@ from pydantic import (
 from app.services.openclaw_run_ids import engine_run_id
 from app.services.openclaw_transcript import DeliveryMirror, StoredEvents, _deadline_handler
 
-MAX_ENTRY_CHARS: Final = 1024 * 1024
+MAX_ENTRY_BYTES: Final = 1024 * 1024
 MAX_RECOVERY_EVENTS: Final = 1000
 READ_SECONDS: Final = 2.0
 _nodes = TypeAdapter(list[tuple[str, str]])
@@ -185,15 +185,15 @@ def read_entry(db: sqlite3.Connection, session_key: str) -> tuple[str, SessionEn
     ``None`` when a table is missing or the entry is absent, duplicated, oversized or malformed.
     """
     tables = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_nodes', 'transcript_events')"
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('session_nodes', 'transcript_events') LIMIT 3"
     ).fetchall()
     if len(tables) != 2:
         return None
     nodes = _nodes.validate_python(
         db.execute(
             "SELECT current_session_id, entry_json FROM session_nodes "
-            "WHERE session_key = ? AND length(entry_json) <= ? LIMIT 2",
-            (session_key, MAX_ENTRY_CHARS),
+            "WHERE session_key = ? AND octet_length(current_session_id) <= 512 AND octet_length(entry_json) <= ? LIMIT 2",
+            (session_key, MAX_ENTRY_BYTES),
         ).fetchall()
     )
     if len(nodes) != 1:

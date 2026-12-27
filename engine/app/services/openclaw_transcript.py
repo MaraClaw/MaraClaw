@@ -349,17 +349,14 @@ def read_session_goals(agent_dir: Path, session_keys: Sequence[str]) -> dict[str
 
 
 def _has_session_nodes(db: sqlite3.Connection) -> bool:
-    return bool(
-        _cells.validate_python(
-            db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_nodes'").fetchall()
-        )
-    )
+    found = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_nodes'")
+    return object_call(found.fetchone) is not None
 
 
 def _goal_rows(db: sqlite3.Connection, session_key: str) -> list[tuple[str | None]]:
     return _cells.validate_python(
         db.execute(
-            "SELECT CASE WHEN length(entry_json) <= ? THEN entry_json END FROM session_nodes "
+            "SELECT CASE WHEN octet_length(entry_json) <= ? THEN entry_json END FROM session_nodes "
             "WHERE session_key = ? LIMIT 2",
             (MAX_EVENT_BYTES, session_key),
         ).fetchall()
