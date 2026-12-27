@@ -2,7 +2,7 @@
 
 Nothing outside the container can follow such a link, so an upgrade or a new container would begin without the folder:
 without the agent's history, when it is ``state``. ``docker cp`` follows the link as the guest does, also while the container
-is stopped.
+is stopped. What becomes of the container then says what may stay behind in it: see `ContainerFate`.
 """
 
 import errno
@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import ExitStack
+from enum import Enum, auto
 from functools import partial
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
@@ -41,6 +42,14 @@ _STEP: Final = 1024  # entries for which that room is held at a time
 _CHUNK_BYTES: Final = 4 * 1024 * 1024
 # What Docker answers when the link leads nowhere, or only to itself.
 _NOTHING_THERE: Final = (b"Could not find the file", b"too many links")
+
+
+class ContainerFate(Enum):
+    """What becomes of the stopped container once its folders are back, and so what a failure costs."""
+
+    RESUMED = auto()  # it starts again, so a folder that does not come back can stay in it
+    PARKED = auto()  # it goes when the upgrade has succeeded
+    REMOVED = auto()  # it goes next
 
 
 def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reservation) -> bool:
@@ -153,18 +162,23 @@ def _bring_back(client: DockerClient, container: str, agent_dir: Path, path: Pur
 
 
 def bring_back_folder(
-    client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath, *, last: bool = False
+    client: DockerClient,
+    container: str,
+    agent_dir: Path,
+    path: PurePosixPath,
+    *,
+    fate: ContainerFate = ContainerFate.RESUMED,
 ) -> Sequence[PurePosixPath]:
     """Copy the folder that the link at ``path`` leads to back from the stopped ``container``.
 
-    One that cannot be copied is logged and keeps its link. When the container goes after this (``last``), a full disk
+    One that cannot be copied is logged and keeps its link. Unless the container is `ContainerFate.RESUMED`, a full disk
     raises `OSError` with ``ENOSPC`` instead, since there may be room later. Answers what `put_back_guest_folders` does
     afterwards: a folder that came back can hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
     """
     try:
         _bring_back(client, container, agent_dir, path)
     except (ClientNotFoundError, OSError, tarfile.TarError, ValueError, OverflowError) as exc:
-        if last and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        if fate is not ContainerFate.RESUMED and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
             raise
         logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
     return put_back_guest_folders(agent_dir, container_kept=True)
@@ -180,11 +194,13 @@ async def bring_back_folders(
         links = await bring_back(path)
 
 
-async def put_back_with_container(client: DockerClient, container: str, agent_dir: Path, *, last: bool = False) -> None:
+async def put_back_with_container(
+    client: DockerClient, container: str, agent_dir: Path, *, fate: ContainerFate = ContainerFate.RESUMED
+) -> None:
     """`put_back_guest_folders` for a guest whose stopped ``container`` still exists, with the folders it keeps in it.
 
-    ``last`` says that the container goes after this (see `bring_back_folder`).
+    ``fate`` says what becomes of the container after this (see `bring_back_folder`).
     """
     links = await GUEST_CONFIG_LANE.run(partial(put_back_guest_folders, agent_dir, container_kept=True))
-    copy = partial(bring_back_folder, client, container, agent_dir, last=last)
+    copy = partial(bring_back_folder, client, container, agent_dir, fate=fate)
     await bring_back_folders(partial(run_docker, copy), links)

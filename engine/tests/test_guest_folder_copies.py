@@ -18,7 +18,7 @@ from pywhales import DockerClient
 from app.config import get_settings
 from app.services import guest_folder_copies
 from app.services.docker_capacity import run_docker
-from app.services.guest_folder_copies import put_back_with_container
+from app.services.guest_folder_copies import ContainerFate, put_back_with_container
 from app.services.openclaw_update_docker import UpgradeDocker
 from app.services.workspace_mirror_local import MARKER
 from host_disk_fakes import FLOOR, fake_disk, measured_disk, private_ledger
@@ -234,7 +234,7 @@ async def test_the_links_take_no_room_for_the_files_a_second_time(
     # The archive has no name, so this disk does not show it.
     _ = measured_disk(monkeypatch, root=mine.parent, capacity=FLOOR + size + 64 * 1024)
 
-    await put_back_with_container(client, "stopped", mine, last=True)
+    await put_back_with_container(client, "stopped", mine, fate=ContainerFate.REMOVED)
 
     assert tree(mine) == {"state/a": "x" * size, "state/b": "y", "state/link": "a"}
 
@@ -243,7 +243,9 @@ async def upgrade(client: DockerClient, mine: Path) -> None:
     _ = await run_docker(UpgradeDocker(client).bring_back, "stopped", mine, PurePosixPath("state"))
 
 
-@pytest.mark.parametrize("caller", [partial(put_back_with_container, container="stopped", last=True), upgrade])
+@pytest.mark.parametrize(
+    "caller", [partial(put_back_with_container, container="stopped", fate=ContainerFate.REMOVED), upgrade]
+)
 async def test_a_full_disk_is_raised_while_the_container_is_still_there(
     client: DockerClient,
     container: Path,

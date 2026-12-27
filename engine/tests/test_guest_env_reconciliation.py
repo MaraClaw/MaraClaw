@@ -26,6 +26,7 @@ from app.services import (
 from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
+from app.services.guest_folder_copies import ContainerFate
 from app.services.guest_identity import AGENT_LABEL
 from app.services.storage_runtime.base import StorageEntry
 from app.services.storage_runtime.local import LocalStorageBackend
@@ -210,7 +211,7 @@ async def test_a_start_brings_back_what_the_guest_moved_into_its_container(
     (directory / "state").symlink_to("/home/node/state")
 
     def copy(
-        _client: object, container: str, agent_dir: Path, path: PurePosixPath, **_options: bool
+        _client: object, container: str, agent_dir: Path, path: PurePosixPath, **_options: object
     ) -> Sequence[PurePosixPath]:
         assert docker.removed == docker.runs == []
         assert (container, agent_dir, path) == ("old", directory, PurePosixPath("state"))
@@ -391,13 +392,13 @@ async def test_a_container_stays_while_the_disk_has_no_room_for_a_folder_in_it(
 
     room = False
 
-    def copy(*_args: object, last: bool) -> Sequence[PurePosixPath]:
+    def copy(*_args: object, fate: ContainerFate) -> Sequence[PurePosixPath]:
         if room:
             (directory / "state").unlink()
             (directory / "state").mkdir()
             _ = (directory / "state/note").write_text("history", encoding="utf-8")
             return ()
-        if last:
+        if fate is ContainerFate.REMOVED:
             raise OSError(errno.ENOSPC, "Host disk headroom is short")
         return (PurePosixPath("state"),)
 
@@ -442,10 +443,10 @@ async def test_a_start_puts_the_folders_of_the_engine_back(
     monkeypatch.setattr(guest_start, "_require_state_floor", floor)
     asked: list[PurePosixPath] = []
 
-    def fail(*given: object, last: bool) -> Sequence[PurePosixPath]:
+    def fail(*given: object, fate: ContainerFate) -> Sequence[PurePosixPath]:
         path = given[-1]
         assert isinstance(path, PurePosixPath)
-        if last:
+        if fate is ContainerFate.REMOVED:
             assert container == "recreated"
         asked.append(path)
         return [path]
