@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from compression import zstd
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
 from itertools import chain, islice
 from typing import Final, final, overload, override
@@ -35,6 +36,8 @@ _IS_NO_SECRET: Final = re.compile(
     r"|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)/[a-z_/]+\Z",
     re.IGNORECASE,
 ).match
+ARCHIVE: Final = "archive_blob"  # the column in which OpenClaw keeps a session that nobody has used for long
+OF_AN_ARCHIVE: Final = frozenset({"archive_name", "archive_sha256", "archive_bytes"})
 
 
 def _is_secret(text: str) -> bool:
@@ -103,6 +106,10 @@ class _Text:
 
     size: int
     held: bool | None
+
+
+def _hash(archive: bytes) -> str:
+    return sha256(archive).hexdigest()
 
 
 @final
@@ -246,6 +253,25 @@ class SecretCopies:
             yield bytes(text[:done])
             del text[:done]
             starts = [start - done for start in starts]
+
+    @overload
+    def renewed(self, column: str, value: str, archive: object) -> str | int: ...
+    @overload
+    def renewed(self, column: str, value: object, archive: object) -> object: ...
+    def renewed(self, column: str, value: object, archive: object) -> object:
+        """`without` for a ``value`` that stands beside an archive: its hash, a name with that, or its length.
+
+        OpenClaw reads no archive that is not the one they say.
+        """
+        value = self.without(value)
+        if column not in OF_AN_ARCHIVE or not isinstance(archive, bytes):
+            return value
+        clean = self.without(archive)
+        if clean == archive:
+            return value
+        if column == "archive_bytes":
+            return len(clean)
+        return value.replace(_hash(archive), _hash(clean)) if isinstance(value, str) else value
 
     def without_company(self, sql: str) -> str:
         """`without` for the schema, but only for the company's: what a guest named can be the name of a table there."""
