@@ -272,8 +272,9 @@ def bring_back_folder(
 
     One that cannot be copied is logged and keeps its link. Any of `_FAILURES` is raised as well when the container is
     `ContainerFate.PARKED`. When it is `ContainerFate.REMOVED`, that is only what can pass: `DockerCopyError`, a full disk
-    or another fault of the host. A link to the whole container is only logged. Answers what `put_back_guest_folders` does
-    afterwards: a folder that came back can hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
+    or another fault of the host. So is one of the host after the copy, for both. A link to the whole container is only
+    logged. Answers what `put_back_guest_folders` does afterwards: a folder that came back can hold a link of the same
+    kind. Blocks for Docker: run it on the Docker lane.
     """
     try:
         _bring_back(client, container, agent_dir, path)
@@ -285,7 +286,8 @@ def bring_back_folder(
             isinstance(exc, DockerCopyError) or (isinstance(exc, OSError) and not unsettled(exc))
         ):
             raise
-    return put_back_guest_folders(agent_dir, container_kept=True)
+    raises = fate is not ContainerFate.RESUMED
+    return put_back_guest_folders(agent_dir, container_kept=True, raises=raises)
 
 
 async def bring_back_folders(
