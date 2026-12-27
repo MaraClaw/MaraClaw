@@ -471,8 +471,9 @@ async def test_a_file_storage_stops_copying_is_recorded_where_its_copy_landed(
         ("old", b"their own file", DESTINATION),
         ("old", b"their note", DESTINATION),
         ("old", b"their picture", f"{DESTINATION}.png"),
+        ("old", b"their shot", f"{DESTINATION}.png"),
     ],
-    ids=["same bytes", "another size", "same size", "binary"],
+    ids=["same bytes", "another size", "same size", "binary", "binary of the same size"],
 )
 async def test_a_copy_that_cannot_be_told_from_another_file_is_recorded_as_unconfirmed(
     workspace: Build, effects: Effects, monkeypatch: pytest.MonkeyPatch, old: str, rival: bytes | None, name: str
@@ -492,6 +493,17 @@ async def test_a_copy_that_cannot_be_told_from_another_file_is_recorded_as_uncon
         _ = await move(agent_id, SOURCE, name, overwrite=True)
 
     assert effects.operations == [(name, "move_destination_unconfirmed")]
+
+
+async def test_a_binary_file_is_known_at_its_destination_by_its_tag(workspace: Build, effects: Effects):
+    name = f"{DESTINATION}.png"
+    agent_id, storage = workspace({SOURCE: b"our draft.", name: b"old"}, ("copy", 1))
+    storage.lands, storage.tags_by_content = 1, True
+
+    with pytest.raises(OSError, match="stopped answering: copy"):
+        _ = await move(agent_id, SOURCE, name, overwrite=True)
+
+    assert effects.operations == [(name, "move_destination")]
 
 
 @pytest.mark.parametrize(

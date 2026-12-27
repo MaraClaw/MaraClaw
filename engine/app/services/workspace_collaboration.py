@@ -678,16 +678,17 @@ async def _holds_copy(
     """Whether ``key`` holds the copy a failed call was to put over ``replaced``; ``None`` when that cannot be told.
 
     A version id changes with every write. An ETag may only name the bytes, so the same bytes written again leave it as
-    it was. A new version is the copy when it has the source's size and ``text`` (a binary or large file has no text
-    here); one that has not may have been written over the copy.
+    it was. A new version is the copy when it has the source's size and ``text``, or its ETag when the file is binary or
+    large and has no text here. One that has not may be another file, or one written over the copy.
     """
     now = await storage.get_version(key)
     if not now.exists or now.is_dir:
         return False
     same = now.size == source.size and await read_revision_text(storage, key) == text
-    if now.token != replaced.token:
-        return True if same else None
-    return None if same and not now.version_id else False
+    if now.token == replaced.token:
+        return None if same and not now.version_id else False
+    known = not text.omitted or (now.etag != "" and now.etag == source.etag)
+    return True if same and known else None
 
 
 async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
