@@ -201,6 +201,26 @@ async def test_a_copy_that_takes_too_long_is_given_up(
     assert (mine / "state").is_symlink()
 
 
+async def test_a_slow_copy_leaves_the_unpacking_its_own_time(
+    client: DockerClient, container: Path, mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A folder that is too slow is lost with a container that goes next, so an honest one must get through."""
+    _ = move_out(container, mine, "state", {"note": "kept"})
+    copy_out, now = guest_folder_copies._copy_out, [0.0]
+
+    def slow(*given: Any) -> bool:
+        there = copy_out(*given)
+        now[0] = guest_folder_copies._COPY_SECONDS
+        return there
+
+    monkeypatch.setattr(guest_folder_copies, "_copy_out", slow)
+    monkeypatch.setattr(guest_folder_copies, "monotonic", lambda: now[0])
+
+    await put_back_with_container(client, "stopped", mine)
+
+    assert tree(mine) == {"state/note": "kept"}
+
+
 async def test_what_comes_back_opens_no_file_of_the_engine(
     client: DockerClient, container: Path, mine: Path, tmp_path: Path
 ):

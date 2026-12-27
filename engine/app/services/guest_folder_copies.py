@@ -35,7 +35,7 @@ from app.services.storage_runtime.channel_files import _enter_parent
 # For one folder. A link can lead to anything in the container, also to its whole image.
 _MOST_BYTES: Final = OrganizationWorkspaceDiskBytes.PRO.value
 _MOST_ENTRIES: Final = 500_000
-_COPY_SECONDS: Final = 300.0
+_COPY_SECONDS: Final = 300.0  # for the copy, and once more for unpacking it
 _BLOCK_BYTES: Final = 4096  # what even an empty file or folder takes on the disk
 _STEP: Final = 1024  # entries for which that room is held at a time
 _CHUNK_BYTES: Final = 4 * 1024 * 1024
@@ -139,10 +139,9 @@ def _bring_back(client: DockerClient, container: str, agent_dir: Path, path: Pur
     copy = agent_dir / name
     # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
     with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
-        end = monotonic() + _COPY_SECONDS
         if _copy_out(client, f"{container}:{GUEST_STATE_PATH}/{path}", archive, room):
             try:
-                _unpack(archive, copy, room, end)
+                _unpack(archive, copy, room, monotonic() + _COPY_SECONDS)
             except BaseException:
                 shutil.rmtree(copy, ignore_errors=True)
                 raise
