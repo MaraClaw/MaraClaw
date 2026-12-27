@@ -17,6 +17,7 @@ from app.db.errors import DbError
 from app.db.session import connection_ctx
 from app.records.company_transfer import TransferChoice
 from app.records.company_transfer_cleanup import TransferCleanupRecord
+from app.records.llm import LLMModelRecord
 from app.runtime.tasks import loop_progress
 from app.services.agent_manager import _guest_config_fingerprints, agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
@@ -25,6 +26,8 @@ from app.services.company_transfer_connectors import can_attest_connector_shutdo
 from app.services.company_transfer_credentials import scrub_credentials
 from app.services.docker_capacity import DockerBusyError, background_docker
 from app.services.enterprise_llm import company_provider_rows
+from app.services.guest_secret_copies import SecretCopies
+from app.services.llm import get_model_api_key
 from app.services.openclaw_release_backoff import release_backoff
 from app.services.openclaw_routing import wake_agent_lanes
 from app.services.openclaw_update_gate import (
@@ -41,11 +44,26 @@ DEFERRED_ERRORS: Final = frozenset(
 )
 
 
-async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str]) -> None:
+def _readable_key(model: LLMModelRecord) -> str:
+    try:
+        return get_model_api_key(model)
+    except ValueError:  # the row is the company's to mend, and must not keep the agent
+        logger.warning("[CompanyTransfer] skipping model {}: its stored key cannot be read", model.id)
+        return ""
+
+
+async def _company_secrets(tenant_id: UUID) -> SecretCopies:
+    """The keys and access tokens of a company's models, also of those it turned off; none when the company is gone."""
+    return SecretCopies(map(_readable_key, await llm_model_dao.list_readable(tenant_id=tenant_id)))
+
+
+async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str], secrets: SecretCopies) -> None:
     # It has limits of its own, which grow with the guest's databases and can end later than the budget of a pass.
     with loop_progress().exempt():
         await to_thread.run_sync(
-            lambda: scrub_credentials(agent_manager._agent_dir(agent_id), free=free, source_tool_names=source_names)
+            lambda: scrub_credentials(
+                agent_manager._agent_dir(agent_id), free=free, source_tool_names=source_names, source_secrets=secrets
+            )
         )
 
 
@@ -74,19 +92,20 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
                 {"source": transfer.source_tenant_id},
             )
         source_names = frozenset(str_from_row(row["mcp_server_name"]) for row in names)
+        secrets = await _company_secrets(transfer.source_tenant_id)
         match item.choice:
             case TransferChoice.FREE:
                 connector_error = await stop_free_transfer_connectors(agent.id)
                 if connector_error is not None:
                     return connector_error
-                await _scrub(agent.id, free=True, source_names=source_names)
+                await _scrub(agent.id, free=True, source_names=source_names, secrets=secrets)
             case TransferChoice.PAID:
                 models = await llm_model_dao.list_enabled(tenant_id=transfer.target_tenant_id)
                 primary = next((model for model in models if model.id == agent.primary_model_id), None)
                 primary = primary or next(iter(models), None)
                 fallback = next((model for model in models if model.id == agent.fallback_model_id), None)
                 catalog = company_provider_rows(models, transfer.target_tenant_id)
-                await _scrub(agent.id, free=False, source_names=source_names)
+                await _scrub(agent.id, free=False, source_names=source_names, secrets=secrets)
                 _guest_config_fingerprints.pop(str(agent.id), None)
                 _ = await to_thread.run_sync(
                     lambda: agent_manager.write_guest_config(agent, primary=primary, fallback=fallback, catalog=catalog)

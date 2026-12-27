@@ -12,6 +12,9 @@ import pytest
 from botocore.exceptions import ClientError
 
 from app.config import get_settings
+from app.core.security import encrypt_data
+from app.core.stored_credentials import seal_credential
+from app.dao.credential_contexts import model_key_context
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.company_transfer import TransferChoice
@@ -22,8 +25,10 @@ from app.services import company_transfer_cleanup as service, openclaw_release_b
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
 from app.services.docker_capacity import DockerBusyError
+from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
+from im_token_cache_fakes import captured_app_log
 from state_snapshot_fakes import MemoryStore
 from test_openclaw_release_backoff import Clock
 
@@ -237,8 +242,11 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
 
         yield SimpleNamespace(fetchall=fetchall)
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
+    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
         events.append("scrub")
+
+    async def no_models(*, tenant_id: object) -> list[LLMModelRecord]:
+        return []
 
     async def detach(*, db_obj: AgentRecord, obj_in: object) -> AgentRecord:
         events.append("detach")
@@ -265,6 +273,7 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
     monkeypatch.setattr(service.agent_dao, "update", detach)
     monkeypatch.setattr(service.company_transfer_dao, "get", transfer_row)
     monkeypatch.setattr(service, "connection_ctx", no_tools)
+    monkeypatch.setattr(service.llm_model_dao, "list_readable", no_models)
     monkeypatch.setattr(service, "stop_free_transfer_connectors", allowed)
     monkeypatch.setattr(service, "scrub_credentials", scrub)
     monkeypatch.setattr(workspace_mirror, "get_storage_backend", lambda: store)
@@ -293,7 +302,7 @@ async def test_a_long_scrub_does_not_make_the_loop_look_stuck(
     progress = LoopProgress(service.PROGRESS_BUDGET_SECONDS, lambda: now[0])
     stale: list[bool] = []
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
+    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
         now[0] += 2 * service.PROGRESS_BUDGET_SECONDS
         stale.append(progress.stale())
 
@@ -304,6 +313,61 @@ async def test_a_long_scrub_does_not_make_the_loop_look_stuck(
     # Then readiness never sees the loop as stale, neither during the scrub nor right after it.
     assert (stale, progress.stale()) == ([False], False)
     assert events[-1] == "complete"
+
+
+@pytest.mark.parametrize("choice", TransferChoice)
+async def test_the_scrub_gets_the_keys_of_the_source_company(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch, choice: TransferChoice
+) -> None:
+    # Given a source company with an API key, a subscription, a row it turned off and one that no longer opens.
+    item, events, _store, _agent_dir = snapshot_transfer
+    source, target, box = uuid4(), uuid4(), get_settings().SECRET_KEY
+    _ = queued(monkeypatch, replace(item, choice=choice))
+    keys = ["sk-the-key-of-the-company", "xai-the-token-of-the-company", "sk-the-key-that-is-turned-off"]
+
+    def row(sealed: str, auth_kind: str, *, enabled: bool = True) -> LLMModelRecord:
+        return LLMModelRecord(uuid4(), "xai", "m", sealed, "m", source, auth_kind=auth_kind, enabled=enabled)
+
+    def keyed(key: str, *, enabled: bool = True) -> LLMModelRecord:
+        model = row("", "api_key", enabled=enabled)
+        return replace(model, api_key_encrypted=seal_credential(key, model_key_context(source, model.id)))
+
+    rows = [
+        row("no-ciphertext", "grok_subscription"),
+        row("no-ciphertext", "api_key"),
+        row("", "api_key"),
+        keyed(keys[0]),
+        row(encrypt_data(keys[1], box), "chatgpt_subscription"),
+        keyed(keys[2], enabled=False),
+    ]
+
+    async def transfer_row(_id: object) -> SimpleNamespace:
+        return SimpleNamespace(source_tenant_id=source, target_tenant_id=target)
+
+    async def readable(*, tenant_id: object) -> list[LLMModelRecord]:
+        assert tenant_id == source
+        return rows
+
+    async def enabled(*, tenant_id: object) -> list[LLMModelRecord]:
+        assert tenant_id == target
+        return []
+
+    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
+        events.append(source_secrets.without(" ".join([*keys, "sk-the-key-of-another"])))
+
+    monkeypatch.setattr(service.company_transfer_dao, "get", transfer_row)
+    monkeypatch.setattr(service.llm_model_dao, "list_readable", readable)
+    monkeypatch.setattr(service.llm_model_dao, "list_enabled", enabled)
+    monkeypatch.setattr(service.agent_manager, "write_guest_config", lambda _agent, **_config: None)
+    monkeypatch.setattr(service, "scrub_credentials", scrub)
+    # When the cleanup runs.
+    with captured_app_log() as log:
+        _ = await service.reconcile_transfer_cleanup()
+    # Then the scrub knows each key that can be read, the cleanup is done, and no key is in the log.
+    assert events[0] == f"{MARKER} {MARKER} {MARKER} sk-the-key-of-another"
+    assert events[-1] == "complete"
+    assert [place for place, key in enumerate(keys) if key in "".join(log)] == []
+    assert str(rows[0].id) in "".join(log)
 
 
 @pytest.mark.parametrize("role", ["worker", "connector"])
