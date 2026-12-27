@@ -184,8 +184,8 @@ content. It moves operational agent/public-page tenant attribution, removes
 foreign-tenant model and source-only tool bindings and old organization grants,
 and stops runtime/automation. Historical chats, tasks, audit/activity, usage and
 Clawbook attribution are not rewritten. Runtime configuration is regenerated using
-only destination models; source pool credentials are scrubbed before member
-access resumes.
+only destination models; source pool credentials, and exact copies of them in the
+agent's databases, are scrubbed before member access resumes.
 
 Free approval does **not** call generic agent deletion. It leaves source-tenant
 agent rows as private, expired, stopped FK anchors with no engine key, model
