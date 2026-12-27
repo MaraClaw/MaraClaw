@@ -29,7 +29,7 @@ from app.records.organization_plan import OrganizationWorkspaceDiskBytes
 from app.services.docker_capacity import run_docker
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_environment import GUEST_STATE_PATH
-from app.services.guest_folders import put_back_guest_folders
+from app.services.guest_folders import point_link, put_back_guest_folders
 from app.services.guest_probe import ProbeChild
 from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.storage_runtime.channel_files import _enter_parent
@@ -232,10 +232,7 @@ def _unpack(archive: IO[bytes], asked: str, folder: Path, room: Reservation, end
 
 def _lead_to(agent_dir: Path, path: PurePosixPath, name: str) -> None:
     """Make the link at ``path`` lead to ``name`` in the agent's folder, in one step."""
-    with ExitStack() as stack:
-        parent = _enter_parent(stack, agent_dir, path, create=False)
-        os.symlink(f"{GUEST_STATE_PATH}/{name}", f"{name}.link", dir_fd=parent)
-        os.replace(f"{name}.link", path.name, src_dir_fd=parent, dst_dir_fd=parent)
+    point_link(agent_dir, path, f"{GUEST_STATE_PATH}/{name}")
 
 
 def _discard(agent_dir: Path, name: str) -> None:
