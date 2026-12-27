@@ -2,7 +2,8 @@
 
 The guest owns the file. It may have damaged a page, broken the schema or given a login table another shape, and then
 every attempt to delete the rows fails in the same way. The chat history beside them can mostly still be read, so it is
-copied into a new database, table by table, and the old one goes with the logins in it.
+copied into a new database, table by table, and the old one goes with the logins in it. Copies of a secret in the other
+rows are replaced on the way.
 """
 
 import os
@@ -11,7 +12,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence, Set as AbstractSet
 from contextlib import ExitStack, closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import groupby, takewhile
 from json import dumps
@@ -26,9 +27,9 @@ from pydantic import TypeAdapter
 from app.config import get_settings
 from app.core.logging import logger
 from app.services import host_disk_headroom
-from app.services.guest_secret_copies import LOGIN_TABLES, LoginRules, SecretCopies
+from app.services.guest_secret_copies import ARCHIVE, LOGIN_TABLES, LoginRules, SecretCopies
 from app.services.storage_runtime.channel_files import delete_guest_file, open_guest_stage
-from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
+from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, distrust_schema, open_guest_database
 
 # What SQLite raises for a database it cannot make sense of. Its message can hold a name that is no text, and the schema
 # can have a statement take more memory than there is, which does not pass (see `distrust_schema`).
@@ -338,27 +339,43 @@ class _Copy:
     new: sqlite3.Connection
     bounds: _Bounds
     rules: LoginRules
+    copies: SecretCopies
+    changed: set[str] = field(default_factory=set)  # the tables in which a copy was replaced
+    endless: set[tuple[str, int]] = field(default_factory=set)  # each row with a text too long to look through, once
 
     def fill(self, entries: Iterable[Entry]) -> str:
         """Write all that ``entries`` name but the logins, and say how much of it could not be written."""
         self._set_up()
-        tables, virtual, others = split_schema(entries)
+        hide = self.copies.without_company
+        tables, virtual, others = split_schema(
+            (kind, hide(name), hide(table), hide(sql)) for kind, name, table, sql in entries
+        )
         # A virtual table keeps its rows in tables named after it. One for the logins goes with those: OpenClaw makes
         # an ordinary table there.
         logins = tuple({f"{fold(name)}_" for name, _ in virtual if fold(name) in LOGIN_TABLES})
         tables = [(name, sql) for name, sql in tables if not fold(name).startswith(logins)]
         virtual = [(name, sql) for name, sql in virtual if fold(name) not in LOGIN_TABLES]
-        lost = self._each(self._table, tables)
+        indexes = FullTextIndex.among(virtual)
+        words = {fold(part) for index in indexes for part in index.parts}
+        lost = self._each(lambda name, sql: self._table(name, sql, as_it_is=fold(name) in words), tables)
         self._sequences()
+        self._archives()
         unknown = self._each(self._virtual_table, virtual, _SPARE_SECONDS)
+        self.new.set_progress_handler(None, 0)
+        made = {fold(name) for _, (_, name, *_) in schema_entries(self.new)}
         self.new.set_progress_handler(self.bounds.short, 20)
         self.new.set_authorizer(_no_logins_view)
         self.bounds.begin()  # what is made of the rows is not to pay for the time that those took
         left_out = self._each(self._other, others)
+        emptied = 0
+        if self.copies:
+            tell_secrets(self.new, self.copies)
+            emptied = sum(not self._forget(index) for index in indexes if fold(index.parts[0]) in made)
         return (
             f"{lost} of {len(tables)} tables lost rows, "
             f"{left_out} of {len(others)} indexes, views and triggers were left out, "
-            f"and {unknown} of {len(virtual)} virtual tables were left out"
+            f"{unknown + emptied} of {len(virtual)} virtual tables were left out or emptied, "
+            f"and {len(self.endless)} rows with a compressed text that is too long to look through are gone"
         )
 
     def _each(self, make: Callable[[str, str], bool], entries: Entries, spare: float = 0.0) -> int:
@@ -373,6 +390,8 @@ class _Copy:
         self.bounds.share()
         self.old.set_progress_handler(self.bounds.spent, 20)
         self.new.set_progress_handler(self.bounds.late, 1000)
+        # It gets the guest's; a full-text index in it can name a view as its texts.
+        distrust_schema(self.new)
         _ = self.new.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _LONGEST_ROW)
         for option in (
             sqlite3.SQLITE_DBCONFIG_DEFENSIVE,
@@ -381,9 +400,9 @@ class _Copy:
         ):
             _ = self.new.setconfig(option, False)
         for pragma in (
-            "trusted_schema=OFF",
             "ignore_check_constraints=ON",
             "synchronous=OFF",
+            "secure_delete=ON",  # the words of a secret are written with an index before they go from it
             "cache_spill=1",  # as soon as the cache is full, so that the size of the file says how much was written
         ):
             _ = self.new.execute(f"PRAGMA {pragma}")
@@ -402,31 +421,43 @@ class _Copy:
         finally:
             self.new.set_authorizer(None)
 
-    def _table(self, name: str, sql: str) -> bool:
+    def _table(self, name: str, sql: str, *, as_it_is: bool) -> bool:
         """Make the table and copy its rows without the logins; False when some could not be read."""
         self.bounds.share()
         if sql.upper().split(maxsplit=2)[:2] != ["CREATE", "TABLE"]:
             return False
         try:
             self._make(sql)
-            return self._rows_of(name)
+            return self._rows_of(name, as_it_is=as_it_is)
         except UNREADABLE as error:
             raise_what_may_pass(error)
             return False
 
-    def _other(self, _table: str, sql: str) -> bool:
-        """Make an index, a view or a trigger; False when that fails, as it would again.
+    def _other(self, table: str, sql: str) -> bool:
+        """Make an index of ``table``, a view or a trigger; False when that fails, as it would again.
 
         If the disk stays full, publishing the database fails as well.
         """
         self.bounds.share()
         try:
             _ = self.new.execute(sql)
+        except sqlite3.IntegrityError:
+            return fold(table) in self.changed and self._unique_index(table, sql)
         except UNREADABLE:
             return False
         return True
 
-    def _rows_of(self, name: str) -> bool:
+    def _unique_index(self, table: str, sql: str) -> bool:
+        """Make an index for which two texts are the same without their secrets: before the rows, so one gets in."""
+        try:
+            _ = self.new.execute(quoted_sql(t"DELETE FROM main.{table}"))
+            _ = self.new.execute(sql)
+        except UNREADABLE:
+            self.new.rollback()
+            return False
+        return self._rows_of(table, as_it_is=False)
+
+    def _rows_of(self, name: str, *, as_it_is: bool) -> bool:
         """Copy the rows of a table that was made, without the logins; False when some could not be read."""
         names = plain_columns(self.new, name)
         # The order in which a table without a rowid keeps its rows. Of another table this says nothing.
@@ -444,9 +475,9 @@ class _Copy:
         rowid = next((alias for alias in ("rowid", "_rowid_", "oid") if alias not in columns), None)
         if not order and rowid is not None:
             names, back = (rowid, *names), quoted_sql(t"{rowid} DESC")
-        return self._rows(name, names, back)
+        return self._rows(name, names, back, as_it_is=as_it_is)
 
-    def _rows(self, table: str, columns: tuple[str, ...], back: str) -> bool:
+    def _rows(self, table: str, columns: tuple[str, ...], back: str, *, as_it_is: bool) -> bool:
         """Copy the rows from the first on, and in the order ``back`` when that ends at a page nobody can read."""
         # Not by an index, which can be damaged where the table is not.
         read = quoted_sql(t"SELECT {columns} FROM {table} NOT INDEXED")
@@ -454,7 +485,7 @@ class _Copy:
         for order in ("", f" ORDER BY {back}") if back else ("",):
             rows = read_rows(self.old, read + order)
             try:
-                _ = self.new.executemany(write, self._clean(table, columns, rows))
+                _ = self.new.executemany(write, self._clean(table, columns, rows, as_it_is=as_it_is))
             except UNREADABLE as error:
                 raise_what_may_pass(error)
                 self.new.commit()
@@ -466,15 +497,47 @@ class _Copy:
         return False
 
     def _clean(
-        self, table: str, columns: Sequence[str], rows: Iterable[tuple[object, ...]]
+        self, table: str, columns: Sequence[str], rows: Iterable[tuple[object, ...]], *, as_it_is: bool
     ) -> Generator[tuple[object, ...]]:
-        """The rows but those that are logins."""
+        """The rows but those that are logins, and with the marker in place of each secret.
+
+        With ``as_it_is``, for a table that SQLite keeps for itself, a row with a secret goes as a whole.
+        """
         names = [fold(column) for column in columns]
         rule = self.rules.get(fold(table))
         key = None if rule is None else names.index(rule.column)
         for row in rows:
-            if rule is None or key is None or not rule.covers(row[key]):
+            if rule is not None and key is not None and rule.covers(row[key]):
+                continue
+            held = self._has_copy(row) if self.copies else False
+            if held is False:
                 yield row
+                continue
+            self.changed.add(fold(table))
+            if held is None:
+                self.endless.add((table, hash(row)))
+                continue
+            archive = row[names.index(ARCHIVE)] if ARCHIVE in names else None
+            clean = tuple(self.copies.renewed(name, value, archive) for name, value in zip(names, row, strict=True))
+            # One that is still there goes over two columns, as it can in a damaged row.
+            if not as_it_is and not self.copies.seen(_stored(clean)):
+                yield clean
+
+    def _has_copy(self, row: tuple[object, ...]) -> bool | None:
+        """`SecretCopies.held`, also of a secret that goes over two columns."""
+        packed = self.copies.packed(*(value for value in row if isinstance(value, bytes)))
+        return self.copies.seen(_stored(row)) if packed is False else packed
+
+    def _archives(self) -> None:
+        """`renew_chunked_archives`, as far as the guest's tables are OpenClaw's."""
+        if ARCHIVE_CHUNKS not in self.changed:
+            return
+        self.bounds.share()
+        try:
+            renew_chunked_archives(self.new)
+        except UNREADABLE as error:
+            raise_what_may_pass(error)
+        self.new.commit()
 
     def _sequences(self) -> None:
         """Copy the last number of each AUTOINCREMENT table; so far the new ones have that of their highest row."""
@@ -484,7 +547,7 @@ class _Copy:
         except UNREADABLE as error:  # there is none without such a table
             raise_what_may_pass(error)
         else:
-            _ = self._rows("sqlite_sequence", ("rowid", "name", "seq"), "rowid DESC")
+            _ = self._rows("sqlite_sequence", ("rowid", "name", "seq"), "rowid DESC", as_it_is=True)
 
     def _virtual_table(self, name: str, sql: str) -> bool:
         """Write the entry of a virtual table by hand, as SQLite's own ``.dump`` does: the engine may lack its module.
@@ -504,6 +567,31 @@ class _Copy:
             self.new.rollback()
             return False
         return True
+
+    def _forget(self, index: FullTextIndex) -> bool:
+        """Take the words of a secret out of an index; False when it has no other either, as it cannot be made anew."""
+        self.bounds.share()
+        try:
+            whole = not index.is_outdated(self.new, self.changed) or index.renew(self.new)
+            self.new.commit()
+        except UNREADABLE as error:
+            raise_what_may_pass(error)
+            self.new.rollback()
+            # The time is up, or the tables of the index are none that the module made. This takes next to none.
+            self.new.set_progress_handler(None, 0)
+            with suppress(*UNREADABLE):
+                index.empty(self.new)
+            self.new.commit()
+            self.new.set_progress_handler(self.bounds.short, 20)
+            return False
+        return whole
+
+
+def _stored(row: Iterable[object]) -> bytes:
+    """The texts and blobs of a row as SQLite keeps them, one after the other."""
+    return b"".join(
+        value.encode() if isinstance(value, str) else value for value in row if isinstance(value, (str, bytes))
+    )
 
 
 def _text(raw: bytes) -> str:
@@ -544,7 +632,12 @@ def _read_schema(old: sqlite3.Connection) -> list[Entry]:
 
 
 def _rebuild(
-    stack: ExitStack, old: sqlite3.Connection, entries: Iterable[Entry], size: int, rules: LoginRules
+    stack: ExitStack,
+    old: sqlite3.Connection,
+    entries: Iterable[Entry],
+    size: int,
+    rules: LoginRules,
+    copies: SecretCopies,
 ) -> tuple[Path, str] | None:
     """The new file, which goes with ``stack``, and what is not in it; None when it may have a login all the same."""
     most = 2 * size + _SPARE_BYTES  # a VACUUM takes twice the size as well
@@ -552,7 +645,7 @@ def _rebuild(
     folder = stack.enter_context(TemporaryDirectory(prefix="maraclaw-guest-database-"))
     file = Path(folder) / "rebuilt.sqlite"
     with closing(sqlite3.connect(file)) as new:
-        lost = _Copy(old, new, _Bounds(file, most, seconds_for(size)), rules).fill(entries)
+        lost = _Copy(old, new, _Bounds(file, most, seconds_for(size)), rules, copies).fill(entries)
         end = monotonic() + seconds_for(size)
         new.set_progress_handler(lambda: monotonic() >= end, 1000)
         try:
@@ -585,20 +678,22 @@ def _publish(agent_dir: Path, relative: str, rebuilt: Path) -> None:
         _ = stage.publish(mode=0o600, keep_mode=False)
 
 
-def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception, rules: LoginRules) -> None:
+def rebuild_without_logins(
+    agent_dir: Path, relative: str, error: Exception, rules: LoginRules, copies: SecretCopies
+) -> None:
     """Replace the database at ``relative`` by one with everything in it that can be read, except the logins.
 
-    ``rules`` tell those, and ``error`` is what kept them from being deleted. One that may pass by itself, because
-    somebody has the database open or the disk is full, is raised again for the next attempt. Otherwise this ends: a
-    database with nothing to read in it, or in which a login is found after all, is removed, and a table that takes too
-    long, or grows too large, goes without its other rows. The damaged file is not kept, since it may still hold a
-    login. Only while no container runs on ``agent_dir``.
+    ``rules`` tell those, and every one of ``copies`` in another row is replaced. ``error`` is what kept the engine from
+    doing so in the database itself. One that may pass by itself, because somebody has the database open or the disk is
+    full, is raised again for the next attempt. Otherwise this ends: a database with nothing to read in it, or in which
+    a login is found after all, is removed, and a table that takes too long, or grows too large, goes without its other
+    rows. The damaged file is not kept, since it may still hold a login. Only while no container runs on ``agent_dir``.
     """
     if _code(error) == sqlite3.SQLITE_FULL:
         # SQLite says so of a page number beyond the end of the database as well. This raises if it is the disk.
         host_disk_headroom.require_headroom(agent_dir)
-    elif _code(error) in _MAY_PASS:
-        raise error
+    else:
+        raise_what_may_pass(error)
     # With these the guest could keep out a reader, which can do without: one is only an index, and a journal that the
     # failed attempt could not roll back is of no use to a connection that may not write.
     _remove(agent_dir, relative, "-shm", "-journal")
@@ -606,7 +701,7 @@ def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception, rul
         with open_guest_database(agent_dir, relative) as database, database.connect(tables=None) as old:
             read_what_is_left(old, _LONGEST_ROW)
             entries = _read_schema(old)
-            rebuilt = _rebuild(stack, old, entries, stored_bytes(database), rules) if entries else None
+            rebuilt = _rebuild(stack, old, entries, stored_bytes(database), rules, copies) if entries else None
         if rebuilt is None:
             _remove(agent_dir, relative, *SIDECARS, "")
             logger.error(

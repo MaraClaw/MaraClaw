@@ -930,7 +930,7 @@ def test_a_schema_of_many_entries_does_not_get_more_time_for_each(guest: Path, m
 def test_a_database_that_has_a_login_after_all_is_removed(guest: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Whatever the guest found that the copy does not see.
     def blind(
-        _self: object, _table: str, _columns: object, found: Iterable[tuple[object, ...]]
+        _self: object, _table: str, _columns: object, found: Iterable[tuple[object, ...]], *, as_it_is: bool
     ) -> Iterable[tuple[object, ...]]:
         return found
 

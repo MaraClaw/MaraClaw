@@ -25,7 +25,7 @@ from app.services.guest_database_rebuild import (
 )
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_resource_config import set_unreadable_config_aside
-from app.services.guest_secret_copies import LoginRules, login_rules
+from app.services.guest_secret_copies import NO_SECRETS, LoginRules, SecretCopies, login_rules
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked, write_guest_file
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
@@ -129,8 +129,8 @@ def _delete_logins(db: sqlite3.Connection, rules: LoginRules) -> list[str]:
     return kept
 
 
-def _clean(agent_dir: Path, relative: str, rules: LoginRules, *, vacuum: bool) -> None:
-    """Take the logins out of a database, or have it written anew without them."""
+def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopies, *, vacuum: bool) -> None:
+    """Take the logins out of a database, or have it written anew without them and without ``copies`` of a secret."""
     try:
         with (
             open_guest_database(agent_dir, relative) as database,
@@ -157,10 +157,16 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, *, vacuum: bool) -
         for suffix in SIDECARS:
             remove_artifact(agent_dir, f"{relative}{suffix}")
     except UNREADABLE as error:
-        rebuild_without_logins(agent_dir, relative, error, rules)
+        rebuild_without_logins(agent_dir, relative, error, rules, copies)
 
 
-def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
+def scrub_credentials(
+    agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies = NO_SECRETS
+) -> None:
+    """Take the logins of the company that an agent leaves out of its files, and with ``free`` the user's own as well.
+
+    ``source_secrets`` are the company's keys. A copy of one in a database that is written anew is replaced.
+    """
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")
     # The guest is gone, so nothing it left in the way may keep the engine from the logins it has to remove.
@@ -204,8 +210,8 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     rules = login_rules(previous, free=free, source_tool_names=source_tool_names)
     agent_database, state_database = _DATABASES
-    _clean(agent_dir, agent_database, rules, vacuum=again)
-    _clean(agent_dir, state_database, rules, vacuum=True)
+    _clean(agent_dir, agent_database, rules, source_secrets, vacuum=again)
+    _clean(agent_dir, state_database, rules, source_secrets, vacuum=True)
     if free:
         remove_artifact(agent_dir, "openclaw.json")
         remove_artifact(agent_dir, "credentials")
