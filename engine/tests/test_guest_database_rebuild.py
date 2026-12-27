@@ -1,9 +1,11 @@
 """The scrub ends without the logins, and with the history that can be read, whatever a guest did to its databases."""
 
 import errno
+import json
 import os
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from compression import zstd
 from contextlib import closing
 from functools import partial
 from itertools import chain, count, repeat
@@ -17,8 +19,10 @@ from pydantic import TypeAdapter
 
 from app.services import (
     company_transfer_credentials as credentials,
+    guest_secret_copies,
     host_disk_headroom,
 )
+from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
 from guest_config_fakes import (
     STATE_DATABASE,
@@ -33,6 +37,7 @@ from im_token_cache_fakes import captured_app_log
 
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 LOGIN = "zzloginmarker0123456789"  # one word, as a full-text index keeps it
+KEY = "sk-Yycompanykey0123456789abcdef"
 ROWS = TypeAdapter(list[tuple[object, ...]])
 MESSAGES = [(n, f"message {n:05d} " + "x" * 200) for n in range(1, 3001)]
 
@@ -717,3 +722,86 @@ def test_a_table_without_end_costs_only_its_own_rows(
     assert len(rows(database, "SELECT a FROM grown")) < len(MESSAGES)
     assert rows(database, "SELECT * FROM kept") == [(1,), (2,)]
     assert database.stat().st_size < 20_000_000  # of three hundred million
+
+
+def compressed(text: str) -> bytes:
+    """A text as OpenClaw 2026.12.21 keeps a long event or an old session."""
+    parameters = zstd.CompressionParameter
+    return zstd.compress(text.encode(), options={parameters.compression_level: 1, parameters.checksum_flag: 1})
+
+
+def text_of(blob: object, length: object = None) -> str:
+    """What OpenClaw reads: it refuses a frame with an error in it, and a text of another length than it wrote down."""
+    assert isinstance(blob, bytes)
+    raw = zstd.decompress(blob)
+    assert length in (None, len(raw))
+    return raw.decode()
+
+
+def hidden(text: str) -> str:
+    """What a compressed text becomes: as long as before, as OpenClaw has its length, and that of parts of it."""
+    return text.replace(KEY, MARKER.ljust(len(KEY)))
+
+
+def event(content: str) -> str:
+    return json.dumps({"type": "message", "message": {"role": "toolResult", "content": content}})
+
+
+SECRETS = [
+    "abcdef-and-more-behind-it",
+    "abcdef-and-more-",  # the start of the first
+    "0123456789abcdef",  # which ends as the first starts
+    "it-0123456789-ab",  # and one more in front of that
+    "behind-it-goes-on",  # which starts as the first ends
+    f"x-more-{MARKER}",  # which is there only once the first one is not
+]
+
+
+def cut_anywhere() -> Iterable[str]:
+    """Texts in which the secrets follow and overlap each other in every way, and at every place."""
+    some = Random(2)
+    whole = "it-0123456789abcdef-and-more-behind-it-goes-on"
+    pieces = [*SECRETS, whole, f"x-more-{SECRETS[0]}", whole[:30], whole[14:], "x", "\u00e9 ", MARKER]
+    for shift in range(60):
+        yield "." * shift + whole + SECRETS[1] + "\n" + pieces[7] + SECRETS[0] * 2
+        yield "." * shift + "".join(some.choices(pieces, k=9))
+
+
+@pytest.mark.parametrize("piece", [1, 2, 16, 25, 60, 10_000])
+def test_a_text_loses_the_same_whatever_the_pieces_in_which_it_is_looked_through(
+    monkeypatch: pytest.MonkeyPatch, piece: int
+) -> None:
+    monkeypatch.setattr(guest_secret_copies, "_PIECE", piece)
+    copies = SecretCopies(SECRETS)
+
+    for text in cut_anywhere():
+        blob, clean = compressed(text), text
+        for secret in sorted(SECRETS, key=len, reverse=True):
+            clean = clean.replace(secret, MARKER.ljust(len(secret)))
+        assert text_of(copies.without(blob)) == clean
+        assert copies.held(blob) is (clean != text)
+
+
+def test_a_text_that_is_packed_again_says_how_long_it_is_and_can_be_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(guest_secret_copies, "_PIECE", 100)
+    text = event(f"it is {KEY}, " * 90)
+
+    clean = SecretCopies([KEY]).without(compressed(text))
+
+    assert zstd.get_frame_info(clean).decompressed_size == len(text)
+    with pytest.raises(zstd.ZstdError):
+        _ = zstd.decompress(clean[:-1] + bytes([clean[-1] ^ 1]))
+
+
+def test_a_text_is_not_taken_for_clean_when_there_was_no_memory_to_pack_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    copies, blob = SecretCopies([KEY]), compressed(event(KEY))
+
+    def without_memory(**_options: object) -> zstd.ZstdCompressor:
+        raise MemoryError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zstd, "ZstdCompressor", without_memory)
+        with pytest.raises(MemoryError):
+            _ = copies.without(blob)
+
+    assert text_of(copies.without(blob)) == event(hidden(KEY))

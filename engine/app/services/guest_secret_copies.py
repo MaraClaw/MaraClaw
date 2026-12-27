@@ -4,10 +4,17 @@ A key can come up in a chat message, a tool result or a search index, where no r
 collects the secrets it knows, and has every copy of one replaced (`company_transfer_credentials.scrub_credentials`).
 Most of them come from files that the guest writes. That is why there are limits here: a guest that names a common word
 as a key, or thousands of them, changes its own texts with it and nothing else.
+
+OpenClaw compresses a long event and an old session with zstd, and leaves a key in one piece in some of them. A marker
+written there would be the end of the text, so it is unpacked, and packed again without its secrets. That goes piece by
+piece, since a whole session can be longer than there is memory.
 """
 
 import re
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from compression import zstd
+from dataclasses import dataclass
+from io import BytesIO
 from itertools import chain, islice
 from typing import Final, final, overload, override
 
@@ -16,6 +23,9 @@ MARKER: Final = "[removed]"
 SHORTEST_SECRET: Final = 16
 _LONGEST_SECRET: Final = 8_192
 _MOST_SECRETS: Final = 200  # each one is looked for in every value
+_FRAME: Final = b"\x28\xb5\x2f\xfd"  # how a text that zstd has compressed starts
+_PIECE: Final = 1024 * 1024  # of a text that is unpacked, and of what it is unpacked from
+_LONGEST_TEXT: Final = 1024**3  # of a frame, whose few bytes can stand for any number
 READ_AGAIN: Final = 32 * 1024  # bytes; no secret is as long
 _MANY_SECRETS: Final = 40
 _SHORTEST_WORD: Final = 6  # of what a trace is made of; shorter ones come up by chance
@@ -73,6 +83,28 @@ def _first_letters(secrets: Sequence[bytes]) -> Callable[[bytes | bytearray], ob
     return re.compile(b"".join(b"[%b]" % b"".join(b"\\x%02x" % letter for letter in some) for some in places)).search
 
 
+def _unpacked(value: bytes) -> Generator[bytes]:
+    """The text in a value that is one frame of zstd and nothing else, in pieces; `zstd.ZstdError` for any other."""
+    unpacker, read = zstd.ZstdDecompressor(), 0
+    while not unpacker.eof:
+        packed = value[read : read + _PIECE] if unpacker.needs_input else b""
+        if unpacker.needs_input and not packed:
+            raise zstd.ZstdError("The frame has no end")
+        read += len(packed)
+        if piece := unpacker.decompress(packed, _PIECE):
+            yield piece
+    if unpacker.unused_data or read < len(value):
+        raise zstd.ZstdError("There is more than one frame")
+
+
+@dataclass(frozen=True, slots=True)
+class _Text:
+    """What was found in a text that OpenClaw has compressed; ``held`` is None when it goes on for too long to say."""
+
+    size: int
+    held: bool | None
+
+
 @final
 class SecretCopies:
     """Secrets to look for: those of the company, and then what a guest's files name as one, up to `_MOST_SECRETS`.
@@ -80,7 +112,7 @@ class SecretCopies:
     It never shows them, in a log or an error.
     """
 
-    __slots__ = ("_may_start", "_of_company", "_replaced", "_secrets", "_traces")
+    __slots__ = ("_cleaned", "_looked", "_may_start", "_of_company", "_replaced", "_secrets", "_traces")
 
     def __init__(self, of_company: Iterable[str] = (), *, of_guest: Iterable[str] = ()) -> None:
         company = tuple(islice(_new(of_company), _MOST_SECRETS))
@@ -90,6 +122,9 @@ class SecretCopies:
         self._of_company = [text for text, _ in self._replaced if text in company]
         self._may_start = _first_letters([secret for _, secret in self._replaced])
         self._traces = tuple(chain.from_iterable(map(_traces, self._secrets)))
+        # The last frame, and what came of it: an archive is asked for again for each column beside it.
+        self._looked: tuple[bytes, _Text | None] = b"", None
+        self._cleaned: bytes | None = None
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._secrets)
@@ -105,13 +140,26 @@ class SecretCopies:
         """Whether a secret is in the bytes of ``value``."""
         return self._may_start(value) is not None and any(secret in value for _, secret in self._replaced)
 
-    def held(self, *values: bytes | None) -> bool:
-        """Whether one of ``values`` has a secret in it."""
-        return any(self.seen(value) for value in values if value is not None)
+    def packed(self, *values: bytes) -> bool | None:
+        """Whether a secret is in a text that OpenClaw has compressed to one of ``values``.
+
+        None when nobody can say, since one of those goes on for too long.
+        """
+        found = [text.held for text in map(self._text_in, values) if text is not None]
+        return None if None in found else any(found)
+
+    def held(self, *values: bytes | None) -> bool | None:
+        """Whether one of ``values`` has a secret in it, `seen` or `packed`; None as for that."""
+        given = [value for value in values if value is not None]
+        packed = self.packed(*given)
+        return any(map(self.seen, given)) if packed is False else packed
 
     def traced(self, value: bytes | None) -> bool:
-        """Whether there may be a part of a secret in ``value``, which is no text but what SQLite makes of texts."""
-        return value is not None and any(trace in value for trace in self._traces)
+        """Whether there may be a part of a secret in ``value``, which is no text but what SQLite makes of texts.
+
+        There may be one in a compressed text, which shows none, and of which a delete can have left a piece.
+        """
+        return value is not None and (_FRAME in value or any(trace in value for trace in self._traces))
 
     @overload
     def without(self, value: str) -> str: ...
@@ -120,14 +168,84 @@ class SecretCopies:
     @overload
     def without(self, value: object) -> object: ...
     def without(self, value: object) -> object:
-        """``value`` with the marker in place of each secret."""
+        """``value`` with the marker in place of each secret, also in a text that OpenClaw has compressed.
+
+        Not for one of which `held` cannot say what is in it.
+        """
         if isinstance(value, str):
             for secret, _ in self._replaced:
                 value = value.replace(secret, MARKER)
         elif isinstance(value, bytes):
+            text = self._text_in(value)
+            if text is not None:
+                return self._packed_anew(text)
             for _, secret in self._replaced:
                 value = value.replace(secret, MARKER.encode())
         return value
+
+    def _text_in(self, value: bytes) -> _Text | None:
+        """What is in the text of a value that is one whole frame of zstd; None for any other."""
+        if not value.startswith(_FRAME):
+            return None
+        if value != self._looked[0]:
+            self._looked, self._cleaned = (value, self._look_through(value)), None
+        return self._looked[1]
+
+    def _look_through(self, frame: bytes) -> _Text | None:
+        size, held, last = 0, False, b""
+        try:
+            for piece in _unpacked(frame):
+                size += len(piece)
+                if size > _LONGEST_TEXT:
+                    return _Text(size, None)
+                if not held:
+                    last += piece
+                    held = self.seen(last)
+                    last = last[-READ_AGAIN:]
+        except zstd.ZstdError:
+            return None
+        return _Text(size, held)
+
+    def _packed_anew(self, text: _Text) -> bytes:
+        """The last frame without the secrets in its ``text``, and without one that shows only in its own bytes."""
+        if text.held is None:
+            raise ValueError("Nobody can say what is in a text of this length")
+        if self._cleaned is None:
+            clean, _ = self._looked
+            if text.held or self.seen(clean):
+                packer, packed = zstd.ZstdCompressor(options={zstd.CompressionParameter.checksum_flag: 1}), BytesIO()
+                packer.set_pledged_input_size(text.size)
+                for piece in self._hidden(_unpacked(clean)):
+                    _ = packed.write(packer.compress(piece))
+                _ = packed.write(packer.flush())
+                clean = packed.getvalue()
+            self._cleaned = clean  # and not before, since there may be no memory for this
+        return self._cleaned
+
+    def _hidden(self, pieces: Iterable[bytes]) -> Generator[bytes]:
+        """A text with a marker in place of each secret, the same as if each were replaced in all of it at once.
+
+        A marker is as long as the secret, since OpenClaw has the lengths of an event beside it. No secret has a blank
+        in it, so none is in such a marker either.
+
+        What is left of a piece waits for the next one. A secret is replaced only as far as the longer ones, which come
+        first, are done: one of those that starts in the middle of it would no longer be found.
+        """
+        text = bytearray()
+        starts = [0] * len(self._replaced)  # from where on each of them was not looked for yet
+        for piece in chain(pieces, [b""]):
+            text += piece
+            found, done = self._may_start(text) is not None, len(text)
+            for n, (_, secret) in enumerate(self._replaced):
+                if piece:
+                    done = max(0, done - len(secret) + 1)
+                while found and (at := text.find(secret, starts[n], done + len(secret) - 1)) >= 0:
+                    starts[n] = at + len(secret)
+                    text[at : starts[n]] = MARKER.encode().ljust(len(secret))
+                starts[n] = max(starts[n], done)
+            yield bytes(text[:done])
+            del text[:done]
+            starts = [start - done for start in starts]
 
     def without_company(self, sql: str) -> str:
         """`without` for the schema, but only for the company's: what a guest named can be the name of a table there."""
