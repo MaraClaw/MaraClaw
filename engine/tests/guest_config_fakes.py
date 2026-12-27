@@ -321,3 +321,35 @@ def repeat_rows(database: Path, table: str, levels: int = 1) -> None:
             raw[start + at : start + at + 4] = (len(raw) // size).to_bytes(4)
     raw[28:32] = (len(raw) // size).to_bytes(4)
     _ = database.write_bytes(raw)
+
+
+def _limits_memory() -> bool:
+    with closing(sqlite3.connect(":memory:")) as db:
+        return ("DEFAULT_MEMSTATUS=0",) not in db.execute("PRAGMA compile_options").fetchall()
+
+
+# Apple's SQLite counts no memory, so it keeps to no limit, and what follows would end the test run.
+memory_is_limited = pytest.mark.skipif(not _limits_memory(), reason="this SQLite takes no limit on its memory")
+
+
+def endless_view(name: str, *columns: str) -> tuple[str, ...]:
+    """A view that SQLite writes out twice as long for each of its parts, before it runs a statement."""
+    twice = "NEXT AS (SELECT x.a FROM LAST x, LAST y)"
+    parts = [
+        "p0 AS (SELECT 1 AS a)",
+        *(twice.replace("NEXT", f"p{n}").replace("LAST", f"p{n - 1}") for n in range(1, 60)),
+    ]
+    shown = ", ".join(f"a AS {column}" for column in columns)
+    view = "CREATE VIEW NAME AS WITH PARTS SELECT SHOWN FROM p59"
+    return (view.replace("NAME", name).replace("PARTS", ", ".join(parts)).replace("SHOWN", shown),)
+
+
+def endless_columns(name: str, *columns: str) -> tuple[str, ...]:
+    """A table whose generated columns each take the one before twice, which SQLite writes out for the last of them.
+
+    It would do so for a CREATE TABLE as well, so the schema is written by hand (``PRAGMA writable_schema``).
+    """
+    parts = ["g0 TEXT", *(f"g{n} TEXT AS (g{n - 1} || g{n - 1})" for n in range(1, 60))]
+    table = f"CREATE TABLE {name}({', '.join([*parts, *(f'{column} TEXT AS (g59)' for column in columns)])})"
+    entry = "UPDATE sqlite_master SET sql = 'TABLE' WHERE name = 'NAME'"
+    return f"CREATE TABLE {name}(a)", entry.replace("TABLE", table).replace("NAME", name)

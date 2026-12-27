@@ -42,6 +42,10 @@ if TYPE_CHECKING:
 
 SIDECARS: Final = ("-wal", "-shm", "-journal")
 _ANSWER_SECONDS: Final = 30.0  # for all that is asked of one connection; an answer takes milliseconds
+# SQLite writes out the views and generated columns in a statement while it prepares it, before it looks at a time limit.
+# The guest's can each hold the one before twice, which took all memory there is and ended the engine. This limit is for
+# all of SQLite in the process, and can be lowered but not raised again. A row of 64 MB takes a few times its size.
+LIMIT_MEMORY: Final = f"PRAGMA hard_heap_limit={512 * 1024**2}"
 _OPEN_FOLDERS: Final = Path("/proc/self/fd")
 _LAYER_NAME: Final = "maraclaw-guest"
 _CANNOT_OPEN: Final = 14  # SQLITE_CANTOPEN
@@ -442,7 +446,8 @@ class GuestDatabase:
 
         After `_ANSWER_SECONDS` SQLite gives up with ``SQLITE_INTERRUPT``. The guest can write a small file whose pages
         lead to each other so often that no search of a table in it ends, and the thread would never come back. A caller
-        with another limit sets its own progress handler in place of this one.
+        with another limit sets its own progress handler in place of this one. A statement that takes more memory than
+        `LIMIT_MEMORY` fails with `sqlite3.DatabaseError`, like any other the guest's schema makes unreadable.
 
         ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema (views, triggers, generated columns,
         CHECK constraints) calls from running unless SQLite marks them safe.
@@ -461,10 +466,14 @@ class GuestDatabase:
             # first connection of the process gave it. A reader's names a descriptor, which may since have been closed
             # and lead to another agent's folder.
             _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON")
+            _ = db.execute(LIMIT_MEMORY)
             _ = db.execute("PRAGMA trusted_schema=OFF")
             end = monotonic() + _ANSWER_SECONDS
             db.set_progress_handler(lambda: monotonic() >= end, 1000)
-            yield db
+            try:
+                yield db
+            except MemoryError as error:  # as Python calls that failure of SQLite, which no caller expects
+                raise sqlite3.DatabaseError("a statement took too much memory") from error
 
     @contextmanager
     def _without_a_refused_journal(self) -> Generator[None]:

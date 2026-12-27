@@ -25,6 +25,9 @@ from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_datab
 from guest_config_fakes import (
     STATE_DATABASE,
     auth_store_row,
+    endless_columns,
+    endless_view,
+    memory_is_limited,
     plant_database_that_is_its_journal,
     plant_journal,
     plant_journal_with_nothing_to_roll_back,
@@ -577,6 +580,23 @@ def test_a_table_without_end_is_given_up(
         _ = db.execute("SELECT 1 FROM messages WHERE content = 'missing'").fetchone()
 
     assert given_up.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+
+
+@memory_is_limited
+@pytest.mark.parametrize("endless", [endless_view, endless_columns])
+def test_a_table_that_takes_all_memory_is_only_unreadable(
+    agents: tuple[Path, Path], endless: Callable[..., tuple[str, ...]]
+) -> None:
+    """The statement runs out of memory while SQLite prepares it, where no time limit is looked at."""
+    mine, theirs = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, db:
+        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+        _ = db.execute("PRAGMA writable_schema=ON")
+        for statement in ("DROP TABLE schema_meta", *endless("schema_meta", "meta_key", "app_version")):
+            _ = db.execute(statement)
+
+    assert state_version(mine) is None
+    assert state_version(theirs) is not None
 
 
 @pytest.mark.skipif(guest_sqlite._layer is None, reason="SQLite offers no file layer here, so names are real paths")
