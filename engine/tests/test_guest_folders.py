@@ -3,13 +3,14 @@
 import ctypes
 import errno
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 
 from app.services import guest_folders
 from app.services.guest_environment import AGENT_DB
-from app.services.guest_folders import OWN_FOLDERS, put_back_guest_folders
+from app.services.guest_folders import OWN_FOLDERS, Copied, put_back_guest_folders
 from app.services.workspace_mirror_local import MARKER
 from test_guest_folder_copies import few_open_files
 
@@ -320,6 +321,20 @@ def test_a_link_that_the_host_fails_to_read_counts_as_one_that_leads_out(mine: P
     assert (mine / "state").is_symlink()
 
 
+def put_back_but_for(mine: Path, monkeypatch: pytest.MonkeyPatch, name: str, copied: Copied | None = None) -> None:
+    """Put the folders back while the host fails at ``name``."""
+    put_back = guest_folders._put_back
+
+    def fails(agent_dir: Path, path: PurePosixPath, *given: Any, **named: Any) -> bool:
+        if str(path) == name:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return put_back(agent_dir, path, *given, **named)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(guest_folders, "_put_back", fails)
+        _ = put_back_guest_folders(mine, container_kept=True, copied=copied)
+
+
 def test_a_full_disk_leaves_the_link_to_a_folder_that_cannot_be_moved_back(mine: Path, monkeypatch: pytest.MonkeyPatch):
     """Without the link nothing leads to the folder any more."""
     (mine / "elsewhere").mkdir()
@@ -339,6 +354,33 @@ def test_a_full_disk_leaves_the_link_to_a_folder_that_cannot_be_moved_back(mine:
         assert [str(path) for path in put_back_guest_folders(mine, container_kept=True)] == ["state"]
 
     assert (mine / "state").readlink() == Path("elsewhere")
+
+
+@pytest.mark.parametrize(
+    ("link_to", "note", "after"),
+    [
+        ("../../../../m", None, {"agents/main": "/home/node/m"}),
+        ("../m", "a/b/m/note", {"agents/main/note": "mine"}),
+        ("../ag/m", "a/b/ag/m/note", {"agents/main/note": "mine"}),
+        ("..", "a/b/note", {"agents/main/note": "mine"}),
+    ],
+    ids=["out", "beside", "inside", "above"],
+)
+def test_a_link_in_a_folder_that_is_moved_back_leads_there_also_when_the_host_fails_after_the_move(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, link_to: str, note: str | None, after: dict[str, str]
+):
+    """It counts from the old place of that folder, which the next try does not know."""
+    link(mine, "a/b/ag/main", link_to)
+    link(mine, "agents", "a/b/ag")
+    if note is not None:
+        (mine / note).parent.mkdir(parents=True, exist_ok=True)
+        _ = (mine / note).write_text("mine")
+
+    put_back_but_for(mine, monkeypatch, "agents/main")
+    assert not (mine / "agents").is_symlink()
+    _ = put_back_guest_folders(mine, container_kept=True)
+
+    assert contents(mine) == after
 
 
 @pytest.mark.parametrize("container_kept", [True, False])

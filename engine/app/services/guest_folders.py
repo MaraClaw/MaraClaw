@@ -55,8 +55,19 @@ _swap: Final = _system.renameat2 if sys.platform == "linux" else _system.renamea
 _BOTH: Final = 2
 
 
+class Copied(NamedTuple):
+    """What the link at ``path`` leads to in a container, copied to ``name`` in the agent's folder."""
+
+    path: PurePosixPath
+    name: str
+    source: PurePosixPath  # where it is in that container
+
+
 class Way(NamedTuple):
-    """Where a path in the agent's folder leads: to a folder in there, or out of it, or else to nothing."""
+    """Where a path in the agent's folder leads: to a folder in there, or out of it, or else to nothing.
+
+    To both when that folder is in a copy: what one of the engine's folders gets of it is not there for the next one.
+    """
 
     folder: PurePosixPath | None = None
     outside: PurePosixPath | None = None  # as the container names it
@@ -94,25 +105,32 @@ def _look(folder: int, name: str) -> PurePosixPath | bool:
     return False
 
 
-def follow(agent_dir: Path, path: PurePosixPath) -> Way:
+def follow(agent_dir: Path, path: PurePosixPath, copied: Copied | None = None) -> Way:
     """Where ``path`` in the agent's folder leads, by all links on the way, as its guest sees them. Opens none of them.
 
-    A guest can nest more folders than the engine can have open, so only the last one is.
+    A link to what ``copied`` is a copy of leads to the copy. A guest can nest more folders than the engine can have open,
+    so only the last one is.
     """
     # Lists of names, since a path would compare itself with each of its parents, and there can be thousands.
     at, ahead, links = [*_STATE], [*reversed(path.parts)], 0
+    source = () if copied is None else copied.source.parts[1:]
     folder = os.open(agent_dir, _DIRECTORY)
     try:
         while ahead:
             name = ahead.pop()
             if name == "..":
+                if copied is not None and at == [*_STATE, copied.name]:
+                    return Way(outside=copied.source.joinpath(name, *reversed(ahead)), links=links)
                 if len(at) > len(_STATE):
                     folder = _instead(folder, os.open(name, _DIRECTORY, dir_fd=folder))
                 del at[-1:]
             elif len(at) < len(_STATE):
                 at.append(name)
                 if name != _STATE[len(at) - 1]:
-                    return Way(outside=PurePosixPath("/", *at, *reversed(ahead)), links=links)
+                    outside = (*at, *reversed(ahead))
+                    if copied is None or outside[: len(source)] != source:
+                        return Way(outside=PurePosixPath("/", *outside), links=links)
+                    at, ahead = [*_STATE], [*reversed((copied.name, *outside[len(source) :]))]
             elif isinstance(target := _look(folder, name), PurePosixPath):
                 links += 1
                 if links > _MOST_LINKS:
@@ -129,14 +147,26 @@ def follow(agent_dir: Path, path: PurePosixPath) -> Way:
         os.close(folder)
     if len(at) < len(_STATE):
         return Way(outside=PurePosixPath("/", *at), links=links)
-    return Way(PurePosixPath(*at[len(_STATE) :]), links=links)
+    inside = at[len(_STATE) :]
+    if copied is None or inside[:1] != [copied.name]:
+        return Way(PurePosixPath(*inside), links=links)
+    return Way(PurePosixPath(*inside), copied.source.joinpath(*inside[1:]), links)
 
 
-def _ways(agent_dir: Path) -> _Ways:
+def _way(agent_dir: Path, path: PurePosixPath, copied: Copied | None) -> Way:
+    """`follow` for a folder of the engine, which can be in ``copied``."""
+    if copied is None or path.is_relative_to(copied.path):
+        return follow(agent_dir, path)
+    way = follow(agent_dir, path, copied)
+    # The copy itself goes to ``copied.path``, and is there only once.
+    return Way(outside=copied.source) if way.folder == PurePosixPath(copied.name) else way
+
+
+def _ways(agent_dir: Path, copied: Copied | None) -> _Ways:
     ways: _Ways = {}
     for path in map(PurePosixPath, OWN_FOLDERS):
         try:
-            ways[path] = follow(agent_dir, path)
+            ways[path] = _way(agent_dir, path, copied)
         except OSError as exc:
             ways[path] = exc
     return ways
@@ -300,19 +330,20 @@ def _put_back(agent_dir: Path, path: PurePosixPath, ways: _Ways, *, container_ke
 
 
 def put_back_guest_folders(
-    agent_dir: Path, *, container_kept: bool = False, raises: bool = False
+    agent_dir: Path, *, container_kept: bool = False, copied: Copied | None = None, raises: bool = False
 ) -> list[PurePosixPath]:
     """Clear the way to every folder of `OWN_FOLDERS`; only while no container runs on ``agent_dir``.
 
     A folder the guest moved elsewhere in its own folder is moved back. Any other link is removed, but one that leads
     out only with the container it was made in: what it leads to can be in that container. While that one is kept
     (``container_kept``) those links stay and are returned, for `put_back_with_container` to copy the folders back, also
-    when only a second link leads out, or a fault of the host hides where one leads. A file is moved aside. A folder that
-    cannot be cleared is logged and stays as it is, and the caller goes on without it as it does for one that is missing.
-    After a fault of the host no other folder is moved either: what one of them would take along can belong to the one
-    that failed. When ``raises``, that fault is raised at the end: a folder that was copied before is not tried again, and
-    what is below one that could not be cleared is not answered. The engine gets the rights back that the guest took from
-    it on these folders, on the config and on the databases.
+    when only a second link leads out, or a fault of the host hides where one leads. ``copied`` is the folder that was
+    copied last: what it has is not copied again. A file is moved aside. A folder that cannot be cleared is logged and
+    stays as it is, and the caller goes on without it as it does for one that is missing. After a fault of the host no
+    other folder is moved either: what one of them would take along can belong to the one that failed. When ``raises``,
+    that fault is raised at the end: a folder that was copied before is not tried again, and what is below one that could
+    not be cleared is not answered. The engine gets the rights back that the guest took from it on these folders, on the
+    config and on the databases.
     """
     left: set[PurePosixPath] = set()
     links: list[PurePosixPath] = []
@@ -322,7 +353,7 @@ def put_back_guest_folders(
     except OSError as exc:
         if container_kept and not unsettled(exc):  # without these rights nothing below says that a folder is away
             raise
-    ways = _ways(agent_dir)  # before one of them changes what another leads through
+    ways = _ways(agent_dir, copied)  # before one of them changes what another leads through
     for path, way in list(ways.items()):
         if path.parent in left:
             left.add(path)
