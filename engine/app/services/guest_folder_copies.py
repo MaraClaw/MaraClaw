@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
 from threading import Event, Timer
 from time import monotonic
-from typing import IO, Final
+from typing import IO, Final, NamedTuple
 from uuid import uuid4
 
 from anyio import CancelScope, to_thread
@@ -29,11 +29,18 @@ from app.core.logging import logger
 from app.records.organization_plan import OrganizationWorkspaceDiskBytes
 from app.services.docker_capacity import run_docker
 from app.services.guest_config_lane import GUEST_CONFIG_LANE
-from app.services.guest_environment import GUEST_STATE_PATH
+from app.services.guest_environment import AGENT_DB, GUEST_STATE_PATH, STATE_DB
 from app.services.guest_folders import OWN_FOLDERS, Copied, follow, point_link, put_back_guest_folders
 from app.services.guest_probe import ProbeChild
 from app.services.host_disk_headroom import Reservation, reserve_headroom
-from app.services.storage_runtime.channel_files import _enter_parent, delete_guest_file, make_way
+from app.services.storage_runtime.channel_files import (
+    _enter_parent,
+    delete_guest_file,
+    guest_file_blocked,
+    make_way,
+    open_guest_stage,
+)
+from app.services.storage_runtime.guest_sqlite import SIDECARS
 from app.services.storage_runtime.local_contained import MAX_DEPTH
 from app.services.workspace_mirror_local import MARKER, unsettled
 
@@ -57,6 +64,9 @@ _NOTHING_THERE: Final = re.compile(
     rb"|lstat .*: (?:not a directory|too many levels of symbolic links|file name too long)\Z)",
     re.DOTALL,
 )
+_DATABASES: Final = (PurePosixPath(AGENT_DB), PurePosixPath(STATE_DB))
+# What a database is damaged without. SQLite makes the ``-shm``, an index of the ``-wal``, anew.
+_JOURNALS: Final = ("-wal", "-journal")
 
 
 class ContainerFate(Enum):
@@ -100,8 +110,8 @@ def _check_begin(chunk: bytes) -> None:
         raise _WholeContainerError("The link leads to the whole container")
 
 
-def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reservation) -> bool:
-    """Write what is at ``source``, the path in a container, to ``archive``. False when nothing is there.
+def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reservation) -> bytes:
+    """Write what is at ``source``, the path in a container, to ``archive``. Answers what Docker says if nothing is there.
 
     The system of the container follows the links on the way, as it does for the guest. One at the end of the path is
     copied as it is, so ``/.`` behind it asks for the folder it leads to. What came before a `_DoesNotFitError` is in
@@ -140,25 +150,26 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
                 raise _DoesNotFitError(f"it is larger than {_MOST_BYTES} bytes")
         code = process.wait()
         if code == 0 and size:
-            return True
+            return b""
         if late.is_set():
             raise _TooSlowError(f"copying it took longer than {_COPY_SECONDS:g} seconds")
         _ = errors.seek(0)
         said = errors.read(16384).strip()  # more than the longest path that Docker can name in it
         if size == 0 and _NOTHING_THERE.match(said):
-            return False
+            return said
         raise DockerCopyError(f"docker cp failed: {said.decode(errors='replace') or 'it sent nothing'}")
 
 
-def _check_docker(client: DockerClient, container: str, agent_dir: Path) -> None:
-    """Copy a small file of Docker's own out of ``container``. `DockerCopyError` when Docker does not even send that.
+def _check_docker(client: DockerClient, container: str, agent_dir: Path, path: str = "/.dockerenv") -> bytes:
+    """`_copy_out` for something small at ``path``. `DockerCopyError` when Docker does not even answer that.
 
     It says nothing of a socket, so a folder with enough of them keeps it silent until the time is up, at every try.
-    After an answer to this its silence is the guest's doing.
+    After an answer to this its silence is the guest's doing. The usual file is Docker's own: about a link of the guest it
+    can fail for ever.
     """
     with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as answer:
         try:
-            _ = _copy_out(client, f"{container}:/.dockerenv", answer, room)
+            return _copy_out(client, f"{container}:{path}", answer, room)
         except _TooSlowError as exc:
             raise DockerCopyError(f"docker cp did not answer within {_COPY_SECONDS:g} seconds") from exc
 
@@ -324,7 +335,7 @@ def _copy_folder(
     # The archive has no name, so that nothing is left of it, and lies outside the folder that Docker may be reading.
     with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as archive:
         try:
-            if not _copy_out(client, f"{container}:{asked}/.", archive, room):
+            if _copy_out(client, f"{container}:{asked}/.", archive, room):
                 return None
         except _DoesNotFitError as exc:
             failed(exc)
@@ -392,15 +403,121 @@ def bring_back_folder(
     return put_back_guest_folders(agent_dir, container_kept=True, copied=copied, raises=raises)
 
 
+class _Database(NamedTuple):
+    """What came of a database, one file of it at a time."""
+
+    path: PurePosixPath
+    files: dict[str, tuple[tarfile.TarInfo, IO[bytes]]]  # by what follows the name of the database in theirs
+    refused: str = ""  # why it is left out, if it is
+
+
+def _fetch_file(
+    client: DockerClient, container: str, agent_dir: Path, archives: ExitStack, file: str
+) -> tuple[tarfile.TarInfo, IO[bytes]] | None:
+    """Copy ``file`` out of ``container``, to an archive that ``archives`` closes. None when it is no file.
+
+    What Docker says of a name below it tells that at once. A folder is not copied: Docker can be silent about one.
+    """
+    path = f"{GUEST_STATE_PATH}/{file}"
+    if not _check_docker(client, container, agent_dir, f"{path}/{uuid4().hex}").endswith(b": not a directory"):
+        return None
+    with ExitStack() as stack:
+        archive = stack.enter_context(TemporaryFile(dir=agent_dir.parent))
+        with reserve_headroom(agent_dir) as room:
+            try:
+                if _copy_out(client, f"{container}:{path}", archive, room):
+                    return None
+            except _TooSlowError as exc:  # no file is too large for the time, so the next try can be faster
+                raise DockerCopyError(str(exc)) from exc
+        size = archive.tell()
+        _ = archive.seek(0)
+        try:
+            packed = stack.enter_context(tarfile.TarFile(fileobj=archive))
+            entry = packed.next()
+        except (tarfile.TarError, ValueError) as exc:  # one name of ours: the guest has no part in it
+            raise DockerCopyError(f"docker cp sent a broken archive: {type(exc).__name__}") from exc
+        content = packed.extractfile(entry) if entry is not None and entry.isreg() else None
+        if entry is None or content is None:
+            return None
+        if packed.offset > size:
+            raise DockerCopyError("docker cp sent only a part of a file")
+        _ = archives.push(stack.pop_all())
+        return entry, content
+
+
+async def _fetch_database(
+    client: DockerClient, container: str, agent_dir: Path, archives: ExitStack, database: PurePosixPath
+) -> _Database:
+    """Copy all files of ``database`` out of ``container``, each on its own."""
+    files: dict[str, tuple[tarfile.TarInfo, IO[bytes]]] = {}
+    try:
+        for suffix in ("", *_JOURNALS):
+            fetch = partial(_fetch_file, client, container, agent_dir, archives, f"{database}{suffix}")
+            if (file := await run_docker(fetch)) is not None:
+                files[suffix] = file
+            elif not suffix:
+                break
+    except _DoesNotFitError as exc:
+        return _Database(database, {}, str(exc))
+    return _Database(database, files)
+
+
+def _drop_database(agent_dir: Path, place: PurePosixPath) -> None:
+    for suffix in ("", *SIDECARS):
+        try:
+            if not guest_file_blocked(agent_dir, f"{place}{suffix}"):
+                delete_guest_file(agent_dir, f"{place}{suffix}")
+        except OSError as exc:  # it did not come, or something else is there
+            if not unsettled(exc):
+                raise
+
+
+def _put_database(agent_dir: Path, copied: Copied, database: _Database) -> None:
+    """Have ``database`` in ``copied``, the folder of which only a part came.
+
+    All its files are those that came on their own, or none is there: with a journal of another state, or without its own,
+    it is damaged.
+    """
+    place, refused = _place(agent_dir, copied, database.path), database.refused
+    if place is None or not (database.files or refused):
+        return
+    _drop_database(agent_dir, place)
+    try:
+        for suffix, (entry, content) in database.files.items():
+            with reserve_headroom(agent_dir, entry.size):
+                _ = make_way(agent_dir, f"{place}{suffix}")
+                with open_guest_stage(agent_dir, f"{place}{suffix}") as stage:
+                    shutil.copyfileobj(content, stage.stream, _CHUNK_BYTES)
+                    _ = stage.publish(mode=(entry.mode & 0o644) | 0o600)
+    except OSError as exc:
+        if not unsettled(exc):
+            raise
+        _drop_database(agent_dir, place)
+        refused = "something is in its way"
+    if refused:
+        logger.warning(
+            "[GuestFolders] left the database {} of guest {} out: {}", database.path, agent_dir.name, refused
+        )
+
+
 async def _bring_back_what_fits(
     client: DockerClient, container: str, agent_dir: Path, path: PurePosixPath
 ) -> Sequence[PurePosixPath]:
     """`bring_back_folder` for a ``container`` that is removed next, and cannot be kept for a folder that never fits.
 
-    A folder over a limit, or with something in it that cannot be unpacked, comes back as far as it does. The full disk or
-    another fault of the host, or `DockerCopyError`, is raised as `OSError`.
+    A folder over a limit, or with something in it that cannot be unpacked, comes back as far as it does, with its
+    database for certain. The full disk or another fault of the host, or `DockerCopyError`, is raised as `OSError`.
     """
-    name, leads, copied = _name_for(path), False, None
+    name, archives = _name_for(path), ExitStack()
+    leads, copied = False, None
+
+    def copy(databases: Sequence[_Database]) -> Copied | None:
+        folder = _copy_folder(client, container, agent_dir, path, name, in_part=True)
+        with archives:  # the disk has that room again as soon as the folder is there
+            if folder is not None and folder.missing:
+                for database in databases:
+                    _put_database(agent_dir, folder, database)
+        return folder
 
     def finish() -> Sequence[PurePosixPath]:
         nonlocal leads
@@ -418,15 +535,24 @@ async def _bring_back_what_fits(
             )
         return put_back_guest_folders(agent_dir, container_kept=True, copied=copied, raises=True)
 
+    def drop() -> None:
+        archives.close()
+        _discard(agent_dir, name)
+
     try:
         await run_docker(partial(_check_docker, client, container, agent_dir))
-        copy = partial(_copy_folder, client, container, agent_dir, path, name, in_part=True)
-        copied = await run_docker(copy)
+        # Before the folder: when that keeps Docker silent, its daemon has the container locked, and nothing else comes.
+        databases = [
+            await _fetch_database(client, container, agent_dir, archives, database)
+            for database in _DATABASES
+            if database.is_relative_to(path)
+        ]
+        copied = await run_docker(partial(copy, databases))
         return await GUEST_CONFIG_LANE.run(finish)
     except BaseException as exc:
         if not leads:
             with CancelScope(shield=True):
-                await to_thread.run_sync(_discard, agent_dir, name)
+                await to_thread.run_sync(drop)
         if not isinstance(exc, OSError):
             raise
         _log_failure(agent_dir, path, exc)

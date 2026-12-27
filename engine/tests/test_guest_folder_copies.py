@@ -25,7 +25,7 @@ from pywhales import DockerClient
 from app.config import get_settings
 from app.services import guest_folder_copies, guest_folders
 from app.services.docker_capacity import run_docker
-from app.services.guest_environment import AGENT_DB
+from app.services.guest_environment import AGENT_DB, STATE_DB
 from app.services.guest_folder_copies import ContainerFate, bring_back_folders, put_back_with_container
 from app.services.guest_folders import put_back_guest_folders
 from app.services.openclaw_update_docker import UpgradeDocker
@@ -271,7 +271,7 @@ async def test_a_slow_copy_leaves_the_unpacking_its_own_time(
     _ = move_out(container, mine, "state", {"note": "kept"})
     copy_out, now = guest_folder_copies._copy_out, [0.0]
 
-    def slow(*given: Any) -> bool:
+    def slow(*given: Any) -> bytes:
         there = copy_out(*given)
         now[0] = guest_folder_copies._COPY_SECONDS
         return there
@@ -587,6 +587,86 @@ async def test_a_folder_that_does_not_come_back_whole_stays_in_a_container_that_
     assert [line.partition(" back: ")[0] for line in said] == ["[GuestFolders] could not bring state of guest mine"]
 
 
+@pytest.mark.parametrize("why", SPOILS)
+async def test_what_fits_of_a_folder_and_its_database_come_back_before_the_container_goes(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    said: list[str],
+    why: str,
+):
+    """It cannot be kept for a folder that will never fit, so what does not come back now is lost with it."""
+    _ = crowd(container, mine)
+    spoil(why, client, tmp_path, monkeypatch)
+
+    await remove(client, mine)
+
+    assert tree(mine) == {
+        **({} if why == "unpacking-time" else {"state/a-link": "a-note"}),
+        "state/a-note": "kept",
+        "state/openclaw.sqlite": "history",
+        "state/openclaw.sqlite-wal": "newest",
+    }
+    assert (names(mine), names(mine.parent)) == (["state"], ["mine"])
+    limits = {"bytes": str(MOST), "entries": "2 entries", "unpacking-time": "300", "copying-time": "300"}
+    ((line),) = said
+    assert "only a part of state of guest mine" in line
+    assert limits.get(why, "") in line
+    assert ("cannot be unpacked" in line) is (why not in limits)
+    assert "big" not in line
+    assert "planted" not in line
+
+
+async def test_a_database_comes_back_that_does_not_fit_beside_the_rest(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    files = {"a-lot": "x" * (MOST // 2), "openclaw.sqlite": "h" * (MOST * 3 // 4), "openclaw.sqlite-journal": "newest"}
+    _ = move_out(container, mine, "state", files)
+    spoil("bytes", client, tmp_path, monkeypatch)
+
+    await remove(client, mine)
+
+    assert tree(mine / "state") == files
+
+
+async def test_a_database_is_never_put_together_from_two_copies(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """What only the copy of the folder has of it goes: a journal of another state would damage the database."""
+    _ = crowd(container, mine)
+    older = [(f"./openclaw.sqlite{suffix}", tarfile.REGTYPE, "older") for suffix in ("", "-wal", "-shm", "-journal")]
+    archive = packed((".", tarfile.DIRTYPE, ""), *older, ("./../out", tarfile.REGTYPE, "too much"))
+    send_instead(client, tmp_path, monkeypatch, archive)
+
+    await remove(client, mine)
+
+    assert tree(mine / "state") == {"openclaw.sqlite": "history", "openclaw.sqlite-wal": "newest"}
+
+
+@pytest.mark.parametrize("file", ["openclaw.sqlite", "openclaw.sqlite-wal"])
+async def test_a_database_that_is_over_the_limit_itself_is_left_out_whole(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    said: list[str],
+    file: str,
+):
+    """Without its newest pages it would be damaged, and nothing says so."""
+    files = {"openclaw.sqlite": "history", "openclaw.sqlite-journal": "of it", "openclaw.sqlite-wal": "newest"}
+    _ = move_out(container, mine, "state", {"a-note": "kept", **files, file: "x" * 2 * MOST})
+    spoil("bytes", client, tmp_path, monkeypatch)
+
+    await remove(client, mine)
+
+    assert tree(mine) == {"state/a-note": "kept"}
+    ((left_out),) = [line for line in said if "state/openclaw.sqlite" in line]
+    assert str(MOST) in left_out
+
+
 @pytest.mark.parametrize("file", ["openclaw.sqlite", "openclaw.sqlite-wal"])
 @pytest.mark.parametrize("what", ["link", "link-to-itself", "folder"])
 async def test_what_a_guest_put_where_a_database_belongs_comes_back_as_it_is(
@@ -782,6 +862,37 @@ async def test_storage_restores_what_does_not_come_back_of_a_workspace(
     assert names(mine) == ([MARKER, "workspace"] if comes == "whole" else ["workspace"])
 
 
+@pytest.mark.parametrize("fails", ["at-once", "at-the-folder", "at-the-database", "no-answer", "hangs", "no-docker"])
+async def test_a_container_is_kept_while_docker_fails_and_the_next_try_brings_the_folder_back(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str
+):
+    _ = crowd(container, mine)
+    spoil("bytes", client, tmp_path, monkeypatch)
+    script = tmp_path / "fails.py"
+    _ = script.write_text(
+        "import os, signal, sys\n"
+        "how, ending, *docker = sys.argv[1:]\n"
+        "if not docker[-2].endswith(ending): os.execv(docker[0], docker)\n"
+        "if how == 'hangs': signal.pause()\n"
+        "if how != 'no-answer': sys.exit('Error response from daemon: mount of the container failed')\n"
+    )
+    ending = {"at-the-folder": "/.", "at-the-database": "openclaw.sqlite"}.get(fails, "")
+    command = [str(tmp_path / "no-such-cli")] if fails == "no-docker" else [sys.executable, str(script), fails, ending]
+
+    with monkeypatch.context() as broken:
+        broken.setattr(client, "docker_cmd", [*command, *client.docker_cmd])
+        if fails == "hangs":
+            broken.setattr(guest_folder_copies, "_COPY_SECONDS", 0.2)
+        with pytest.raises(OSError):
+            await remove(client, mine)
+
+    assert (mine / "state").readlink() == Path("/home/node/moved-state")
+    assert (names(mine), names(mine.parent)) == (["state"], ["mine"])
+    await remove(client, mine)
+    files = {"a-note": "kept", "openclaw.sqlite": "history", "openclaw.sqlite-wal": "newest"}
+    assert tree(mine / "state") == {"a-link": "a-note", **files}
+
+
 async def test_a_folder_of_which_docker_sends_no_archive_is_not_taken_for_an_empty_one(
     client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -830,6 +941,68 @@ async def test_a_link_to_the_whole_container_stays_and_refuses_nothing(
     assert "whole container" in line
 
 
+@pytest.mark.parametrize("why", ["full-disk", "stopped"])
+@pytest.mark.parametrize("call", [1, 4], ids=["database", "folder"])
+async def test_nothing_stays_of_a_folder_that_did_not_come_with_its_database(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    why: str,
+    call: int,
+):
+    _ = crowd(container, mine)
+    spoil("bytes", client, tmp_path, monkeypatch)
+    disk, calls = fake_disk(monkeypatch, free=2**40), count()
+
+    async def docker(*given: Any) -> Any:
+        if next(calls) == call:
+            if why == "stopped":
+                raise asyncio.CancelledError
+            disk.free = FLOOR
+        return await run_docker(*given)
+
+    monkeypatch.setattr(guest_folder_copies, "run_docker", docker)
+
+    with pytest.raises(OSError if why == "full-disk" else asyncio.CancelledError) as failed:
+        await remove(client, mine)
+
+    assert getattr(failed.value, "errno", None) == (errno.ENOSPC if why == "full-disk" else None)
+    assert (mine / "state").readlink() == Path("/home/node/moved-state")
+    assert (names(mine), names(mine.parent)) == (["state"], ["mine"])
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EACCES])
+async def test_a_database_that_cannot_be_put_in_its_place_keeps_the_container_only_for_a_fault_of_the_host(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    said: list[str],
+    code: int,
+):
+    _ = crowd(container, mine)
+    spoil("bytes", client, tmp_path, monkeypatch)
+    stage = guest_folder_copies.open_guest_stage
+
+    def fails(agent_dir: Path, file: str) -> Any:
+        if file.endswith("-wal"):
+            raise OSError(code, os.strerror(code))
+        return stage(agent_dir, file)
+
+    monkeypatch.setattr(guest_folder_copies, "open_guest_stage", fails)
+
+    with pytest.raises(OSError) if code == errno.ENOSPC else nullcontext():
+        await remove(client, mine)
+
+    came = {"state/a-link": "a-note", "state/a-note": "kept"}
+    assert tree(mine) == ({"state": "/home/node/moved-state"} if code == errno.ENOSPC else came)
+    assert (names(mine), names(mine.parent)) == (["state"], ["mine"])
+    assert any("left the database state/openclaw.sqlite" in line for line in said) is (code == errno.EACCES)
+
+
 async def test_a_start_that_is_stopped_late_does_not_remove_what_the_link_leads_to_by_then(
     client: DockerClient, container: Path, mine: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -858,6 +1031,36 @@ async def test_a_start_that_is_stopped_late_does_not_remove_what_the_link_leads_
 def nameless(source: str) -> str:
     """What Docker is asked for, without the random name in it that tells a file from a folder."""
     return re.sub("/[0-9a-f]{32}$", "/", source)
+
+
+async def test_each_file_of_a_database_takes_a_docker_slot_of_its_own(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _ = crowd(container, mine)
+    spoil("bytes", client, tmp_path, monkeypatch)
+    calls = count()
+
+    async def counted(*args: Any) -> Any:
+        _ = next(calls)
+        return await run_docker(*args)
+
+    monkeypatch.setattr(guest_folder_copies, "run_docker", counted)
+
+    await remove(client, mine)
+
+    state = "stopped:/home/node/custom-state/state"
+    asked = [
+        "/.dockerenv",
+        "openclaw.sqlite/",
+        "openclaw.sqlite",
+        "openclaw.sqlite-wal/",
+        "openclaw.sqlite-wal",
+        "openclaw.sqlite-journal/",
+        ".",
+    ]
+    said = map(nameless, (tmp_path / "calls").read_text().splitlines())
+    assert [line.removeprefix(f"{state}/").removeprefix("stopped:") for line in said] == asked
+    assert next(calls) == 5
 
 
 async def start_or_upgrade(client: DockerClient, mine: Path, fate: ContainerFate) -> None:
@@ -968,6 +1171,25 @@ async def test_a_folder_that_came_back_in_another_is_moved_and_not_copied_again(
 
     assert tree(mine) == {"state/note": "history"}
     assert (tmp_path / "calls").read_text().split() == ["stopped:/home/node/custom-state/workspace/."]
+
+
+@pytest.mark.parametrize("st", ["z-comes-too-late", "a-came-in-part"])
+async def test_a_folder_in_one_that_comes_back_only_in_part_is_copied_on_its_own(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, st: str
+):
+    """What is missing of the one is not missing in the container yet."""
+    keep(mine, {"workspace": "->/opt/ws", "state": f"->workspace/{st}"})
+    keep(
+        container, {"opt/ws/m-big": "x" * 2 * MOST, f"opt/ws/{st}/openclaw.sqlite": "history", "opt/ws/a-note": "kept"}
+    )
+    if st == "a-came-in-part":
+        keep(container, {f"opt/ws/{st}/a-lot": "x" * MOST})
+    spoil("bytes", client, tmp_path, monkeypatch)
+
+    await remove(client, mine)
+
+    assert (mine / STATE_DB).read_text() == "history"
+    assert (mine / "workspace/a-note").exists() is (st == "z-comes-too-late")
 
 
 async def test_a_folder_stays_while_docker_fails_to_copy_the_one_before_it(
@@ -1193,6 +1415,31 @@ def silent(client: DockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     send_instead(client, tmp_path, monkeypatch, b"", ending, hangs=True)
 
 
+@pytest.mark.parametrize("fate", ContainerFate)
+async def test_a_folder_that_docker_is_silent_about_refuses_no_start_and_its_database_comes_back(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    said: list[str],
+    fate: ContainerFate,
+):
+    """Docker would be as silent about it at every start. An upgrade cannot do without the folder."""
+    _ = crowd(container, mine)
+    silent(client, tmp_path, monkeypatch)
+
+    with pytest.raises(OSError) if fate is ContainerFate.PARKED else nullcontext():
+        await start_or_upgrade(client, mine, fate)
+
+    kept = {"state": "/home/node/moved-state"}
+    came = {"state/openclaw.sqlite": "history", "state/openclaw.sqlite-wal": "newest"}
+    assert tree(mine) == (came if fate is ContainerFate.REMOVED else kept)
+    assert (names(mine), names(mine.parent)) == (["state"], ["mine"])
+    ((line),) = said
+    assert "300 seconds" in line
+
+
 async def test_a_folder_that_docker_is_silent_about_keeps_the_next_one_only_until_docker_answers_again(
     client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1208,6 +1455,52 @@ async def test_a_folder_that_docker_is_silent_about_keeps_the_next_one_only_unti
     await remove(client, mine)
 
     assert tree(mine) == {"state/openclaw.sqlite": "history"}
+
+
+@pytest.mark.parametrize("file", ["openclaw.sqlite", "openclaw.sqlite-wal"])
+async def test_a_folder_in_place_of_a_database_refuses_no_start_however_slow_it_is(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file: str
+):
+    """Docker can be silent about it at every start, so it is not asked for."""
+    moved = crowd(container, mine)
+    (moved / file).unlink()
+    keep(moved, {f"{file}/inner": "no database"})
+    spoil("bytes", client, tmp_path, monkeypatch)
+    silent(client, tmp_path, monkeypatch, file)
+
+    await remove(client, mine)
+
+    history = {} if file == "openclaw.sqlite" else {"state/openclaw.sqlite": "history"}
+    assert tree(mine) == {"state/a-link": "a-note", "state/a-note": "kept"} | history
+    assert (names(mine), names(mine.parent)) == (["state"], ["mine"])
+
+
+@pytest.mark.parametrize("sent", [0, 700], ids=["nothing", "a-part"])
+@pytest.mark.parametrize("file", ["openclaw.sqlite", "openclaw.sqlite-wal"])
+async def test_a_database_that_comes_too_slowly_keeps_the_container(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    file: str,
+    sent: int,
+):
+    """No database is too large for the time, so the next try can be faster."""
+    _ = crowd(container, mine)
+    spoil("bytes", client, tmp_path, monkeypatch)
+    begin = packed((file, tarfile.REGTYPE, CROWDED[file] * 100))[:sent]
+
+    with monkeypatch.context() as slow:
+        send_instead(client, tmp_path, slow, begin, file, hangs=True)
+        with pytest.raises(OSError):
+            await remove(client, mine)
+    assert tree(mine) == {"state": "/home/node/moved-state"}
+    await remove(client, mine)
+
+    came = tree(mine)
+    assert came["state/openclaw.sqlite"] == "history"
+    assert came["state/openclaw.sqlite-wal"] == "newest"
 
 
 def ask_once(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -427,6 +427,22 @@ async def test_a_container_stays_while_a_folder_in_it_cannot_be_copied(
     assert state_version(directory) == (2026, 11, 13)
 
 
+async def test_a_folder_that_never_fits_does_not_stop_every_start_and_leaves_the_agent_its_history(
+    moved_state: tuple[AgentManager, Docker, AgentRecord, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, docker, agent, container = moved_state
+    monkeypatch.setattr(guest_folder_copies, "_MOST_BYTES", 256 * 1024)
+    _ = (container / "home/node/state/a-lot").write_bytes(bytes(512 * 1024))
+
+    assert await manager.start_container(agent) == "created-1"
+
+    directory = manager._agent_dir(agent.id)
+    assert (agent.status, docker.removed) == (AgentStatus.RUNNING, ["old"])
+    assert not (directory / "state").is_symlink()
+    assert not (directory / "state/a-lot").exists()
+    assert state_version(directory) == (2026, 11, 13)
+
+
 @pytest.mark.parametrize("container", ["resumed", "recreated", "gone"])
 async def test_a_start_puts_the_folders_of_the_engine_back(
     stopped_guest: tuple[AgentManager, Docker, AgentRecord],
