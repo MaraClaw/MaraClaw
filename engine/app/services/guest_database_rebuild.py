@@ -96,6 +96,14 @@ def raise_what_may_pass(error: Exception) -> None:
         raise error
 
 
+def _raise_what_is_not_damage(agent_dir: Path, error: Exception) -> None:
+    """`raise_what_may_pass`, but SQLite says of a page number beyond the end of the database that the disk is full."""
+    if _code(error) == sqlite3.SQLITE_FULL:
+        host_disk_headroom.require_headroom(agent_dir)  # raises if it is the disk
+    else:
+        raise_what_may_pass(error)
+
+
 def fold(name: str) -> str:
     """A name as SQLite compares it: only the letters of ASCII are the same in both cases."""
     return name.encode().lower().decode()
@@ -146,12 +154,17 @@ def read_rows(old: sqlite3.Connection, query: str) -> Generator[tuple[object, ..
         raise sqlite3.DatabaseError("a page has a number beyond the end of the database") from error
 
 
-def plain_columns(db: sqlite3.Connection, table: str) -> tuple[str, ...]:
-    """The columns of a table but those that SQLite generates; none when it knows no such table."""
+def _all_columns(db: sqlite3.Connection, table: str) -> dict[str, bool]:
+    """The columns of a table, and whether SQLite generates them; none when it knows no such table."""
     # Not by SQLite's functions of these names: a table of the guest can have the same one.
     rows = db.execute(quoted_sql(t"PRAGMA main.table_xinfo({table})")).fetchall()
-    columns = {fold(column): (column, hidden) for _, column, *_, hidden in _columns.validate_python(rows)}
-    return tuple(column for column, hidden in columns.values() if not hidden)
+    columns = {fold(column): (column, hidden != 0) for _, column, *_, hidden in _columns.validate_python(rows)}
+    return dict(columns.values())
+
+
+def plain_columns(db: sqlite3.Connection, table: str) -> tuple[str, ...]:
+    """The columns of a table but those that SQLite generates."""
+    return tuple(column for column, generated in _all_columns(db, table).items() if not generated)
 
 
 def has_login(db: sqlite3.Connection, rules: LoginRules) -> bool:
@@ -340,6 +353,7 @@ class _Copy:
     bounds: _Bounds
     rules: LoginRules
     copies: SecretCopies
+    bare: bool  # see `rebuild_bare`
     changed: set[str] = field(default_factory=set)  # the tables in which a copy was replaced
     endless: set[tuple[str, int]] = field(default_factory=set)  # each row with a text too long to look through, once
 
@@ -428,6 +442,9 @@ class _Copy:
             return False
         try:
             self._make(sql)
+            if self.bare and any(_all_columns(self.new, name).values()):
+                _ = self.new.execute(quoted_sql(t"DROP TABLE main.{name}"))
+                return False
             return self._rows_of(name, as_it_is=as_it_is)
         except UNREADABLE as error:
             raise_what_may_pass(error)
@@ -438,6 +455,8 @@ class _Copy:
 
         If the disk stays full, publishing the database fails as well.
         """
+        if self.bare and sql.upper().split(maxsplit=2)[1] != "TRIGGER":
+            return False
         self.bounds.share()
         try:
             _ = self.new.execute(sql)
@@ -638,6 +657,8 @@ def _rebuild(
     size: int,
     rules: LoginRules,
     copies: SecretCopies,
+    *,
+    bare: bool,
 ) -> tuple[Path, str] | None:
     """The new file, which goes with ``stack``, and what is not in it; None when it may have a login all the same."""
     most = 2 * size + _SPARE_BYTES  # a VACUUM takes twice the size as well
@@ -645,7 +666,7 @@ def _rebuild(
     folder = stack.enter_context(TemporaryDirectory(prefix="maraclaw-guest-database-"))
     file = Path(folder) / "rebuilt.sqlite"
     with closing(sqlite3.connect(file)) as new:
-        lost = _Copy(old, new, _Bounds(file, most, seconds_for(size)), rules, copies).fill(entries)
+        lost = _Copy(old, new, _Bounds(file, most, seconds_for(size)), rules, copies, bare).fill(entries)
         end = monotonic() + seconds_for(size)
         new.set_progress_handler(lambda: monotonic() >= end, 1000)
         try:
@@ -678,22 +699,7 @@ def _publish(agent_dir: Path, relative: str, rebuilt: Path) -> None:
         _ = stage.publish(mode=0o600, keep_mode=False)
 
 
-def rebuild_without_logins(
-    agent_dir: Path, relative: str, error: Exception, rules: LoginRules, copies: SecretCopies
-) -> None:
-    """Replace the database at ``relative`` by one with everything in it that can be read, except the logins.
-
-    ``rules`` tell those, and every one of ``copies`` in another row is replaced. ``error`` is what kept the engine from
-    doing so in the database itself. One that may pass by itself, because somebody has the database open or the disk is
-    full, is raised again for the next attempt. Otherwise this ends: a database with nothing to read in it, or in which
-    a login is found after all, is removed, and a table that takes too long, or grows too large, goes without its other
-    rows. The damaged file is not kept, since it may still hold a login. Only while no container runs on ``agent_dir``.
-    """
-    if _code(error) == sqlite3.SQLITE_FULL:
-        # SQLite says so of a page number beyond the end of the database as well. This raises if it is the disk.
-        host_disk_headroom.require_headroom(agent_dir)
-    else:
-        raise_what_may_pass(error)
+def _replace(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopies, *, bare: bool) -> None:
     # With these the guest could keep out a reader, which can do without: one is only an index, and a journal that the
     # failed attempt could not roll back is of no use to a connection that may not write.
     _remove(agent_dir, relative, "-shm", "-journal")
@@ -701,7 +707,9 @@ def rebuild_without_logins(
         with open_guest_database(agent_dir, relative) as database, database.connect(tables=None) as old:
             read_what_is_left(old, _LONGEST_ROW)
             entries = _read_schema(old)
-            rebuilt = _rebuild(stack, old, entries, stored_bytes(database), rules, copies) if entries else None
+            rebuilt = (
+                _rebuild(stack, old, entries, stored_bytes(database), rules, copies, bare=bare) if entries else None
+            )
         if rebuilt is None:
             _remove(agent_dir, relative, *SIDECARS, "")
             logger.error(
@@ -714,3 +722,37 @@ def rebuild_without_logins(
         file, lost = rebuilt
         _publish(agent_dir, relative, file)
     logger.warning("[CompanyTransfer] rebuilt {} of guest {} without its logins: {}", relative, agent_dir.name, lost)
+
+
+def rebuild_without_logins(
+    agent_dir: Path, relative: str, error: Exception, rules: LoginRules, copies: SecretCopies
+) -> None:
+    """Replace the database at ``relative`` by one with everything in it that can be read, except the logins.
+
+    ``rules`` tell those, and every one of ``copies`` in another row is replaced. ``error`` is what kept the engine from
+    doing so in the database itself. One that may pass by itself, because somebody has the database open or the disk is
+    full, is raised again for the next attempt. Otherwise this ends: a database with nothing to read in it, or in which
+    a login is found after all, is removed, and a table that takes too long, or grows too large, goes without its other
+    rows. The damaged file is not kept, since it may still hold a login. Only while no container runs on ``agent_dir``.
+    """
+    _raise_what_is_not_damage(agent_dir, error)
+    _replace(agent_dir, relative, rules, copies, bare=False)
+
+
+def rebuild_bare(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopies) -> None:
+    """`rebuild_without_logins` for a database in which SQLite got stuck, so that a process had to be killed.
+
+    Nothing is left in the new one that has SQLite work out what the guest wrote into the schema: no index, no view and
+    no table with a generated column. OpenClaw makes its own indexes again when it starts. Triggers do nothing before
+    that, and OpenClaw does not start on an agent's database without its own.
+    """
+    try:
+        with (
+            open_guest_database(agent_dir, relative) as database,
+            database.connect(writable=True, timeout=5, tables=None) as db,
+        ):
+            # The process may have been in the middle of a change, and only somebody who may write can take that back.
+            _ = db.execute("SELECT 1 FROM sqlite_master").fetchall()
+    except UNREADABLE as error:
+        _raise_what_is_not_damage(agent_dir, error)
+    _replace(agent_dir, relative, rules, copies, bare=True)

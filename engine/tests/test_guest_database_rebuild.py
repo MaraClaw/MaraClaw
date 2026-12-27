@@ -25,7 +25,7 @@ from app.services import (
     guest_secret_copies,
     host_disk_headroom,
 )
-from app.services.guest_secret_copies import MARKER, SecretCopies
+from app.services.guest_secret_copies import MARKER, SecretCopies, login_rules
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
 from guest_config_fakes import (
     STATE_DATABASE,
@@ -1529,3 +1529,32 @@ def test_a_database_that_has_a_login_after_all_is_removed(guest: Path, monkeypat
 
     assert [path.name for path in (guest / "state").iterdir()] == []
     assert "ERROR" in "".join(log)
+
+
+def test_the_bare_form_has_only_what_sqlite_need_not_work_out(guest: Path) -> None:
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "CREATE TABLE computed(a, b AS (a || a))",
+        "INSERT INTO computed VALUES (1)",
+        "CREATE VIEW shown AS SELECT content FROM messages",
+        "CREATE INDEX by_content ON messages(content)",
+        "CREATE TABLE numbers(a UNIQUE)",
+        "INSERT INTO numbers VALUES (1), (2)",
+        "CREATE TRIGGER counted AFTER INSERT ON messages BEGIN INSERT INTO numbers VALUES (new.id); END",
+        "CREATE VIRTUAL TABLE words USING fts5(content)",
+        "INSERT INTO words VALUES ('kept :KEY')",
+    )
+
+    rebuild.rebuild_bare(
+        guest, STATE_DATABASE, login_rules({}, free=False, source_tool_names=frozenset()), SecretCopies([KEY])
+    )
+
+    names = "SELECT name FROM sqlite_master WHERE name IN ('computed', 'shown', 'by_content', 'numbers', 'counted', 'words')"
+    # OpenClaw makes its own indexes again, but does not start on an agent's database without its triggers.
+    assert sorted(rows(database, names)) == [("counted",), ("numbers",), ("words",)]
+    assert rows(database, "SELECT * FROM numbers") == [(1,), (2,)]
+    assert rows(database, "SELECT content FROM words WHERE words MATCH 'kept'") == [(f"kept {MARKER}",)]
+    assert rows(database, "SELECT content FROM words WHERE words MATCH 'yycompanykey0123456789abcdef'") == []
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+    assert rows(database, "SELECT * FROM config_machine_state") == [("update.checkState", "kept", 1)]
