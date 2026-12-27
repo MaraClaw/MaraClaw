@@ -1,5 +1,7 @@
 """The engine's folders in an agent's own folder come back when a guest left a link or a file in their place."""
 
+import ctypes
+import errno
 import os
 from pathlib import Path
 
@@ -300,3 +302,110 @@ def test_a_folder_the_engine_has_no_rights_on_is_moved_back_too(mine: Path, clos
     assert put_back_guest_folders(mine, container_kept=True) == []
 
     assert contents(mine) == {"state/note": "history"}
+
+
+def test_a_link_that_the_host_fails_to_read_counts_as_one_that_leads_out(mine: Path, monkeypatch: pytest.MonkeyPatch):
+    """Nobody knows then what only the container has."""
+    link(mine, "state", "/home/node/somewhere")
+    fault = errno.EMFILE
+
+    def fails(*_: object, **__: object) -> str:
+        raise OSError(fault, os.strerror(fault))
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "readlink", fails)
+        assert [str(path) for path in put_back_guest_folders(mine, container_kept=True)] == ["state"]
+        assert put_back_guest_folders(mine) == []
+
+    assert (mine / "state").is_symlink()
+
+
+def test_a_full_disk_leaves_the_link_to_a_folder_that_cannot_be_moved_back(mine: Path, monkeypatch: pytest.MonkeyPatch):
+    """Without the link nothing leads to the folder any more."""
+    (mine / "elsewhere").mkdir()
+    link(mine, "state", "elsewhere")
+
+    def swap(*_: object) -> int:
+        ctypes.set_errno(errno.ENOSPC)
+        return -1
+
+    def full(*_: object, **__: object) -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with monkeypatch.context() as broken:
+        broken.setattr(guest_folders, "_swap", swap)
+        broken.setattr(os, "rename", full)
+        broken.setattr(os, "symlink", full)
+        assert [str(path) for path in put_back_guest_folders(mine, container_kept=True)] == ["state"]
+
+    assert (mine / "state").readlink() == Path("elsewhere")
+
+
+@pytest.mark.parametrize("container_kept", [True, False])
+@pytest.mark.parametrize("hidden", ["main", "state"])
+def test_no_folder_is_moved_while_the_host_hides_a_link_that_can_lead_through_it(
+    mine: Path, monkeypatch: pytest.MonkeyPatch, hidden: str, container_kept: bool
+):
+    """A link in that folder counts from where it is, and one from elsewhere leads there."""
+    (mine / "a/b/ag/st").mkdir(parents=True)
+    _ = (mine / "a/b/ag/st/note").write_text("mine")
+    link(mine, "a/b/ag/main", "../../../../m")
+    link(mine, "agents", "a/b/ag")
+    link(mine, "state", "a/b/ag/st")
+    before, readlink, faults = contents(mine), os.readlink, [OSError(errno.EIO, os.strerror(errno.EIO))]
+
+    def fails_once(path: str, *, dir_fd: int | None = None) -> str:
+        if path == hidden and faults:
+            raise faults.pop()
+        return readlink(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "readlink", fails_once)
+        _ = put_back_guest_folders(mine, container_kept=container_kept)
+    assert contents(mine) == before
+    _ = put_back_guest_folders(mine, container_kept=container_kept)
+
+    outside = {"agents/main": "/home/node/m"} if container_kept else {}
+    assert contents(mine) == {"state/note": "mine"} | outside
+
+
+def test_no_folder_is_moved_after_one_that_the_host_failed_to_move(mine: Path, monkeypatch: pytest.MonkeyPatch):
+    """Both links can lead to the same folder, which belongs to the first of them."""
+    (mine / "x/m/agent").mkdir(parents=True)
+    _ = (mine / "x/m/agent/note").write_text("mine")
+    link(mine, "agents/main", "../x/m")
+    link(mine, "state", "x/m/agent")
+    before, swap, faults = contents(mine), guest_folders._swap, [errno.EIO]
+
+    def fails_once(*given: object) -> int:
+        if faults:
+            ctypes.set_errno(faults.pop())
+            return -1
+        return int(swap(*given))
+
+    monkeypatch.setattr(guest_folders, "_swap", fails_once)
+
+    _ = put_back_guest_folders(mine, container_kept=True)
+    assert contents(mine) == before
+    _ = put_back_guest_folders(mine, container_kept=True)
+
+    assert contents(mine) == {"agents/main/agent/note": "mine"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root needs no rights")
+def test_a_fault_of_the_host_at_the_agents_folder_itself_is_raised_while_the_container_is_kept(
+    mine: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The guest took the rights on it away, so the engine sees nothing in it, and the container would go."""
+    link(mine, "state", "/home/node/somewhere")
+    mine.chmod(0)
+
+    def fails(*_: object, **__: object) -> None:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "chmod", fails)
+        with pytest.raises(OSError):
+            _ = put_back_guest_folders(mine, container_kept=True)
+
+    assert [str(path) for path in put_back_guest_folders(mine, container_kept=True)] == ["state"]

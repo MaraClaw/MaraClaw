@@ -271,6 +271,9 @@ def _put_back(agent_dir: Path, path: PurePosixPath, ways: _Ways, *, container_ke
         # Behind a second link there is a folder that the guest has a use for there. It is only moved where it would be
         # copied otherwise.
         if link is not None and way.folder is not None and (container_kept or follow(agent_dir, path).links == 1):
+            for other in ways.values():
+                if isinstance(other, OSError) and not unsettled(other):  # what belongs there may be in this folder
+                    raise other
             if container_kept and not _stays(way.folder):
                 _lead_straight(agent_dir, path, way.folder, ways)
             if _move_back(agent_dir, parent, path, link, way.folder):
@@ -296,22 +299,31 @@ def _put_back(agent_dir: Path, path: PurePosixPath, ways: _Ways, *, container_ke
     return True
 
 
-def put_back_guest_folders(agent_dir: Path, *, container_kept: bool = False) -> list[PurePosixPath]:
+def put_back_guest_folders(
+    agent_dir: Path, *, container_kept: bool = False, raises: bool = False
+) -> list[PurePosixPath]:
     """Clear the way to every folder of `OWN_FOLDERS`; only while no container runs on ``agent_dir``.
 
     A folder the guest moved elsewhere in its own folder is moved back. Any other link is removed, but one that leads
     out only with the container it was made in: what it leads to can be in that container. While that one is kept
     (``container_kept``) those links stay and are returned, for `put_back_with_container` to copy the folders back, also
-    when only a second link leads out. A file is moved aside. A folder that cannot be cleared is logged and stays as it
-    is, and the caller goes on without it as it does for one that is missing. The engine gets the rights back that the
-    guest took from it on these folders, on the config and on the databases.
+    when only a second link leads out, or a fault of the host hides where one leads. A file is moved aside. A folder that
+    cannot be cleared is logged and stays as it is, and the caller goes on without it as it does for one that is missing.
+    After a fault of the host no other folder is moved either: what one of them would take along can belong to the one
+    that failed. When ``raises``, that fault is raised at the end: a folder that was copied before is not tried again, and
+    what is below one that could not be cleared is not answered. The engine gets the rights back that the guest took from
+    it on these folders, on the config and on the databases.
     """
     left: set[PurePosixPath] = set()
     links: list[PurePosixPath] = []
-    with suppress(OSError):
+    fault: OSError | None = None
+    try:
         _regain(agent_dir, agent_dir.lstat(), 0o700)
+    except OSError as exc:
+        if container_kept and not unsettled(exc):  # without these rights nothing below says that a folder is away
+            raise
     ways = _ways(agent_dir)  # before one of them changes what another leads through
-    for path in ways:
+    for path, way in list(ways.items()):
         if path.parent in left:
             left.add(path)
             continue
@@ -325,8 +337,14 @@ def put_back_guest_folders(agent_dir: Path, *, container_kept: bool = False) -> 
             logger.warning(
                 "[GuestFolders] could not clear {} of guest {}: {}", path, agent_dir.name, type(exc).__name__
             )
+            if not unsettled(exc):
+                ways[path] = fault = exc
+            if container_kept and (not unsettled(exc) or (isinstance(way, Way) and way.outside is not None)):
+                links.append(path)
         left.add(path)
     for path in map(PurePosixPath, _OWN_FILES):
         with suppress(OSError):  # not there, or in a folder that stays as it is
             _regain_file(agent_dir, path)
+    if raises and fault is not None:
+        raise fault
     return links
