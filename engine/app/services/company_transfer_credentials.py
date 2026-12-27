@@ -31,6 +31,7 @@ from app.services.storage_runtime.channel_files import guest_file_blocked, write
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
+_UNFINISHED: Final = ".maraclaw-credential-scrub"
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -164,6 +165,11 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         raise OSError("Credential cleanup refuses symlinked agent storage")
     # The guest is gone, so nothing it left in the way may keep the engine from the logins it has to remove.
     put_back_guest_folders(agent_dir)
+    # An attempt that did not come to its end may have deleted a login whose bytes are still in the free pages of the
+    # agent's database, and nobody knows that one any more. So this one writes them all over.
+    again = os.path.lexists(agent_dir / _UNFINISHED)
+    if not again and agent_dir.is_dir():
+        _ = write_guest_file(agent_dir, _UNFINISHED, b"")
     for relative in ("openclaw.json", *(f"{name}{suffix}" for name in _DATABASES for suffix in ("", *SIDECARS))):
         if guest_file_blocked(agent_dir, relative):
             remove_artifact(agent_dir, relative)
@@ -198,7 +204,7 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     rules = login_rules(previous, free=free, source_tool_names=source_tool_names)
     agent_database, state_database = _DATABASES
-    _clean(agent_dir, agent_database, rules, vacuum=False)
+    _clean(agent_dir, agent_database, rules, vacuum=again)
     _clean(agent_dir, state_database, rules, vacuum=True)
     if free:
         remove_artifact(agent_dir, "openclaw.json")
@@ -217,3 +223,4 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
             previous["mcp"] = {**mcp, "servers": servers}
         # In one step: on a full disk, a write into the file itself would leave the user with the start of it.
         _ = write_guest_file(agent_dir, "openclaw.json", dumps(previous).encode())
+    remove_artifact(agent_dir, _UNFINISHED)

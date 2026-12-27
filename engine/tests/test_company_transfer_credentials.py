@@ -7,12 +7,14 @@ import threading
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
 from pydantic import TypeAdapter
 
 from app.services import company_transfer_credentials as credentials
+from app.services.storage_runtime.guest_sqlite import _Connection
 from guest_config_fakes import store_profiles
 
 
@@ -526,6 +528,17 @@ def ask(database: Path, query: str, table: str = "") -> list[tuple[object, ...]]
         return ROWS.validate_python(db.execute(query.replace("TABLE", table)).fetchall())
 
 
+def left_in(root: Path, *secrets: str) -> list[tuple[str, int]]:
+    """The files that still hold one of ``secrets``, which it names by its place only."""
+    files = [path for path in root.rglob("*") if path.is_file()]
+    return [
+        (path.name, place)
+        for path in files
+        for place, secret in enumerate(secrets)
+        if secret.encode().lower() in path.read_bytes().lower()
+    ]
+
+
 def mcp_key(name: str, url: str, requester: str = "") -> str:
     """OpenClaw's key for the login at an MCP server, whose name it writes in its own way."""
     return f"{name.replace(' ', '-')}-{sha256(f'{name}\0{url}'.encode()).hexdigest()[:16]}{requester}"
@@ -653,3 +666,41 @@ def test_a_config_that_finds_no_room_on_the_disk_stays_whole(guest: Path) -> Non
     assert (guest / "openclaw.json").read_text(encoding="utf-8") == config
     credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
     assert json.loads((guest / "openclaw.json").read_text(encoding="utf-8")) == {"notes": "x" * 100_000}
+
+
+def busy_at(monkeypatch: pytest.MonkeyPatch, start: str, times: int) -> None:
+    """Have the ``times``-th statement that starts with ``start`` fail, as one does while someone has the database."""
+    left, execute = [times], _Connection.execute
+
+    def failing(self: _Connection, sql: str, *parameters: Any) -> sqlite3.Cursor:
+        if sql.startswith(start):
+            left[0] -= 1
+            if left[0] == 0:
+                busy = sqlite3.OperationalError("database is locked")
+                busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise busy
+        return execute(self, sql, *parameters)
+
+    monkeypatch.setattr(_Connection, "execute", failing)
+
+
+@pytest.mark.parametrize("rights", [0o000, 0o500])
+def test_a_folder_without_rights_does_not_hide_that_an_attempt_failed(guest: Path, rights: int) -> None:
+    # Given a login that an attempt deleted before it failed, so that only the free pages have it, and a guest folder
+    # that the engine may not enter or change.
+    database = guest / DATABASES["agent"]
+    store = json.dumps({"profiles": {"xai:default": {"access": KEY}}})
+    run(
+        database,
+        "CREATE TABLE auth_profile_store(store_key TEXT PRIMARY KEY, store_json TEXT)",
+        ("INSERT INTO auth_profile_store VALUES ('primary', ?)", (store,)),
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        busy_at(patch, "VACUUM", 1)
+        with pytest.raises(sqlite3.OperationalError):
+            credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    guest.chmod(rights)
+    # When the next one runs.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset())
+    # Then the login is gone from the free pages too.
+    assert left_in(guest, KEY) == []
