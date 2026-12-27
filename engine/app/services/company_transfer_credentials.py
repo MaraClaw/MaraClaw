@@ -5,33 +5,58 @@ import stat
 from collections.abc import Generator, Set as AbstractSet
 from contextlib import contextmanager
 from functools import partial
+from itertools import batched
 from json import dumps
 from pathlib import Path
 from tempfile import gettempdir
 from time import monotonic
 from typing import Final
 
+from pydantic import TypeAdapter
+
 from app.config import get_settings
 from app.core.json_types import json_loads_object, json_object_from
+from app.core.logging import logger
 from app.services import host_disk_headroom
 from app.services.gogcli_runtime import gogcli_secret_file
 from app.services.guest_database_rebuild import (
+    ARCHIVE_CHUNKS,
+    CHUNKED_ARCHIVES,
     UNREADABLE,
+    FullTextIndex,
+    fold,
     has_login,
+    plain_columns,
     quoted_sql,
     rebuild_without_logins,
+    renew_chunked_archives,
+    schema_entries,
     seconds_for,
+    split_schema,
     stored_bytes,
+    tell_secrets,
 )
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_resource_config import set_unreadable_config_aside
-from app.services.guest_secret_copies import NO_SECRETS, LoginRules, SecretCopies, login_rules
+from app.services.guest_secret_copies import (
+    ARCHIVE,
+    NO_SECRETS,
+    OF_AN_ARCHIVE,
+    READ_AGAIN,
+    SHORTEST_SECRET,
+    LoginRules,
+    SecretCopies,
+    login_rules,
+)
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
-from app.services.storage_runtime.channel_files import guest_file_blocked, write_guest_file
+from app.services.storage_runtime.channel_files import guest_file_blocked, open_guest_file, write_guest_file
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
 _UNFINISHED: Final = ".maraclaw-credential-scrub"
+_MOST_ARGUMENTS: Final = 100  # SQLite takes 127 for a function
+_READ_CHUNK: Final = 1024 * 1024
+_answers: Final = TypeAdapter(list[tuple[str]])
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -87,10 +112,10 @@ def _writing_only(db: sqlite3.Connection, *tables: str) -> Generator[None]:
 
 
 def _too_much(end: float) -> bool:
-    """The progress handler of a VACUUM: True, which interrupts it, after ``end`` or when the disk runs full.
+    """A progress handler: True, which interrupts the statement, after ``end`` or when the disk runs full.
 
-    It copies a row as often as a page leads to it, which a guest can have go on for days (see `GuestDatabase.connect`).
-    The rebuild takes each row once.
+    A VACUUM copies a row as often as a page leads to it, and a search of a table finds it as often, which a guest can
+    have go on for days (see `GuestDatabase.connect`). The rebuild takes each row once.
     """
     free = host_disk_headroom.disk_usage(Path(gettempdir())).free
     return monotonic() >= end or free < get_settings().HOST_DISK_HEADROOM_BYTES
@@ -99,6 +124,29 @@ def _too_much(end: float) -> bool:
 def _give_time(db: sqlite3.Connection, database: GuestDatabase) -> None:
     """Let what comes next take as long as a rebuild of the database may, and no longer."""
     db.set_progress_handler(partial(_too_much, monotonic() + seconds_for(stored_bytes(database))), 20)
+
+
+def _is_in_files(agent_dir: Path, relative: str, copies: SecretCopies, *, traces: bool) -> bool:
+    """Whether a secret, or with ``traces`` a part of one, is anywhere in the bytes of a database and its sidecars.
+
+    True as well when the time is up before they are read: the guest can have a file of any length. Never while a
+    connection is open, since closing a file drops SQLite's locks on it.
+    """
+    if not copies:
+        return False
+    found = copies.traced if traces else copies.seen
+    for suffix in ("", *SIDECARS):
+        try:
+            with open_guest_file(agent_dir, f"{relative}{suffix}") as (fd, stamp):
+                end = monotonic() + seconds_for(min(stamp.size, os.fstat(fd).st_blocks * 512))
+                before = b""
+                while chunk := os.read(fd, _READ_CHUNK):
+                    if found(before + chunk) or monotonic() >= end:
+                        return True
+                    before = (before + chunk)[-READ_AGAIN:]
+        except FileNotFoundError:
+            continue
+    return False
 
 
 def _delete_logins(db: sqlite3.Connection, rules: LoginRules) -> list[str]:
@@ -129,9 +177,102 @@ def _delete_logins(db: sqlite3.Connection, rules: LoginRules) -> list[str]:
     return kept
 
 
+def _replace_in_table(db: sqlite3.Connection, table: str, copies: SecretCopies) -> tuple[int, int]:
+    """Put the marker in place of each secret in a table, and say how many rows it changed, and how many are gone.
+
+    Those have a compressed text that is too long to look through. Two rows that are the same without their secrets,
+    where the table allows only one, become one.
+    """
+    seen = unknown = 0
+
+    def is_held(*values: bytes | None) -> bool | None:
+        nonlocal seen, unknown
+        held = copies.held(*values)
+        seen += held is True
+        unknown += held is None
+        return held
+
+    db.create_function("maraclaw_held", -1, is_held)
+    columns = plain_columns(db, table)
+    if not columns:
+        raise sqlite3.DatabaseError("the schema has a table that SQLite does not know")
+    # As bytes, since a text of the guest need not be one that Python can decode, and has to stay as it is.
+    values = [
+        f"CASE WHEN typeof({name}) IN ('text', 'blob') AND octet_length({name}) >= {SHORTEST_SECRET}"
+        f" THEN CAST({name} AS BLOB) END"
+        for name in map(_quoted, columns)
+    ]
+    found = " OR ".join(f"maraclaw_held({', '.join(some)})" for some in batched(values, _MOST_ARGUMENTS, strict=False))
+    archive = next((column for column in columns if fold(column) == ARCHIVE), None)
+    clean = ", ".join(_without_copies(column, archive) for column in columns)
+    with _writing_only(db, table):
+        change = quoted_sql(t"UPDATE OR REPLACE main.{table} NOT INDEXED SET ")
+        changed = db.execute(f"{change}{clean} WHERE {found}").rowcount
+        missed, gone = seen > changed, 0
+        if endless := unknown:
+            delete = quoted_sql(t"DELETE FROM main.{table} NOT INDEXED ")
+            gone = db.execute(f"{delete} WHERE ({found}) IS NULL").rowcount
+            missed |= endless > gone
+    if missed:
+        # SQLite reads all rows first, and then looks for each by its key, which can miss one in the wrong place.
+        raise sqlite3.DatabaseError("a row with a secret was not found again")
+    return changed, gone
+
+
+def _without_copies(column: str, archive: str | None) -> str:
+    """The part of an UPDATE that takes the secrets out of a column, which can say something of the ``archive`` beside it."""
+    name = _quoted(column)
+    if archive is not None and fold(column) in OF_AN_ARCHIVE:
+        return f"{name} = maraclaw_renewed('{fold(column)}', {name}, {_quoted(archive)})"
+    return (
+        f"{name} = CASE typeof({name}) WHEN 'text' THEN CAST(maraclaw_clean(CAST({name} AS BLOB)) AS TEXT)"
+        f" WHEN 'blob' THEN maraclaw_clean({name}) ELSE {name} END"
+    )
+
+
+def _quoted(name: str) -> str:
+    return quoted_sql(t"{name}")
+
+
+def _replace_copies(db: sqlite3.Connection, copies: SecretCopies) -> tuple[int, int]:
+    """Put the marker in place of each secret in every table, and take its words out of the full-text indexes.
+
+    Answers how many of those have no words left, since nobody could make them anew, and how many rows are gone.
+    """
+    entries = [entry for _, entry in schema_entries(db)]
+    if any(copies.without_company(sql) != sql for *_, sql in entries):
+        raise sqlite3.DatabaseError("a secret is in the schema")
+    tell_secrets(db, copies)
+    tables, virtual, _ = split_schema(entries)
+    indexes = FullTextIndex.among(virtual)
+    words = {fold(part) for index in indexes for part in index.parts}
+    counts = {fold(name): _replace_in_table(db, name, copies) for name, _ in tables if fold(name) not in words}
+    changed = {name for name, count in counts.items() if any(count)}
+    if ARCHIVE_CHUNKS in changed:
+        with _writing_only(db, CHUNKED_ARCHIVES):
+            renew_chunked_archives(db)
+    emptied = 0
+    for index in indexes:
+        if index.is_outdated(db, changed):
+            with _writing_only(db, index.name, index.content, *index.parts):
+                emptied += not index.renew(db)
+    return emptied, sum(gone for _, gone in counts.values())
+
+
+def _has_damaged_pages(db: sqlite3.Connection) -> bool:
+    """Whether a change can cost more than it says: with a page in two rows, one of them is the end of the other.
+
+    What else SQLite finds, such as a word that is missing in an index, does no harm to a row.
+    """
+    answers = _answers.validate_python(db.execute("PRAGMA main.quick_check(1)").fetchall())
+    return any(answer.startswith("*** in database") for (answer,) in answers)
+
+
 def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopies, *, vacuum: bool) -> None:
-    """Take the logins out of a database, or have it written anew without them and without ``copies`` of a secret."""
+    """Take the logins and the copies of a secret out of a database, or have it written anew without them."""
     try:
+        # What OpenClaw deleted or replaced is still in the free pages, and only a VACUUM takes it from there.
+        vacuum = vacuum or _is_in_files(agent_dir, relative, copies, traces=True)
         with (
             open_guest_database(agent_dir, relative) as database,
             database.connect(writable=True, timeout=5, tables=None) as db,
@@ -139,8 +280,29 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
             # They are the guest's, and could refuse, or change other rows.
             _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
             _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, False)
+            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)  # it guards the tables of a full-text index
+            _ = db.execute("PRAGMA ignore_check_constraints=ON")
+            if db.execute("PRAGMA encoding").fetchall() != [("UTF-8",)]:
+                raise sqlite3.DatabaseError("the texts are not in UTF-8")
+            _give_time(db, database)
+            if _has_damaged_pages(db):
+                raise sqlite3.DatabaseError("the pages are damaged")
             with db:
                 kept = _delete_logins(db, rules)
+                emptied, gone = _replace_copies(db, copies) if copies else (0, 0)
+            # Before what can fail, and have the database written anew from what is left.
+            if emptied:
+                logger.warning(
+                    "[CompanyTransfer] emptied {} search indexes in {} of guest {}", emptied, relative, agent_dir.name
+                )
+            if gone:
+                logger.warning(
+                    "[CompanyTransfer] removed {} rows with a compressed text that is too long to look through from {}"
+                    " of guest {}",
+                    gone,
+                    relative,
+                    agent_dir.name,
+                )
             _give_time(db, database)
             if vacuum or db.total_changes:
                 for table in kept:
@@ -152,6 +314,9 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
             if has_login(db, rules):
                 # In a damaged page a row can be where SQLite does not look for it after it has deleted another one.
                 raise sqlite3.DatabaseError("a login is left")
+        if _is_in_files(agent_dir, relative, copies, traces=False):
+            # The guest can hide a table or a row from SQLite, but not from the one that reads the file.
+            raise sqlite3.DatabaseError("a copy of a secret is left")
     except FileNotFoundError:
         # What a database the guest removed has left beside it can still hold a login.
         for suffix in SIDECARS:
@@ -165,7 +330,7 @@ def scrub_credentials(
 ) -> None:
     """Take the logins of the company that an agent leaves out of its files, and with ``free`` the user's own as well.
 
-    ``source_secrets`` are the company's keys. A copy of one in a database that is written anew is replaced.
+    ``source_secrets`` are the company's keys. A copy of one in the agent's databases is replaced.
     """
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")

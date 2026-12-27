@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable
 from compression import zstd
 from contextlib import closing
 from functools import partial
+from hashlib import sha256
 from itertools import chain, count, repeat
 from pathlib import Path
 from random import Random
@@ -40,6 +41,7 @@ from im_token_cache_fakes import captured_app_log
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 LOGIN = "zzloginmarker0123456789"  # one word, as a full-text index keeps it
 KEY = "sk-Yycompanykey0123456789abcdef"
+WORDS = "yycompanykey0123456789abcdef"
 OPAQUE = '{"a": "short"}'  # a login in which nothing looks like a secret, so that only its key tells what it is
 ROWS = TypeAdapter(list[tuple[object, ...]])
 MESSAGES = [(n, f"message {n:05d} " + "x" * 200) for n in range(1, 3001)]
@@ -96,13 +98,14 @@ def rows(database: Path, query: str) -> list[tuple[object, ...]]:
 
 
 def break_page(database: Path, content: str) -> bytes:
-    """Overwrite the page that holds ``content``, and answer what was on it."""
+    """Overwrite the page that holds ``content``, and answer its kind and the rows that were on it."""
     raw = bytearray(database.read_bytes())
     start = raw.index(content.encode()) // 4096 * 4096
     page = bytes(raw[start : start + 4096])
     raw[start : start + 4096] = b"\xff" * 4096
     database.write_bytes(raw)
-    return page
+    # Before the first row can be the bytes of others, which SQLite has moved to the next page.
+    return page[:1] + page[int.from_bytes(page[5:7]) :]
 
 
 def test_a_damaged_page_costs_only_the_rows_on_it(guest: Path) -> None:
@@ -733,6 +736,52 @@ def plant(database: Path, *statements: str, **texts: str) -> None:
     change(database, *(re.sub(r":([A-Z]+)", lambda name: names[name[1]], statement) for statement in statements))
 
 
+def scrub_copies(root: Path) -> None:
+    """Scrub with a key of the company, and look for it, for the login and for the words of both in every file."""
+    credentials.scrub_credentials(
+        root, free=False, source_tool_names=frozenset({"pool"}), source_secrets=SecretCopies([KEY])
+    )
+    files = {path.name: path.read_bytes().lower() for path in root.rglob("*") if path.is_file()}
+    assert [name for name, raw in files.items() if LOGIN.encode() in raw or WORDS.encode() in raw] == []
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+@pytest.mark.parametrize(
+    "using",
+    [
+        "fts5(content, content='nowhere')",
+        "fts5(content, content='')",
+        "fts5(content, content='seen')",
+        "fts5(content, tokenize='guests_own')",
+    ],
+)
+def test_an_index_that_cannot_be_made_anew_keeps_no_words(guest: Path, using: str, damaged: bool) -> None:
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "CREATE VIEW seen AS SELECT id AS rowid, content FROM messages",
+        "CREATE VIRTUAL TABLE lost USING fts5(content, content='')",
+        "INSERT INTO lost(rowid, content) VALUES (1, ':KEY'), (2, 'an armadillo')",
+    )
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+        _ = db.execute("PRAGMA writable_schema=ON")
+        entry = ("CREATE VIRTUAL TABLE lost USING " + using,)
+        _ = db.execute("UPDATE sqlite_master SET sql = ? WHERE name = 'lost'", entry)
+    if damaged:
+        break_schema(database)
+
+    with captured_app_log() as log:
+        scrub_copies(guest)
+
+    (warning,) = log
+    rebuilt = damaged or "guests_own" in using  # SQLite cannot check a database with an index that it cannot open
+    assert ("1 of 1 virtual tables" if rebuilt else "emptied 1 search indexes") in warning
+    with closing(sqlite3.connect(database)) as db:  # whose own check of all tables needs the module of each
+        assert db.execute("SELECT * FROM messages").fetchall() == MESSAGES
+        assert db.execute("SELECT sql FROM sqlite_master WHERE name = 'lost'").fetchall() == [entry]
+
+
 def compressed(text: str) -> bytes:
     """A text as OpenClaw 2026.12.21 keeps a long event or an old session."""
     parameters = zstd.CompressionParameter
@@ -754,6 +803,315 @@ def hidden(text: str) -> str:
 
 def event(content: str) -> str:
     return json.dumps({"type": "message", "message": {"role": "toolResult", "content": content}})
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_compressed_event_loses_a_key_and_can_still_be_read(guest: Path, damaged: bool) -> None:
+    database, some = guest / STATE_DATABASE, Random(1)
+    log = "tick 200\n" * 20_000  # with so little to keep of it, zstd leaves a new word as it is
+    prose = " ".join(some.choices(["an", "armadillo", "walks", "over", "the", "old", "wall", "at", "night"], k=900))
+    texts = [event(f"{log}{KEY}\n{log}"), event(f"{prose} {KEY} {prose} {KEY}"), event(prose)]
+    frames = [compressed(text) for text in texts]
+    assert [KEY.encode() in frame for frame in frames] == [True, False, False]  # as one sees in the file
+    none = [frames[2][:-9] + KEY.encode(), frames[2] + KEY.encode()]  # one starts like a frame, one goes on after it
+    change(
+        database,
+        "CREATE TABLE transcript_events(seq INTEGER PRIMARY KEY, event_zstd BLOB, event_utf8_bytes INTEGER) STRICT",
+    )
+    with closing(sqlite3.connect(database)) as db, db:
+        blobs = [*zip(frames, map(len, texts), strict=True), *((blob, 0) for blob in none)]
+        _ = db.executemany("INSERT INTO transcript_events(event_zstd, event_utf8_bytes) VALUES (?, ?)", blobs)
+    before = database.stat().st_ino
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    assert (database.stat().st_ino == before) is not damaged
+    found = rows(database, "SELECT event_zstd, event_utf8_bytes FROM transcript_events ORDER BY seq")
+    assert [text_of(*row) for row in found[:3]] == [*map(hidden, texts[:2]), texts[2]]
+    assert found[2] == blobs[2]
+    assert [blob for blob, _ in found[3:]] == [blob.replace(KEY.encode(), MARKER.encode()) for blob in none]
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_small_blob_with_an_endless_text_stays_as_it_is(guest: Path, damaged: bool) -> None:
+    database = guest / STATE_DATABASE
+    bomb = zstd.compress(bytes(200 * 1024**2))
+    change(database, "CREATE TABLE packed(a)")
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany("INSERT INTO packed VALUES (?)", [(bomb,)] * 20)
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT DISTINCT a FROM packed") == [(bomb,)]
+
+
+def test_a_compressed_copy_in_a_row_that_sqlite_does_not_find_again_goes(guest: Path) -> None:
+    # Given a table in the order of its keys, two of which have changed places. SQLite finds such a row when it reads
+    # all of them, and not when it goes back to change it. The file does not show that the key is still there.
+    database, prose = guest / STATE_DATABASE, " ".join(f"word {n * n}" for n in range(200))
+    texts = [event(f"{n} {prose} {KEY}") for n in range(20)]
+    change(database, "CREATE TABLE packed(name TEXT PRIMARY KEY, event BLOB) WITHOUT ROWID")
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany(
+            "INSERT INTO packed VALUES (?, ?)", [(f"n{n:02}", compressed(t)) for n, t in enumerate(texts)]
+        )
+    raw = bytearray(database.read_bytes())
+    first, last = (raw.index(name + b"\x28\xb5") for name in (b"n01", b"n18"))
+    raw[first : first + 3], raw[last : last + 3] = raw[last : last + 3], raw[first : first + 3]
+    _ = database.write_bytes(raw)
+
+    scrub_copies(guest)
+
+    with closing(sqlite3.connect(database)) as db:
+        found = db.execute("SELECT event FROM packed").fetchall()
+    assert sorted(text_of(blob) for (blob,) in found) == sorted(map(hidden, texts))
+
+
+def test_a_row_that_shares_a_page_with_another_one_stays_as_it_is(guest: Path) -> None:
+    # Given two texts that go on at the same page, as in a damaged database. A change of the one would be the end of the
+    # other, and SQLite says nothing of it.
+    database = guest / STATE_DATABASE
+    texts = [f"{start} {' '.join(map(str, range(1500)))}" for start in (f"one with {KEY}", "another")]
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany("INSERT INTO messages VALUES (?, ?)", [(9001 + n, text) for n, text in enumerate(texts)])
+    raw = bytearray(database.read_bytes())
+    # The number of the next page comes after what is on the page of the row, and starts with a zero.
+    first, second = (raw.index(b"\0", raw.index(text[:20].encode())) for text in texts)
+    raw[first : first + 4] = raw[second : second + 4]
+    _ = database.write_bytes(raw)
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT content FROM messages WHERE id = 9002") == [(texts[1],)]
+    assert rows(database, "SELECT * FROM messages WHERE id < 9000") == MESSAGES
+
+
+def digest(raw: bytes) -> str:
+    return sha256(raw).hexdigest()
+
+
+def cold(*records: str) -> tuple[object, ...]:
+    """What OpenClaw writes down beside a part of an old session: name, hash, first and last event, count, lengths."""
+    blob = compressed("\n".join(records))
+    return f"{digest(blob)}.jsonl.zst", digest(blob), 0, 9, len(records), sum(map(len, records)), len(blob), blob
+
+
+def together(chunks: Iterable[tuple[object, ...]]) -> str:
+    """The hash of a session in parts, which is that of what stands beside each of them."""
+    listed = [[n, *chunk[:-1]] for n, chunk in enumerate(chunks)]
+    return digest(json.dumps(listed, separators=(",", ":")).encode())
+
+
+def length_of(chunks: Iterable[tuple[object, ...]]) -> int:
+    return sum(len(blob) for *_, blob in chunks if isinstance(blob, bytes))
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_an_archive_that_loses_a_key_is_still_the_one_that_openclaw_expects(guest: Path, damaged: bool) -> None:
+    # It compares the hash of an archive, and mostly the length, before it reads it.
+    database = guest / STATE_DATABASE
+    text = "\n".join([event("the start"), event(f"it is {KEY}" * 40)])
+    archives = [("packed", "zstd", compressed(text)), ("plain", "identity", text.encode())]
+    whole, parts = cold(event(KEY)), [cold(event("the start")), cold(event(f"it is {KEY}"), event("the end"))]
+    other = [cold(event("a")), cold(event("b"))]
+    change(
+        database,
+        (
+            "CREATE TABLE session_transcript_archives(session_id TEXT PRIMARY KEY, encoding TEXT, archive_name TEXT,"
+            " archive_sha256 TEXT, archive_blob BLOB) STRICT"
+        ),
+        (
+            "CREATE TABLE session_transcript_cold_archives(session_id TEXT PRIMARY KEY, archive_name TEXT,"
+            " archive_sha256 TEXT, archive_bytes INTEGER, archive_blob BLOB) STRICT"
+        ),
+        (
+            "CREATE TABLE session_transcript_cold_archive_chunks(session_id TEXT, chunk_index INTEGER,"
+            " archive_name TEXT, archive_sha256 TEXT, first_seq INTEGER, last_seq INTEGER, event_count INTEGER,"
+            " raw_bytes INTEGER, archive_bytes INTEGER, archive_blob BLOB, PRIMARY KEY (session_id, chunk_index))"
+            " STRICT, WITHOUT ROWID"
+        ),
+    )
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany(
+            "INSERT INTO session_transcript_archives VALUES (?, ?, ?, ?, ?)",
+            [(name, kind, f"{name}.jsonl", digest(blob), blob) for name, kind, blob in archives],
+        )
+        _ = db.executemany(
+            "INSERT INTO session_transcript_cold_archives VALUES (?, ?, ?, ?, ?)",
+            [
+                ("whole", *whole[:2], *whole[-2:]),
+                *(
+                    (name, f"{together(chunks)}.jsonl.zst", together(chunks), length_of(chunks), b"")
+                    for name, chunks in (("parts", parts), ("other", other))
+                ),
+            ],
+        )
+        _ = db.executemany(
+            "INSERT INTO session_transcript_cold_archive_chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (name, n, *chunk)
+                for name, chunks in (("parts", parts), ("other", other))
+                for n, chunk in enumerate(chunks)
+            ],
+        )
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    packed, plain = rows(database, "SELECT * FROM session_transcript_archives ORDER BY session_id")
+    assert text_of(packed[4]) == hidden(text)
+    assert plain[4] == text.replace(KEY, MARKER).encode()
+    for name, _, title, hashed, blob in (packed, plain):
+        assert isinstance(blob, bytes)
+        assert (title, hashed) == (f"{name}.jsonl", digest(blob))
+    chunks: dict[object, list[tuple[object, ...]]] = {}
+    for name, _, *chunk in rows(database, "SELECT * FROM session_transcript_cold_archive_chunks"):
+        chunks.setdefault(name, []).append(tuple(chunk))
+    assert chunks["other"] == other
+    assert [text_of(chunk[-1]) for chunk in chunks["parts"]] == [
+        event("the start"),
+        "\n".join([event(hidden(f"it is {KEY}")), event("the end")]),
+    ]
+    for old, new in zip([*parts, *other], [*chunks["parts"], *chunks["other"]], strict=True):
+        blob = new[-1]
+        assert isinstance(blob, bytes)
+        assert new == (f"{digest(blob)}.jsonl.zst", digest(blob), *old[2:6], len(blob), blob)
+    found = {name: rest for name, *rest in rows(database, "SELECT * FROM session_transcript_cold_archives")}
+    blob = found["whole"][-1]
+    assert text_of(blob) == event(hidden(KEY))
+    assert isinstance(blob, bytes)
+    assert found["whole"] == [f"{digest(blob)}.jsonl.zst", digest(blob), len(blob), blob]
+    for name in ("parts", "other"):
+        hashed = together(chunks[name])
+        assert found[name] == [f"{hashed}.jsonl.zst", hashed, length_of(chunks[name]), b""]
+
+
+def old_sessions(database: Path, *blobs: bytes) -> None:
+    """A table of archives, each with the hash that OpenClaw compares before it reads one."""
+    change(
+        database,
+        "CREATE TABLE session_transcript_archives(id INTEGER PRIMARY KEY, archive_sha256 TEXT, archive_blob BLOB) STRICT",
+    )
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany(
+            "INSERT INTO session_transcript_archives(archive_sha256, archive_blob) VALUES (?, ?)",
+            [(digest(blob), blob) for blob in blobs],
+        )
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+@pytest.mark.parametrize("shows", [True, False])
+def test_an_archive_with_a_very_long_text_loses_a_key_and_can_still_be_read(
+    guest: Path, shows: bool, damaged: bool
+) -> None:
+    # Given an old session with more text than the engine wants in its memory at once, and a key in it that the packed
+    # bytes show or do not.
+    database, some = guest / STATE_DATABASE, Random(1)
+    prose = " ".join(some.choices(["an", "armadillo", "walks", "over", "the", "old", "wall", "at", "night"], k=900))
+    log = "tick 200\n" * 4_000_000
+    text = f"{log}{KEY}\n{log}" if shows else f"{prose} {KEY} {prose}\n{log}{log}"
+    blob = compressed(text)
+    assert (KEY.encode() in blob) is shows
+    old_sessions(database, blob)
+    before = database.stat().st_ino
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    assert (database.stat().st_ino == before) is not damaged
+    ((_, hashed, clean),) = rows(database, "SELECT * FROM session_transcript_archives")
+    assert isinstance(clean, bytes)
+    assert hashed == digest(clean)
+    assert digest(zstd.decompress(clean)) == digest(hidden(text).encode())  # it would show all of it when they differ
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_text_that_takes_too_long_to_look_through_goes_with_its_row(
+    guest: Path, monkeypatch: pytest.MonkeyPatch, damaged: bool
+) -> None:
+    # Given texts that are longer than the engine looks through, one of them without a key, and one that is as long.
+    monkeypatch.setattr(guest_secret_copies, "_LONGEST_TEXT", 100_000)
+    database = guest / STATE_DATABASE
+    longest = f"{KEY} ".ljust(100_000, "x")
+    blobs = [compressed(text) for text in (longest, longest + "x", "x" * 100_001, "short")]
+    old_sessions(database, *blobs)
+    change(database, "CREATE TABLE pairs(a INTEGER, b BLOB, PRIMARY KEY (a, b)) WITHOUT ROWID")
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany("INSERT INTO pairs VALUES (?, ?)", list(enumerate(blobs)))
+    before = database.stat().st_ino
+    if damaged:
+        break_schema(database)
+
+    with captured_app_log() as log:
+        scrub_copies(guest)
+
+    # Then nobody can say what is in those, so they go, and the log says so.
+    assert (database.stat().st_ino == before) is not damaged
+    kept = rows(database, "SELECT id, archive_blob FROM session_transcript_archives")
+    assert [(n, text_of(blob)) for n, blob in kept] == [(1, hidden(longest)), (4, "short")]
+    assert [(n, text_of(blob)) for n, blob in rows(database, "SELECT * FROM pairs")] == [
+        (0, hidden(longest)),
+        (3, "short"),
+    ]
+    (warning,) = log
+    assert STATE_DATABASE in warning
+    assert "4 rows" in warning
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
+def test_rows_that_went_are_told_when_the_database_is_written_anew_after_that(
+    guest: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a text that is too long, and a database that turns out not to be clean once its row is gone.
+    monkeypatch.setattr(guest_secret_copies, "_LONGEST_TEXT", 1_000)
+    monkeypatch.setattr(credentials, "has_login", lambda *_: True)
+    database = guest / STATE_DATABASE
+    old_sessions(database, compressed("x" * 1_001), compressed("short"))
+    before = database.stat().st_ino
+    with captured_app_log() as log:
+        scrub_copies(guest)
+    assert database.stat().st_ino != before
+    assert any(STATE_DATABASE in line and "removed 1 rows" in line for line in log)
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_an_archive_is_not_unpacked_again_for_all_that_stands_beside_it(
+    guest: Path, monkeypatch: pytest.MonkeyPatch, damaged: bool
+) -> None:
+    database, unpacked = guest / STATE_DATABASE, count()
+    change(
+        database,
+        "CREATE TABLE session_transcript_cold_archives(archive_name TEXT, archive_sha256 TEXT, archive_bytes INTEGER,"
+        " archive_blob BLOB) STRICT",
+    )
+    blob = compressed(event(f"it is {KEY}"))
+    with closing(sqlite3.connect(database)) as db, db:
+        row = (f"{digest(blob)}.jsonl.zst", digest(blob), len(blob), blob)
+        _ = db.execute("INSERT INTO session_transcript_cold_archives VALUES (?, ?, ?, ?)", row)
+    if damaged:
+        break_schema(database)
+    unpacker = zstd.ZstdDecompressor
+
+    def counted() -> zstd.ZstdDecompressor:
+        _ = next(unpacked)
+        return unpacker()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zstd, "ZstdDecompressor", counted)
+        scrub_copies(guest)
+
+    # Then it was unpacked to look for a key, for each of the two times that SQLite came to the row, and to clean it.
+    assert next(unpacked) <= 3
+    ((name, hashed, length, clean),) = rows(database, "SELECT * FROM session_transcript_cold_archives")
+    assert text_of(clean) == event(hidden(f"it is {KEY}"))
+    assert isinstance(clean, bytes)
+    assert (name, hashed, length) == (f"{digest(clean)}.jsonl.zst", digest(clean), len(clean))
 
 
 SECRETS = [
@@ -814,6 +1172,136 @@ def test_a_text_is_not_taken_for_clean_when_there_was_no_memory_to_pack_it(monke
             _ = copies.without(blob)
 
     assert text_of(copies.without(blob)) == event(hidden(KEY))
+
+
+def forged_name(database: Path) -> None:
+    """A table that SQLite knows by another name than its entry has."""
+    plant(database, "CREATE TABLE hidden(a)", "INSERT INTO hidden VALUES (':KEY')")
+    change(database, "UPDATE sqlite_master SET name = 'mine', tbl_name = 'mine' WHERE name = 'hidden'")
+
+
+def forged_index(database: Path) -> None:
+    """A table without a rowid, whose index has all its columns and none of its rows."""
+    plant(
+        database,
+        "CREATE TABLE hidden(id INTEGER PRIMARY KEY, a TEXT) WITHOUT ROWID",
+        "CREATE INDEX by_a ON hidden(a, id)",
+        "INSERT INTO hidden VALUES (1, ':KEY')",
+        "CREATE TABLE other(a TEXT PRIMARY KEY)",
+        "UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE tbl_name = 'other' AND"
+        " type = 'index') WHERE name = 'by_a'",
+    )
+
+
+@pytest.mark.parametrize("hide", [forged_name, forged_index])
+def test_a_copy_that_no_statement_finds_does_not_stay_in_the_file(guest: Path, hide: Callable[[Path], None]) -> None:
+    hide(guest / STATE_DATABASE)
+
+    scrub_copies(guest)
+
+    assert rows(guest / STATE_DATABASE, "SELECT * FROM messages") == MESSAGES
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+@pytest.mark.parametrize("table", ["messages", "own_fts_content"])
+def test_copies_without_end_do_not_keep_the_scrub(
+    guest: Path, monkeypatch: pytest.MonkeyPatch, table: str, damaged: bool
+) -> None:
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "CREATE VIRTUAL TABLE own_fts USING fts5(content)",
+        "UPDATE messages SET content = ':KEY ' || content",
+        "INSERT INTO own_fts(rowid, content) SELECT id, content FROM messages",
+    )
+    repeat_rows(database, table, levels=4)
+    if damaged:
+        break_schema(database)
+    slow(monkeypatch)
+    monkeypatch.setattr("app.services.guest_database_rebuild.monotonic", partial(next, count(step=0.0005)))
+
+    scrub_copies(guest)
+
+    other = "own_fts_content" if table == "messages" else "messages"
+    assert len(rows(database, "SELECT 1 FROM TABLE".replace("TABLE", other))) == len(MESSAGES)
+
+
+@memory_is_limited
+@pytest.mark.parametrize("endless_table", [endless_view, endless_columns])
+def test_a_table_that_takes_all_memory_does_not_hide_a_copy(
+    guest: Path, endless_table: Callable[..., tuple[str, ...]]
+) -> None:
+    database = guest / STATE_DATABASE
+    plant(database, *endless_table("messages_by_day", "content"), "INSERT INTO messages VALUES (9001, ':KEY')")
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT * FROM messages") == [*MESSAGES, (9001, MARKER)]
+
+
+def test_a_secret_in_the_schema_goes_as_well(guest: Path) -> None:
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "CREATE TABLE labelled(a, b DEFAULT ':KEY')",
+        "INSERT INTO labelled VALUES (1, 'kept'), (2, NULL)",
+        "CREATE INDEX some ON labelled(a) WHERE b <> ':KEY'",
+        "CREATE VIEW shown AS SELECT ':KEY'",
+        'CREATE TABLE ":KEY"(a)',
+    )
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT * FROM labelled") == [(1, "kept"), (2, None)]
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_secret_over_two_columns_is_not_in_the_file_either(guest: Path, damaged: bool) -> None:
+    # A damaged row can have it so, and SQLite keeps the columns of a row side by side.
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "CREATE TABLE parts(a, b, c)",
+        "INSERT INTO parts VALUES (1, ':START', ':END'), (2, 'other', NULL), (3, ':KEY', ':END')",
+        START=KEY[:12],
+        END=KEY[12:],
+    )
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT * FROM parts") == [(2, "other", None), (3, MARKER, KEY[12:])]
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+@pytest.mark.parametrize(
+    "hide",
+    [
+        "UPDATE own_fts_docsize SET sz = CAST(':KEY' AS BLOB) WHERE id = 2",
+        "UPDATE own_fts_data SET block = CAST(':KEY' AS BLOB) WHERE id = 1",
+        "INSERT INTO own_fts_config VALUES ('note', ':KEY')",
+        "INSERT INTO sqlite_sequence VALUES (':KEY', 1)",
+    ],
+)
+def test_a_secret_in_a_table_that_sqlite_keeps_for_itself_goes(guest: Path, hide: str, damaged: bool) -> None:
+    database = guest / STATE_DATABASE
+    plant(
+        database,
+        "CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+        "INSERT INTO counted VALUES (7)",
+        "CREATE VIRTUAL TABLE own_fts USING fts5(content)",
+        "INSERT INTO own_fts VALUES ('an armadillo'), ('one more armadillo')",
+    )
+    plant(database, hide)
+    if damaged:
+        break_schema(database)
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT rowid FROM own_fts WHERE own_fts MATCH 'armadillo'") == [(1,), (2,)]
+    assert rows(database, "SELECT * FROM sqlite_sequence") == [("counted", 7)]
 
 
 COMPUTED = "state_key TEXT AS (CASE WHEN note = NOTE THEN 'authProfiles.store' ELSE 'x' END)"

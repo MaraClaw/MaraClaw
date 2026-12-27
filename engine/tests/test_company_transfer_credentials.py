@@ -4,6 +4,7 @@ import resource
 import shutil
 import sqlite3
 import threading
+from compression import zstd
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from app.services import company_transfer_credentials as credentials
+from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.storage_runtime.guest_sqlite import _Connection
 from guest_config_fakes import store_profiles
 
@@ -503,6 +505,8 @@ def test_a_folder_without_rights_does_not_stop_the_scrub(guest: Path, name: str,
 
 
 KEY = "sk-qa-Zzcompanykey0123456789abcdefghij_KLMNOP-qrstuvwxyz"
+WORD = "zzcompanykey0123456789abcdefghij"  # what a full-text index keeps of it
+OTHER_KEY = "xai-Yyotherkey9876543210zyxwvutsrqponm"
 DATABASES = {"agent": "agents/main/agent/openclaw-agent.sqlite", "state": "state/openclaw.sqlite"}
 SOURCE_URL, PERSONAL_URL = "https://pool.example/mcp", "https://mine.example/mcp"
 SOURCE_NAMES = frozenset({"source pool"})
@@ -668,6 +672,152 @@ def test_a_config_that_finds_no_room_on_the_disk_stays_whole(guest: Path) -> Non
     assert json.loads((guest / "openclaw.json").read_text(encoding="utf-8")) == {"notes": "x" * 100_000}
 
 
+SHAPES = {
+    "ordinary": "CREATE TABLE kept(id INTEGER PRIMARY KEY, content, more TEXT UNIQUE)",
+    "strict": "CREATE TABLE kept(id INTEGER PRIMARY KEY, content ANY, more TEXT NOT NULL) STRICT",
+    "without rowid": "CREATE TABLE kept(id INTEGER, content ANY, more TEXT, PRIMARY KEY (more, id)) STRICT, WITHOUT ROWID",
+    "generated": "CREATE TABLE kept(id INTEGER, content, more TEXT, half AS (substr(more, 1, 9)) STORED, whole AS (more))",
+    "refused": "CREATE TABLE kept(id INTEGER, content, more TEXT CHECK (more NOT LIKE '%removed%'))",
+}
+
+
+@pytest.mark.parametrize("kind", DATABASES)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_a_copy_of_a_company_key_is_replaced_in_any_table(guest: Path, shape: str, kind: str) -> None:
+    # Given a key in the middle of a text, of a blob and of bytes that are no text, beside rows without it.
+    database = guest / DATABASES[kind]
+    around = json.dumps({"text": f'the key is "{KEY}", keep it', "more": [KEY]})
+    rows = [
+        (1, None, around),
+        (2, b"\x00\xff" + KEY.encode() + b"\xff\x00", "in a blob"),
+        (3, "", KEY),
+        (4, 1.5, "é \x00 as it was"),
+        (5, b"", KEY[:-1]),
+        (6, 2**60, KEY.upper()),
+    ]
+    run(database, SHAPES[shape], "CREATE INDEX by_more ON kept(more)")
+    run(database, *(("INSERT INTO kept(id, content, more) VALUES (?, ?, ?)", row) for row in rows))
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(
+        guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY, OTHER_KEY])
+    )
+    # Then only the key is gone, and the text around it, JSON too, is as it was.
+    marker = MARKER.encode()
+    assert ask(database, "SELECT id, content, more FROM kept ORDER BY id") == [
+        (1, None, around.replace(KEY, MARKER)),
+        (2, b"\x00\xff" + marker + b"\xff\x00", "in a blob"),
+        (3, "", MARKER),
+        *rows[3:],
+    ]
+    assert json.loads(around.replace(KEY, MARKER))["more"] == [MARKER]
+    assert KEY.encode() not in database.read_bytes()
+
+
+def test_a_text_that_is_no_text_stays_as_it_is_around_a_key(guest: Path) -> None:
+    # Given bytes that SQLite keeps as a text and that are none.
+    database = guest / DATABASES["agent"]
+    run(database, "CREATE TABLE kept(a TEXT)")
+    run(database, ("INSERT INTO kept VALUES (CAST(? AS TEXT))", (b"\xff\xfe " + KEY.encode() + b" \x80",)))
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY]))
+    # Then every other byte is the same, and it is a text still.
+    found = ask(database, "SELECT typeof(a), CAST(a AS BLOB) FROM kept")
+    assert found == [("text", b"\xff\xfe " + MARKER.encode() + b" \x80")]
+
+
+@pytest.mark.parametrize("trigger", [True, False])
+@pytest.mark.parametrize("kind", DATABASES)
+def test_a_full_text_index_forgets_the_words_of_a_key(guest: Path, kind: str, trigger: bool) -> None:
+    # Given the two kinds of index that OpenClaw has: one with its own texts, and one of the texts in another table.
+    database = guest / DATABASES[kind]
+    run(
+        database,
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE VIRTUAL TABLE notes_fts USING fts5(body, content = 'notes', content_rowid = 'id')",
+        "CREATE VIRTUAL TABLE own_fts USING fts5(body, id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2')",
+        *(
+            ["CREATE TRIGGER t AFTER UPDATE ON notes BEGIN DELETE FROM own_fts; END"] if trigger else []
+        ),  # it is the guest's, and must not run
+        ("INSERT INTO notes VALUES (1, ?), (2, 'an armadillo')", (f"an armadillo with {KEY} in it",)),
+        "INSERT INTO notes_fts(rowid, body) SELECT id, body FROM notes",
+        "INSERT INTO own_fts(rowid, body) SELECT id, body FROM notes",
+    )
+    assert left_in(guest, WORD)
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY]))
+    # Then no word of the key is found or left in a file, and the other words lead to their rows.
+    find = "SELECT rowid FROM TABLE WHERE TABLE MATCH 'WORD' ORDER BY rowid"
+    for index in ("notes_fts", "own_fts"):
+        assert ask(database, find.replace("WORD", WORD), index) == []
+        assert ask(database, find.replace("WORD", "armadillo"), index) == [
+            (1,),
+            (2,),
+        ]
+        run(database, "INSERT INTO TABLE(TABLE) VALUES ('integrity-check')".replace("TABLE", index))
+    assert left_in(guest, WORD) == []
+
+
+def test_an_index_forgets_a_key_whose_text_is_gone_already(guest: Path) -> None:
+    # Given an index that still has the words of a text that was deleted, as it has until it merges them.
+    database = guest / DATABASES["agent"]
+    run(
+        database,
+        "CREATE VIRTUAL TABLE own_fts USING fts5(body)",
+        ("INSERT INTO own_fts(rowid, body) VALUES (1, ?), (2, 'an armadillo')", (KEY,)),
+    )
+    run(database, "DELETE FROM own_fts WHERE rowid = 1")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY]))
+    # Then they are gone.
+    assert left_in(guest, WORD) == []
+    assert ask(database, "SELECT rowid FROM own_fts WHERE own_fts MATCH 'armadillo'") == [(2,)]
+
+
+@pytest.mark.parametrize(
+    "index",
+    ["fts5(body, content = '')", "fts5(body, content = 'nowhere')", "fts5(body, content = '', columnsize = 0)"],
+)
+def test_an_index_that_cannot_be_made_anew_is_empty(guest: Path, index: str) -> None:
+    # Given an index whose texts nobody has.
+    database = guest / DATABASES["agent"]
+    run(
+        database,
+        "CREATE TABLE kept(a)",
+        "INSERT INTO kept VALUES ('kept')",
+        f"CREATE VIRTUAL TABLE lost USING {index}",
+        ("INSERT INTO lost(rowid, body) VALUES (1, ?), (2, 'an armadillo')", (KEY,)),
+    )
+    before = database.stat().st_ino
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY]))
+    # Then it has no word left, takes new ones, and the database is not written anew for it.
+    run(database, "INSERT INTO lost(rowid, body) VALUES (3, 'one more armadillo')")
+    assert ask(database, "SELECT rowid FROM lost WHERE lost MATCH 'armadillo'") == [(3,)]
+    assert ask(database, "SELECT a FROM kept") == [("kept",)]
+    assert left_in(guest, WORD) == []
+    assert database.stat().st_ino == before
+
+
+def test_two_keys_in_a_unique_column_do_not_stop_the_scrub(guest: Path) -> None:
+    # Given a column in which no two rows may be the same, as they would be without their keys.
+    database = guest / DATABASES["state"]
+    two = "INSERT INTO TABLE VALUES (?, 1), (?, 2), ('other', 3)"
+    run(
+        database,
+        "CREATE TABLE once(a TEXT PRIMARY KEY, b)",
+        "CREATE TABLE pairs(a TEXT PRIMARY KEY, b) WITHOUT ROWID",
+        *((two.replace("TABLE", table), (KEY, OTHER_KEY)) for table in ("once", "pairs")),
+    )
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(
+        guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY, OTHER_KEY])
+    )
+    # Then one of the two is left, without a key, and every other row.
+    for table in ("once", "pairs"):
+        assert ask(database, "SELECT a FROM TABLE ORDER BY a", table) == [(MARKER,), ("other",)]
+    assert left_in(guest, KEY, OTHER_KEY) == []
+
+
 def busy_at(monkeypatch: pytest.MonkeyPatch, start: str, times: int) -> None:
     """Have the ``times``-th statement that starts with ``start`` fail, as one does while someone has the database."""
     left, execute = [times], _Connection.execute
@@ -682,6 +832,48 @@ def busy_at(monkeypatch: pytest.MonkeyPatch, start: str, times: int) -> None:
         return execute(self, sql, *parameters)
 
     monkeypatch.setattr(_Connection, "execute", failing)
+
+
+@pytest.mark.parametrize("copy", ["", "in a page that is free", "in a page that is not"])
+def test_the_agent_database_is_written_anew_only_for_what_is_in_it(guest: Path, copy: str) -> None:
+    # Given an agent database without a login, in one case with a key in what a delete left of a text.
+    database = guest / DATABASES["agent"]
+    run(
+        database,
+        "CREATE TABLE auth_profile_store(store_key TEXT PRIMARY KEY, store_json TEXT)",
+        "CREATE TABLE messages(id INTEGER PRIMARY KEY, content TEXT)",
+        ("INSERT INTO messages VALUES (1, ?), (2, 'kept')", ("before it " + KEY if copy else "a text",)),
+        *(("INSERT INTO messages VALUES (?, zeroblob(3000))", (n,)) for n in range(3, 10)),
+    )
+    run(database, "DELETE FROM messages WHERE id > 2")
+    run(database, "UPDATE messages SET id = 10 WHERE id = 1" if copy == "in a page that is free" else "SELECT 1")
+    run(database, "DELETE FROM messages WHERE id IN (1, 10)")
+    assert left_in(guest, KEY) == ([(database.name, 0)] if copy else [])
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY]))
+    # Then it is gone with the free pages, and nobody waits for that without one.
+    assert left_in(guest, KEY) == []
+    assert ask(database, "SELECT content FROM messages") == [("kept",)]
+    assert (ask(database, "PRAGMA freelist_count") == [(0,)]) is (copy != "")
+
+
+def test_a_compressed_text_that_was_deleted_goes_with_the_free_pages(guest: Path) -> None:
+    # Given an agent database in which only what a delete left has a key, and only for who unpacks it.
+    database, prose = guest / DATABASES["agent"], " ".join(f"word {n * n}" for n in range(900))
+    frame = zstd.compress(f"{prose} {KEY} {prose}".encode())
+    run(
+        database,
+        "CREATE TABLE messages(id INTEGER PRIMARY KEY, content BLOB)",
+        ("INSERT INTO messages VALUES (1, ?), (2, 'kept')", (frame,)),
+    )
+    run(database, "DELETE FROM messages WHERE id = 1")
+    assert frame[-500:] in database.read_bytes()
+    assert KEY.encode() not in frame
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([KEY]))
+    # Then it is gone, although the engine did not see the key.
+    assert frame[-500:] not in database.read_bytes()
+    assert ask(database, "SELECT content FROM messages") == [("kept",)]
 
 
 @pytest.mark.parametrize("rights", [0o000, 0o500])
