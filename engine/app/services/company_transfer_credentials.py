@@ -13,7 +13,7 @@ from app.config import get_settings
 from app.core.json_types import json_loads_object, json_object_from
 from app.services import host_disk_headroom
 from app.services.gogcli_runtime import gogcli_secret_file
-from app.services.guest_database_rebuild import UNREADABLE, rebuild_without_logins
+from app.services.guest_database_rebuild import UNREADABLE, rebuild_without_logins, seconds_for, stored_bytes
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
@@ -21,7 +21,6 @@ from app.services.storage_runtime.channel_files import guest_file_blocked
 from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
-_SECONDS: Final = 60.0  # for a VACUUM; a database that takes longer is rebuilt, which has a limit of its own
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -78,7 +77,6 @@ def _too_much(end: float) -> bool:
 
 
 def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, vacuum: bool = False) -> None:
-    end = monotonic() + _SECONDS
     try:
         with (
             open_guest_database(agent_dir, relative) as database,
@@ -92,6 +90,7 @@ def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, 
                     _ = db.execute(statement)
                 db.set_authorizer(None)
                 if vacuum:
+                    end = monotonic() + seconds_for(stored_bytes(database))
                     db.set_progress_handler(partial(_too_much, end), 20)
                     # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
                     _ = db.execute("VACUUM")

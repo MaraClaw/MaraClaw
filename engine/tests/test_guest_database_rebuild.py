@@ -495,6 +495,25 @@ def test_a_table_without_end_does_not_keep_the_scrub(
     assert rows(database, "SELECT * FROM messages") == MESSAGES
 
 
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_large_database_gets_the_time_that_its_size_takes(
+    guest: Path, monkeypatch: pytest.MonkeyPatch, damaged: bool
+) -> None:
+    # On a disk so slow that a second goes into every byte.
+    monkeypatch.setattr("app.services.guest_database_rebuild._BYTES_PER_SECOND", 1, raising=False)
+    slow(monkeypatch)
+    monkeypatch.setattr("app.services.guest_database_rebuild.monotonic", partial(next, count(step=10)))
+    database = guest / STATE_DATABASE
+    if damaged:
+        break_schema(database)
+    before = database.stat().st_ino
+
+    scrub(guest)
+
+    assert (database.stat().st_ino == before) is not damaged
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
 @memory_is_limited
 @pytest.mark.parametrize("table", ["config_machine_state", "messages_by_day"])
 @pytest.mark.parametrize("endless_table", [endless_view, endless_columns])

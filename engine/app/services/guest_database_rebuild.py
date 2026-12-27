@@ -23,12 +23,14 @@ from app.config import get_settings
 from app.core.logging import logger
 from app.services import host_disk_headroom
 from app.services.storage_runtime.channel_files import delete_guest_file, open_guest_stage
-from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
+from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
 
 # What SQLite raises for a database it cannot make sense of. Its message can hold a name that is no text, and the schema
 # can have a statement take more memory than there is, which does not pass (see `LIMIT_MEMORY` of the file layer).
 UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError, MemoryError)
-_SECONDS: Final = 60.0  # for one of an agent's two databases; the loop that waits for both has 300 for a pass
+# For one of an agent's two databases, beside what its size takes.
+_SECONDS: Final = 60.0
+_BYTES_PER_SECOND: Final = 10_000_000  # of a slow disk
 _SPARE_BYTES: Final = 64 * 1024 * 1024
 _LONGEST_ROW: Final = 64 * 1024 * 1024
 _LONGEST_SCHEMA: Final = 64 * 1024 * 1024
@@ -61,6 +63,17 @@ _entry: Final = TypeAdapter(tuple[int, str, str, str])
 _columns: Final = TypeAdapter(list[tuple[str, int]])
 _keys: Final = TypeAdapter(list[tuple[str, str, int]])
 _setting: Final = TypeAdapter(tuple[int | str])
+
+
+def stored_bytes(database: GuestDatabase) -> int:
+    """What a database takes on the disk. The guest can have a file of any length whose pages are not there."""
+    files = [info for info in map(database.stat, ("", "-wal")) if info is not None]
+    return sum(min(info.st_size, info.st_blocks * 512) for info in files)
+
+
+def seconds_for(size: int) -> float:
+    """How long writing a database of ``size`` bytes anew may take: longer than an honest one needs, but not for ever."""
+    return _SECONDS + size / _BYTES_PER_SECOND
 
 
 def _code(error: Exception) -> int:
@@ -127,11 +140,11 @@ class _Bounds:
     table and each index gets half of what is left. That is more than an honest one takes, and leaves some for the next.
     """
 
-    def __init__(self, file: Path, most: int) -> None:
+    def __init__(self, file: Path, most: int, seconds: float) -> None:
         self._file = file
         self._most = most
         self._floor = get_settings().HOST_DISK_HEADROOM_BYTES
-        self._end = monotonic() + _SECONDS
+        self._end = monotonic() + seconds
         self._until = self._full = 0.0
 
     def share(self) -> None:
@@ -336,7 +349,7 @@ def _rebuild(
     folder = stack.enter_context(TemporaryDirectory(prefix="maraclaw-guest-database-"))
     file = Path(folder) / "rebuilt.sqlite"
     with closing(sqlite3.connect(file)) as new:
-        lost, tables = _Copy(old, new, _Bounds(file, most)).fill(entries)
+        lost, tables = _Copy(old, new, _Bounds(file, most, seconds_for(size))).fill(entries)
     room.resize(0)
     return file, lost, tables
 
@@ -380,10 +393,7 @@ def rebuild_without_logins(agent_dir: Path, relative: str, error: Exception) -> 
     with ExitStack() as stack:
         with open_guest_database(agent_dir, relative) as database, database.connect() as old:
             entries = _read_schema(old)
-            files = [info for info in map(database.stat, ("", "-wal")) if info is not None]
-            # The guest can have a file of any length whose pages are not on the disk.
-            size = sum(min(info.st_size, info.st_blocks * 512) for info in files)
-            rebuilt = _rebuild(stack, old, entries, size) if entries else None
+            rebuilt = _rebuild(stack, old, entries, stored_bytes(database)) if entries else None
         if rebuilt is None:
             _remove(agent_dir, relative, *SIDECARS, "")
             logger.warning(
