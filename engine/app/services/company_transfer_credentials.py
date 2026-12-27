@@ -59,6 +59,7 @@ from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, o
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
 _UNFINISHED: Final = ".maraclaw-credential-scrub"
+_STAGED: Final = ".mirror-*"  # see `open_guest_stage`
 _LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row; parsed, it takes several times that
 _MOST_ARGUMENTS: Final = 100  # SQLite takes 127 for a function
 _READ_CHUNK: Final = 1024 * 1024
@@ -96,6 +97,12 @@ def remove_artifact(root: Path, relative: str) -> None:
         shutil.rmtree(path)
     else:
         path.unlink(missing_ok=True)
+
+
+def _remove_all(root: Path, *patterns: str) -> None:
+    for pattern in patterns:
+        for path in list(root.glob(pattern)):
+            remove_artifact(root, path.relative_to(root).as_posix())
 
 
 def _in_tables_only(tables: AbstractSet[str], action: int, name: str | None, *_rest: str | None) -> int:
@@ -411,23 +418,19 @@ def scrub_credentials(
         "credentials/oauth.json",
     ):
         remove_artifact(agent_dir, relative)
-    for pattern in (
+    _remove_all(
+        agent_dir,
         "openclaw.json.*",
         ".maraclaw-displaced-*",
         "agents/main/agent/auth-profiles.json.*",
         "credentials/oauth.json.*",
         # The staged copy of a file above or of a database, left by an engine that stopped before it replaced one.
-        ".mirror-*",
-        "agents/main/agent/.mirror-*",
-        "credentials/.mirror-*",
-        "state/.mirror-*",
+        *(f"{folder}/{_STAGED}" for folder in (".", "agents/main/agent", "credentials", "state")),
         "state/openclaw.sqlite.pre-startup-migration-*.bak",
         # The copies OpenClaw makes before it converges a new build still hold the profile rows the live databases
         # lose below.
         *CONVERGENCE_COPIES,
-    ):
-        for path in list(agent_dir.glob(pattern)):
-            remove_artifact(agent_dir, path.relative_to(agent_dir).as_posix())
+    )
     config_path = agent_dir / "openclaw.json"
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     _clean_databases(
