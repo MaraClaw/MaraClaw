@@ -53,10 +53,16 @@ class StorageAccountingUnavailableError(StorageQuotaError):
 
 @final
 class StorageKeyPendingError(StorageQuotaError):
+    """An unresolved change holds the key.
+
+    With ``sent`` it is the caller's own, whose answer was lost, so it may have landed. Without it nothing was sent.
+    """
+
     code: ClassVar[str] = "storage_accounting_pending"
 
-    def __init__(self) -> None:
+    def __init__(self, *, sent: bool = False) -> None:
         super().__init__("An earlier change to this file has not been confirmed yet, so it cannot be changed now.")
+        self.sent: bool = sent
 
 
 @final

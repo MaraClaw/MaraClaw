@@ -82,7 +82,7 @@ async def delete_claimed_batch(storage: S3Connection, agent_id: UUID, targets: S
         refused = list(claim.claimed) if outcome is Outcome.REJECTED else list(turned_away)
         await _record(claim, [], refused)
         if outcome is Outcome.UNKNOWN:
-            raise StorageKeyPendingError from exc
+            raise StorageKeyPendingError(sent=True) from exc
         raise
     relative = {target.object_key: target.relative for target in screened.send}
     verdicts = delete_verdicts(response, relative)

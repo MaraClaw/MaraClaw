@@ -269,7 +269,7 @@ class ManagedS3StorageBackend(S3StorageBackend):
             outcome = failure_outcome(exc)
             await self._finish(reservation, outcome)
             if outcome is Outcome.UNKNOWN:
-                raise StorageKeyPendingError from exc
+                raise StorageKeyPendingError(sent=True) from exc
             raise
 
     async def _create(
