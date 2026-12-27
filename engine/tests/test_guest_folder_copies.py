@@ -1188,6 +1188,28 @@ async def test_a_deep_database_neither_refuses_every_start_nor_is_lost_beside_wh
     assert (names(mine), names(mine.parent)) == (["agents"], ["mine"])
 
 
+def silent(client: DockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str = "/.") -> None:
+    """Have Docker say nothing of what ends so until the time is up, as of a folder of many sockets."""
+    send_instead(client, tmp_path, monkeypatch, b"", ending, hangs=True)
+
+
+async def test_a_folder_that_docker_is_silent_about_keeps_the_next_one_only_until_docker_answers_again(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Its daemon has the container locked until it is done, so its silence says nothing about the next folder."""
+    _ = move_out(container, mine, "agents", {"note": "not sent"})
+    _ = move_out(container, mine, "state", {"openclaw.sqlite": "history"})
+
+    with monkeypatch.context() as locked:
+        silent(client, tmp_path, locked)
+        with pytest.raises(OSError):
+            await remove(client, mine)
+    assert (mine / "state").is_symlink()
+    await remove(client, mine)
+
+    assert tree(mine) == {"state/openclaw.sqlite": "history"}
+
+
 def ask_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Have the fake Docker give its first answer to a question every time: starting it takes most of a try."""
     copy_out, answers = guest_folder_copies._copy_out, dict[str, tuple[bytes, bytes | OSError]]()

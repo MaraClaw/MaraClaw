@@ -79,6 +79,10 @@ class _DoesNotFitError(OSError):
     """A copy is over a limit, or something is in its way. Its text says what, with no name in it that the guest chose."""
 
 
+class _TooSlowError(_DoesNotFitError):
+    """The time was up before Docker had sent all of it."""
+
+
 # What ends the copy of a folder, but for the end of the engine itself.
 _FAILURES: Final = (OSError, tarfile.TarError, ValueError, OverflowError)
 # Raises one of them, or goes on without what it stands for.
@@ -138,12 +142,25 @@ def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reser
         if code == 0 and size:
             return True
         if late.is_set():
-            raise _DoesNotFitError(f"copying it took longer than {_COPY_SECONDS:g} seconds")
+            raise _TooSlowError(f"copying it took longer than {_COPY_SECONDS:g} seconds")
         _ = errors.seek(0)
         said = errors.read(16384).strip()  # more than the longest path that Docker can name in it
         if size == 0 and _NOTHING_THERE.match(said):
             return False
         raise DockerCopyError(f"docker cp failed: {said.decode(errors='replace') or 'it sent nothing'}")
+
+
+def _check_docker(client: DockerClient, container: str, agent_dir: Path) -> None:
+    """Copy a small file of Docker's own out of ``container``. `DockerCopyError` when Docker does not even send that.
+
+    It says nothing of a socket, so a folder with enough of them keeps it silent until the time is up, at every try.
+    After an answer to this its silence is the guest's doing.
+    """
+    with reserve_headroom(agent_dir) as room, TemporaryFile(dir=agent_dir.parent) as answer:
+        try:
+            _ = _copy_out(client, f"{container}:/.dockerenv", answer, room)
+        except _TooSlowError as exc:
+            raise DockerCopyError(f"docker cp did not answer within {_COPY_SECONDS:g} seconds") from exc
 
 
 def _entries(
@@ -402,6 +419,7 @@ async def _bring_back_what_fits(
         return put_back_guest_folders(agent_dir, container_kept=True, copied=copied, raises=True)
 
     try:
+        await run_docker(partial(_check_docker, client, container, agent_dir))
         copy = partial(_copy_folder, client, container, agent_dir, path, name, in_part=True)
         copied = await run_docker(copy)
         return await GUEST_CONFIG_LANE.run(finish)
