@@ -24,6 +24,7 @@ from app.records.agent import AgentRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.services import (
     agent_state_snapshot as snapshots,
+    agent_state_snapshot_archive as archives,
     agent_state_snapshot_tracker as tracking,
     agent_state_snapshot_worker as worker,
 )
@@ -52,6 +53,7 @@ from host_disk_fakes import FLOOR, FakeDisk, fake_disk, full_disk, room_left
 from im_token_cache_fakes import captured_app_log
 from state_snapshot_fakes import (
     ARCHIVE_ROOT,
+    CallsHere,
     Clock,
     MemoryStore,
     ScriptedDocker,
@@ -147,6 +149,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(worker, "agent_dao", agents)
     monkeypatch.setattr(worker, "assert_no_active_run", allowed)
     monkeypatch.setattr(worker, "assert_transfer_ready", allowed)
+    monkeypatch.setattr(archives, "IsolatedCalls", CallsHere)
     disk = fake_disk(monkeypatch, free=FLOOR + ROOM)
     return World(root, agent, store, agents, ScriptedDocker(backup_of()), SnapshotTracker(), disk)
 

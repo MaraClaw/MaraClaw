@@ -8,6 +8,9 @@ A check never reads a short host as a damaged archive. Copying a database out of
 bytes (`host_disk_headroom.reserve_headroom`), whatever the archive's compressed size, and a disk that fills under SQLite
 is `ENOSPC`, not a rejection: the snapshot is kept and the pass is retried. A database lands in a file the check names
 itself, never in one the archive names, so no member name decides which path is written or removed.
+
+SQLite checks the databases in a process of its own. What the guest put in their schema can crash it, or keep it busy
+for days between two looks at the time limit.
 """
 
 import errno
@@ -17,6 +20,7 @@ import sqlite3
 import tarfile
 import time
 import zlib
+from collections.abc import Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -28,6 +32,7 @@ from app.core.json_types import is_any_list, is_str_dict, json_loads_value
 from app.services import agent_state_snapshot as snapshots
 from app.services.agent_state_snapshot import AGENT_DB, GUEST_STATE_DIR
 from app.services.host_disk_headroom import reserve_headroom
+from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.storage_runtime.guest_sqlite import distrust_schema
 from app.services.workspace_mirror_scope import MAX_DEPTH
 
@@ -36,6 +41,7 @@ _PAYLOAD_PARTS = PurePosixPath(ASSET_PAYLOAD).parts
 # Databases are extracted to be checked; this bounds the disk the extraction takes.
 SQLITE_MAX_BYTES: Final = 8 * 1024**3
 CHECK_SECONDS: Final = 120.0
+_HANGS_AFTER_SECONDS: Final = 10.0  # past its deadline, a check that did not end is killed
 _COPY_CHUNK: Final = 1024 * 1024
 _PROGRESS_STEPS = 1000
 _UNREADABLE = (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile)
@@ -130,10 +136,30 @@ def inspect_archive(archive: Path, scratch: Path, max_bytes: int) -> None:
                     agent_db = database
     except _UNREADABLE as exc:
         raise SnapshotRejectedError(f"The archive is unreadable: {type(exc).__name__}") from exc
-    for database in databases:
-        _check_integrity(database.path, deadline, database.label)
-    if agent_db is not None:
-        _check_quiescent(agent_db.path, deadline, agent_db.label)
+    if databases and (reason := _reason_against(databases, agent_db, deadline - time.monotonic())) is not None:
+        raise SnapshotRejectedError(reason)
+
+
+def _reason_against(databases: Sequence[_Database], agent_db: _Database | None, seconds: float) -> str | None:
+    """Why these databases are no snapshot to publish, None when they are."""
+    try:
+        with IsolatedCalls() as calls:
+            return calls.call(max(seconds, 0) + _HANGS_AFTER_SECONDS, _check_databases, databases, agent_db, seconds)
+    except LostCallError as lost:
+        return f"The databases could not be checked: {lost}"
+
+
+def _check_databases(databases: Sequence[_Database], agent_db: _Database | None, seconds: float) -> str | None:
+    """`_reason_against` in its own process, whose pipe takes no `SnapshotRejectedError`."""
+    deadline = time.monotonic() + seconds
+    try:
+        for database in databases:
+            _check_integrity(database.path, deadline, database.label)
+        if agent_db is not None:
+            _check_quiescent(agent_db.path, deadline, agent_db.label)
+    except SnapshotRejectedError as rejected:
+        return str(rejected)
+    return None
 
 
 def expanded_bytes(archive: Path, deadline_seconds: float = CHECK_SECONDS) -> int:
