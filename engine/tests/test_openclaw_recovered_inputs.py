@@ -16,8 +16,8 @@ import pytest
 
 from app.services.openclaw_guest_reads import GuestReadError, TurnRead
 from app.services.openclaw_interrupted_inputs import Interruption
-from app.services.openclaw_recovered_inputs import MAX_RECOVERY_EVENTS, SuccessfulRecovery
-from app.services.openclaw_transcript import MAX_EVENT_BYTES, TranscriptSource
+from app.services.openclaw_recovered_inputs import MAX_RECOVERY_EVENTS, SuccessfulRecovery, read_events
+from app.services.openclaw_transcript import MAX_EVENT_BYTES, TranscriptSource, open_transcript
 from test_openclaw_interrupted_inputs import (
     COMPLETED,
     K_KILLED,
@@ -885,6 +885,25 @@ def test_an_event_without_a_number_does_not_hide_the_recovery(tmp_path: Path) ->
         )
 
         assert read(tmp_path, R_STOPPED.turn()).recovery is not None
+
+
+def test_little_is_kept_of_an_event_whatever_the_guest_put_in_it(tmp_path: Path) -> None:
+    """A thousand of them are kept at once, and one can have two megabytes in any field."""
+    much: list[object] = [[]] * 10_000
+    changed = (
+        R_STOPPED.with_event(13, "message", "__openclaw", "error", value=much)
+        .with_event(13, "message", "openclawDeliveryMirror", value={"kind": much})
+        .with_event(11, "parentId", value="x" * 10_000)
+    )
+    with closing(open_guest(tmp_path)) as db:
+        seed(db, changed)
+        with open_transcript(tmp_path) as source, source.connect() as reader:
+            events = read_events(reader, R_STOPPED.window)
+
+    kept = {event.id for event in events if event is not None}
+    assert R_STOPPED.event(13).id in kept
+    assert R_STOPPED.event(11).id not in kept
+    assert len(repr(events)) < 10_000
 
 
 def test_a_reply_older_than_the_read_window_is_not_settled(tmp_path: Path) -> None:

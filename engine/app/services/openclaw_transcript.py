@@ -20,7 +20,6 @@ from pydantic import (
     ConfigDict,
     FailFast,
     Field,
-    JsonValue,
     StrictBool,
     StrictInt,
     TypeAdapter,
@@ -81,15 +80,15 @@ class _Run(BaseModel):
     run_terminal: StrictBool = Field(default=False, alias="runTerminal")
 
 
+def _is_fallback_notice(kind: object) -> bool:
+    return kind == "model-fallback"
+
+
 class DeliveryMirror(BaseModel):
     """The mark OpenClaw puts on an assistant row that it wrote itself."""
 
-    kind: JsonValue = None
-
-    @property
-    def fallback_notice(self) -> bool:
-        """The row "Model switched from ...", recorded after a fallback model's answer under that answer's run id."""
-        return self.kind == "model-fallback"
+    # The row "Model switched from ...", recorded after a fallback model's answer under that answer's run id.
+    fallback_notice: Annotated[bool, BeforeValidator(_is_fallback_notice)] = Field(default=False, alias="kind")
 
 
 class _Message(BaseModel):
