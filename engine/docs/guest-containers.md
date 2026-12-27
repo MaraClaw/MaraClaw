@@ -131,8 +131,9 @@ subscription row holds a login the guest's store lacks or holds stale, a one-sho
 `openclaw gateway` starts at creation; files left over without such a login are deleted
 and no doctor runs. The canonical store in
 `state/openclaw.sqlite` is OpenClaw-owned; the engine never writes it, except that the
-company transfer's credential scrub deletes its `authProfiles.store` row and vacuums the file,
-and that a login import removes the stale profiles it is about to replace (below).
+company transfer's credential scrub deletes the logins in it (see
+[Databases](#what-a-guest-put-in-the-engines-way)), and that a login import removes the
+stale profiles it is about to replace (below).
 
 **Login import at start.** When a stopped guest resumes (`guest_start.py`, inside
 aggregate admission and before `docker start`), the engine checks, without refreshing a
@@ -306,19 +307,34 @@ agent's directory, and it does not let one block the agent:
 - **Rights.** The guest runs as the engine's user, so it can take the engine's rights on its own
   files away. At the next start, upgrade or company transfer the engine gets them back on the
   folders above, on `openclaw.json` and on both databases.
-- **Databases.** A company transfer has to delete the logins in the agent's two databases. When a
-  database is damaged or altered so that they cannot be deleted, or its pages lead to each other
-  without end, the engine writes it anew with everything that can still be read, except the
-  logins. That may take a minute, and for a large database as much longer as a slow disk needs. It
-  also takes free space of twice the size of the database; without that the cleanup is tried again
-  later. The log names the database, how many of its tables lost rows and how many indexes, views
-  and triggers were left out. A view with the name of a login table always is. One with nothing
-  readable in it is removed. Everywhere else the engine reads only the tables it needs, and runs
-  nothing that the agent wrote into the database: no function, trigger, check or view. It gives up
-  on a database after 30 seconds, or a minute when the agent drew out the step that SQLite is in, and
-  gives SQLite at most 512 MiB of memory for all agents together. A database that takes more, whose
-  tables need such a function to be read, or that has any table or index defined in more than 12 KiB
-  of SQL (OpenClaw's longest has 5), is unreadable to it.
+- **Databases.** A company transfer deletes the logins in the agent's two databases: OpenClaw's own
+  login tables, and the MCP logins except those at servers that stay in `openclaw.json`. The user
+  signs in again at a server that only a plugin declares, or whose address has a variable that only
+  the old container knew. A free transfer deletes all MCP logins and OpenClaw's secret store as
+  well. A transfer also looks for exact copies of the company's keys, and of the secrets it deletes,
+  in every other row, such as a chat in which the agent quoted one, and puts `[removed]` in their
+  place, also in the search index, in the long events that OpenClaw compresses and in its archived
+  sessions. One of more than 1 GiB of text cannot be looked through, so it is removed, and the log
+  says so. Another long word with a digit in the address or the arguments of a removed MCP server
+  counts as a secret too. The engine does not find a key of fewer than 16 characters, one that is
+  encoded, split or cut short, or a copy in another file: the workspace, or the logs in
+  `openclaw-agent.sqlite.trajectories`. So replace a key that an agent may have passed on. When a
+  database is damaged or altered so that this cannot be done, or its pages lead to each other
+  without end, the engine writes it anew with everything that can still be read, except the logins.
+  That may take a minute, and for a large database as much longer as a slow disk needs. It also
+  takes free space of twice the size of the database; without that the cleanup is tried again later.
+  The log names the database, how many of its tables lost rows and how many indexes, views, triggers
+  and virtual tables were left out. A view with the name of a login table always is. All this runs
+  in a process of its own, which the engine ends when it takes too long. It can need 1.7 GiB of
+  memory, for archived sessions near OpenClaw's limit of 256 MB. After the first such end the
+  database is written anew without its indexes, which OpenClaw makes again when it starts. After the
+  second one it is removed, and so is one with nothing readable in it or one in which a login is
+  still found. Everywhere else the engine reads only the tables it needs, and runs nothing that the
+  agent wrote into the database: no function, trigger, check or view. It gives up on a database
+  after 30 seconds, or a minute when the agent drew out the step that SQLite is in, and gives SQLite
+  at most 512 MiB of memory for all agents together. A database that takes more, whose tables need
+  such a function to be read, or that has any table or index defined in more than 12 KiB of SQL
+  (OpenClaw's longest has 5), is unreadable to it.
 - **The gateway key.** The database holds only its hash, so a lost key comes back from the
   environment of the stopped container. When that container is gone or holds another key, the
   start mints a new one and the old one stops working, as after
@@ -1186,7 +1202,7 @@ after a push that was deferred while the guest was busy. The engine retries such
 [shared-openclaw-runtime.md](shared-openclaw-runtime.md)); a later hot write or a guest
 restart clears the refusal. Every guest holds every enabled company model's key in
 `openclaw.json` and the copies OpenClaw keeps beside it; the company transfer's credential
-scrub removes them. Subscription rows are not catalog rows (their logins live in the
+scrub removes them, and replaces exact copies of them in the agent's databases. Subscription rows are not catalog rows (their logins live in the
 guest's OpenClaw auth store, not in `env.vars`), but the scrub removes those logins too.
 
 Proven live on 2026.12.1 against the mock provider: custom (keyed and keyless), deepseek,
