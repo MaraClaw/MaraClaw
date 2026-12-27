@@ -313,9 +313,12 @@ agent's directory, and it does not let one block the agent:
   also takes free space of twice the size of the database; without that the cleanup is tried again
   later. The log names the database, how many of its tables lost rows and how many indexes, views
   and triggers were left out. A view with the name of a login table always is. One with nothing
-  readable in it is removed. Everywhere else the engine waits at most 30 seconds for an answer, and
-  gives SQLite at most 512 MiB of memory for all agents together. A database that takes more is
-  unreadable to it.
+  readable in it is removed. Everywhere else the engine reads only the tables it needs, and runs
+  nothing that the agent wrote into the database: no function, trigger, check or view. It gives up
+  on a database after 30 seconds, or a minute when the agent drew out the step that SQLite is in, and
+  gives SQLite at most 512 MiB of memory for all agents together. A database that takes more, whose
+  tables need such a function to be read, or that has any table or index defined in more than 12 KiB
+  of SQL (OpenClaw's longest has 5), is unreadable to it.
 - **The gateway key.** The database holds only its hash, so a lost key comes back from the
   environment of the stopped container. When that container is gone or holds another key, the
   start mints a new one and the old one stops working, as after
