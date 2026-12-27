@@ -3,14 +3,16 @@
 import errno
 import os
 import resource
+import select
 import sys
 import tarfile
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
-from itertools import count
+from itertools import chain, count, repeat
 from pathlib import Path, PurePosixPath
+from threading import Thread
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -77,6 +79,24 @@ def pack(item):
     return item.replace(mtime=int(item.mtime), uid=own, deep=False)
 with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
     archive.add(host(path), arcname=name, filter=pack)
+"""
+# Docker, but for what ends so it sends the archive in a file, which can be empty. When there is a FIFO it says there that
+# it hangs then, as its daemon does over a folder of sockets, and hangs from then on, whatever it is asked: the daemon
+# goes on with that folder after its CLI was killed, and has the container locked.
+INSTEAD = r"""
+import os, pathlib, signal, sys
+archive, ending, hangs, *docker = sys.argv[1:]
+locked = pathlib.Path(archive + ".locked")
+if not locked.exists():
+    if not docker[-2].endswith(ending):
+        os.execv(docker[0], docker)
+    sys.stdout.buffer.write(pathlib.Path(archive).read_bytes())
+    sys.stdout.buffer.flush()
+if hangs:
+    locked.touch()
+    with open(hangs, "w") as fifo:
+        fifo.write(".")
+    signal.pause()
 """
 
 
@@ -415,6 +435,113 @@ async def test_a_docker_slot_is_free_again_between_two_folders(
     assert next(calls) == 3
 
 
+MOST = 128 * 1024
+# What is sorted after ``big`` does not come any more once that file is too much.
+CROWDED = {
+    "a-note": "kept",
+    "big": "x" * 2 * MOST,
+    "openclaw.sqlite": "history",
+    "openclaw.sqlite-wal": "newest",
+    "z-note": "too late",
+}
+
+
+def crowd(container: Path, mine: Path) -> Path:
+    moved = move_out(container, mine, "state", CROWDED)
+    (moved / "a-link").symlink_to("a-note")
+    return moved
+
+
+class UntilItHangs:
+    """In place of the timer of a copy: the time is up once `INSTEAD` says over a FIFO that it hangs, and not before."""
+
+    def __init__(self, fifo: Path, give_up: Callable[[], None]) -> None:
+        self.hangs, (self.over, self.done), self.give_up = os.open(fifo, os.O_RDWR), os.pipe(), give_up
+        self.thread = Thread(target=self.wait)
+        self.start = self.thread.start
+
+    def wait(self) -> None:
+        if self.hangs in select.select([self.hangs, self.over], [], [])[0]:
+            self.give_up()
+
+    def cancel(self) -> None:
+        _ = os.write(self.done, b".")
+        self.thread.join()
+        for end in (self.hangs, self.over, self.done):
+            os.close(end)
+
+
+def send_instead(
+    client: DockerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    archive: bytes,
+    ending: str = "/.",
+    *,
+    hangs: bool = False,
+) -> None:
+    """Have Docker send ``archive`` for what ends so, which is any folder, and all else as it is in the container."""
+    (script := tmp_path / "instead.py").write_text(INSTEAD)
+    (file := tmp_path / "archive.tar").write_bytes(archive)
+    fifo = tmp_path / "hangs"
+    if hangs:
+        os.mkfifo(fifo)
+        monkeypatch.setattr(guest_folder_copies, "Timer", lambda _, give_up: UntilItHangs(fifo, give_up))
+    prefix = [sys.executable, str(script), str(file), ending, str(fifo) if hangs else ""]
+    monkeypatch.setattr(client, "docker_cmd", [*prefix, *(str(part) for part in client.docker_cmd)])
+
+
+# Each ends the copy of `crowd` at its file ``big``.
+SPOILS = (
+    "bytes",
+    "entries",
+    "unpacking-time",
+    "copying-time",
+    "ends-in-a-file",
+    "ends-in-a-header",
+    "ends-between-files",
+    "leads-out",
+    "bad-header",
+)
+
+
+def spoil(why: str, client: DockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    match why:
+        case "bytes":
+            monkeypatch.setattr(guest_folder_copies, "_MOST_BYTES", MOST)
+        case "entries":
+            monkeypatch.setattr(guest_folder_copies, "_MOST_ENTRIES", 2)
+        case "unpacking-time":
+            now = chain([0.0] * 4, repeat(1e9))
+            monkeypatch.setattr(guest_folder_copies, "monotonic", lambda: next(now))
+        case _:
+            spoil_archive(why, client, tmp_path, monkeypatch)
+
+
+def spoil_archive(why: str, client: DockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    file = BytesIO()
+    with tarfile.open(fileobj=file, mode="w") as archive:
+        archive.add(tmp_path / "container/home/node/moved-state", ".")
+    sent = file.getvalue()
+    with tarfile.open(fileobj=BytesIO(sent)) as archive:
+        big = archive.getmember("./big")
+    match why:
+        case "copying-time":
+            send_instead(client, tmp_path, monkeypatch, sent[: big.offset_data + 1000], hangs=True)
+        case "ends-in-a-file":
+            send_instead(client, tmp_path, monkeypatch, sent[: big.offset_data + 1000])
+        case "ends-in-a-header":
+            send_instead(client, tmp_path, monkeypatch, sent[: big.offset + 100])
+        case "ends-between-files":
+            send_instead(client, tmp_path, monkeypatch, sent[: big.offset])
+        case "leads-out":
+            out = packed(("./../planted", tarfile.REGTYPE, "guest"))
+            send_instead(client, tmp_path, monkeypatch, sent[: big.offset] + out[:1024] + sent[big.offset :])
+        case _:
+            assert why == "bad-header"
+            send_instead(client, tmp_path, monkeypatch, sent[: big.offset] + b"?" * 512 + sent[big.offset :])
+
+
 @pytest.fixture
 def said(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """What the engine logs of the copies."""
@@ -426,6 +553,34 @@ def said(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 async def remove(client: DockerClient, mine: Path) -> None:
     await put_back_with_container(client, "stopped", mine, fate=ContainerFate.REMOVED)
+
+
+@pytest.mark.parametrize("why", SPOILS)
+@pytest.mark.parametrize("fate", [ContainerFate.RESUMED, ContainerFate.PARKED])
+async def test_a_folder_that_does_not_come_back_whole_stays_in_a_container_that_is_kept(
+    client: DockerClient,
+    container: Path,
+    mine: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    said: list[str],
+    fate: ContainerFate,
+    why: str,
+):
+    """A start goes on without it. An upgrade must not: it removes that container once it has succeeded."""
+    moved = crowd(container, mine)
+    before, link = tree(moved), (mine / "state").readlink()
+    spoil(why, client, tmp_path, monkeypatch)
+
+    if fate is ContainerFate.PARKED:
+        with pytest.raises((OSError, tarfile.TarError, ValueError)):
+            await upgrade(client, mine)
+    else:
+        await put_back_with_container(client, "stopped", mine, fate=fate)
+
+    assert (mine / "state").readlink() == link
+    assert (names(mine), names(mine.parent), tree(moved)) == (["state"], ["mine"], before)
+    assert [line.partition(" back: ")[0] for line in said] == ["[GuestFolders] could not bring state of guest mine"]
 
 
 @contextmanager

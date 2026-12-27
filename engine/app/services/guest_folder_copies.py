@@ -63,12 +63,16 @@ class ContainerFate(Enum):
     """What becomes of the stopped container once its folders are back, and so what a failure costs."""
 
     RESUMED = auto()  # it starts again, so a folder that does not come back can stay in it
-    PARKED = auto()  # it goes when the upgrade has succeeded
+    PARKED = auto()  # it goes when the upgrade has succeeded, so the upgrade has to fail with a folder
     REMOVED = auto()  # it goes next
 
 
 class DockerCopyError(OSError):
     """Docker copied nothing, or broke off. The container still has it all for the next try."""
+
+
+class _WholeContainerError(OSError):
+    """The link leads to the root of the container, which is no folder that the guest moved."""
 
 
 class _DoesNotFitError(OSError):
@@ -87,7 +91,7 @@ def _check_begin(chunk: bytes) -> None:
         entry = packed.next()
     # Docker puts this file of its own first there. It belongs to root, so the guest cannot make one.
     if entry is not None and (entry.name, entry.uid) == ("./.dockerenv", 0):
-        raise OSError("The link leads to the whole container")
+        raise _WholeContainerError("The link leads to the whole container")
 
 
 def _copy_out(client: DockerClient, source: str, archive: IO[bytes], room: Reservation) -> bool:
@@ -270,16 +274,19 @@ def bring_back_folder(
 ) -> Sequence[PurePosixPath]:
     """Copy the folder that the link at ``path`` leads to back from the stopped ``container``.
 
-    One that cannot be copied is logged and keeps its link. Unless the container is `ContainerFate.RESUMED`, a full disk
-    raises `OSError` with ``ENOSPC`` instead, since there may be room later. Answers what `put_back_guest_folders` does
-    afterwards: a folder that came back can hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
+    One that cannot be copied is logged and keeps its link. Any of `_FAILURES` is raised as well when the container is
+    `ContainerFate.PARKED`, and a full disk when it is `ContainerFate.REMOVED`, since there may be room later. A link to
+    the whole container is only logged. Answers what `put_back_guest_folders` does afterwards: a folder that came back can
+    hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
     """
     try:
         _bring_back(client, container, agent_dir, path)
     except _FAILURES as exc:
-        if fate is not ContainerFate.RESUMED and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
-            raise
         logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
+        if fate is ContainerFate.PARKED and not isinstance(exc, _WholeContainerError):
+            raise
+        if fate is ContainerFate.REMOVED and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise
     return put_back_guest_folders(agent_dir, container_kept=True)
 
 
