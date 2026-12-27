@@ -2,6 +2,8 @@ import os
 import shutil
 import sqlite3
 import stat
+from collections.abc import Generator, Set as AbstractSet
+from contextlib import contextmanager
 from functools import partial
 from json import dumps
 from pathlib import Path
@@ -13,12 +15,19 @@ from app.config import get_settings
 from app.core.json_types import json_loads_object, json_object_from
 from app.services import host_disk_headroom
 from app.services.gogcli_runtime import gogcli_secret_file
-from app.services.guest_database_rebuild import UNREADABLE, rebuild_without_logins, seconds_for, stored_bytes
+from app.services.guest_database_rebuild import (
+    UNREADABLE,
+    quoted_sql,
+    rebuild_without_logins,
+    seconds_for,
+    stored_bytes,
+)
 from app.services.guest_folders import put_back_guest_folders
 from app.services.guest_resource_config import set_unreadable_config_aside
+from app.services.guest_secret_copies import LoginRules, login_rules
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked, write_guest_file
-from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
+from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
 
@@ -56,14 +65,23 @@ def remove_artifact(root: Path, relative: str) -> None:
         path.unlink(missing_ok=True)
 
 
-def _in_table_only(table: str, action: int, name: str | None, *_rest: str | None) -> int:
-    """SQLite's authorizer for a DELETE in ``table``.
+def _in_tables_only(tables: AbstractSet[str], action: int, name: str | None, *_rest: str | None) -> int:
+    """SQLite's authorizer for a write to ``tables``.
 
     A virtual table keeps its rows in others, and an index of the words in them that a DELETE leaves as it is. A table
     whose name has capitals is not OpenClaw's either. Both are left to the rebuild.
     """
     writes = action in {sqlite3.SQLITE_DELETE, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE}
-    return sqlite3.SQLITE_DENY if writes and name != table else sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY if writes and name not in tables else sqlite3.SQLITE_OK
+
+
+@contextmanager
+def _writing_only(db: sqlite3.Connection, *tables: str) -> Generator[None]:
+    db.set_authorizer(partial(_in_tables_only, frozenset(tables)))
+    try:
+        yield
+    finally:
+        db.set_authorizer(None)
 
 
 def _too_much(end: float) -> bool:
@@ -76,38 +94,65 @@ def _too_much(end: float) -> bool:
     return monotonic() >= end or free < get_settings().HOST_DISK_HEADROOM_BYTES
 
 
-def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, vacuum: bool = False) -> None:
+def _give_time(db: sqlite3.Connection, database: GuestDatabase) -> None:
+    """Let what comes next take as long as a rebuild of the database may, and no longer."""
+    db.set_progress_handler(partial(_too_much, monotonic() + seconds_for(stored_bytes(database))), 20)
+
+
+def _delete_logins(db: sqlite3.Connection, rules: LoginRules) -> list[str]:
+    """Delete the login rows, and name the tables that may have others."""
+    kept: list[str] = []
+
+    def is_login(table: str, key: object) -> bool:
+        return rules[table].covers(key)
+
+    db.create_function("maraclaw_login", 2, is_login)
+    for table, rule in rules.items():
+        # What SQLite made of the schema, not its entries: the guest can write one that only SQLite knows as a table.
+        # And not by SQLite's functions for it: a table of the guest can have the name of one.
+        if not db.execute(f"PRAGMA main.table_xinfo({table})").fetchall():
+            continue
+        if db.execute(f"PRAGMA main.index_info({table})").fetchall():
+            # It names the key of a table without a rowid, and says nothing of another table. Such a one is not
+            # OpenClaw's, and in it SQLite can find a row by an index although a statement says NOT INDEXED.
+            raise sqlite3.DatabaseError(f"{table} has no rowid")
+        delete = quoted_sql(t"DELETE FROM main.{table}")
+        if rule.column:
+            # Not by an index: the guest can have one that does not know the row, and nothing would say so. Nor as the
+            # guest's schema has SQLite compare or decode the key.
+            delete += f" NOT INDEXED WHERE maraclaw_login('{table}', CAST({rule.column} AS BLOB))"
+            kept.append(table)
+        with _writing_only(db, table):
+            _ = db.execute(delete)
+    return kept
+
+
+def _clean(agent_dir: Path, relative: str, rules: LoginRules, *, vacuum: bool) -> None:
+    """Take the logins out of a database, or have it written anew without them."""
     try:
         with (
             open_guest_database(agent_dir, relative) as database,
             database.connect(writable=True, timeout=5, tables=None) as db,
         ):
-            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # they are the guest's, and could refuse
-            # What SQLite made of the schema, not its entries: the guest can write one that only SQLite knows as a table.
-            # And not by SQLite's functions for it: a table of the guest can have the name of one.
-            if db.execute(f"PRAGMA main.table_xinfo({table})").fetchone():
-                if db.execute(f"PRAGMA main.index_info({table})").fetchone():
-                    # It names the key of a table without a rowid, and says nothing of another table. Such a one is not
-                    # OpenClaw's, and in it SQLite can find a row by an index although a statement says NOT INDEXED.
-                    raise sqlite3.DatabaseError(f"{table} has no rowid")
-                db.set_authorizer(partial(_in_table_only, table))
-                with db:
-                    _ = db.execute(statement)
-                db.set_authorizer(None)
-                if vacuum:
-                    end = monotonic() + seconds_for(stored_bytes(database))
-                    db.set_progress_handler(partial(_too_much, end), 20)
+            # They are the guest's, and could refuse, or change other rows.
+            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, False)
+            with db:
+                kept = _delete_logins(db, rules)
+            _give_time(db, database)
+            if vacuum or db.total_changes:
+                for table in kept:
                     # OpenClaw asks an index for the row, and the guest can have it lead to a row with another name.
                     # A VACUUM copies the index as it is.
                     _ = db.execute(f"REINDEX main.{table}")
-                    # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
-                    _ = db.execute("VACUUM")
+                # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
+                _ = db.execute("VACUUM")
     except FileNotFoundError:
         # What a database the guest removed has left beside it can still hold a login.
         for suffix in SIDECARS:
             remove_artifact(agent_dir, f"{relative}{suffix}")
     except UNREADABLE as error:
-        rebuild_without_logins(agent_dir, relative, error)
+        rebuild_without_logins(agent_dir, relative, error, rules)
 
 
 def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
@@ -145,17 +190,12 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
     ):
         for path in list(agent_dir.glob(pattern)):
             remove_artifact(agent_dir, path.relative_to(agent_dir).as_posix())
-    agent_database, state_database = _DATABASES
-    _delete_rows(agent_dir, agent_database, "auth_profile_store", "DELETE FROM auth_profile_store")
-    _delete_rows(
-        agent_dir,
-        state_database,
-        "config_machine_state",
-        # Not by an index: the guest can have one that does not know the row, and nothing would say so.
-        "DELETE FROM config_machine_state NOT INDEXED WHERE state_key = 'authProfiles.store'",
-        vacuum=True,
-    )
     config_path = agent_dir / "openclaw.json"
+    previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    rules = login_rules(previous, free=free, source_tool_names=source_tool_names)
+    agent_database, state_database = _DATABASES
+    _clean(agent_dir, agent_database, rules, vacuum=False)
+    _clean(agent_dir, state_database, rules, vacuum=True)
     if free:
         remove_artifact(agent_dir, "openclaw.json")
         remove_artifact(agent_dir, "credentials")
@@ -163,7 +203,6 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         secret = gogcli_secret_file(agent_dir.name)
         remove_artifact(secret.parent.parent.parent, f"{secret.parent.parent.name}/{secret.parent.name}")
     elif config_path.exists():
-        previous = json_loads_object(config_path.read_text(encoding="utf-8"))
         for section in ("env", "models", "auth"):
             previous.pop(section, None)
         mcp = json_object_from(previous.get("mcp"))

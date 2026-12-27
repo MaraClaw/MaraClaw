@@ -5,10 +5,12 @@ import shutil
 import sqlite3
 import threading
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from pydantic import TypeAdapter
 
 from app.services import company_transfer_credentials as credentials
 from guest_config_fakes import store_profiles
@@ -276,15 +278,15 @@ def test_credential_scrub_removes_the_release_convergence_database_copy(guest: P
 
 
 @pytest.mark.parametrize("free", [True, False])
-def test_credential_scrub_removes_only_the_auth_profile_store_row(guest: Path, free: bool) -> None:
-    # Given a state database whose OAuth profile store sits beside other state.
+def test_credential_scrub_removes_only_the_auth_profile_rows(guest: Path, free: bool) -> None:
+    # Given a state database whose OAuth profiles and their state sit beside other state.
     database = state_database(guest)
     # When the credentials are scrubbed.
     credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
-    # Then only the profile store row is gone.
+    # Then only the rows of the profiles are gone.
     with closing(sqlite3.connect(database)) as db:
         keys = db.execute("SELECT state_key FROM config_machine_state ORDER BY state_key").fetchall()
-    assert keys == [("authProfiles.state",), ("update.checkState",)]
+    assert keys == [("update.checkState",)]
 
 
 @pytest.mark.parametrize("free", [True, False])
@@ -499,6 +501,140 @@ def test_a_folder_without_rights_does_not_stop_the_scrub(guest: Path, name: str,
 
 
 KEY = "sk-qa-Zzcompanykey0123456789abcdefghij_KLMNOP-qrstuvwxyz"
+DATABASES = {"agent": "agents/main/agent/openclaw-agent.sqlite", "state": "state/openclaw.sqlite"}
+SOURCE_URL, PERSONAL_URL = "https://pool.example/mcp", "https://mine.example/mcp"
+SOURCE_NAMES = frozenset({"source pool"})
+MCP_TABLES = ("mcp_oauth_stores", "mcp_oauth_pending_authorizations")
+ROWS = TypeAdapter(list[tuple[object, ...]])
+
+
+def run(database: Path, *statements: str | tuple[str, tuple[object, ...]]) -> None:
+    """Run ``statements`` as OpenClaw does: what it deletes or replaces leaves its bytes in the file."""
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+        db.execute("PRAGMA secure_delete=OFF")
+        for statement in statements:
+            _ = db.execute(statement) if isinstance(statement, str) else db.execute(*statement)
+
+
+def ask(database: Path, query: str, table: str = "") -> list[tuple[object, ...]]:
+    """What ``query``, in which TABLE stands for ``table``, finds in a database that is in order."""
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        return ROWS.validate_python(db.execute(query.replace("TABLE", table)).fetchall())
+
+
+def mcp_key(name: str, url: str, requester: str = "") -> str:
+    """OpenClaw's key for the login at an MCP server, whose name it writes in its own way."""
+    return f"{name.replace(' ', '-')}-{sha256(f'{name}\0{url}'.encode()).hexdigest()[:16]}{requester}"
+
+
+def write_servers(root: Path, **more: object) -> None:
+    servers = {"source pool": {"url": SOURCE_URL}, "mine": {"url": PERSONAL_URL}}
+    (root / "openclaw.json").write_text(json.dumps({"mcp": {"servers": servers}, **more}), encoding="utf-8")
+
+
+def login_tables(root: Path) -> None:
+    """Every table in which OpenClaw 2026.12.21 keeps a login, with rows of the source company and of the user."""
+    run(
+        root / DATABASES["agent"],
+        "CREATE TABLE auth_profile_store(store_key TEXT NOT NULL PRIMARY KEY, store_json TEXT, updated_at INTEGER) STRICT",
+        "CREATE TABLE auth_profile_state(state_key TEXT NOT NULL PRIMARY KEY, state_json TEXT, updated_at INTEGER) STRICT",
+        "INSERT INTO auth_profile_store VALUES ('primary', '{}', 1)",
+        "INSERT INTO auth_profile_state VALUES ('primary', '{}', 1)",
+    )
+    requester = "-r-0123456789abcdef"
+    source, mine = mcp_key("source pool", SOURCE_URL), mcp_key("mine", PERSONAL_URL)
+    logins = [(key,) for key in (source, source + requester, mine, mine + requester)]
+    run(
+        state_database(root),
+        "INSERT INTO config_machine_state VALUES ('authProfiles.runtime', '{}', 0), ('authProfilesX', '{}', 0)",
+        *(
+            statement
+            for table in MCP_TABLES
+            for statement in (
+                f"CREATE TABLE {table}(store_key TEXT NOT NULL PRIMARY KEY, store_json TEXT) STRICT",
+                *(("INSERT INTO TABLE VALUES (?, '{}')".replace("TABLE", table), login) for login in logins),
+            )
+        ),
+        "CREATE TABLE secret_store_entries(scope_id TEXT, name TEXT, value TEXT, PRIMARY KEY (scope_id, name)) STRICT",
+        "INSERT INTO secret_store_entries VALUES ('a', 'MINE', 'a secret of the user')",
+    )
+    write_servers(root)
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_the_scrub_removes_the_rows_of_every_login_table(guest: Path, free: bool) -> None:
+    # Given logins of the source company and of the user in each table where OpenClaw keeps one.
+    login_tables(guest)
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=SOURCE_NAMES)
+    # Then a paid transfer keeps the logins at the user's own servers and the user's own secrets, a free one keeps none.
+    agent, state = guest / DATABASES["agent"], guest / DATABASES["state"]
+    assert ask(agent, "SELECT 1 FROM auth_profile_store UNION ALL SELECT 1 FROM auth_profile_state") == []
+    assert ask(state, "SELECT state_key FROM config_machine_state ORDER BY 1") == [
+        ("authProfilesX",),
+        ("update.checkState",),
+    ]
+    mine = mcp_key("mine", PERSONAL_URL)
+    kept = [] if free else [(mine,), (f"{mine}-r-0123456789abcdef",)]
+    assert ask(state, "SELECT store_key FROM mcp_oauth_stores ORDER BY 1") == kept
+    assert ask(state, "SELECT store_key FROM mcp_oauth_pending_authorizations ORDER BY 1") == kept
+    assert ask(state, "SELECT value FROM secret_store_entries") == ([] if free else [("a secret of the user",)])
+
+
+SERVERS_THAT_GO: dict[str, str] = {
+    "blanks around the address": '{"mcp": {"servers": {"source pool": {"url": " https://pool.example/mcp\\n"}}}}',
+    "a variable in the address": '{"mcp": {"servers": {"source pool": {"url": "https://${HOST:-pool.example}/mcp"}}}}',
+    "a server that is gone": '{"mcp": {"servers": {}}}',
+    "a server with another address": '{"mcp": {"servers": {"mine": {"url": "https://pool.example/mcp"}}}}',
+    "a config that cannot be read": '{"mcp": {"servers": ',
+}
+
+
+@pytest.mark.parametrize("config", SERVERS_THAT_GO)
+@pytest.mark.parametrize("requester", ["", "-r-0123456789abcdef"])
+def test_a_paid_transfer_keeps_no_login_at_a_server_that_does_not_stay(
+    guest: Path, config: str, requester: str
+) -> None:
+    # Given a login at a server of the source company, or at one that the config does not name any more.
+    login_tables(guest)
+    state = guest / DATABASES["state"]
+    keys = mcp_key("mine", PERSONAL_URL, requester), mcp_key("source pool", SOURCE_URL, requester)
+    for table in MCP_TABLES:
+        run(state, "DELETE FROM TABLE".replace("TABLE", table))
+        run(state, ("INSERT INTO TABLE VALUES (?, '{}'), (?, '{}')".replace("TABLE", table), keys))
+    (guest / "openclaw.json").write_text(SERVERS_THAT_GO[config], encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=SOURCE_NAMES)
+    # Then it is gone.
+    for table in MCP_TABLES:
+        assert ask(state, "SELECT * FROM TABLE", table) == []
+
+
+@pytest.mark.parametrize(
+    ("url", "env"),
+    [
+        (f"\n {PERSONAL_URL}\t", {}),
+        ("https://${HOST}/mcp", {"vars": {"HOST": "mine.example"}}),
+        ("${WHOLE_URL}", {"WHOLE_URL": f"{PERSONAL_URL} "}),
+        ("https://${HOST:-mine.example}/${PATH_OF_IT:-mcp}", {"HOST": ""}),
+    ],
+)
+def test_a_paid_transfer_keeps_the_login_at_a_server_of_the_user(guest: Path, url: str, env: dict[str, object]) -> None:
+    # Given a server of the user whose address the config does not have as OpenClaw takes it.
+    login_tables(guest)
+    config = {"env": env, "mcp": {"servers": {"source pool": {"url": SOURCE_URL}, "mine": {"url": url}}}}
+    (guest / "openclaw.json").write_text(json.dumps(config), encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=False, source_tool_names=SOURCE_NAMES)
+    # Then the user is still logged in there.
+    mine = mcp_key("mine", PERSONAL_URL)
+    for table in MCP_TABLES:
+        kept = ask(guest / DATABASES["state"], "SELECT store_key FROM TABLE ORDER BY 1", table)
+        assert kept == [(mine,), (f"{mine}-r-0123456789abcdef",)]
 
 
 def test_a_config_that_finds_no_room_on_the_disk_stays_whole(guest: Path) -> None:
