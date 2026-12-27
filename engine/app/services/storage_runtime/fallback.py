@@ -62,7 +62,7 @@ class FallbackStorageBackend(StorageBackend):
     async def list_dir(self, key: str) -> list[StorageEntry]:
         entries_by_key: dict[str, StorageEntry] = {}
         for entry in await self.fallback.list_dir(key):
-            entries_by_key[entry.key] = entry
+            entries_by_key[entry.key] = replace(entry, legacy_only=True)
         for entry in await self.primary.list_dir(key):
             entries_by_key[entry.key] = entry
         return sorted(entries_by_key.values(), key=lambda entry: (not entry.is_dir, entry.name))
@@ -194,7 +194,7 @@ class FallbackStorageBackend(StorageBackend):
     async def get_move_source(self, key: str) -> StorageVersion:
         primary = await self._primary_version(key)
         if primary is None:
-            return await self.fallback.get_version(key)
+            return replace(await self.fallback.get_version(key), legacy_only=True)
         return replace(primary, legacy_version=await self.fallback.get_version(key))
 
     @override
@@ -272,10 +272,10 @@ class FallbackStorageBackend(StorageBackend):
     async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
         """What the primary no longer holds, whatever copy the legacy side kept.
 
-        A file only the legacy side held is listed without an etag, and is gone when it is gone there.
+        A file only the legacy side held (``legacy_only``) is gone when it is gone there.
         """
         gone = await self.primary.gone_among(versions)
-        legacy_only = [version for version in versions if version.key in gone and not version.etag]
+        legacy_only = [version for version in versions if version.key in gone and version.legacy_only]
         kept = {version.key for version in legacy_only} - await self.fallback.gone_among(legacy_only)
         return gone - kept
 

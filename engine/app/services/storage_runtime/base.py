@@ -25,6 +25,7 @@ class StorageEntry:
     etag: str = ""
     version_id: str = ""
     content_hash: str = ""
+    legacy_only: bool = False
 
     def version(self) -> StorageVersion:
         """The version this listing row names, so a caller can hold it without a second request per key."""
@@ -37,6 +38,7 @@ class StorageEntry:
             etag=self.etag,
             version_id=self.version_id,
             content_hash=self.content_hash,
+            legacy_only=self.legacy_only,
         )
 
 
@@ -50,6 +52,13 @@ class StoragePage:
 
 @dataclass
 class StorageVersion:
+    """What a key held when it was read or listed.
+
+    Two fields are a fallback's: ``legacy_version`` is the legacy side's copy of a file the primary holds, as
+    ``get_move_source`` pins it. ``legacy_only`` marks a file the legacy side alone held, as ``list_dir``
+    and ``get_move_source`` report it.
+    """
+
     key: str
     exists: bool
     is_dir: bool
@@ -60,6 +69,7 @@ class StorageVersion:
     content_hash: str = ""
     publication_id: str | None = None
     legacy_version: StorageVersion | None = None
+    legacy_only: bool = False
 
     @property
     def token(self) -> str:
