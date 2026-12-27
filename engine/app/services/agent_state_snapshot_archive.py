@@ -28,6 +28,7 @@ from app.core.json_types import is_any_list, is_str_dict, json_loads_value
 from app.services import agent_state_snapshot as snapshots
 from app.services.agent_state_snapshot import AGENT_DB, GUEST_STATE_DIR
 from app.services.host_disk_headroom import reserve_headroom
+from app.services.storage_runtime.guest_sqlite import LIMIT_MEMORY
 from app.services.workspace_mirror_scope import MAX_DEPTH
 
 ASSET_PAYLOAD: Final = "payload/posix" + GUEST_STATE_DIR
@@ -213,11 +214,12 @@ def _count_payload_entry(member: tarfile.TarInfo, entries: set[str]) -> None:
 def _connect(database: Path, deadline: float) -> sqlite3.Connection:
     connection = sqlite3.connect(f"{database.as_uri()}?mode=ro&immutable=1", uri=True)
     connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), _PROGRESS_STEPS)
+    _ = connection.execute(LIMIT_MEMORY)
     _ = connection.execute("PRAGMA trusted_schema=OFF")
     return connection
 
 
-def _unchecked(label: str, exc: sqlite3.Error) -> NoReturn:
+def _unchecked(label: str, exc: sqlite3.Error | MemoryError) -> NoReturn:
     """A check SQLite could not finish: a full disk is a short host (`ENOSPC`), anything else rejects the archive.
 
     An error that carries no SQLite code, one built by hand, is no full disk.
@@ -234,7 +236,7 @@ def _check_integrity(database: Path, deadline: float, label: str | None = None) 
     try:
         with closing(_connect(database, deadline)) as connection:
             rows = _rows.validate_python(connection.execute("PRAGMA integrity_check").fetchall())
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, MemoryError) as exc:
         _unchecked(label, exc)
     if rows != [("ok",)]:
         raise SnapshotRejectedError(f"{label} failed its integrity check")
@@ -269,7 +271,7 @@ def _check_quiescent(database: Path, deadline: float, label: str | None = None) 
                 if "session_nodes" in tables
                 else []
             )
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, MemoryError) as exc:
         _unchecked(label, exc)
     if pending != [(0,)]:
         raise SnapshotRejectedError("A session input was still pending")
