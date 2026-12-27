@@ -7,7 +7,6 @@ only exact link from the new run back to the message; 2026.11.13 omits it, and i
 """
 
 import sqlite3
-from compression import zstd
 from dataclasses import dataclass
 from typing import Annotated, ClassVar, Final
 from uuid import UUID
@@ -26,13 +25,12 @@ from pydantic import (
 
 from app.core.json_types import JsonValue
 from app.services.openclaw_run_ids import engine_run_id
-from app.services.openclaw_transcript import MAX_EVENT_BYTES, DeliveryMirror, _deadline_handler
+from app.services.openclaw_transcript import DeliveryMirror, StoredEvents, _deadline_handler
 
 MAX_ENTRY_CHARS: Final = 1024 * 1024
 MAX_RECOVERY_EVENTS: Final = 1000
 READ_SECONDS: Final = 2.0
 _nodes = TypeAdapter(list[tuple[str, str]])
-_rows = TypeAdapter(list[tuple[int, str | None, bytes | None]])
 type _Id = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]
 # The run ids of the engine's own turns are read as the message id, whichever attempt ran (``openclaw_run_ids``).
 type _EngineRunId = Annotated[str, AfterValidator(engine_run_id)]
@@ -171,19 +169,10 @@ class SuccessfulRecovery:
     event_id: str
 
 
-def _event(plain: str | None, compressed: bytes | None) -> SessionEvent | None:
+def _event(payload: str | bytes) -> SessionEvent | None:
     try:
-        payload = (
-            plain
-            if plain is not None
-            else (
-                zstd.ZstdDecompressor().decompress(compressed, max_length=MAX_EVENT_BYTES + 1)
-                if compressed is not None
-                else b""
-            )
-        )
-        return SessionEvent.model_validate_json(payload) if len(payload) <= MAX_EVENT_BYTES else None
-    except ValidationError, zstd.ZstdError:
+        return SessionEvent.model_validate_json(payload)
+    except ValidationError:
         return None
 
 
@@ -214,20 +203,16 @@ def read_entry(db: sqlite3.Connection, session_key: str) -> tuple[str, SessionEn
 
 
 def read_events(db: sqlite3.Connection, session_id: str) -> tuple[SessionEvent | None, ...]:
-    """The newest ``MAX_RECOVERY_EVENTS`` events of one transcript, as ``GuestSession.events`` holds them.
+    """The newest events of one transcript, as ``GuestSession.events`` holds them.
 
-    Callers anchor every rule on an event inside this window, so a run older than the window is never judged on a partial
-    transcript.
+    They are ``MAX_RECOVERY_EVENTS`` at most, and fewer when `StoredEvents` has no room for all. Callers anchor every rule
+    on an event inside this window, so a run older than the window is never judged on a partial transcript.
     """
-    rows = _rows.validate_python(
-        db.execute(
-            "SELECT seq, CASE WHEN length(event_json) <= ? THEN event_json END, "
-            "CASE WHEN length(event_zstd) <= ? THEN event_zstd END FROM transcript_events "
-            "WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
-            (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_id, MAX_RECOVERY_EVENTS),
-        ).fetchall()
-    )
-    return tuple(_event(plain, compressed) for _, plain, compressed in reversed(rows))
+    keys = db.execute(
+        "SELECT ?, seq FROM transcript_events WHERE session_id = ? AND typeof(seq) = 'integer' ORDER BY seq DESC LIMIT ?",
+        (session_id, session_id, MAX_RECOVERY_EVENTS),
+    ).fetchall()
+    return tuple(_event(payload) for _, _, payload in StoredEvents(db).read(keys))[::-1]
 
 
 def _final_reply(session: GuestSession, run_id: str) -> SessionEvent | None:

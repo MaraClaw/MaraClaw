@@ -874,6 +874,19 @@ def test_a_model_fallback_notice_after_the_reply_does_not_hide_the_recovery(tmp_
         db.close()
 
 
+def test_an_event_without_a_number_does_not_hide_the_recovery(tmp_path: Path) -> None:
+    """OpenClaw's own table takes numbers only, but a guest can make another one."""
+    with closing(open_guest(tmp_path)) as db:
+        seed(db, R_STOPPED)
+        _ = db.executescript(
+            "ALTER TABLE transcript_events RENAME TO of_openclaw; "
+            "CREATE TABLE transcript_events AS SELECT * FROM of_openclaw; "
+            "INSERT INTO transcript_events (session_id, seq) SELECT session_id, 'x' FROM of_openclaw LIMIT 1"
+        )
+
+        assert read(tmp_path, R_STOPPED.turn()).recovery is not None
+
+
 def test_a_reply_older_than_the_read_window_is_not_settled(tmp_path: Path) -> None:
     later = (
         Event(seq, json.dumps({"type": "custom", "customType": "openclaw.cache-ttl", "id": f"later-{seq}"}))
@@ -889,11 +902,12 @@ def test_a_reply_older_than_the_read_window_is_not_settled(tmp_path: Path) -> No
 
 @pytest.fixture
 def event_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The statements that list the events of a session, one for each time that they are read."""
     seen: list[str] = []
     connect = TranscriptSource.connect
 
     def note(statement: str) -> None:
-        if "FROM transcript_events" in statement:
+        if "seq FROM transcript_events" in statement:
             seen.append(statement)
 
     @contextmanager
