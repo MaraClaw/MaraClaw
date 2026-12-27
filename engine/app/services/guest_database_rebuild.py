@@ -31,6 +31,7 @@ UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError, MemoryError)
 # For one of an agent's two databases, beside what its size takes.
 _SECONDS: Final = 60.0
 _BYTES_PER_SECOND: Final = 10_000_000  # of a slow disk
+_SHARE: Final = 0.75
 _SPARE_BYTES: Final = 64 * 1024 * 1024
 _LONGEST_ROW: Final = 64 * 1024 * 1024
 _LONGEST_SCHEMA: Final = 64 * 1024 * 1024
@@ -137,7 +138,8 @@ class _Bounds:
     """Until when, and up to which size of the new file, a table is copied.
 
     SQLite evaluates what the guest wrote into its schema, and follows pages of it that may lead to each other. Each
-    table and each index gets half of what is left. That is more than an honest one takes, and leaves some for the next.
+    table and each index gets `_SHARE` of what is left. That is more than an honest one takes, also one that is nearly
+    all of the database and is written from both ends, and leaves some for the next.
     """
 
     def __init__(self, file: Path, most: int, seconds: float) -> None:
@@ -148,8 +150,9 @@ class _Bounds:
         self._until = self._full = 0.0
 
     def share(self) -> None:
-        self._until = (monotonic() + self._end) / 2
-        self._full = (self._file.stat().st_size + self._most) / 2
+        now, size = monotonic(), self._file.stat().st_size
+        self._until = now + (self._end - now) * _SHARE
+        self._full = size + (self._most - size) * _SHARE
 
     def spent(self) -> bool:
         return monotonic() >= self._until or self._file.stat().st_size >= self._full

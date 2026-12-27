@@ -8,6 +8,7 @@ from contextlib import closing
 from functools import partial
 from itertools import chain, count, repeat
 from pathlib import Path
+from random import Random
 from typing import override
 from uuid import uuid4
 
@@ -109,6 +110,27 @@ def test_a_damaged_page_costs_only_the_rows_on_it(guest: Path) -> None:
     assert STATE_DATABASE in warning
     assert guest.name in warning
     assert "1 of 2" in warning
+
+
+def test_a_table_that_is_most_of_the_database_comes_back_from_both_sides_of_the_damage(
+    guest: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What is written backwards takes more room than it had, and the table may use enough of what there is."""
+    monkeypatch.setattr("app.services.guest_database_rebuild._SPARE_BYTES", 0)
+    database = guest / STATE_DATABASE
+    keys = Random(1)
+    big = [(keys.randbytes(900), f"value {n:05d} " + "x" * 88) for n in range(8000)]
+    change(database, "CREATE TABLE big(k BLOB PRIMARY KEY, content TEXT)")
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany("INSERT INTO big VALUES (?, ?)", big)
+    page = break_page(database, "value 01000")
+    assert page[0] == 0x0D  # a leaf of the table
+
+    scrub(guest)
+
+    readable = [(content,) for _, content in big if content[:11].encode() not in page]
+    assert len(big) - 10 < len(readable) < len(big)
+    assert rows(database, "SELECT content FROM big ORDER BY rowid") == readable
 
 
 def test_a_damaged_page_costs_only_the_rows_on_it_without_a_rowid(guest: Path) -> None:
