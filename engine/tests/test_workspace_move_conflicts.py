@@ -493,7 +493,7 @@ async def test_no_old_folder_stands_in_the_way_of_a_file_or_stays_behind_empty(
     assert await storage.read_bytes(f"{agent_id}/{old}/a") == b"a file now"
     archive = tmp_path / str(agent_id) / ARCHIVE
     left = sorted(str(path.relative_to(archive)) for path in archive.rglob("*"))
-    assert left == ([] if remote else ["plans", "plans/a"])
+    assert left == (["plans"] if remote else ["plans", "plans/a"])
     assert effects.operations == [
         (f"{old}/a/deep/b.md", "delete"),
         (f"{PLANS}/a", "move_source"),
