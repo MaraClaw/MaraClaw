@@ -450,7 +450,8 @@ class GuestDatabase:
         `LIMIT_MEMORY` fails with `sqlite3.DatabaseError`, like any other the guest's schema makes unreadable.
 
         ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema (views, triggers, generated columns,
-        CHECK constraints) calls from running unless SQLite marks them safe.
+        CHECK constraints) calls from running unless SQLite marks them safe. Views are off altogether, also one with the
+        name of a table: SQLite writes out all the views in a view before it runs a statement, which no limit ends.
         """
         self._require_files_of_their_own(writable=writable)
         path = self.path if _layer is None else _OPEN_FOLDERS / str(self.folder) / self.path.name
@@ -468,6 +469,7 @@ class GuestDatabase:
             _ = db.execute("PRAGMA locking_mode=EXCLUSIVE" if writable else "PRAGMA query_only=ON")
             _ = db.execute(LIMIT_MEMORY)
             _ = db.execute("PRAGMA trusted_schema=OFF")
+            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
             end = monotonic() + _ANSWER_SECONDS
             db.set_progress_handler(lambda: monotonic() >= end, 1000)
             try:

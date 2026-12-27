@@ -599,6 +599,20 @@ def test_a_table_that_takes_all_memory_is_only_unreadable(
     assert state_version(theirs) is not None
 
 
+@pytest.mark.parametrize("writable", [False, True])
+def test_a_view_of_the_guest_is_never_looked_into(agents: tuple[Path, Path], writable: bool) -> None:
+    """SQLite writes out all the views in a view before it runs a statement, which can take hours that no limit ends."""
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        _ = db.execute("CREATE VIEW nested AS SELECT 1 AS a")
+        _ = db.execute("CREATE VIEW seen AS SELECT a FROM nested UNION ALL SELECT a FROM nested")
+
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(writable=writable) as db:
+        for statement in ("SELECT * FROM seen", "PRAGMA main.table_xinfo(seen)"):
+            with pytest.raises(sqlite3.OperationalError, match=r'view "(nested|seen)" prohibited'):
+                _ = db.execute(statement).fetchall()
+
+
 @pytest.mark.skipif(guest_sqlite._layer is None, reason="SQLite offers no file layer here, so names are real paths")
 def test_a_writer_never_deletes_a_file_of_the_folder_that_took_a_readers_descriptor(agents: tuple[Path, Path]) -> None:
     """SQLite deletes the ``-shm`` by the name its first user in the process had, here that of a reader now gone."""
