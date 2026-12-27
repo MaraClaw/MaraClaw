@@ -293,13 +293,16 @@ agent's directory, and it does not let one block the agent:
   in its own directory, leaving a link to it, is moved back with its contents. Any other link is
   removed. What a link leads to can be inside the guest's container, though, so while the stopped
   container still exists (a resume, a recreation, an upgrade) the engine first copies that folder
-  back into the agent's directory with `docker cp`. The copy may take 3 GiB and 5 minutes and must
-  leave the host its [disk headroom](agent-state-snapshots.md#host-disk-headroom). When it fails, or
-  the link leads to the whole file system, the engine logs `[GuestFolders] could not bring` and the
-  link stays until the container is replaced; an upgrade then usually rolls back. A file is moved
-  aside like the folder above. When a file or a link out of the directory had taken the place of
-  `workspace` in S3 mode, the [mirror](workspace-mirror.md) restores the files from storage instead
-  of deleting them there.
+  back into the agent's directory with `docker cp`. The copy may take 3 GiB, 500,000 entries and 5
+  minutes, unpacking it 5 minutes more, and both must leave the host its [disk
+  headroom](agent-state-snapshots.md#host-disk-headroom). When it fails, or the link leads to the
+  whole file system, the engine logs `[GuestFolders] could not bring` and the link stays until the
+  container is replaced; an upgrade then usually rolls back. When only the disk is too full, a
+  recreation or an upgrade fails instead of removing the container that holds the folder: a start
+  is retried (`runtime_failed`), an upgrade rolls back (`cutover_failed`). A file is moved aside
+  like the folder above. When a file or a link out of the directory had taken the place of
+  `workspace` in S3 mode, the [mirror](workspace-mirror.md) restores the files from storage
+  instead of deleting them there.
 - **Rights.** The guest runs as the engine's user, so it can take the engine's rights on its own
   files away. At the next start, upgrade or company transfer the engine gets them back on the
   folders above, on `openclaw.json` and on both databases.
