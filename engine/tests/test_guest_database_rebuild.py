@@ -907,6 +907,26 @@ def test_a_login_behind_a_row_in_the_wrong_place_goes(guest: Path) -> None:
     assert rows(database, "SELECT * FROM messages") == MESSAGES
 
 
+def test_a_schema_of_many_entries_does_not_get_more_time_for_each(guest: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    database = guest / STATE_DATABASE
+    change(
+        database,
+        *(f"CREATE TABLE more_{n}(a)" for n in range(150)),
+        *(f"CREATE INDEX by_{n} ON messages(content || {n})" for n in range(150)),
+    )
+    break_schema(database)
+    limit = rebuild.seconds_for(database.stat().st_size)
+    clock = Ticks()  # it goes on by a second each time that somebody looks at it
+    monkeypatch.setattr(rebuild, "monotonic", clock)
+
+    with captured_app_log() as log:
+        scrub(guest)
+
+    assert clock.now < 2 * limit + 20  # for the tables and for the indexes, and some to come to an end
+    assert "150 of 150 indexes, views and triggers were left out" in "".join(log)
+    assert rows(database, "SELECT * FROM config_machine_state") == [("update.checkState", "kept", 1)]
+
+
 def test_a_database_that_has_a_login_after_all_is_removed(guest: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Whatever the guest found that the copy does not see.
     def blind(

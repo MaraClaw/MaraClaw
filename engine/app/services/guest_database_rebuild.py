@@ -8,9 +8,10 @@ copied into a new database, table by table, and the old one goes with the logins
 import os
 import shutil
 import sqlite3
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
+from itertools import takewhile
 from pathlib import Path
 from string.templatelib import Template
 from tempfile import TemporaryDirectory, gettempdir
@@ -33,6 +34,7 @@ UNREADABLE: Final = (sqlite3.DatabaseError, UnicodeDecodeError, MemoryError)
 _SECONDS: Final = 60.0
 _BYTES_PER_SECOND: Final = 10_000_000  # of a slow disk
 _SHARE: Final = 0.75
+_SPARE_SECONDS: Final = 10.0  # for the few entries without which OpenClaw could not use the rest
 _SPARE_BYTES: Final = 64 * 1024 * 1024
 _LONGEST_ROW: Final = 64 * 1024 * 1024
 _LONGEST_SCHEMA: Final = 64 * 1024 * 1024
@@ -203,8 +205,13 @@ class _Bounds:
         self._file = file
         self._most = most
         self._floor = get_settings().HOST_DISK_HEADROOM_BYTES
-        self._end = monotonic() + seconds
-        self._until = self._full = 0.0
+        self._seconds = seconds
+        self._until = self._full = self._end = 0.0
+        self.begin()
+
+    def begin(self) -> None:
+        """Have the time for all of them start now."""
+        self._end = monotonic() + self._seconds
 
     def share(self) -> None:
         now, size = monotonic(), self._file.stat().st_size
@@ -213,6 +220,10 @@ class _Bounds:
 
     def spent(self) -> bool:
         return monotonic() >= self._until or self._file.stat().st_size >= self._full
+
+    def over(self, spare: float = 0.0) -> bool:
+        """Whether the time for all of them is up, and ``spare`` seconds more."""
+        return monotonic() >= self._end + spare
 
     def late(self) -> bool:
         """`spent` for a write, a second later: SQLite undoes a whole transaction whose write is interrupted."""
@@ -238,24 +249,27 @@ class _Copy:
         # an ordinary table there.
         logins = tuple({f"{fold(name)}_" for name, _ in virtual if fold(name) in LOGIN_TABLES})
         tables = [(name, sql) for name, sql in tables if not fold(name).startswith(logins)]
-        lost = sum(not self._table(name, sql) for name, sql in tables)
+        virtual = [(name, sql) for name, sql in virtual if fold(name) not in LOGIN_TABLES]
+        lost = self._each(self._table, tables)
         self._sequences()
-        for name, sql in virtual:
-            if fold(name) not in LOGIN_TABLES:
-                self._virtual_table(name, sql)
+        unknown = self._each(self._virtual_table, virtual, _SPARE_SECONDS)
         self.new.set_progress_handler(self.bounds.short, 20)
         self.new.set_authorizer(_no_logins_view)
-        written = 0
-        for _, sql in others:
-            self.bounds.share()
-            # One that fails would do so again. If the disk stays full, publishing the database fails as well.
-            with suppress(*UNREADABLE):
-                _ = self.new.execute(sql)
-                written += 1
+        self.bounds.begin()  # what is made of the rows is not to pay for the time that those took
+        left_out = self._each(self._other, others)
         return (
             f"{lost} of {len(tables)} tables lost rows, "
-            f"{len(others) - written} of {len(others)} indexes, views and triggers were left out"
+            f"{left_out} of {len(others)} indexes, views and triggers were left out, "
+            f"and {unknown} of {len(virtual)} virtual tables were left out"
         )
+
+    def _each(self, make: Callable[[str, str], bool], entries: Entries, spare: float = 0.0) -> int:
+        """Call ``make`` for each entry until the time for all is up, and say how many it did not make as they were.
+
+        Each may end a little after its share of the time, and a schema has room for so many that this takes a day.
+        """
+        in_time = takewhile(lambda _entry: not self.bounds.over(spare), entries)
+        return len(entries) - sum(make(name, sql) for name, sql in in_time)
 
     def _set_up(self) -> None:
         self.bounds.share()
@@ -301,6 +315,18 @@ class _Copy:
         except UNREADABLE as error:
             raise_what_may_pass(error)
             return False
+
+    def _other(self, _table: str, sql: str) -> bool:
+        """Make an index, a view or a trigger; False when that fails, as it would again.
+
+        If the disk stays full, publishing the database fails as well.
+        """
+        self.bounds.share()
+        try:
+            _ = self.new.execute(sql)
+        except UNREADABLE:
+            return False
+        return True
 
     def _rows_of(self, name: str) -> bool:
         """Copy the rows of a table that was made, without the logins; False when some could not be read."""
@@ -362,8 +388,11 @@ class _Copy:
         else:
             _ = self._rows("sqlite_sequence", ("rowid", "name", "seq"), "rowid DESC")
 
-    def _virtual_table(self, name: str, sql: str) -> None:
-        """Write the entry of a virtual table by hand, as SQLite's own ``.dump`` does: the engine may lack its module."""
+    def _virtual_table(self, name: str, sql: str) -> bool:
+        """Write the entry of a virtual table by hand, as SQLite's own ``.dump`` does: the engine may lack its module.
+
+        False when SQLite does not take it.
+        """
         self.bounds.share()
         try:
             _ = self.new.execute("PRAGMA writable_schema=ON")
@@ -375,6 +404,8 @@ class _Copy:
         except UNREADABLE as error:
             raise_what_may_pass(error)
             self.new.rollback()
+            return False
+        return True
 
 
 def _text(raw: bytes) -> str:
