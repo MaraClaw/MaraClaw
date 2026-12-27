@@ -24,6 +24,7 @@ from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
     ConditionalWriteResult,
     CopyRequest,
+    StoppedDelete,
     StorageBackend,
     StorageReadLimitExceededError,
     StorageVersion,
@@ -871,16 +872,14 @@ async def delete_storage_tree(storage: StorageBackend, root_key: str) -> TreeOut
 
 async def delete_storage_file(storage: StorageBackend, key: str, expected_token: str | None) -> TreeOutcome:
     """Delete one file, still at ``expected_token`` when that is given, and report it as a folder's files are."""
-    listed = await _listed_file(storage, key)
     condition = WriteCondition(version_token=expected_token) if expected_token is not None else None
     outcome = TreeOutcome([], [])
-    try:
-        deleted = await storage.delete_if_match(key, condition=condition)
-    except Exception as error:
-        stopped = replace(outcome, error=error)
-        if isinstance(error, StorageKeyPendingError) and not error.sent:
+    deleted = await storage.try_delete(key, condition=condition)
+    if isinstance(deleted, StoppedDelete):
+        stopped = replace(outcome, error=deleted.error)
+        if isinstance(deleted.error, StorageKeyPendingError) and not deleted.error.sent:
             return stopped  # another change holds the file, and what becomes of it is that one's to record
-        return await _delete_stopped(storage, key, [listed], stopped)
+        return await _delete_stopped(storage, key, [deleted.version], stopped)
     _settle_deletes(outcome, {key: deleted})
     return outcome
 

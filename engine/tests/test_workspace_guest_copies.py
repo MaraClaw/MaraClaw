@@ -1,28 +1,40 @@
 """A change storage made while the guest's own copy stayed is recorded, and is still reported as not finished."""
 
 import errno
+import os
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, override
 
 import pytest
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from app.api import background_tasks, files
 from app.services import agent_tools, workspace_collaboration
 from app.services.agent_tool_exec import workspace_temp
-from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, StorageVersion, WriteCondition
+from app.services.storage_runtime.base import (
+    ConditionalWriteResult,
+    CopyRequest,
+    StorageVersion,
+    WriteCondition,
+)
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_errors import StorageKeyPendingError
+from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.workspace_collaboration import WorkspaceWriteResult
 from app.services.workspace_locking import WorkspaceLockLostError
+from s3_wire_server import S3Server
 from test_agent_tools_storage_workspace import MemoryStorageBackend
 from test_files_api_storage import make_agent, make_user
+from test_storage_fallback import wire
 from test_workspace_move_conflicts import Effects, _free_workspace_locks, effects
 
-__all__ = ["_free_workspace_locks", "effects"]
+__all__ = ["_free_workspace_locks", "effects", "wire"]
 
 NOTES, FOLDER, ELSEWHERE = "workspace/notes.md", "workspace/dir", "workspace/other"
 
@@ -61,10 +73,11 @@ class World:
                 agent_id=self.agent_id, path=path, actor_type="user", actor_id=self.agent_id, enforce_human_lock=False
             )
         user = make_user()
-        result = await files._delete_workspace_file(user, make_agent(self.agent_id, user.id), path, None)
-        for work in self.scheduled:
-            _ = await work
-        return result
+        try:
+            return await files._delete_workspace_file(user, make_agent(self.agent_id, user.id), path, None)
+        finally:
+            for work in self.scheduled:
+                _ = await work
 
     async def move(self, source: str, destination: str, *, overwrite: bool = False) -> WorkspaceWriteResult:
         return await workspace_collaboration.move_workspace_path(
@@ -524,3 +537,102 @@ async def test_a_batch_that_failed_records_what_storage_deleted_and_not_what_onl
     assert world.stored == [kept]
     assert all((world.guest / path).is_file() for path in (deleted, kept, guest_only, edited))
     assert effects.operations == [(deleted, "delete")]
+
+
+class OneAttemptS3(S3StorageBackend):
+    """Fails at once, as the managed backend does, where botocore would send a request again."""
+
+    @override
+    def _boto_config(self) -> Config:
+        return self._endpoint_config({"total_max_attempts": 1, "mode": "standard"})
+
+
+def store_in_s3(world: World, wire: S3Server, monkeypatch: pytest.MonkeyPatch, guests: Path, *, stored: bool) -> str:
+    """Put S3 before the guest's disk, with 1500 files beside the notes. The key of the notes, which it may hold."""
+    key = f"{world.agent_id}/{NOTES}"
+    wire.state.objects.update({f"{key}.{index}": b"beside it" for index in range(1500)})
+    if stored:
+        wire.state.objects[key] = b"words"
+    primary = OneAttemptS3(bucket="bucket", endpoint_url=wire.endpoint, access_key_id="key", secret_access_key="secret")
+    storage = FallbackStorageBackend(primary, LocalStorageBackend(str(guests)), promote=False)
+    monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: storage)
+    return key
+
+
+FILE_CHANGES: dict[str, Change] = {
+    "service delete": lambda world: world.delete(NOTES, "service"),
+    "http delete": lambda world: world.delete(NOTES, "http"),
+}
+
+
+@pytest.mark.usefixtures("effects")
+@pytest.mark.parametrize(
+    ("change", "stored", "requests"),
+    [
+        ("service delete", True, {"HEAD": 3, "LIST": 1, "GET": 1, "DELETE": 1}),
+        ("http delete", True, {"HEAD": 3, "LIST": 1, "GET": 1, "DELETE": 1}),
+        ("service delete", False, {"HEAD": 3, "LIST": 1, "GET": 1, "DELETE": 1}),
+    ],
+)
+async def test_a_single_file_is_deleted_or_moved_without_listing_the_files_beside_it(
+    build: Callable[..., Awaitable[World]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wire: S3Server,
+    change: str,
+    stored: bool,
+    requests: dict[str, int],
+):
+    world = await build(NOTES)
+    key = store_in_s3(world, wire, monkeypatch, tmp_path, stored=stored)
+
+    result = await FILE_CHANGES[change](world)
+
+    assert (result.ok, (world.guest / NOTES).exists(), key in wire.state.objects) == (True, False, False)
+    # The listings left ask whether something is a folder, one key each.
+    assert ("LIST", f"{world.agent_id}/workspace/") not in wire.state.calls
+    assert Counter(verb for verb, _ in wire.state.calls if verb != "MULTIDELETE") == requests
+
+
+@pytest.mark.parametrize("through", ["service", "http"])
+@pytest.mark.parametrize("stored", [True, False], ids=["both", "only the guest"])
+@pytest.mark.parametrize("fault", ["apply_then_500", "reject_500"])
+async def test_a_file_s3_fails_to_delete_is_asked_about_without_listing_the_files_beside_it(
+    build: Callable[..., Awaitable[World]],
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wire: S3Server,
+    through: str,
+    stored: bool,
+    fault: Literal["apply_then_500", "reject_500"],
+):
+    world = await build(NOTES)
+    key = store_in_s3(world, wire, monkeypatch, tmp_path, stored=stored)
+    wire.state.delete_faults[key] = fault
+
+    with pytest.raises(ClientError):
+        _ = await world.delete(NOTES, through)
+
+    assert ((world.guest / NOTES).is_file(), key in wire.state.objects) == (True, stored and fault == "reject_500")
+    assert effects.operations == ([(NOTES, "delete")] if stored and fault == "apply_then_500" else [])
+    assert ("LIST", f"{world.agent_id}/workspace/") not in wire.state.calls
+
+
+@pytest.mark.parametrize("through", ["service", "http"])
+async def test_a_pipe_only_the_guest_has_is_not_recorded_as_deleted_while_it_is_still_there(
+    build: Callable[..., Awaitable[World]], effects: Effects, monkeypatch: pytest.MonkeyPatch, through: str
+):
+    world = await build()
+    (world.guest / NOTES).parent.mkdir(parents=True)
+    os.mkfifo(world.guest / NOTES)
+
+    async def stop(_key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
+        raise OSError("storage stopped answering")
+
+    monkeypatch.setattr(world.primary, "delete_if_match", stop)
+
+    with pytest.raises(OSError, match="storage stopped answering"):
+        _ = await world.delete(NOTES, through)
+
+    assert ((world.guest / NOTES).is_fifo(), effects.operations) == (True, [])
