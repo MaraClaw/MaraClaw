@@ -31,6 +31,7 @@ from app.services.storage_runtime.base import (
     listed_files,
 )
 from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.workspace_locking import WorkspaceLockLostError, check_workspace_lock, workspace_locks
 
 USER_AUTOSAVE_MERGE_SECONDS = 60
@@ -876,7 +877,10 @@ async def delete_storage_file(storage: StorageBackend, key: str, expected_token:
     try:
         deleted = await storage.delete_if_match(key, condition=condition)
     except Exception as error:
-        return await _delete_stopped(storage, key, [listed], replace(outcome, error=error))
+        stopped = replace(outcome, error=error)
+        if isinstance(error, StorageKeyPendingError) and not error.sent:
+            return stopped  # another change holds the file, and what becomes of it is that one's to record
+        return await _delete_stopped(storage, key, [listed], stopped)
     _settle_deletes(outcome, {key: deleted})
     return outcome
 

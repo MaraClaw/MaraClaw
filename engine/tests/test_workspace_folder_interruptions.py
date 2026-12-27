@@ -24,6 +24,7 @@ from app.services.storage_runtime.base import (
     WriteCondition,
     content_hash_bytes,
 )
+from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.workspace_collaboration import WorkspaceWriteResult
 from app.services.workspace_locking import WorkspaceLockLostError
 from test_agent_tools_storage_workspace import MemoryStorageBackend
@@ -282,7 +283,7 @@ def stopped_delete(monkeypatch: pytest.MonkeyPatch) -> StoppedDelete:
 
     async def delete(agent_id: uuid.UUID, through: str) -> None:
         user = make_user()
-        with pytest.raises(OSError, match="storage stopped answering"):
+        with pytest.raises((OSError, StorageKeyPendingError), match=r"storage stopped answering|not been confirmed"):
             _ = await (
                 workspace_collaboration.delete_workspace_file(
                     agent_id=agent_id, path=SOURCE, actor_type="user", actor_id=agent_id, enforce_human_lock=False
@@ -570,3 +571,25 @@ async def test_a_folder_is_not_moved_over_one_whose_folders_cannot_be_removed(wo
 
     assert sorted(storage.files) == sorted(f"{agent_id}/{path}" for path in FEW)
     assert sorted(effects.operations) == [(path, "delete") for path in sorted(old)]
+
+
+@pytest.mark.parametrize("through", ["service", "http"])
+async def test_a_file_another_change_holds_is_not_recorded_when_that_change_deletes_it(
+    workspace: Build,
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    stopped_delete: StoppedDelete,
+    through: str,
+):
+    agent_id, storage = workspace({SOURCE: b"last words"}, ("", 0))
+
+    async def refuse(key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
+        # Nothing is sent for this delete. The one that holds the key lands right after.
+        await storage.delete(key)
+        raise StorageKeyPendingError
+
+    monkeypatch.setattr(storage, "delete_if_match", refuse)
+
+    await stopped_delete(agent_id, through)
+
+    assert effects.operations == []
