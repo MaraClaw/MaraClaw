@@ -9,6 +9,7 @@ from app.services import guest_folders
 from app.services.guest_environment import AGENT_DB
 from app.services.guest_folders import OWN_FOLDERS, put_back_guest_folders
 from app.services.workspace_mirror_local import MARKER
+from test_guest_folder_copies import few_open_files
 
 STATE = "/home/node/custom-state"
 
@@ -81,6 +82,7 @@ def test_a_link_that_leads_out_goes_with_the_container_it_belonged_to(mine: Path
         ("workspace", "other-link"),
         ("workspace", "report.txt"),
         ("workspace", "missing"),
+        ("workspace", "missing/../kept"),
         ("workspace", "../mine/kept"),
         ("workspace", STATE),
     ],
@@ -204,3 +206,82 @@ def test_the_engine_gets_back_the_rights_a_guest_took_from_it(mine: Path, contai
     _ = (mine / "agents/main/agent/new").write_text("written")
     assert (mine / "credentials").stat().st_mode & 0o7777 == 0o2750
     assert (mine / "workspace/private").stat().st_mode & 0o7777 == 0
+
+
+def test_a_folder_behind_a_second_link_out_stays_with_the_container(mine: Path):
+    """What the first link leads to is inside, but only in the container is there a folder.
+
+    The link leads straight there then: what else the guest has in its folder can be gone before that one is copied.
+    """
+    link(mine, "workspace", "/home/node/ws")
+    link(mine, "state", "workspace/st")
+    link(mine, "credentials", "box/logins")
+    link(mine, "box", "../box")
+
+    links = put_back_guest_folders(mine, container_kept=True)
+
+    assert [str(path) for path in links] == ["workspace", "credentials", "state"]
+    assert contents(mine) == {
+        "box": "../box",
+        "credentials": "/home/node/box/logins",
+        "state": "/home/node/ws/st",
+        "workspace": "/home/node/ws",
+    }
+
+
+@pytest.mark.parametrize("name", ["state", "agents/main"])
+def test_a_folder_behind_links_that_stay_inside_is_moved_back(mine: Path, name: str):
+    """However many there are: the engine has the folder, so it needs no copy of Docker."""
+    (mine / "elsewhere/kept").mkdir(parents=True)
+    _ = (mine / "elsewhere/kept/note").write_text("mine")
+    link(mine, name, f"{STATE}/other-link/kept")
+    link(mine, "other-link", "one-more")
+    link(mine, "one-more", "elsewhere")
+
+    assert put_back_guest_folders(mine, container_kept=True) == []
+
+    assert contents(mine) == {f"{name}/note": "mine", "other-link": "one-more", "one-more": "elsewhere"}
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"workspace": "box", "state": "box/st"},
+        {"workspace": "box", "state": "workspace/st"},
+        {"workspace": "box", "state": "credentials/st", "credentials": "workspace"},
+    ],
+)
+def test_a_folder_in_one_that_is_moved_back_is_moved_out_of_it(mine: Path, links: dict[str, str]):
+    (mine / "box/st").mkdir(parents=True)
+    _ = (mine / "box/st/note").write_text("history")
+    for name, target in links.items():
+        link(mine, name, target)
+
+    assert put_back_guest_folders(mine, container_kept=True) == []
+
+    assert contents(mine) == {"state/note": "history"}
+
+
+def test_the_way_to_a_folder_takes_few_open_files_however_deep_it_is(mine: Path):
+    deep = "/".join("d" * 300)
+    (mine / deep / "st").mkdir(parents=True)
+    _ = (mine / deep / "st/note").write_text("history")
+    link(mine, "state", f"{deep}/st")
+
+    with few_open_files():
+        assert put_back_guest_folders(mine, container_kept=True) == []
+
+    assert (mine / "state/note").read_text() == "history"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root needs no rights")
+@pytest.mark.parametrize("closed", ["box", "box/st"])
+def test_a_folder_the_engine_has_no_rights_on_is_moved_back_too(mine: Path, closed: str):
+    (mine / "box/st").mkdir(parents=True)
+    _ = (mine / "box/st/note").write_text("history")
+    link(mine, "state", "box/st")
+    (mine / closed).chmod(0)
+
+    assert put_back_guest_folders(mine, container_kept=True) == []
+
+    assert contents(mine) == {"state/note": "history"}

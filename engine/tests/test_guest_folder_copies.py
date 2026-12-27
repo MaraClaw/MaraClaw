@@ -686,6 +686,29 @@ def keep(folder: Path, content: dict[str, str]) -> None:
             _ = (folder / name).write_text(text)
 
 
+async def test_a_folder_stays_while_docker_fails_to_copy_the_one_before_it(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The container is kept then, and the next try must find the way to both."""
+    keep(mine, {"workspace": "->/opt/ws", "state": "->workspace/st"})
+    keep(container, {"opt/ws/st": "->../st", "opt/st/note": "history"})
+    copy = guest_folder_copies.run_docker
+
+    async def fails(*given: Any) -> Any:
+        if not (mine / "workspace").is_symlink():
+            raise guest_folder_copies.DockerCopyError("docker cp failed")
+        return await copy(*given)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(guest_folder_copies, "run_docker", fails)
+        with pytest.raises(OSError):
+            await remove(client, mine)
+
+    await remove(client, mine)
+
+    assert tree(mine / "state") == {"note": "history"}
+
+
 # A byte that is not UTF-8, or on a Mac, whose disk takes none, one that stands for it.
 ODD = "\x01" if sys.platform == "darwin" else os.fsdecode(b"\xff")
 # More than the PATH_MAX of the fake Docker.

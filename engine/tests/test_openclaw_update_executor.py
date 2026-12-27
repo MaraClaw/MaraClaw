@@ -58,6 +58,7 @@ from app.services.openclaw_update_snapshot import (
     restore_snapshot,
     snapshot_path,
 )
+from app.services.storage_runtime.local_contained import MAX_DEPTH
 from docker_lane_fakes import BusyLane
 from guest_io_fixtures import BusyFiles
 from host_disk_fakes import FLOOR, fake_disk, private_ledger
@@ -273,6 +274,37 @@ async def test_an_upgrade_that_cannot_bring_a_folder_back_returns_to_the_contain
     assert (h.docker.moved_out / "state/openclaw.sqlite").is_file()
     assert (h.agent_dir / AGENT_DB).is_file()
     assert sorted(path.name for path in h.agent_dir.iterdir()) == ["agents", "state", "workspace"]
+
+
+@pytest.mark.parametrize("deep", [False, True])
+async def test_an_upgrade_brings_back_what_a_second_link_leads_to_or_returns_to_the_container(
+    h: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool
+):
+    # Given a guest whose link leads to its container only through another one, to a folder of any or of too many levels.
+    write_databases(h)
+    there = tmp_path / "container/home/node/moved"
+    there.parent.mkdir(parents=True)
+    (h.agent_dir / "state").rename(there)
+    if deep:
+        (there / "/".join("d" * (MAX_DEPTH + 1))).mkdir(parents=True)
+    (h.agent_dir / "state").symlink_to("state2")
+    (h.agent_dir / "state2").symlink_to("/home/node/moved")
+    command = docker_cli(tmp_path, tmp_path / "container", h.agent_dir)
+    real = UpgradeDocker(cast("DockerClient", SimpleNamespace(docker_cmd=command)))
+    monkeypatch.setattr(FakeDocker, "bring_back", lambda _self, *given: real.bring_back(*given))
+    _ = private_ledger(monkeypatch)
+    # When it is upgraded.
+    await h.executor.process(h.run.id)
+    # Then the target image was asked about its history, or the old container runs again and still has it.
+    assert h.docker.preflighted == ([] if deep else [NEW_IMAGE])
+    assert h.stored_run.state == ("failed" if deep else "succeeded")
+    assert (h.agent_dir / "state").is_symlink() is deep
+    assert (there / "openclaw.sqlite").is_file()
+    if deep:
+        assert_rolled_back(h)
+    else:
+        assert newest_stamp(h.agent_dir) is not None
+    assert [path.name for path in h.agent_dir.iterdir() if "displaced" in path.name] == []
 
 
 @pytest.mark.parametrize("initial_status", ["running", "stopped"])
