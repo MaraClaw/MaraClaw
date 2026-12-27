@@ -2,11 +2,13 @@
 
 import errno
 import os
+import re
 import resource
 import select
+import shutil
 import sys
 import tarfile
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
 from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
@@ -612,6 +614,18 @@ async def test_a_folder_of_the_allowed_depth_comes_back_whole(
     assert tree(mine) == {f"state/{deep}/link": "note", f"state/{deep}/note": "kept"}
 
 
+async def test_a_folder_of_which_docker_sends_no_archive_is_not_taken_for_an_empty_one(
+    client: DockerClient, container: Path, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _ = move_out(container, mine, "credentials", {"login": "kept"})
+    send_instead(client, tmp_path, monkeypatch, b"no archive" * 1000)
+
+    with pytest.raises(OSError):
+        await remove(client, mine)
+
+    assert tree(mine) == {"credentials": "/home/node/moved-credentials"}
+
+
 async def bring_back(client: DockerClient, mine: Path, fate: ContainerFate) -> None:
     if fate is ContainerFate.PARKED:
         await upgrade(client, mine)
@@ -646,6 +660,11 @@ async def test_a_link_to_the_whole_container_stays_and_refuses_nothing(
     assert tree(mine) == {"credentials": "/", "state/note": "kept"}
     ((line),) = said
     assert "whole container" in line
+
+
+def nameless(source: str) -> str:
+    """What Docker is asked for, without the random name in it that tells a file from a folder."""
+    return re.sub("/[0-9a-f]{32}$", "/", source)
 
 
 async def start_or_upgrade(client: DockerClient, mine: Path, fate: ContainerFate) -> None:
@@ -749,3 +768,109 @@ async def test_a_folder_with_a_file_named_as_that_of_docker_is_not_taken_for_the
     await remove(client, mine)
 
     assert tree(mine) == {"state/.dockerenv": "", "state/note": "history"}
+
+
+@pytest.mark.parametrize(
+    "name", ["Could not find the file/too many links", "a\nError response from daemon: Could not find the file b"]
+)
+async def test_a_failure_of_docker_is_not_taken_for_nothing_by_a_name_in_it(
+    client: DockerClient, mine: Path, monkeypatch: pytest.MonkeyPatch, name: str
+):
+    link = f"/opt/{name}"
+    keep(mine, {"state": f"->{link}"})
+    said = f"Error response from daemon: lstat {link}: input/output error"
+    monkeypatch.setattr(client, "docker_cmd", [sys.executable, "-c", f"import sys; sys.exit({said!r})"])
+
+    with pytest.raises(OSError):
+        await remove(client, mine)
+
+    assert tree(mine) == {"state": link}
+
+
+def ask_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have the fake Docker give its first answer to a question every time: starting it takes most of a try."""
+    copy_out, answers = guest_folder_copies._copy_out, dict[str, tuple[bytes, bytes | OSError]]()
+
+    def remembered(client: DockerClient, source: str, archive: Any, *given: Any, **named: Any) -> bytes:
+        asked = nameless(source)
+        if asked not in answers:
+            sent = BytesIO()
+            try:
+                there: bytes | OSError = copy_out(client, source, sent, *given, **named)
+            except OSError as exc:
+                there = exc
+            answers[asked] = sent.getvalue(), there
+        content, there = answers[asked]
+        _ = archive.write(content)
+        if isinstance(there, OSError):
+            raise there
+        return there
+
+    monkeypatch.setattr(guest_folder_copies, "_copy_out", remembered)
+
+
+async def after_each_fault(
+    client: DockerClient,
+    mine: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fate: ContainerFate,
+    here: dict[str, str],
+    fail_at: Callable[[pytest.MonkeyPatch, int], Iterator[int]],
+) -> AsyncGenerator[int]:
+    """Put the folders back once for each call that ``fail_at`` can have fail and counts, with that one failing.
+
+    The container goes after a try that raised nothing. Otherwise the next one has no fault.
+    """
+    for at in count(1):
+        shutil.rmtree(mine)
+        keep(mine, here)
+        kept = False
+        with monkeypatch.context() as broken:
+            calls = fail_at(broken, at)
+            try:
+                await start_or_upgrade(client, mine, fate)
+            except OSError:
+                kept = True
+        if kept:
+            await remove(client, mine)
+        put_back_guest_folders(mine)
+        yield at
+        if next(calls) <= at:  # there was none to fail any more
+            break
+
+
+def failing_at(at: int, real: Callable[..., Any], calls: Iterator[int]) -> Callable[..., Any]:
+    def call(*given: Any, **named: Any) -> Any:
+        if next(calls) == at:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real(*given, **named)
+
+    return call
+
+
+def looking_at_the_first_name(monkeypatch: pytest.MonkeyPatch, at: int) -> Iterator[int]:
+    calls = count(1)
+    for name in ("stat", "lstat", "readlink", "link"):
+        real = getattr(os, name)
+        fails = failing_at(at, real, calls)
+
+        def call(path: Any, *given: Any, real: Any = real, fails: Any = fails, **named: Any) -> Any:
+            return (fails if str(path).endswith("-state/first") else real)(path, *given, **named)
+
+        monkeypatch.setattr(os, name, call)
+    return calls
+
+
+@pytest.mark.parametrize("kind", [tarfile.REGTYPE, tarfile.SYMTYPE], ids=["file", "link"])
+async def test_no_fault_of_the_host_leaves_the_second_name_of_a_file_or_a_link_out_without_a_word(
+    client: DockerClient, mine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: bytes
+):
+    names = ("./first", kind, "history"), ("./second", tarfile.LNKTYPE, "./first")
+    send_instead(client, tmp_path, monkeypatch, packed((".", tarfile.DIRTYPE, ""), *names))
+    ask_once(monkeypatch)
+    here = {"state": "->/opt/st"}
+    tries = after_each_fault(client, mine, monkeypatch, ContainerFate.REMOVED, here, looking_at_the_first_name)
+
+    left_out = [at async for at in tries if "state/second" not in tree(mine)]
+
+    assert left_out == []

@@ -5,7 +5,6 @@ without the agent's history, when it is ``state``. ``docker cp`` follows the lin
 is stopped. What becomes of the container then says what may stay behind in it: see `ContainerFate`.
 """
 
-import errno
 import os
 import re
 import shutil
@@ -64,7 +63,7 @@ class ContainerFate(Enum):
 
     RESUMED = auto()  # it starts again, so a folder that does not come back can stay in it
     PARKED = auto()  # it goes when the upgrade has succeeded, so the upgrade has to fail with a folder
-    REMOVED = auto()  # it goes next
+    REMOVED = auto()  # it goes next. It is kept for another try only where that can end better
 
 
 class DockerCopyError(OSError):
@@ -275,9 +274,9 @@ def bring_back_folder(
     """Copy the folder that the link at ``path`` leads to back from the stopped ``container``.
 
     One that cannot be copied is logged and keeps its link. Any of `_FAILURES` is raised as well when the container is
-    `ContainerFate.PARKED`, and a full disk when it is `ContainerFate.REMOVED`, since there may be room later. A link to
-    the whole container is only logged. Answers what `put_back_guest_folders` does afterwards: a folder that came back can
-    hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
+    `ContainerFate.PARKED`. When it is `ContainerFate.REMOVED`, that is only what can pass: `DockerCopyError`, a full disk
+    or another fault of the host. A link to the whole container is only logged. Answers what `put_back_guest_folders` does
+    afterwards: a folder that came back can hold a link of the same kind. Blocks for Docker: run it on the Docker lane.
     """
     try:
         _bring_back(client, container, agent_dir, path)
@@ -285,7 +284,9 @@ def bring_back_folder(
         logger.warning("[GuestFolders] could not bring {} of guest {} back: {}", path, agent_dir.name, exc)
         if fate is ContainerFate.PARKED and not isinstance(exc, _WholeContainerError):
             raise
-        if fate is ContainerFate.REMOVED and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        if fate is ContainerFate.REMOVED and (
+            isinstance(exc, DockerCopyError) or (isinstance(exc, OSError) and not unsettled(exc))
+        ):
             raise
     return put_back_guest_folders(agent_dir, container_kept=True)
 

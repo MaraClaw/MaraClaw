@@ -1,6 +1,5 @@
 """Starts reconcile missing managed variables without replacing current or unverified guests."""
 
-import errno
 import hashlib
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path, PurePosixPath
@@ -26,12 +25,13 @@ from app.services import (
 from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
-from app.services.guest_folder_copies import ContainerFate
 from app.services.guest_identity import AGENT_LABEL
+from app.services.openclaw_update_floor import state_version
 from app.services.storage_runtime.base import StorageEntry
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_mirror import ReconcileReport
-from host_disk_fakes import fake_disk
+from host_disk_fakes import FLOOR, fake_disk
+from openclaw_update_fakes import write_state_db
 from test_guest_folder_copies import docker_cli
 from test_guest_start_replay import env, ready_guest
 from test_guest_start_safety import Docker
@@ -384,39 +384,47 @@ async def test_a_resumed_guest_gets_back_the_token_its_gateway_runs_with(
     assert (token.read_text(encoding="utf-8"), token.lstat().st_mode & 0o777) == (TOKEN, 0o600)
 
 
-async def test_a_container_stays_while_the_disk_has_no_room_for_a_folder_in_it(
-    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def moved_state(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[AgentManager, Docker, AgentRecord, Path]:
+    """A guest that its next start replaces, with its state in its container and a link to it; that container's files."""
     manager, docker, agent = stopped_guest
     del docker.guests["old"].config.env[-2]
-    directory = manager._agent_dir(agent.id)
+    directory, container = manager._agent_dir(agent.id), tmp_path / "container"
+    write_state_db(container / "home/node", "2026.11.13")
     (directory / "state").symlink_to("/home/node/state")
+    monkeypatch.setattr(docker, "docker_cmd", docker_cli(tmp_path, container, directory), raising=False)
+    _ = fake_disk(monkeypatch, free=2**40)
+    return manager, docker, agent, container
 
-    room = False
 
-    def copy(*_args: object, fate: ContainerFate) -> Sequence[PurePosixPath]:
-        if room:
-            (directory / "state").unlink()
-            (directory / "state").mkdir()
-            _ = (directory / "state/note").write_text("history", encoding="utf-8")
-            return ()
-        if fate is ContainerFate.REMOVED:
-            raise OSError(errno.ENOSPC, "Host disk headroom is short")
-        return (PurePosixPath("state"),)
+@pytest.mark.parametrize("why", ["no-room", "no-docker"])
+async def test_a_container_stays_while_a_folder_in_it_cannot_be_copied(
+    moved_state: tuple[AgentManager, Docker, AgentRecord, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    why: str,
+) -> None:
+    manager, docker, agent, _container = moved_state
+    directory = manager._agent_dir(agent.id)
 
-    monkeypatch.setattr(guest_folder_copies, "bring_back_folder", copy)
-
-    with pytest.raises(GuestStartPreflightError) as failed:
-        _ = await manager.start_container(agent)
+    with monkeypatch.context() as broken:
+        if why == "no-room":
+            _ = fake_disk(broken, free=FLOOR + 10)
+        else:
+            broken.setattr(docker, "docker_cmd", [str(tmp_path / "no-such-cli")])
+        with pytest.raises(GuestStartPreflightError) as failed:
+            _ = await manager.start_container(agent)
 
     assert failed.value.code == "runtime_failed"  # which is tried again, unlike a wrong configuration
     assert (agent.status, agent.container_id) == (AgentStatus.ERROR, None)
     assert (list(docker.guests), docker.removed, docker.runs) == (["old"], [], [])
+    assert (directory / "state").readlink() == Path("/home/node/state")
 
-    room = True
     assert await manager.start_container(agent) == "created-1"
     assert docker.removed == ["old"]
-    assert (directory / "state/note").read_text(encoding="utf-8") == "history"
+    assert state_version(directory) == (2026, 11, 13)
 
 
 @pytest.mark.parametrize("container", ["resumed", "recreated", "gone"])
