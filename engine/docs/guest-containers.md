@@ -289,21 +289,31 @@ agent's directory, and it does not let one block the agent:
   moved file. A company transfer removes it, since it can hold keys. A file the disk fails to read
   stays, and the start is tried again.
 - **Folders** (`workspace`, `.openclaw`, `credentials`, `agents`, `agents/main`,
-  `agents/main/agent`, `state`, `gogcli`, `gogcli/data`). They are put back only at the next
-  start, resume or company transfer, while no guest runs. A folder the agent had moved elsewhere
-  in its own directory, leaving a link to it, is moved back with its contents. Any other link is
-  removed. What a link leads to can be inside the guest's container, though, so while the stopped
-  container still exists (a resume, a recreation, an upgrade) the engine first copies that folder
-  back into the agent's directory with `docker cp`. The copy may take 3 GiB, 500,000 entries and 5
-  minutes, unpacking it 5 minutes more, and both must leave the host its [disk
-  headroom](agent-state-snapshots.md#host-disk-headroom). When it fails, or the link leads to the
-  whole file system, the engine logs `[GuestFolders] could not bring` and the link stays until the
-  container is replaced; an upgrade then usually rolls back. When only the disk is too full, a
-  recreation or an upgrade fails instead of removing the container that holds the folder: a start
-  is retried (`runtime_failed`), an upgrade rolls back (`cutover_failed`). A file is moved aside
-  like the folder above. When a file or a link out of the directory had taken the place of
-  `workspace` in S3 mode, the [mirror](workspace-mirror.md) restores the files from storage
-  instead of deleting them there.
+  `agents/main/agent`, `state`, `gogcli`, `gogcli/data`). They are put back only at the next start,
+  resume or company transfer, while no guest runs. A folder the agent had moved elsewhere in its own
+  directory, leaving a link to it, is moved back with its contents. Any other link is removed. What
+  a link leads to can be inside the guest's container, though, so while the stopped container still
+  exists (a resume, a recreation, an upgrade) the engine first copies that folder back into the
+  agent's directory with `docker cp`, which follows up to 40 links on the way, like the guest. The
+  copy may take 3 GiB, 500,000 entries and 5 minutes, unpacking it 5 minutes more, and both must
+  leave the host its [disk headroom](agent-state-snapshots.md#host-disk-headroom). No folder in it
+  may have a path of 3,840 bytes or more, because Docker leaves out a file whose path has 4,096 and
+  does not say so. When a copy fails, the engine logs `[GuestFolders] could not bring`, or `could
+  not clear` when the disk fails right after it, and what happens next depends on the container. A
+  resumed one keeps the folder, and the link stays; the start fails only when the disk fails at the
+  agent's own directory. An upgrade rolls back (`cutover_failed`), so nothing is lost with the old
+  container. A recreation has to remove the container, so it only waits for what can pass: with a
+  full or failing disk, or a failing Docker, the start fails and is tried again (`runtime_failed`).
+  A folder over a limit comes back as far as it fits, always with the agent's databases unless one
+  file of them is over the limit itself; the log then says `brought only a part of`, and the rest is
+  gone with the container. A folder about which Docker says nothing for 5 minutes, such as one with
+  a great many sockets, counts as over the limit, and Docker may refuse the next start or two until
+  it is done with that folder. A database file about which it says nothing does not count so: the
+  start is tried again. A folder can be lost when its link leads through the container and back
+  through another folder of this list. A link to the container's whole file system is only logged. A
+  file is moved aside like the folder above. When a file or a link out of the directory had taken
+  the place of `workspace` in S3 mode, the [mirror](workspace-mirror.md) restores the files from
+  storage instead of deleting them there.
 - **Rights.** The guest runs as the engine's user, so it can take the engine's rights on its own
   files away. At the next start, upgrade or company transfer the engine gets them back on the
   folders above, on `openclaw.json` and on both databases.
