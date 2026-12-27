@@ -8,13 +8,23 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from compression import zstd
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import ClassVar, override
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictInt, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictBool,
+    StrictInt,
+    TypeAdapter,
+    ValidationError,
+)
 
+from app.core.json_types import object_call
 from app.records.chat_attachment import ChatAttachment
 from app.records.openclaw_reply_binding import ReplyMedia, TranscriptReply
 from app.services.openclaw_run_ids import engine_run_id
@@ -23,6 +33,7 @@ from app.services.storage_runtime.guest_sqlite import GuestDatabase, open_guest_
 
 PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
+MAX_READ_BYTES = 64 * 1024 * 1024  # of the events in one answer, where a page of the largest would take 200 MB
 _MEDIA = re.compile(r"(?m)(?:^|(?<=\s))MEDIA:\s*([^\r\n]+)")
 # A line that is only one directive in emphasis or a code span is the directive too (OpenClaw 2026.12.18). The first
 # branch takes a whole fenced block, so an example inside one stays text.
@@ -35,7 +46,23 @@ _WRAPPED_MEDIA = re.compile(
     )[ \t]*$""",
     re.MULTILINE | re.VERBOSE,
 )
-_rows = TypeAdapter(list[tuple[str, int, str | None, bytes | None]])
+# SQLite keeps the written order of a CROSS JOIN, so the planner cannot go back to scanning all events. A guest can keep
+# anything of any size in any column, so only keys like those of OpenClaw count.
+_EVENTS_AFTER = (
+    "SELECT w.session_id, e.seq FROM session_windows w CROSS JOIN transcript_events e ON e.session_id = w.session_id "
+    "WHERE w.session_key = ? AND typeof(w.session_id) = 'text' AND octet_length(w.session_id) <= 512 "
+    "AND typeof(e.seq) = 'integer' "
+    "AND e.seq > COALESCE((SELECT value FROM json_each(?) WHERE key = w.session_id), 0) "
+    "ORDER BY e.seq, w.session_id LIMIT ?"
+)
+_NEWEST_EVENTS = (
+    "SELECT w.session_id, e.seq FROM session_windows w CROSS JOIN transcript_events e ON e.session_id = w.session_id "
+    "WHERE w.session_key = ? AND typeof(w.session_id) = 'text' AND octet_length(w.session_id) <= 512 "
+    "AND typeof(e.seq) = 'integer' "
+    "ORDER BY e.seq DESC LIMIT 1000"
+)
+_keys = TypeAdapter(list[tuple[str, int]])
+_event = TypeAdapter(tuple[str | None, bytes | None])
 _cells = TypeAdapter(list[tuple[str | None]])
 _DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 
@@ -178,6 +205,42 @@ def _deadline_handler(seconds: float) -> Callable[[], int]:
     return lambda: int(time.monotonic() >= deadline)
 
 
+@dataclass(slots=True)
+class StoredEvents:
+    """Reads the events of a transcript one at a time, as many as `MAX_READ_BYTES` has room for."""
+
+    db: sqlite3.Connection
+    left: int = field(default_factory=lambda: MAX_READ_BYTES)
+
+    def read(self, keys: object) -> Generator[tuple[str, int, str | bytes]]:
+        """The session id, the ``seq`` and the JSON of each of ``keys``, the rows of a query, in their order.
+
+        The JSON is empty for an event that is larger than `MAX_EVENT_BYTES` or is nothing OpenClaw writes.
+        """
+        for session_id, seq in _keys.validate_python(keys):
+            if self.left <= 0:
+                return
+            payload = self._json(session_id, seq)
+            self.left -= len(payload)
+            yield session_id, seq, payload
+
+    def _json(self, session_id: str, seq: int) -> str | bytes:
+        found = self.db.execute(
+            "SELECT CASE WHEN octet_length(event_json) <= ? THEN event_json END, "
+            "CASE WHEN octet_length(event_zstd) <= ? THEN event_zstd END "
+            "FROM transcript_events WHERE session_id = ? AND seq = ? LIMIT 1",
+            (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_id, seq),
+        )
+        try:
+            plain, compressed = _event.validate_python(object_call(found.fetchone))
+            if plain is not None or compressed is None:
+                return plain or ""
+            payload = zstd.ZstdDecompressor().decompress(compressed, max_length=MAX_EVENT_BYTES + 1)
+        except ValidationError, zstd.ZstdError:
+            return ""
+        return payload if len(payload) <= MAX_EVENT_BYTES else ""
+
+
 @dataclass(frozen=True, slots=True)
 class TranscriptSource:
     """One agent database in its open folder; valid only inside :func:`open_transcript`."""
@@ -194,39 +257,29 @@ class TranscriptSource:
     def read(
         self, queries: Sequence[TranscriptQuery], *, limit: int = PAGE_SIZE
     ) -> tuple[tuple[TranscriptRow, ...], ...]:
-        """Run every query over one short-lived read-only connection, each with its own progress deadline."""
+        """One page for each query over one short-lived read-only connection, each with its own progress deadline.
+
+        Once the events took `MAX_READ_BYTES` the page ends early, and the queries after it get none. So only an empty
+        page says that a transcript has nothing after the cursor.
+        """
         pages: list[tuple[TranscriptRow, ...]] = []
         with self.connect() as db:
+            events = StoredEvents(db)
             for query in queries:
+                if events.left <= 0:
+                    break
                 db.set_progress_handler(_deadline_handler(2), 1000)
-                # SQLite keeps the written order of a CROSS JOIN, so the planner cannot go back to scanning all events.
-                rows = _rows.validate_python(
-                    db.execute(
-                        "SELECT e.session_id, e.seq, CASE WHEN length(e.event_json) <= ? THEN e.event_json END, "
-                        "CASE WHEN length(e.event_zstd) <= ? THEN e.event_zstd END FROM session_windows w "
-                        "CROSS JOIN transcript_events e ON e.session_id = w.session_id "
-                        "WHERE w.session_key = ? "
-                        "AND e.seq > COALESCE((SELECT value FROM json_each(?) WHERE key = w.session_id), 0) "
-                        "ORDER BY e.seq, e.session_id LIMIT ?",
-                        (MAX_EVENT_BYTES, MAX_EVENT_BYTES, query.session_key, json.dumps(query.after), limit),
-                    ).fetchall()
-                )
-                pages.append(_decode(rows))
+                keys = db.execute(_EVENTS_AFTER, (query.session_key, json.dumps(query.after), limit)).fetchall()
+                pages.append(tuple(TranscriptRow(guest, seq, _reply(event)) for guest, seq, event in events.read(keys)))
         return tuple(pages)
 
     def terminal(self, session_key: str, run_id: str) -> TranscriptReply | None:
+        """The final reply of a run among the newest events of the session, as many as `MAX_READ_BYTES` has room for."""
         with self.connect() as db:
             db.set_progress_handler(_deadline_handler(2), 1000)
-            rows = _rows.validate_python(
-                db.execute(
-                    "SELECT e.session_id, e.seq, CASE WHEN length(e.event_json) <= ? THEN e.event_json END, "
-                    "CASE WHEN length(e.event_zstd) <= ? THEN e.event_zstd END FROM session_windows w "
-                    "CROSS JOIN transcript_events e ON e.session_id = w.session_id "
-                    "WHERE w.session_key = ? ORDER BY e.seq DESC LIMIT 1000",
-                    (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_key),
-                ).fetchall()
-            )
-        matching = [row.event for row in _decode(rows) if row.event is not None and row.event.run_id == run_id]
+            keys = db.execute(_NEWEST_EVENTS, (session_key,)).fetchall()
+            replies = [_reply(payload) for _, _, payload in StoredEvents(db).read(keys)]
+        matching = [reply for reply in replies if reply is not None and reply.run_id == run_id]
         # Codex also records interim assistant messages with stopReason=stop.
         candidates = [reply for reply in matching if reply.run_terminal] or matching
         if len(candidates) > 1:
@@ -320,40 +373,23 @@ def _goal_of(rows: list[tuple[str | None]]) -> SessionGoal | None:
     )
 
 
-def _decode(rows: list[tuple[str, int, str | None, bytes | None]]) -> tuple[TranscriptRow, ...]:
-    replies: list[TranscriptRow] = []
-    for physical, seq, plain, compressed in rows:
-        try:
-            payload = (
-                plain
-                if plain is not None
-                else (
-                    zstd.ZstdDecompressor().decompress(compressed, max_length=MAX_EVENT_BYTES + 1)
-                    if compressed is not None
-                    else b""
-                )
-            )
-            if len(payload) > MAX_EVENT_BYTES:
-                payload = b""
-            event = _Envelope.model_validate_json(payload)
-        except ValidationError, zstd.ZstdError:
-            replies.append(TranscriptRow(str(physical), int(seq), None))
-            continue
-        message = event.message
-        if (
-            event.type != "message"
-            or message.role != "assistant"
-            or message.stop_reason not in ("stop", "end_turn")
-            or message.mirror.fallback_notice
-        ):
-            replies.append(TranscriptRow(str(physical), int(seq), None))
-            continue
-        content = message.content
-        text = content if isinstance(content, str) else "\n".join(part.text for part in content if part.type == "text")
-        run_id = engine_run_id(message.run.run_id)
-        reply = TranscriptReply(event.id, run_id, text, run_terminal=message.run.run_terminal)
-        replies.append(TranscriptRow(str(physical), int(seq), reply))
-    return tuple(replies)
+def _reply(payload: str | bytes) -> TranscriptReply | None:
+    """The finished reply that this event records, or ``None``."""
+    try:
+        event = _Envelope.model_validate_json(payload)
+    except ValidationError:
+        return None
+    message = event.message
+    if (
+        event.type != "message"
+        or message.role != "assistant"
+        or message.stop_reason not in ("stop", "end_turn")
+        or message.mirror.fallback_notice
+    ):
+        return None
+    content = message.content
+    text = content if isinstance(content, str) else "\n".join(part.text for part in content if part.type == "text")
+    return TranscriptReply(event.id, engine_run_id(message.run.run_id), text, run_terminal=message.run.run_terminal)
 
 
 def recover_media(root: Path, text: str, strict: bool = False) -> ReplyMedia:
