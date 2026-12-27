@@ -11,11 +11,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import ClassVar, override
+from typing import Annotated, ClassVar, override
 
 from pydantic import (
     BaseModel,
     ConfigDict,
+    FailFast,
     Field,
     JsonValue,
     StrictBool,
@@ -91,7 +92,8 @@ class DeliveryMirror(BaseModel):
 class _Message(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
     role: str
-    content: str | list[_TextBlock]
+    # An event has room for a million blocks, and an error for each would take hundreds of times its size.
+    content: str | Annotated[list[_TextBlock], FailFast()]
     stop_reason: str | None = Field(default=None, alias="stopReason")
     run: _Run = Field(alias="__openclaw")
     mirror: DeliveryMirror = Field(default_factory=DeliveryMirror, alias="openclawDeliveryMirror")

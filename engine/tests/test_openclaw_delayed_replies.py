@@ -2,12 +2,15 @@
 
 import json
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
+from resource import RUSAGE_SELF, getrusage
 
 import pytest
 
 from app.services import openclaw_transcript
+from app.services.isolated_calls import IsolatedCalls
 from app.services.openclaw_transcript import TranscriptQuery, TranscriptRow, open_transcript
 
 NATIVE = "6f1d3a3e-8c0b-4a55-9a53-0d6f3c1b7e42"
@@ -279,6 +282,29 @@ def test_rows_unlike_any_of_openclaw_never_fail_the_page(tmp_path: Path) -> None
         (9, False),
     ]
     assert reply == page[-1].event
+
+
+def _memory_of_a_page(root: Path) -> int:
+    """How many bytes a page adds to the most that this process has taken so far."""
+    before = getrusage(RUSAGE_SELF).ru_maxrss
+    with open_transcript(root) as source:
+        ((row,),) = source.read((TranscriptQuery("key", {}),))
+    assert row.event is None
+    return (getrusage(RUSAGE_SELF).ru_maxrss - before) * (1 if sys.platform == "darwin" else 1024)
+
+
+def test_a_guest_cannot_have_one_event_take_hundreds_of_times_its_size(tmp_path: Path) -> None:
+    """A million blocks that are none would give a million errors."""
+    message = {"role": "assistant", "stopReason": "stop", "content": [0] * 1_000_000, "__openclaw": {"runId": "run"}}
+    event = json.dumps({"type": "message", "id": "event", "message": message}, separators=(",", ":"))
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        db.execute("INSERT INTO transcript_events VALUES ('s', 1, ?, NULL, 'assistant', 0)", (event,))
+        db.commit()
+        with IsolatedCalls() as calls:
+            taken = calls.call(60, _memory_of_a_page, tmp_path)
+
+    assert taken < 100 * len(event)
 
 
 def test_a_transcript_in_another_encoding_reads_the_same(tmp_path: Path) -> None:
