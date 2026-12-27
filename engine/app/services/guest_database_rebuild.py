@@ -283,7 +283,8 @@ class _Copy:
         read = _sql(t"SELECT {columns} FROM {table} NOT INDEXED")
         logins = () if state_key is None else (_LOGIN_KEY,)
         if state_key is not None:
-            read += _sql(t" WHERE {state_key} IS NOT ?")
+            # The new table may compare its keys in another way than the old one, which the schema can define twice.
+            read += _sql(t" WHERE rtrim(CAST({state_key} AS TEXT)) COLLATE NOCASE IS NOT ?")
         write = _sql(t"INSERT OR IGNORE INTO {table} ({columns}) VALUES ({columns:values})")
         for order in ("", f" ORDER BY {back}") if back else ("",):
             try:

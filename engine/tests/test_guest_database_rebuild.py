@@ -655,6 +655,25 @@ def test_an_index_that_knows_the_login_by_its_name_does_not_lead_to_it(guest: Pa
     assert rows(database, "SELECT * FROM messages") == MESSAGES
 
 
+@pytest.mark.parametrize(("collation", "key"), [("NOCASE", "AUTHPROFILES.STORE"), ("RTRIM", "authProfiles.store ")])
+def test_a_login_that_only_another_definition_knows_by_its_name_is_left_out(
+    guest: Path, collation: str, key: str
+) -> None:
+    """The schema can define a table twice. The engine and OpenClaw may then not compare a key in the same way."""
+    database = guest / STATE_DATABASE
+    rename = "UPDATE config_machine_state SET state_key = 'KEY' WHERE state_key = 'authProfiles.store'"
+    again = (
+        "INSERT INTO sqlite_master SELECT type, name, tbl_name, rootpage, "
+        "replace(sql, 'state_key TEXT', 'state_key TEXT COLLATE WAY') FROM sqlite_master WHERE sql LIKE '%state_key%'"
+    )
+    change(database, rename.replace("KEY", key), again.replace("WAY", collation))
+
+    scrub(guest)
+
+    assert rows(database, "SELECT state_key FROM config_machine_state") == [("update.checkState",)]
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
 def endless(monkeypatch: pytest.MonkeyPatch) -> str:
     """Every look at the clock takes a second."""
     monkeypatch.setattr("app.services.guest_database_rebuild.monotonic", Ticks())
