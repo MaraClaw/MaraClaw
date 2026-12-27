@@ -1,6 +1,7 @@
 import sqlite3
 from collections.abc import Sequence
 from typing import Final, assert_never
+from uuid import UUID
 
 from anyio import sleep, to_thread
 from fastapi import HTTPException
@@ -40,6 +41,14 @@ DEFERRED_ERRORS: Final = frozenset(
 )
 
 
+async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str]) -> None:
+    # It has limits of its own, which grow with the guest's databases and can end later than the budget of a pass.
+    with loop_progress().exempt():
+        await to_thread.run_sync(
+            lambda: scrub_credentials(agent_manager._agent_dir(agent_id), free=free, source_tool_names=source_names)
+        )
+
+
 async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
     if item.choice is TransferChoice.FREE and not can_attest_connector_shutdown():
         # Only the connector owner can attest that every connector and bridge stopped; any other process leaves it be.
@@ -70,22 +79,14 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
                 connector_error = await stop_free_transfer_connectors(agent.id)
                 if connector_error is not None:
                     return connector_error
-                await to_thread.run_sync(
-                    lambda: scrub_credentials(
-                        agent_manager._agent_dir(agent.id), free=True, source_tool_names=source_names
-                    )
-                )
+                await _scrub(agent.id, free=True, source_names=source_names)
             case TransferChoice.PAID:
                 models = await llm_model_dao.list_enabled(tenant_id=transfer.target_tenant_id)
                 primary = next((model for model in models if model.id == agent.primary_model_id), None)
                 primary = primary or next(iter(models), None)
                 fallback = next((model for model in models if model.id == agent.fallback_model_id), None)
                 catalog = company_provider_rows(models, transfer.target_tenant_id)
-                await to_thread.run_sync(
-                    lambda: scrub_credentials(
-                        agent_manager._agent_dir(agent.id), free=False, source_tool_names=source_names
-                    )
-                )
+                await _scrub(agent.id, free=False, source_names=source_names)
                 _guest_config_fingerprints.pop(str(agent.id), None)
                 _ = await to_thread.run_sync(
                     lambda: agent_manager.write_guest_config(agent, primary=primary, fallback=fallback, catalog=catalog)

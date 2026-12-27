@@ -17,6 +17,7 @@ from app.records.agent import AgentRecord
 from app.records.company_transfer import TransferChoice
 from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.llm import LLMModelRecord
+from app.runtime.tasks import LoopProgress
 from app.services import company_transfer_cleanup as service, openclaw_release_backoff as backoff, workspace_mirror
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
@@ -281,6 +282,28 @@ async def test_transfer_cleanup_deletes_the_agents_snapshots_after_the_scrub(
     assert events == ["scrub", "delete snapshots", "detach", "complete"]
     assert not any(key.startswith(agent_prefix(item.agent_id)) for key in store.objects)
     assert len(store.objects) == 1
+
+
+async def test_a_long_scrub_does_not_make_the_loop_look_stuck(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a guest with a database so large that its scrub outlasts the budget of a pass.
+    _item, events, _store, _agent_dir = snapshot_transfer
+    now = [0.0]
+    progress = LoopProgress(service.PROGRESS_BUDGET_SECONDS, lambda: now[0])
+    stale: list[bool] = []
+
+    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
+        now[0] += 2 * service.PROGRESS_BUDGET_SECONDS
+        stale.append(progress.stale())
+
+    monkeypatch.setattr(service, "loop_progress", lambda: progress)
+    monkeypatch.setattr(service, "scrub_credentials", scrub)
+    # When the cleanup runs.
+    _ = await service.reconcile_transfer_cleanup()
+    # Then readiness never sees the loop as stale, neither during the scrub nor right after it.
+    assert (stale, progress.stale()) == ([False], False)
+    assert events[-1] == "complete"
 
 
 @pytest.mark.parametrize("role", ["worker", "connector"])
