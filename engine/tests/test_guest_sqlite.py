@@ -4,6 +4,7 @@ import errno
 import json
 import multiprocessing
 import os
+import resource
 import sqlite3
 import threading
 from collections.abc import Callable, Generator
@@ -32,10 +33,12 @@ from guest_config_fakes import (
     auth_store_row,
     endless_columns,
     endless_view,
+    leave_a_change_half_done,
     memory_is_limited,
     plant_database_that_is_its_journal,
     plant_function_in_statistics,
     plant_journal,
+    plant_journal_of_a_long_database,
     plant_journal_with_nothing_to_roll_back,
     repeat_rows,
     store_profiles,
@@ -173,6 +176,59 @@ def test_a_journal_never_has_a_writer_delete_another_agents_file(
     with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (7,)
         assert "mine-access" not in str(db.execute("SELECT * FROM config_machine_state").fetchall())
+
+
+@pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])
+def test_a_writer_first_takes_back_what_a_killed_guest_has_left_half_done(
+    agents: tuple[Path, Path], writer: str
+) -> None:
+    mine, _ = agents
+    leave_a_change_half_done(mine / STATE_DATABASE)
+    assert b"behind" in (mine / STATE_DATABASE).read_bytes()
+
+    _write(writer, mine)
+
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("SELECT body, count(*) FROM notes GROUP BY body").fetchall() == [("before " * 300, 200)]
+
+
+@pytest.fixture
+def no_file_of_a_terabyte() -> Generator[None]:
+    """Have the system refuse a longer one, as Linux does where it keeps the folders of the agents."""
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024**4, before[1]))
+    yield
+    resource.setrlimit(resource.RLIMIT_FSIZE, before)
+
+
+@pytest.mark.usefixtures("no_file_of_a_terabyte")
+@pytest.mark.parametrize("page_size", [65536, 0])
+@pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])
+def test_a_journal_that_makes_a_database_too_long_does_not_stop_every_writer(
+    agents: tuple[Path, Path], writer: str, page_size: int
+) -> None:
+    mine, _ = agents
+    plant_journal_of_a_long_database(mine / STATE_DATABASE, 0xFFFFFFFF, page_size)
+
+    _write(writer, mine)
+
+    assert not (mine / f"{STATE_DATABASE}-journal").exists()
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert "mine-access" not in str(db.execute("SELECT * FROM config_machine_state").fetchall())
+
+
+def test_the_journal_of_the_longest_database_there_can_be_is_used(
+    agents: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine, _ = agents
+    leave_a_change_half_done(mine / STATE_DATABASE)
+    monkeypatch.setattr(guest_sqlite, "_LONGEST", (mine / STATE_DATABASE).stat().st_size)
+
+    _write("login-edit", mine)
+
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("SELECT body, count(*) FROM notes GROUP BY body").fetchall() == [("before " * 300, 200)]
 
 
 @pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])

@@ -254,6 +254,30 @@ def plant_journal_with_nothing_to_roll_back(database: Path, other: Path) -> None
     _ = database.with_name(f"{database.name}-journal").write_bytes(b"x" * 512 + _names(other, 4096))
 
 
+def leave_a_change_half_done(database: Path) -> None:
+    """What a guest leaves that is killed while it makes each "before" in the 200 rows of a table a "behind".
+
+    Some pages of the database are the new ones, and its journal has what was there.
+    """
+    with closing(sqlite3.connect(database, isolation_level=None)) as db:
+        _ = db.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+        _ = db.executemany("INSERT INTO notes(body) VALUES (?)", [("before " * 300,)] * 200)
+        for pragma in ("cache_size", "cache_spill"):  # so that a changed page is written at once
+            _ = db.execute(f"PRAGMA {pragma} = 1").fetchall()
+        _ = db.execute("BEGIN IMMEDIATE")
+        _ = db.execute("UPDATE notes SET body = replace(body, 'before', 'behind')")
+        left = {file: file.read_bytes() for file in (database, database.with_name(f"{database.name}-journal"))}
+        _ = db.execute("ROLLBACK")
+    for file, data in left.items():
+        _ = file.write_bytes(data)
+
+
+def plant_journal_of_a_long_database(database: Path, pages: int, page_size: int) -> None:
+    """One that says how long the database was before a change, and has nothing else to take back."""
+    header = bytes.fromhex("d9d505f920a163d7") + struct.pack(">IIIII", 0, 0, pages, 512, page_size)
+    _ = database.with_name(f"{database.name}-journal").write_bytes(header.ljust(1024, b"\0"))
+
+
 def plant_database_that_is_its_journal(database: Path, other: Path) -> None:
     """One file under both names that does the same, whatever is written after its end: SQLite cuts that off again."""
     pages, page_size = 2, 4096
