@@ -33,16 +33,18 @@ from app.services.guest_database_rebuild import (
     seconds_for,
     stored_bytes,
 )
-from app.services.guest_folders import put_back_guest_folders, remove_guest_folder
+from app.services.guest_folders import OWN_FILES, put_back_guest_folders, remove_guest_folder
 from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.guest_secret_copies import NO_SECRETS, LoginRules, SecretCopies, login_rules
+from app.services.guest_secret_files import clean_folder
 from app.services.guest_secret_sources import config_secrets, login_secrets
 from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked, write_guest_file
-from app.services.storage_runtime.guest_sqlite import SIDECARS, open_guest_database
+from app.services.storage_runtime.guest_sqlite import open_guest_database
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
+_FOLDERS_OF_THE_USER: Final = ("credentials", "gogcli/data")  # with logins that only a paid transfer leaves
 _UNFINISHED: Final = ".maraclaw-credential-scrub"
 _STAGED: Final = ".mirror-*"  # see `open_guest_stage`
 _LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row; parsed, it takes several times that
@@ -260,14 +262,20 @@ class _Databases:
         _remove_all(self._agent_dir, f"{Path(relative).parent}/{_STAGED}")
 
 
-def _clean_databases(
-    agent_dir: Path, rules: LoginRules, copies: SecretCopies, of_config: SecretCopies, *, again: bool
+def _clean_copies(
+    agent_dir: Path, rules: LoginRules, copies: SecretCopies, of_config: SecretCopies, *, free: bool, again: bool
 ) -> None:
+    """Clean everything but what `scrub_credentials` replaces or removes whole.
+
+    What is not in the databases comes first. The next attempt finds the same secrets as long as they have their logins.
+    """
     agent_database, state_database = _DATABASES
     with IsolatedCalls() as calls:
         databases = _Databases(agent_dir, calls)
         of_state, of_agent = (databases.secrets(name, rules) for name in (state_database, agent_database))
         known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_config))
+        goes = _FOLDERS_OF_THE_USER if free else ()
+        clean_folder(agent_dir, known, calls, whose=f"guest {agent_dir.name}", but={*OWN_FILES, *goes})
         if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_config}):
             # The next attempt would not know these once the agent's database has lost its logins, so their copies in
             # the other one go first. Nor would it know what only that one tells, once it is removed.
@@ -281,7 +289,7 @@ def scrub_credentials(
 ) -> None:
     """Take the logins of the company that an agent leaves out of its files, and with ``free`` the user's own as well.
 
-    ``source_secrets`` are the company's keys. A copy of one in the agent's databases is replaced, and so is one of a
+    ``source_secrets`` are the company's keys. A copy of one in the agent's folder is replaced, and so is one of a
     secret that ``openclaw.json`` or a login in these databases tells. The files in which an older OpenClaw kept its
     logins are removed without being read.
     """
@@ -294,7 +302,7 @@ def scrub_credentials(
     again = os.path.lexists(agent_dir / _UNFINISHED)
     if not again and agent_dir.is_dir():
         _ = write_guest_file(agent_dir, _UNFINISHED, b"")
-    for relative in ("openclaw.json", *(f"{name}{suffix}" for name in _DATABASES for suffix in ("", *SIDECARS))):
+    for relative in OWN_FILES:
         if guest_file_blocked(agent_dir, relative):
             remove_artifact(agent_dir, relative)
     # The keys in it cannot be told from the rest, so all of it goes with what else was moved aside.
@@ -322,18 +330,18 @@ def scrub_credentials(
     )
     config_path = agent_dir / "openclaw.json"
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-    _clean_databases(
+    _clean_copies(
         agent_dir,
         login_rules(previous, free=free, source_tool_names=source_tool_names),
         source_secrets,
         SecretCopies(of_guest=config_secrets(previous, free=free, source_tool_names=source_tool_names)),
+        free=free,
         again=again,
     )
     # Last: until here the next attempt finds the same secrets in it.
     if free:
-        remove_artifact(agent_dir, "openclaw.json")
-        remove_artifact(agent_dir, "credentials")
-        remove_artifact(agent_dir, "gogcli/data")
+        for relative in ("openclaw.json", *_FOLDERS_OF_THE_USER):
+            remove_artifact(agent_dir, relative)
         secret = gogcli_secret_file(agent_dir.name)
         remove_artifact(secret.parent.parent.parent, f"{secret.parent.parent.name}/{secret.parent.name}")
     elif config_path.exists():

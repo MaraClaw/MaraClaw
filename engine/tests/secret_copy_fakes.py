@@ -61,6 +61,17 @@ def rows(text: str, length: int) -> list[str]:
     return [text[first:last] for first, last in pairwise(len(text) * n // count for n in range(count + 1))]
 
 
+def files_with(key: str, password: str) -> dict[str, bytes]:
+    """Files of a user by their names in the agent's folder: the two are written down in another way in each."""
+    texts = {
+        "as-it-is.md": key,
+        "in-base64.txt": b64encode(key.encode()).decode(),
+        "in-two-lines.txt": "\n".join(rows(key, len(key) // 2)),
+        "behind-its-name.env": f"DB_PASSWORD={password}",
+    }
+    return {f"workspace/{name}": f"Ghi chú:\n{text}\nHết.\n".encode() for name, text in texts.items()}
+
+
 def _in_an_address(key: str) -> str:
     return f"https://example.com/v1?key={quote(key, safe='')}&next=1"
 

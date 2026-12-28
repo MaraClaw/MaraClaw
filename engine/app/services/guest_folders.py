@@ -41,7 +41,7 @@ OWN_FOLDERS: Final = (
     "gogcli/data",
 )
 # What the engine itself has to read, and can only replace whole or not at all.
-_OWN_FILES: Final = (
+OWN_FILES: Final = (
     "openclaw.json",
     *(f"{name}{suffix}" for name in (AGENT_DB, STATE_DB) for suffix in ("", *SIDECARS)),
 )
@@ -387,7 +387,7 @@ def put_back_guest_folders(
             if container_kept and (not unsettled(exc) or (isinstance(way, Way) and way.outside is not None)):
                 links.append(path)
         left.add(path)
-    for path in map(PurePosixPath, _OWN_FILES):
+    for path in map(PurePosixPath, OWN_FILES):
         with suppress(OSError):  # not there, or in a folder that stays as it is
             _regain_file(agent_dir, path)
     if raises and fault is not None:
