@@ -51,7 +51,9 @@ def _readable_key(model: LLMModelRecord) -> str:
 
 async def _company_secrets(tenant_id: UUID) -> SecretCopies:
     """The keys and access tokens of a company's models, also of those it turned off; none when the company is gone."""
-    return SecretCopies(map(_readable_key, await llm_model_dao.list_readable(tenant_id=tenant_id)))
+    models = await llm_model_dao.list_readable(tenant_id=tenant_id)
+    # In a thread: a key can be as long as an administrator likes, and it is searched for others.
+    return await to_thread.run_sync(lambda: SecretCopies(map(_readable_key, models)))
 
 
 async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str], secrets: SecretCopies) -> None:

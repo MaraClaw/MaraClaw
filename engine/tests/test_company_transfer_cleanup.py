@@ -1,4 +1,5 @@
 import fcntl
+import threading
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -26,6 +27,7 @@ from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
 from app.services.docker_capacity import DockerBusyError
 from app.services.guest_secret_copies import MARKER, SecretCopies
+from app.services.llm import get_model_api_key
 from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError
@@ -363,6 +365,12 @@ async def test_the_scrub_gets_the_keys_of_the_source_company(
     def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
         events.append(source_secrets.without(" ".join([*keys, "sk-the-key-of-another"])))
 
+    def read(model: LLMModelRecord) -> str:
+        read_in.add(threading.get_ident())
+        return get_model_api_key(model)
+
+    read_in: set[int] = set()
+    monkeypatch.setattr(service, "get_model_api_key", read)
     monkeypatch.setattr(service.company_transfer_dao, "get", transfer_row)
     monkeypatch.setattr(service.llm_model_dao, "list_readable", readable)
     monkeypatch.setattr(service.llm_model_dao, "list_enabled", enabled)
@@ -376,6 +384,8 @@ async def test_the_scrub_gets_the_keys_of_the_source_company(
     assert events[-1] == "complete"
     assert [place for place, key in enumerate(keys) if key in "".join(log)] == []
     assert str(rows[0].id) in "".join(log)
+    # And the event loop did not wait for that, however long a key is.
+    assert threading.get_ident() not in read_in
 
 
 @pytest.mark.parametrize("role", ["worker", "connector"])
