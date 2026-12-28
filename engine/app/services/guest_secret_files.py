@@ -17,9 +17,10 @@ from collections.abc import Callable, Container, Generator, Iterable, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import groupby
 from pathlib import Path, PurePosixPath
 from time import monotonic
-from typing import Final, Protocol, final
+from typing import Final, Literal, Protocol, final
 
 from app.core.logging import logger
 from app.services.guest_database_rebuild import (
@@ -50,6 +51,13 @@ _PIECE: Final = 1024 * 1024
 _STAGED: Final = ".mirror-*"  # see `open_guest_stage`
 _OF_THE_OWNER: Final = 0o600
 _OF_THE_OWNER_OF_A_FOLDER: Final = 0o700
+# In a tar archive the header of a member is one block, and starts at a multiple of its size.
+_BLOCK: Final = 512
+_TAR: Final = b"ustar"
+_TAR_AT: Final = 257
+_SUM: Final = slice(148, 156)
+# The name of the member, that behind a link, those of the owner and of the group, and the folders before the first.
+_NAMES_IN_A_HEADER: Final = (slice(0, 100), slice(157, 257), slice(265, 297), slice(297, 329), slice(345, 500))
 _OF_THE_DISK: Final = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO})
 _NO_RIGHT: Final = "the engine has no right to it"
 _DAMAGED: Final = "it is damaged"
@@ -228,12 +236,65 @@ def _windows(
 ) -> Generator[tuple[int, bytes, bytes]]:
     """A text, of which there can be parts with holes between them, as it is and without copies, piece by piece.
 
-    The first number says where a piece is.
+    The first number says where a piece is. In a tar archive no copy goes from a member into the header of the next, and
+    the names in a header are clean as well.
     """
     for start, pieces in parts:
-        for part, clean in spelled.in_windows(pieces):
-            yield start, part, clean
-            start += len(part)
+        for is_header, group in groupby(_at_headers(pieces), lambda found: found[0]):
+            some = (piece for _, piece in group)
+            headers = ((header, _without_names(header, spelled)) for header in some)
+            for part, clean in headers if is_header else spelled.in_windows(some):
+                yield start, part, clean
+                start += len(part)
+
+
+def _at_headers(pieces: Iterable[bytes]) -> Generator[tuple[bool, bytes]]:
+    """A text cut around every header of a tar archive in it, and for each piece whether it is one.
+
+    A header is known by what stands in it and not by the size of the member before it, which can be wrong.
+    """
+    rest = b""
+    for piece in pieces:
+        text = rest + piece
+        end = len(text) - len(text) % _BLOCK
+        done, found = 0, text.find(_TAR, 0, end)
+        while found >= 0:
+            start = found - _TAR_AT
+            if start % _BLOCK == 0 and _is_header(text[start : start + _BLOCK]):
+                if done < start:
+                    yield False, text[done:start]
+                done = start + _BLOCK
+                yield True, text[start:done]
+            found = text.find(_TAR, found + 1, end)
+        if done < end:
+            yield False, text[done:end]
+        rest = text[end:]
+    if rest:
+        yield False, rest
+
+
+def _is_header(block: bytes) -> bool:
+    try:
+        # Some programs have added up the bytes as numbers with a sign.
+        return int(block[_SUM].partition(b"\0")[0], 8) in {_sum(block, "B"), _sum(block, "b")}
+    except ValueError:
+        return False
+
+
+def _sum(header: bytes, kind: Literal["B", "b"]) -> int:
+    """The sum of the bytes in a header, with blanks where that stands itself."""
+    return sum(memoryview(header[: _SUM.start] + b" " * 8 + header[_SUM.stop :]).cast(kind))
+
+
+def _without_names(header: bytes, spelled: SpelledSecrets) -> bytes:
+    """A header without the copies in its names, and with the sum for that; the same object when there is none."""
+    clean = bytearray(header)
+    for place in _NAMES_IN_A_HEADER:
+        clean[place] = spelled.masked(header[place])
+    if bytes(clean) == header:
+        return header
+    clean[_SUM] = b"%06o\0 " % _sum(bytes(clean), "B")
+    return bytes(clean)
 
 
 def _clean_in_place(call: _Call, name: str, folder: int) -> bool:
@@ -243,6 +304,7 @@ def _clean_in_place(call: _Call, name: str, folder: int) -> bool:
     """
     spelled = call.hidden.spelled
     with open_guest_file(call.root, name) as (file, _):
+        # To its end, where there can be a part that must not change.
         if not sum(clean is not part for _, part, clean in _windows(_pieces(file), spelled)):
             return False
     if name in call.shared:

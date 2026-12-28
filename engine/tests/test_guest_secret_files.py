@@ -2,11 +2,14 @@
 
 import errno
 import gzip
+import io
 import json
 import os
 import random
+import shutil
 import sqlite3
 import stat
+import tarfile
 import tempfile
 from asyncio import create_subprocess_exec
 from asyncio.subprocess import PIPE
@@ -360,6 +363,157 @@ def test_the_rest_is_clean_when_folders_are_nested_too_deep(root: Path, calls: I
     assert is_clean(deepest / ".env", "plain")
     assert shown_in(root) == [".env"]
     assert f"'{'/'.join('d' * MAX_DEPTH)}' (the folders in it are nested too deep)" in log
+
+
+def members(path: Path) -> list[tuple[object, ...]]:
+    with ZipFile(path) as archive:
+        return [
+            (
+                info.orig_filename,
+                info.flag_bits & 0x800,
+                info.date_time,
+                info.compress_type,
+                info.create_system,
+                info.create_version,
+                info.extract_version,
+                info.internal_attr,
+                info.external_attr,
+                info.comment,
+                info.extra,
+                archive.read(info),
+            )
+            for info in archive.infolist()
+        ]
+
+
+type _Members = Sequence[tuple[str, bytes | str]]
+
+
+def tar_of(members: _Members, form: int = tarfile.PAX_FORMAT) -> bytes:
+    """A tar archive with these files; one with a text instead of bytes is a link to that name."""
+    with io.BytesIO() as file:
+        with tarfile.open(fileobj=file, mode="w", format=form) as archive:
+            for name, content in members:
+                member = tarfile.TarInfo(name)
+                if isinstance(content, str):
+                    member.type, member.linkname, content = tarfile.SYMTYPE, content, b""
+                member.size, member.mtime, member.uname = len(content), 1_700_000_000, "somebody"
+                archive.addfile(member, io.BytesIO(content))
+        return file.getvalue()
+
+
+IN_A_NAME: Final = make_key("deepseek", 7)
+IN_ONE_FIELD: Final = make_key("mistral")  # as long as the place for the name of an owner
+FORMS: Final = {"ustar": tarfile.USTAR_FORMAT, "gnu": tarfile.GNU_FORMAT, "pax": tarfile.PAX_FORMAT}
+
+
+def _with_names(key: str, text: str) -> _Members:
+    return [
+        ("notes/first.txt", b"first"),
+        (f"notes/data?api_key={key}", text.encode()),
+        ("notes/link", f"data?api_key={key}"),
+        (f"{'long/' * 20}{key}.txt", b"a long name"),
+        (f"{key}/{'x' * 99}", b"in the name of a folder"),
+        ("notes/last.txt", b"." * 507 + text.encode()),
+    ]
+
+
+@pytest.mark.parametrize("letters", [8, 11, 16, 20])
+def test_a_key_that_ends_with_a_file_does_not_reach_into_the_next_header(
+    root: Path, calls: IsolatedCalls, letters: int
+) -> None:
+    # Given a file that ends in the middle of a key, right before the header of one whose name goes on like the key.
+    path = root / "backup.tar"
+    first, rest = IN_A_NAME[:letters], IN_A_NAME[letters:]
+    members = [("first.txt", b"." * (1024 - letters) + first.encode()), (rest, b"kept"), ("last.txt", TEXT.encode())]
+    _ = path.write_bytes(tar_of(members))
+    # When the folder is cleaned.
+    _ = clean(root, calls, copies=SecretCopies([KEY, SHORT, IN_A_NAME]))
+    # Then every file is still found, and only a copy in the last one is another.
+    with tarfile.open(path) as archive:
+        assert [(member.size, len(member.name)) for member in archive] == [(1024, 9), (4, len(rest)), (len(TEXT), 8)]
+        texts = [file.read() for member in archive if (file := archive.extractfile(member))]
+    assert texts[0][:-letters] == b"." * (1024 - letters)
+    assert texts[1:] == [b"kept", CLEAN.encode()]
+
+
+async def test_the_tar_of_the_system_unpacks_what_was_cleaned(root: Path, calls: IsolatedCalls) -> None:
+    # Given a tar archive of each kind with a key in names and texts.
+    if (program := shutil.which("tar")) is None:
+        pytest.skip("this host has no tar")
+    for form, number in FORMS.items():
+        _ = (root / f"{form}.tar").write_bytes(tar_of(_with_names(IN_A_NAME, TEXT), number))
+    # When the folder is cleaned.
+    _ = clean(root, calls, copies=SecretCopies([KEY, SHORT, IN_A_NAME]))
+    # Then the program lists every member and complains of nothing.
+    for form in FORMS:
+        process = await create_subprocess_exec(program, "-tf", root / f"{form}.tar", stdout=PIPE, stderr=PIPE)
+        listed, complaints = await process.communicate()
+        assert (process.returncode, complaints) == (0, b"")
+        assert len(listed.splitlines()) == len(_with_names("", ""))
+
+
+def test_a_header_with_a_wrong_sum_is_a_text(root: Path, calls: IsolatedCalls) -> None:
+    # Given a text that has what a header has at the same place, but for the sum, and one that has it elsewhere.
+    header = bytearray(tar_of([(f"key={IN_A_NAME}", b"")])[:512])
+    elsewhere = b"." * 100 + header
+    header[148:156] = b"9999999\0"
+    _ = (root / "wrong.bin").write_bytes(header)
+    _ = (root / "elsewhere.bin").write_bytes(elsewhere)
+    # When the folder is cleaned.
+    log = clean(root, calls, copies=SecretCopies([IN_A_NAME]))
+    # Then only the letters of the key are others.
+    for name, before in {"wrong.bin": header, "elsewhere.bin": elsewhere}.items():
+        assert (root / name).read_bytes() == before.replace(IN_A_NAME.encode(), hidden(IN_A_NAME).encode())
+    assert "in 2 files" in log
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_a_header_with_a_letter_beyond_ascii_is_one(root: Path, calls: IsolatedCalls, signed: bool) -> None:
+    # Given a header with such a letter, which an older program takes for a negative number when it makes the sum.
+    path = root / "old.tar"
+    data = bytearray(tar_of([(f"é{IN_A_NAME}", b"kept")], tarfile.GNU_FORMAT))
+    if signed:
+        data[148:156] = b"%06o\0 " % (int(data[148:154], 8) - 256 * len("é".encode()))
+    _ = path.write_bytes(data)
+    # When the folder is cleaned.
+    _ = clean(root, calls, copies=SecretCopies([IN_A_NAME]))
+    # Then the file is still found, under a name without the key.
+    with tarfile.open(path) as archive:
+        assert archive.getnames() == [f"é{hidden(IN_A_NAME)}"]
+
+
+def test_a_key_in_the_name_of_an_owner_is_replaced(root: Path, calls: IsolatedCalls) -> None:
+    # Given an archive in which a key is the name of an owner and that of a group.
+    path = root / "backup.tar"
+    with tarfile.open(path, "w") as archive:
+        for number, (owner, group) in enumerate([(IN_ONE_FIELD, "staff"), ("root", IN_ONE_FIELD)]):
+            member = tarfile.TarInfo(f"{number}.txt")
+            member.uname, member.gname = owner, group
+            archive.addfile(member)
+    # When the folder is cleaned.
+    log = clean(root, calls, copies=SecretCopies([IN_ONE_FIELD]))
+    # Then it is there no more, and the archive can be read.
+    masked = hidden(IN_ONE_FIELD)
+    with tarfile.open(path) as archive:
+        assert [(member.uname, member.gname) for member in archive] == [(masked, "staff"), ("root", masked)]
+    assert "in 1 files" in log
+
+
+@pytest.mark.parametrize("letters", [8, 11, 16, 20])
+def test_a_key_that_a_name_cuts_does_not_reach_into_the_numbers(root: Path, calls: IsolatedCalls, letters: int) -> None:
+    # Given a member whose name takes all of its place and ends in the middle of a key, right before its mode.
+    path = root / "backup.tar"
+    name = "n" * (100 - letters) + IN_ONE_FIELD[:letters]
+    _ = path.write_bytes(tar_of([(name, b"kept"), ("last.txt", TEXT.encode())], tarfile.USTAR_FORMAT))
+    # When the folder is cleaned.
+    _ = clean(root, calls, copies=SecretCopies([KEY, SHORT, IN_ONE_FIELD]))
+    # Then both members are still there, with their modes.
+    with tarfile.open(path) as archive:
+        assert [(len(member.name), member.mode, member.size) for member in archive] == [
+            (100, 0o644, 4),
+            (8, 0o644, len(TEXT)),
+        ]
 
 
 @pytest.mark.parametrize("costly", [0, 3, 7])
