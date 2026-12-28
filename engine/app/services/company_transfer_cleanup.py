@@ -1,10 +1,8 @@
-import sqlite3
 from collections.abc import Sequence
 from typing import Final, assert_never
 from uuid import UUID
 
 from anyio import sleep, to_thread
-from fastapi import HTTPException
 
 from app.core.json_types import str_from_row
 from app.core.logging import logger
@@ -32,7 +30,6 @@ from app.services.openclaw_release_backoff import release_backoff
 from app.services.openclaw_routing import wake_agent_lanes
 from app.services.openclaw_update_gate import (
     IN_PROGRESS_CODE,
-    OpenClawUpdateGateError,
     OpenClawUpdateInProgressError,
     assert_no_active_run,
 )
@@ -143,16 +140,7 @@ async def reconcile_transfer_cleanup(intents: Sequence[TransferCleanupRecord] | 
         except SnapshotDeleteError as exc:
             error = "snapshot_delete_failed"
             logger.opt(exception=exc).warning("Transfer runtime cleanup failed agent_id={}", item.agent_id)
-        except (
-            DbError,
-            RuntimeError,
-            OSError,
-            sqlite3.Error,
-            MemoryError,
-            ValueError,
-            HTTPException,
-            OpenClawUpdateGateError,
-        ) as exc:
+        except Exception as exc:  # of any kind: the transfers behind this one must not wait for it
             error = type(exc).__name__
             logger.opt(exception=exc).warning("Transfer runtime cleanup failed agent_id={}", item.agent_id)
         if error is not None:
@@ -162,7 +150,7 @@ async def reconcile_transfer_cleanup(intents: Sequence[TransferCleanupRecord] | 
                     await cleanup.defer(item.agent_id, item.transfer_request_id)
                 else:
                     await cleanup.retry(item.agent_id, item.transfer_request_id, error)
-            except (DbError, RuntimeError, OSError) as exc:
+            except Exception as exc:
                 logger.opt(exception=exc).warning(
                     "Transfer runtime cleanup settlement failed agent_id={} error={}", item.agent_id, error
                 )

@@ -28,6 +28,8 @@ from app.services.docker_capacity import DockerBusyError
 from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
+from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError
+from app.services.storage_runtime.skill_journal import SkillReplacementBlockedError
 from im_token_cache_fakes import captured_app_log
 from state_snapshot_fakes import MemoryStore
 from test_openclaw_release_backoff import Clock
@@ -89,6 +91,9 @@ def queued(monkeypatch: pytest.MonkeyPatch, *items: TransferCleanupRecord) -> li
         (SnapshotDeleteError("storage failed"), ("retry", "snapshot_delete_failed")),
         (OSError("disk failed"), ("retry", "OSError")),
         (MemoryError(), ("retry", "MemoryError")),
+        (ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2"), ("retry", "ClientError")),
+        (StorageAccountingUnavailableError(), ("retry", "StorageAccountingUnavailableError")),
+        (SkillReplacementBlockedError("it is in use"), ("retry", "SkillReplacementBlockedError")),
         ("docker_unavailable", ("defer",)),
         (WorkspaceLockTimeoutError("workspace busy"), ("defer",)),
         (DockerBusyError(), ("defer",)),
@@ -139,7 +144,9 @@ async def test_missing_docker_cannot_complete_recorded_container_cleanup(
     assert await service.complete_cleanup(item) == "docker_unavailable"
 
 
-@pytest.mark.parametrize("failure", [DbError("database failed"), RuntimeError("runtime failed")])
+@pytest.mark.parametrize(
+    "failure", [DbError("database failed"), RuntimeError("runtime failed"), LookupError("nobody expected this one")]
+)
 async def test_item_and_settlement_failures_do_not_abort_remaining_items(
     monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
@@ -157,7 +164,7 @@ async def test_item_and_settlement_failures_do_not_abort_remaining_items(
 
     async def retry(agent_id: object, _request_id: object, _error: str) -> None:
         attempts.append(agent_id)
-        raise DbError("attempt persistence failed")
+        raise failure
 
     monkeypatch.setattr(service, "complete_cleanup", complete)
     monkeypatch.setattr(service.cleanup, "retry", retry)
