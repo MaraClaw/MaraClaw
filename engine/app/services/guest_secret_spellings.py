@@ -1,4 +1,4 @@
-"""Copies of a secret that a search for the secret as it is does not find: encoded, or in pieces.
+"""Copies of a secret that a search for the secret as it is does not find: encoded, in pieces, or short.
 
 A text is reduced to its letters and digits, and so is a secret: as it is, in base64, in hex, and as the numbers of its
 bytes. That undoes at once what JSON, a program or the end of a line put between them. Eight letters in a row that a
@@ -8,7 +8,8 @@ secret has as well lead to a copy. It goes on where the next letters of the secr
 The letters of a copy are replaced by as many others. So JSON stays JSON, base64 can still be decoded, and a length or
 an offset that is kept somewhere else stays right.
 
-Much of what is looked for was named as a secret by a guest, and can be any word. So only what looks like a key counts.
+Much of what is looked for was named as a secret by a guest, and can be any word. So only what looks like a key counts
+wherever it stands, and only a long one in pieces. A word counts behind the name of a secret, as in ``password: word``.
 """
 
 import re
@@ -18,21 +19,27 @@ from base64 import b64decode, b64encode
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
+from html.entities import codepoint2name
 from itertools import chain, compress, count, islice, pairwise
 from string import ascii_letters, digits
-from typing import Final, final, override
+from typing import Final, Literal, final, override
+from urllib.parse import quote
 
 SHORTEST_PIECE: Final = 16  # characters of a key that are a copy of it
 _LONG_KEY: Final = 128  # with more of its own than that, it takes twice as many
 _SHORTEST_KEY: Final = 8
+SHORTEST_WORD: Final = 4  # of a secret that is looked for only behind the name of one
 _LONGEST_WORD: Final = 512
 _LONGEST_ENCODED: Final = 4_096
 _MOST_LETTERS: Final = 250_000  # of the keys in all their forms, each of which takes 200 bytes
 _MOST_FORMS: Final = 8  # that are tried for the same letters
+_MOST_WORDS: Final = 40
+_MANY_WORDS: Final = 20  # in all their forms, for which one look for some letters of all is quicker than one for each
 _RUN: Final = 8  # letters in a row, which are looked at as one number
 _STEP: Final = 4  # from run to run in a text; so 11 letters of a key in a row have one of its runs in them
 _NEXT: Final = 4  # letters by which the next piece of a copy is known, and by which a word is
 _BETWEEN: Final = 64  # letters of something else that there can be between two pieces
+_BEFORE: Final = 64  # bytes before a word in which there can be the name of a secret
 _AT_ONCE: Final = 1024 * 1024
 _READ_AGAIN: Final = 32 * 1024
 _LONGEST_COPY: Final = 256 * 1024  # with all that stands between its letters
@@ -51,6 +58,8 @@ _ESCAPES: Final = (
 _PARTS: Final = re.compile(rb"[0-9A-Za-z]+")
 _WORDS: Final = re.compile(rb"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+").finditer
 _IS_OF_WORDS: Final = re.compile(rb"(?:[A-Z]?[a-z]{2,}+|[A-Z]{2,}+)*+[0-9]{0,4}+|[0-9]++").fullmatch
+_IS_ONE_WORD: Final = re.compile(rb"[A-Za-z]?[a-z]*|[A-Z]*").fullmatch
+_SIGNS_BETWEEN: Final = re.compile(r"\\+|[^\\]").finditer
 # How the keys of Stripe for a server start. The next characters say whose account it is, as in the key for a browser.
 _STARTS_OF_STRIPE: Final = (b"sk_live_51", b"sk_test_51", b"rk_live_51", b"rk_test_51")
 _ACCOUNT_OF_STRIPE: Final = 25  # characters with that start
@@ -71,6 +80,31 @@ _SIZE: Final = rb"(?:[\x00-\x7f]|\x81[\s\S]|\x82[\s\S]{2}|\x83[\s\S]{3})"
 _IS_OF_A_KEY: Final = re.compile(
     rb"openssh-key-v1\x00{4}[\s\S]|\x30%b(?:\x02\x01[\x00-\x03]|\x30%b(?:\x06|\xa0\x03\x02\x01))" % (_SIZE, _SIZE)
 ).match
+
+_NAMES: Final = (
+    rb"(?:pass|passwd|password|passcode|passphrase|pwd|\bpw|salt|secret|token|key|auth|authorization|credentials?"
+    rb"|\bmk|m\xe1\xba[\xac\xad]t kh\xe1\xba[\xa8\xa9]u|mat khau)"  # in Vietnamese
+)
+# As they are, and as HTML and an address write them.
+_SIGNS: Final = rb"(?:[\s\"'`*\\\[\](){}<>]|&(?:quot|apos|lt|gt|#3[49]);|%(?:2[027]|0[ad])){0,12}"
+_IS_NAMED: Final = re.compile(  # in small letters
+    rb"(?:"
+    # In a config, a program, a table or a sentence. In a manifest, the name and the value have a line each.
+    + (_NAMES + rb"(?:[\s\"',\\]{1,16}value)?" + _SIGNS)
+    + (rb"(?:=>|:=|[:=|]|%3[ad]|\bis\b|\bla\b|l\xc3[\x80\xa0])" + _SIGNS)
+    + (rb"|" + _NAMES + rb"\\*[\"'],\s{0,8}\\*[\"']")
+    # In XML, where the tag has the name, or an attribute of it.
+    + (rb"|" + _NAMES + rb"(?:[\"']|\s[^<>]{0,30}=[^<>]{0,30})?(?:>|&gt;)" + _SIGNS)
+    + rb"|(?:passwd|password|passphrase|pwd|m\xe1\xba[\xac\xad]t kh\xe1\xba[\xa8\xa9]u|mat khau)[\s\"'`*]{1,8}"
+    # As an option of a program, also in a list of YAML, and in a header.
+    + rb"|--?[a-z-]*(?:pass|passwd|password|pwd|secret|token|key)(?:[\s=]{1,4}|[\"']?\s{1,16}-\s{1,4})[\"']?"
+    + rb"|\s-p[\"']?|(?:\blogin|sshpass)\b[^\n]{0,40}\s-p\s[\"']?|(?:bearer|basic)\s{1,4}"
+    # Behind the user in an address, in the arguments of curl, and in a line for PostgreSQL.
+    + rb"|(?:://|\s-u\s?[\"']?|--user[\s=][\"']?|:(?:\d{4,5}|\*):[^\s:]{1,64}:)[^\s/?#@:]*:"
+    + rb")\Z"
+).search
+_GOES_ON: Final = re.compile(rb"[0-9A-Za-z]|[-_.+/][0-9A-Za-z]|\(").match
+_ARE_ONE_WORD: Final = re.compile(rb"[0-9A-Za-z]{2}").match
 
 
 def _without_escapes(text: bytes) -> bytes:
@@ -305,9 +339,104 @@ class _Copy:
     begin: int  # from where on one has to read to find it
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _Word:
+    """A secret that is too short, or too much like a word, to look for pieces of it."""
+
+    part: bytes  # the longest one between two of its signs, which is found quickly
+    pattern: re.Pattern[bytes]  # with a group for each of these parts
+    masks: Sequence[bytes]
+    named: bool  # it counts behind the name of a secret only
+
+    def copies(self, text: _Text) -> Iterable[_Copy]:
+        return self._copies(text) if self.part in text.data else ()
+
+    def _copies(self, text: _Text) -> Generator[_Copy]:
+        for found in self.pattern.finditer(text.data):
+            first, last = found.span()
+            if (not self.named and _stands_alone(text.plain, first, last)) or _is_named(text.plain, first, last):
+                parts = (range(*found.span(group)) for group in range(1, len(self.masks) + 1))
+                yield _Copy(array("I", chain.from_iterable(parts)), b"".join(self.masks), max(0, first - _BEFORE))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _WordInBase64:
+    """The same in the middle of a text in base64, where nothing shows what stands before it."""
+
+    letters: bytes
+    mask: bytes
+
+    def copies(self, text: _Text) -> Iterable[_Copy]:
+        return self._copies(text) if self.letters in text.letters else ()
+
+    def _copies(self, text: _Text) -> Generator[_Copy]:
+        at = text.letters.find(self.letters)
+        while at >= 0:
+            places = text.places[at : at + len(self.letters)]
+            yield _Copy(places, self.mask, places[0])
+            at = text.letters.find(self.letters, at + len(self.letters))
+
+
+def _stands_alone(plain: bytes, first: int, last: int) -> bool:
+    return not any(at >= 0 and _ARE_ONE_WORD(plain, at) for at in (first - 1, last - 1))
+
+
+def _is_named(plain: bytes, first: int, last: int) -> bool:
+    return _GOES_ON(plain, last) is None and _IS_NAMED(plain[max(0, first - _BEFORE) : first].lower()) is not None
+
+
+def _written(sign: str, *, is_first: bool) -> bytes:
+    """A pattern for a sign as it is, behind a backslash, and as an address, JSON or HTML writes it.
+
+    Backslashes in a row come here as one sign: each of them would try every way to share them with the others. And
+    where a search starts with them, it starts with the first one only, or it would look at a long row again and again.
+    """
+    if sign.startswith("\\"):
+        before = rb"(?<!\\)(?<!%5c)(?<!%5C)(?<!&#92;)" if is_first else b""
+        return before + rb"(?:\\|(?i:%%5c|&#92;)){%d,}+" % len(sign)
+    code, units, quoted = ord(sign), sign.encode("utf-16-be"), quote(sign, safe="")
+    row = r"(?<!\\)\\++" if is_first else r"\\++"
+    ways = [
+        "".join(rf"{row if at == 0 else r'\\++'}u{units[at : at + 2].hex()}" for at in range(0, len(units), 2)),
+        f"&(?:#0*+{code}|#x0*+{code:x}|{'apos' if sign == "'" else codepoint2name.get(code, 'none')});",
+        *([re.escape(quoted)] if quoted != sign else []),  # and no second way for the first one
+    ]
+    return rf"(?:(?:{row})?+".encode() + re.escape(sign.encode()) + b"|(?i:" + "|".join(ways).encode() + b"))"
+
+
+def _words(secret: str, *, named: bool) -> Generator[tuple[bytes, _Word | _WordInBase64]]:
+    """What to look for to find ``secret``, each with the letters that are the same in every way to write it."""
+    text = secret.encode()
+    split = re.split("([0-9A-Za-z]+)", secret)  # each second one is of letters
+    parts = [part.encode() for part in split[1::2]]
+    written = (
+        f"({some})".encode()
+        if n % 2
+        else b"".join(_written(sign[0], is_first=n == sign.start() == 0) for sign in _SIGNS_BETWEEN(some))
+        for n, some in enumerate(split)
+    )
+    yield text, _Word(max(parts, key=len), re.compile(b"".join(written)), [*map(_hidden, parts)], named)
+    if named:
+        whole, mask = (b64encode(some).rstrip(b"=") for some in (text, _hidden(text)))
+        yield whole, _Word(whole, re.compile(b"(" + re.escape(whole) + b")"), [mask], named)
+    # In the middle of another text, a word says too little. But behind a colon it is the password in a header.
+    before = b":" if named else b""
+    for place in range(3):
+        form = _form(_Key(text, b""), _in_base64(before + text, before + _hidden(text), place))
+        if len(form.letters) >= _SHORTEST_KEY:
+            yield form.letters, _WordInBase64(form.letters, form.mask)
+
+
+def _says_nothing(text: bytes) -> bool:
+    if not SHORTEST_WORD <= len(text) <= _LONGEST_WORD or _hidden(text) == text:
+        return True
+    return len(text) < SHORTEST_PIECE and _IS_ONE_WORD(text) is not None
+
+
 type _Runs = Mapping[
     int, Sequence[tuple[_Form, int]]
 ]  # by eight letters as a number: the forms that have them, and where
+type _Words = Mapping[int, Sequence[_Word | _WordInBase64]]  # by four letters of each; those that have none are at 0
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -315,6 +444,7 @@ class _Known:
     """What to look for, made of all the secrets."""
 
     runs: _Runs
+    words: _Words
     shortest: int
 
 
@@ -342,22 +472,48 @@ def _runs(keys: Sequence[_Key]) -> _Runs:
     return runs
 
 
-def _known(secrets: Iterable[str]) -> _Known:
+def _by_letters(words: Iterable[tuple[bytes, _Word | _WordInBase64]]) -> _Words:
+    found: dict[int, list[_Word | _WordInBase64]] = {}
+    for text, word in words:
+        # The last ones of a part: the first one can belong to an escape.
+        part = max(_PARTS.findall(_without_escapes(text)), key=len, default=b"")[-_NEXT:]
+        found.setdefault(int.from_bytes(part, sys.byteorder) if len(part) == _NEXT else 0, []).append(word)
+    return found
+
+
+type _Kind = Literal["of the company", "of the guest"]
+
+
+def _known(secrets: Mapping[str, _Kind]) -> _Known:
     keys: list[_Key] = []
-    for text in map(str.encode, secrets):
+    others: list[tuple[str, bool]] = []
+    for secret, kind in secrets.items():
+        text = secret.encode()
         own, letters = _own_letters(text)
         if own is not None and letters >= SHORTEST_PIECE:
             keys.append(_Key(text, own))
+        elif (own is None or any(own)) and not _says_nothing(text):
+            others.append((secret, own is None and not (kind == "of the company" and len(text) >= SHORTEST_PIECE)))
+    others = others[:_MOST_WORDS]
     runs = _runs(keys)
-    return _Known(runs, SHORTEST_PIECE if runs else sys.maxsize)
+    return _Known(
+        runs,
+        _by_letters(chain.from_iterable(_words(secret, named=named) for secret, named in others)),
+        min([len(secret.encode()) for secret, _ in others] + [SHORTEST_PIECE] * bool(runs), default=sys.maxsize),
+    )
 
 
 @final
 class SpelledSecrets:
-    """Secrets to look for in every way to write them. When there are too many, the first ones count."""
+    """Secrets to look for in every way to write them. When there are too many, the first ones count.
+
+    What a guest named as one can be any word. What the company has is one, but when it is short, it can be a word too.
+    """
 
     def __init__(self, of_company: Iterable[str] = (), *, of_guest: Iterable[str] = ()) -> None:
-        self._secrets: Sequence[str] = [*dict.fromkeys(chain(of_company, of_guest))]
+        self._secrets: dict[str, _Kind] = dict.fromkeys(of_company, "of the company")
+        for secret in of_guest:
+            _ = self._secrets.setdefault(secret, "of the guest")
 
     @override
     def __getstate__(self) -> dict[str, object]:
@@ -412,6 +568,7 @@ class SpelledSecrets:
             return
         text = _Text(data)
         yield from _keys_in(text, known.runs)
+        yield from _words_in(text, known.words)
 
 
 def _with_masks(data: bytes, copies: Iterable[_Copy]) -> bytes:
@@ -422,6 +579,14 @@ def _with_masks(data: bytes, copies: Iterable[_Copy]) -> bytes:
         for place, letter in zip(copy.places, copy.mask, strict=True):
             clean[place] = letter
     return data if clean is None else bytes(clean)
+
+
+def _words_in(text: _Text, words: _Words) -> Generator[_Copy]:
+    there = words.keys()
+    if len(words) > _MANY_WORDS:
+        there = {0}.union(*(words.keys() & _numbers(text.letters, start, _NEXT) for start in range(_NEXT)))
+    for word in chain.from_iterable(words.get(number, ()) for number in there):
+        yield from word.copies(text)
 
 
 def _keys_in(text: _Text, runs: _Runs) -> Generator[_Copy]:

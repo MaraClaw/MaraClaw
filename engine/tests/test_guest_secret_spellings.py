@@ -1,4 +1,5 @@
 import json
+import pickle
 import random
 from base64 import b64decode, b64encode, encodebytes, urlsafe_b64encode
 from collections.abc import Callable
@@ -6,6 +7,7 @@ from hashlib import sha256
 from itertools import batched
 from operator import ne
 from string import ascii_letters, digits
+from urllib.parse import quote
 from uuid import UUID
 
 import pytest
@@ -26,7 +28,7 @@ from app.services import guest_secret_spellings as spellings
 from app.services.guest_secret_spellings import SpelledSecrets
 from app.services.isolated_calls import IsolatedCalls
 from guest_config_fakes import another_process
-from secret_copy_fakes import KINDS, WRITTEN, WRITTEN_WITH_OTHERS, hidden, make_key, rows
+from secret_copy_fakes import KINDS, NAMED, NOT_NAMED, WRITTEN, WRITTEN_WITH_OTHERS, hidden, make_key, rows
 
 __all__ = ["another_process"]
 
@@ -190,7 +192,7 @@ def test_a_piece_of_a_key_is_a_copy_when_it_is_long_enough(length: int, least: i
 
 @pytest.mark.parametrize(
     ("text", "is_one"),
-    [("abcd12efgh34ijkl", True), ("abcde12fghijk345", False), ("abcd12ef", False)],
+    [("abcd12efgh34ijkl", True), ("abcde12fghijk345", False), ("abc1def2", True), ("abcd12ef", False)],
 )
 def test_a_key_changes_between_letters_and_numbers_more_often_than_a_name(text: str, is_one: bool) -> None:
     # Given what a guest names as a secret, and a text that says nothing of one.
@@ -375,6 +377,25 @@ def _with_a_password(key: _PrivateKey, file: str) -> str:
 
 
 @pytest.mark.parametrize("file", ["pem", "ssh", "p12"])
+@pytest.mark.parametrize("kind", _MAKE_PRIVATE)
+def test_only_what_is_encrypted_counts_in_a_private_key_with_a_password(kind: str, file: str) -> None:
+    # Given two private keys with a password, whose files say in the same way how to open them, and the public half of
+    # the first one.
+    keys = [_MAKE_PRIVATE[kind]() for _ in range(2)]
+    ours, theirs = (_with_a_password(key, file) for key in keys)
+    public = keys[0].public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode() + " bob@example.com\n"
+    # When the copies of the first one are hidden.
+    secrets = SpelledSecrets([ours.replace("\n", "")])
+    clean = [secrets.masked(text.encode()).decode() for text in (ours, theirs, public)]
+    # Then only that one is.
+    assert clean[1:] == [theirs, public]
+    changed = sum(map(ne, clean[0], ours, strict=True))
+    assert changed > len(ours) / 4
+    # And nobody finds anything of it any more.
+    assert not secrets.shown(clean[0].encode())
+
+
+@pytest.mark.parametrize("file", ["pem", "ssh", "p12"])
 def test_a_piece_of_what_is_encrypted_in_a_private_key_is_a_copy(file: str) -> None:
     # Given a private key with a password, whose file is encrypted for the most part.
     ours = _with_a_password(_MAKE_PRIVATE["rsa"](), file).replace("\n", "")
@@ -513,7 +534,11 @@ def test_a_private_key_with_something_wrong_in_it_is_hidden_as_any_other_one(mak
 
 @pytest.mark.parametrize(
     "secret",
-    [  # A signature, which is made of two numbers.
+    [
+        # Something like the file of a private key: a value with nothing in it at the end, or a size that is too large.
+        *(b64encode(bytes.fromhex(der)).decode() for der in ("30020400", "3006040a01020304")),
+        b64encode(bytes.fromhex("3084ffffffff0400")).decode(),
+        # A signature, which is made of two numbers.
         b64encode(b"".join([b"\x30\x44", *(b"\2\x20" + sha256(b"%d" % n).digest() for n in range(2))])).decode(),
         b64encode(b"openssh-key-v1\0" + b"\xff" * 40).decode(),
     ],
@@ -539,6 +564,15 @@ def test_the_key_for_the_browser_stays_when_the_one_for_the_server_is_a_secret()
     assert clean.decode() == f"STRIPE_SECRET_KEY={hidden(ours)}\nSTRIPE_PUBLIC_KEY={theirs}\n"
 
 
+def test_a_key_of_the_company_counts_as_one_when_a_guest_has_it_too() -> None:
+    # Given a key of words, which would only be a password if a guest had named it.
+    key = "northwind-schools-secret"
+    # When the engine looks for it in a sentence.
+    shown = [SpelledSecrets(keys, of_guest=[key]).shown(f"It is {key}.".encode()) for keys in ([key], [])]
+    # Then it is one of the company's all the same.
+    assert shown == [True, False]
+
+
 def test_what_only_looks_like_a_key_stays() -> None:
     # Given keys of all vendors, and a text full of hashes, numbers, names and pictures.
     source = random.Random(5)
@@ -560,6 +594,113 @@ def test_what_only_looks_like_a_key_stays() -> None:
     assert clean is text
 
 
+@pytest.mark.parametrize("secret", ["hunter2", "Summer2024!", "123456", "a1-b2-c3", "northwind-schools-2024"])
+@pytest.mark.parametrize("others", [0, 30])
+@pytest.mark.parametrize("text", NAMED)
+def test_a_password_that_can_be_a_word_is_hidden_behind_its_name(secret: str, others: int, text: str) -> None:
+    # Given a password in a text that says what it is, alone or as one of many.
+    before = text.replace("SECRET", secret)
+    # When its copies are hidden.
+    clean = SpelledSecrets(of_guest=[*(f"another-{n}" for n in range(others)), secret]).masked(before.encode())
+    # Then this one is.
+    assert clean.decode() == text.replace("SECRET", hidden(secret))
+
+
+@pytest.mark.parametrize("secret", ["hunter2", "northwind-schools-2024"])
+@pytest.mark.parametrize("text", NOT_NAMED)
+def test_a_password_that_can_be_a_word_stays_where_nothing_says_that_it_is_one(secret: str, text: str) -> None:
+    # Given a text in which such a word is only a word, or a part of one.
+    before = text.replace("SECRET", secret).encode()
+    # When the copies of the password are hidden.
+    clean = SpelledSecrets(of_guest=[secret]).masked(before)
+    # Then there is none.
+    assert clean is before
+
+
+_SIGNS: dict[str, Callable[[str], str]] = {
+    "as it is": str,
+    "an address": lambda text: quote(text, safe=""),
+    "an address in small letters": lambda text: quote(text, safe="").lower(),
+    "JSON": lambda text: json.dumps(text)[1:-1],
+    "JSON in JSON": lambda text: json.dumps(json.dumps(text)[1:-1])[1:-1],
+    "HTML": lambda text: text.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;"),
+    "JSON with other escapes": lambda text: text.replace("&", r"\u0026").replace("<", r"\u003C").replace("/", r"\/"),
+}
+
+
+@pytest.mark.parametrize(
+    "secret", ["p@ss/w0rd", 'a"b\\c1&d<2', "mật-khẩu-1", "/p4ss", "<p4&ss", "\\p4ss", "\\\\p4ss", "é4ss"]
+)
+@pytest.mark.parametrize("way", _SIGNS)
+def test_the_signs_of_a_password_can_be_written_in_another_way(secret: str, way: str) -> None:
+    # Given a password with signs that JSON, HTML or an address writes in its own way.
+    text = f"password: {_SIGNS[way](secret)}\n"
+    # When its copies are hidden.
+    clean = SpelledSecrets(of_guest=[secret]).masked(text.encode())
+    # Then its letters are, and the signs stay as they are written.
+    assert clean.decode() == f"password: {_SIGNS[way](hidden(secret))}\n"
+
+
+@pytest.mark.parametrize("secret", ["hunter2", "123456", "s3cr3t!Pw9", "northwind-schools-2024"])
+@pytest.mark.parametrize("user", ["a", "ab", "abc"])
+def test_a_password_is_hidden_in_the_header_that_has_it_in_base64(secret: str, user: str) -> None:
+    # Given a password as a program sends it, with the user before it.
+    text = b"Authorization: Basic " + b64encode(f"{user}:{secret}".encode())
+    # When its copies are hidden.
+    clean = SpelledSecrets(of_guest=[secret]).masked(text)
+    # Then the header still names the user, and all but the letters that belong to the next one as well is hidden.
+    found = b64decode(clean.removeprefix(b"Authorization: Basic ")).decode()
+    assert found.startswith(f"{user}:")
+    assert found[len(user) + 1 : -1] == hidden(secret)[:-1]
+
+
+def test_a_password_is_hidden_in_a_manifest_that_has_it_in_base64() -> None:
+    # Given a password as Kubernetes keeps it.
+    text = f"data:\n  password: {b64encode(b'hunter2').decode()}\n  name: {b64encode(b'hunter3').decode()}\n"
+    # When its copies are hidden.
+    clean = SpelledSecrets(of_guest=["hunter2"]).masked(text.encode())
+    # Then it still can be decoded.
+    assert clean.decode() == text.replace(b64encode(b"hunter2").decode(), b64encode(b"xxxxxxx").decode())
+
+
+def test_a_short_key_is_hidden_where_it_is_a_word_of_its_own() -> None:
+    # Given a key that is too short to look for its pieces, but is no word.
+    text = "It is s3cr3t!Pw9, or as an option -ps3cr3t!Pw9; not as3cr3t!Pw9, s3cr3t!Pw90 or s3cr3t."
+    # When its copies are hidden.
+    clean = SpelledSecrets(of_guest=["s3cr3t!Pw9"]).masked(text.encode())
+    # Then the two that are nothing else are.
+    assert clean.decode() == "It is xxxxxx!xxx, or as an option -pxxxxxx!xxx; not as3cr3t!Pw9, s3cr3t!Pw90 or s3cr3t."
+
+
+def test_a_long_key_of_words_counts_everywhere_only_when_the_company_has_it() -> None:
+    # Given a key that is made of words.
+    key, text = "northwind-internal-models", b"See northwind-internal-models."
+    # When the company says that it is one, and when a guest does.
+    found = SpelledSecrets([key]).masked(text), SpelledSecrets(of_guest=[key]).masked(text)
+    # Then a guest cannot have a name removed from its texts by that.
+    assert found == (b"See xxxxxxxxx-xxxxxxxx-xxxxxx.", text)
+
+
+@pytest.mark.parametrize("word", ["", "abc", "a-1", "postgres", "Password", "SECRET", "!?&%$#", "111111"])
+def test_a_word_that_says_nothing_is_not_looked_for(word: str) -> None:
+    # Given what is too short, a single word, or without any letter to hide.
+    secrets, text = SpelledSecrets([word], of_guest=[word]), f"password: {word}\n".encode()
+    # When its copies are hidden.
+    clean = secrets.masked(text)
+    # Then there is none, and nobody has to look at any text for it.
+    assert clean is text
+    assert secrets.shortest > len(text)
+
+
+def test_the_shortest_text_that_can_have_a_copy_is_known() -> None:
+    # Given secrets of several lengths.
+    lengths = [
+        SpelledSecrets(secrets).shortest for secrets in ([make_key()], [make_key(), "hunter2"], [make_key(), "ab-1"])
+    ]
+    # Then a shorter text need not be looked at.
+    assert lengths == [16, 7, 4]
+
+
 def test_a_text_that_is_hidden_has_no_copy() -> None:
     # Given a text with copies of all kinds.
     secrets = SpelledSecrets([make_key(kind) for kind in KINDS], of_guest=["hunter2", "s3cr3t!Pw9"])
@@ -571,6 +712,33 @@ def test_a_text_that_is_hidden_has_no_copy() -> None:
     assert secrets.shown(text)
     assert not secrets.shown(clean)
     assert secrets.masked(clean) is clean
+
+
+@pytest.mark.parametrize("size", [1, 50, 700, 5_000, 1_000_000])
+def test_a_long_text_is_looked_through_in_parts(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    # Given a text of many parts, in which copies lie over the ends of these.
+    monkeypatch.setattr(spellings, "_AT_ONCE", 3_000)
+    monkeypatch.setattr(spellings, "_READ_AGAIN", 800)
+    monkeypatch.setattr(spellings, "_LONGEST_COPY", 1_500)
+    source, keys = random.Random(size), [make_key(kind) for kind in KINDS]
+    secrets = SpelledSecrets(keys, of_guest=["hunter2", "s3cr3t!Pw9"])
+    ways = [*WRITTEN.values()]
+    parts, hiding = [], []
+    for _ in range(200):
+        honest = " ".join(
+            source.choices(["no key", "one more word", "and\nthe next line", "{}"], k=source.randrange(1, 60))
+        )
+        way, key = source.choice(ways), source.choice(keys)
+        parts += [honest, "\n", way(key), "\npassword: hunter2 "]
+        hiding += [honest, "\n", way(hidden(key)), "\npassword: xxxxxxx "]
+    text = "".join(parts).encode()
+    # When it comes in pieces.
+    pairs = [*secrets.in_windows(text[at : at + size] for at in range(0, len(text), size))]
+    # Then its parts are the text, and what is hidden in them is the same as in one look.
+    assert b"".join(part for part, _ in pairs) == text
+    assert b"".join(clean for _, clean in pairs) == "".join(hiding).encode()
+    assert max(len(part) for part, _ in pairs) <= 2 * 3_000 + 800 + 1_500
+    assert (secrets.masked(text), secrets.shown(text)) == ("".join(hiding).encode(), True)
 
 
 def test_a_copy_that_goes_on_behind_another_one_is_not_cut(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -601,6 +769,18 @@ def test_a_long_text_without_a_copy_stays_the_same_object(monkeypatch: pytest.Mo
     assert not secrets.shown(text)
 
 
+def test_the_first_secrets_count_when_there_are_too_many(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given room for the letters of three keys as they are, and for one word.
+    keys = [make_key(number=number) for number in range(5)]
+    monkeypatch.setattr(spellings, "_MOST_LETTERS", 3 * len(keys[0]))
+    monkeypatch.setattr(spellings, "_MOST_WORDS", 1)
+    # When a guest names more of them than that.
+    secrets = SpelledSecrets(keys[:1], of_guest=[*keys[1:], "hunter2", "hunter3"])
+    # Then those of the company are looked for, and then the first ones of the guest.
+    assert [secrets.shown(key.encode()) for key in keys] == [True, True, True, False, False]
+    assert [secrets.shown(f"password: {word}".encode()) for word in ("hunter2", "hunter3")] == [True, False]
+
+
 def test_a_secret_in_another_one_does_not_leave_the_rest_of_it() -> None:
     # Given a key, and an address of which it is a part.
     key, other = make_key(), make_key("azure")
@@ -625,18 +805,42 @@ def test_a_key_that_is_also_a_part_of_a_longer_secret_is_hidden_by_itself(length
     assert found == {f"SQL_LOGIN={hidden(key)}\nSQL_CONNECTION={hidden(other)}\n"}
 
 
+def test_secrets_go_to_another_process_without_what_is_made_of_them(another_process: IsolatedCalls) -> None:
+    # Given secrets that have been looked for.
+    secrets = SpelledSecrets([make_key()], of_guest=["hunter2"])
+    assert secrets.shown(make_key().encode())
+    # When they are sent to another process.
+    clean = another_process.call(10, secrets.masked, f"{make_key()} password: hunter2".encode())
+    # Then they arrive, and take no longer than they are.
+    assert clean == f"{hidden(make_key())} password: xxxxxxx".encode()
+    assert len(pickle.dumps(secrets)) < 500
+
+
 def _find(secret: str) -> bytes:
     text = f"password: {secret[1:]}\npassword: {secret}\n"  # the first one is almost a copy
     return SpelledSecrets(of_guest=[secret]).masked(text.encode())
 
 
-@pytest.mark.parametrize("secret", ["Ab" * 250])
+@pytest.mark.parametrize(
+    "secret", ["a" * 495 + "12345", "Ab" * 250, "a-" * 250 + "1", "\\" * 490 + "ab1", "!" * 490 + "ab1"]
+)
 def test_a_secret_that_a_guest_made_up_holds_nobody_up(another_process: IsolatedCalls, secret: str) -> None:
     # Given a long word on which a careless search tries every way to split it.
     # When its copies are hidden.
     clean = another_process.call(10, _find, secret)
     # Then that ends, and the copy is found.
     assert clean.decode().splitlines()[1] == f"password: {hidden(secret)}"
+
+
+@pytest.mark.parametrize("secret", ["!abc123", "\\abc123"])
+@pytest.mark.parametrize("sign", ["\\", "%5c", "&#92;"])
+def test_a_text_that_a_guest_made_up_holds_nobody_up(another_process: IsolatedCalls, secret: str, sign: str) -> None:
+    # Given a secret that starts with a sign, and a text full of what can stand before a sign, or for it.
+    text = f"{sign * 300_000}x\npassword: {secret}\n".encode()
+    # When its copies are hidden.
+    clean = another_process.call(10, SpelledSecrets(of_guest=[secret]).masked, text)
+    # Then that ends, and the copy is found.
+    assert clean == text.replace(secret.encode(), hidden(secret).encode())
 
 
 @pytest.mark.parametrize("kind", ["Diffie-Hellman", "DSA", "DSA with a long exponent"])
@@ -660,3 +864,12 @@ def test_private_keys_that_a_guest_made_up_hold_nobody_up(another_process: Isola
     clean = another_process.call(10, SpelledSecrets(of_guest=[*ours, key]).masked, key.encode())
     # Then that ends, and the copy of the honest one is found.
     assert clean == hidden(key).encode()
+
+
+def test_a_very_long_word_is_not_looked_for(another_process: IsolatedCalls) -> None:
+    # Given one that is longer than any password.
+    secret = "a" * 8_000 + "12345"
+    # When its copies are hidden.
+    clean = another_process.call(10, _find, secret)
+    # Then that ends at once.
+    assert clean.decode() == f"password: {secret[1:]}\npassword: {secret}\n"
