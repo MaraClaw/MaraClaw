@@ -1,6 +1,6 @@
 import json
 import random
-from base64 import b64encode
+from base64 import b64decode, b64encode, encodebytes, urlsafe_b64encode
 from collections.abc import Callable
 from hashlib import sha256
 from itertools import batched
@@ -20,6 +20,29 @@ __all__ = ["another_process"]
 
 
 @pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("way", WRITTEN)
+def test_a_key_is_hidden_in_every_way_to_write_it(kind: str, way: str) -> None:
+    # Given a key of the company in the middle of another text.
+    key = make_key(kind)
+    text = f"Before it.\n{WRITTEN[way](key)}\nAnd behind it."
+    # When its copies are hidden.
+    clean = SpelledSecrets([key]).masked(text.encode())
+    # Then other letters stand in place of its own, and nothing else has changed.
+    assert clean.decode() == f"Before it.\n{WRITTEN[way](hidden(key))}\nAnd behind it."
+
+
+@pytest.mark.parametrize("sign", ["%2F", "%2f"])
+def test_a_key_full_of_signs_is_hidden_in_an_address(sign: str) -> None:
+    # Given a key with a slash after every third letter, for which an address has two more letters in either size.
+    key = "/".join(rows(make_key("mistral"), 3))
+    text = f"https://example.com/?key={key.replace('/', sign)}&next=1"
+    # When its copies are hidden.
+    clean = SpelledSecrets([key]).masked(text.encode())
+    # Then it still is an address of the same length.
+    assert clean.decode() == f"https://example.com/?key={hidden(key).replace('/', sign)}&next=1"
+
+
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("way", WRITTEN_WITH_OTHERS)
 def test_a_key_is_hidden_in_a_text_that_has_other_letters_between_its_own(kind: str, way: str) -> None:
     # Given a key in several lines, each with something else before it.
@@ -30,6 +53,29 @@ def test_a_key_is_hidden_in_a_text_that_has_other_letters_between_its_own(kind: 
     # Then at most two letters in a line are not the right ones: one that is the same by chance, and the one it is for.
     wrong = sum(map(ne, clean, WRITTEN_WITH_OTHERS[way](hidden(key)), strict=True))
     assert wrong <= 2 * (len(rows(key, 24)) - 1)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("before", ["", "b:", "bob:", '{"auth":"'])
+@pytest.mark.parametrize(
+    "encode", [b64encode, urlsafe_b64encode, encodebytes, lambda text: json.dumps(encodebytes(text).decode()).encode()]
+)
+def test_a_key_is_hidden_in_base64(kind: str, before: str, encode: Callable[[bytes], bytes]) -> None:
+    # Given a key that was encoded together with what stands before it and behind it.
+    key = make_key(kind)
+    encoded = encode(f'{before}{key}"}}'.encode())
+    # When its copies are hidden.
+    clean = SpelledSecrets([key]).masked(encoded)
+    # Then it still can be decoded, and what comes out is the hidden key; the letters of base64 at its two ends belong
+    # to the text beside it as well, so they stay.
+    assert len(clean) == len(encoded)
+    text = b64decode(
+        clean.replace(rb"\n", b"").strip(b'"'), altchars=b"-_" if encode is urlsafe_b64encode else None
+    ).decode()
+    assert text.startswith(before)
+    assert text.endswith('"}')
+    found = text.removeprefix(before).removesuffix('"}')
+    assert found[1:-1] == hidden(key)[1:-1]
 
 
 @pytest.mark.parametrize("first", ["a1B2c3D4e5F6g7H7", "a1B2c7"])
@@ -54,10 +100,48 @@ _AS_NUMBERS: dict[str, Callable[[bytes], str]] = {
 }
 
 
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("way", _AS_NUMBERS)
+def test_a_key_is_hidden_in_hex(kind: str, way: str) -> None:
+    # Given a key of which somebody printed the bytes.
+    key = make_key(kind)
+    # When its copies are hidden.
+    clean = SpelledSecrets([key]).masked(_AS_NUMBERS[way](key.encode()).encode())
+    # Then they are the bytes of the hidden key.
+    assert clean.decode() == _AS_NUMBERS[way](hidden(key).encode())
+
+
 def _dump(text: str) -> str:
     """What ``xxd`` prints: 16 bytes in a line, each of them in hex, and what they show behind that."""
     lines = enumerate(batched(text.encode(), 16, strict=False))
     return "\n".join(f"{16 * n:08x}: {bytes(line).hex(' ', 2):39}  {bytes(line).decode()}" for n, line in lines)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_key_is_hidden_in_a_dump(kind: str) -> None:
+    # Given a file with a key, as a program prints its bytes, of which there are at least four in the last line.
+    key = make_key(kind)
+    key = key[: len(key) - len(key) % 16 + 10]
+    # When its copies are hidden.
+    clean = SpelledSecrets([key]).masked(_dump(f"KEY={key}").encode()).decode()
+    # Then it is hidden in both columns, but for a letter at the ends of a line that is the right one by chance.
+    expected = _dump(f"KEY={hidden(key)}")
+    wrong = sum(map(ne, clean, expected, strict=True))
+    assert wrong <= 2 * len(expected.splitlines())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("indent", [None, 2])
+def test_a_key_is_hidden_in_a_list_of_its_bytes(kind: str, indent: int | None) -> None:
+    # Given a key as JavaScript writes a buffer in JSON.
+    key = make_key(kind).encode()
+    text = json.dumps({"type": "Buffer", "data": [*key]}, indent=indent)
+    # When its copies are hidden.
+    clean = SpelledSecrets([key.decode()]).masked(text.encode())
+    # Then the list has other numbers of the same length in place of its letters.
+    assert len(clean) == len(text)
+    found = json.loads(clean)["data"]
+    assert all(new == old if not chr(old).isalnum() else new in {88, 111} for new, old in zip(found, key, strict=True))
 
 
 def test_a_key_is_hidden_in_a_file_of_windows() -> None:

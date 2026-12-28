@@ -1,11 +1,12 @@
-"""Copies of a secret that a search for the secret as it is does not find, since it is in pieces.
+"""Copies of a secret that a search for the secret as it is does not find: encoded, or in pieces.
 
-A text is reduced to its letters and digits, and so is a secret. That undoes at once what JSON, a program or the end of
-a line put between them. Eight letters in a row that a secret has as well lead to a copy. It goes on where the next
-letters of the secret are not far away, as in a dump with 16 bytes in a line.
+A text is reduced to its letters and digits, and so is a secret: as it is, in base64, in hex, and as the numbers of its
+bytes. That undoes at once what JSON, a program or the end of a line put between them. Eight letters in a row that a
+secret has as well lead to a copy. It goes on where the next letters of the secret are not far away, as in a dump with
+16 bytes in a line.
 
-The letters of a copy are replaced by as many others. So JSON stays JSON, and a length or an offset that is kept
-somewhere else stays right.
+The letters of a copy are replaced by as many others. So JSON stays JSON, base64 can still be decoded, and a length or
+an offset that is kept somewhere else stays right.
 
 Much of what is looked for was named as a secret by a guest, and can be any word. So only what looks like a key counts.
 """
@@ -13,9 +14,10 @@ Much of what is looked for was named as a secret by a guest, and can be any word
 import re
 import sys
 from array import array
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from base64 import b64encode
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import chain, compress, count, pairwise
 from string import ascii_letters, digits
 from typing import Final, final, override
@@ -24,6 +26,7 @@ SHORTEST_PIECE: Final = 16  # characters of a key that are a copy of it
 _LONG_KEY: Final = 128  # with more of its own than that, it takes twice as many
 _SHORTEST_KEY: Final = 8
 _LONGEST_WORD: Final = 512
+_LONGEST_ENCODED: Final = 4_096
 _MOST_LETTERS: Final = 250_000  # of the keys in all their forms, each of which takes 200 bytes
 _MOST_FORMS: Final = 8  # that are tried for the same letters
 _RUN: Final = 8  # letters in a row, which are looked at as one number
@@ -37,6 +40,7 @@ _LONGEST_COPY: Final = 256 * 1024  # with all that stands between its letters
 _LETTERS: Final = (ascii_letters + digits).encode()
 _NO_LETTERS: Final = bytes(set(range(256)).difference(_LETTERS))
 _IS_LETTER: Final = bytes(byte in _LETTERS for byte in range(256))
+_STAY_IN_AN_ADDRESS: Final = _LETTERS + b"-_.~"
 # The letters of an escape are none of the text: the end of a line in JSON, and what C writes before a byte in hex.
 _ESCAPES: Final = (
     (b"\\", re.compile(rb"\\u[0-9A-Fa-f]{4}"), b" " * 6),
@@ -132,8 +136,39 @@ def _form(key: _Key, written: _Letters) -> _Form:
     return _Form(key, bytes(letters), bytes(mask), array("H", of), behind_a_sign)
 
 
+def _spelled(text: bytes, hidden: bytes, spell: Callable[[int], bytes]) -> _Letters:
+    for character, (byte, other) in enumerate(zip(text, hidden, strict=True)):
+        for letter, mask in zip(spell(byte), spell(other), strict=True):
+            yield letter, mask, character
+
+
+def _in_base64(text: bytes, hidden: bytes, before: int) -> _Letters:
+    """The letters in which there is nothing but ``text``, when it stands behind so many other bytes."""
+    size = before + len(text)
+    whole, mask = (b64encode(bytes(before) + some + bytes(-size % 3)) for some in (text, hidden))
+    for place in range((8 * before + 5) // 6, 8 * size // 6):
+        yield whole[place], mask[place], max(0, 6 * place // 8 - before)
+
+
+def _in_an_address(escape: bytes, byte: int) -> bytes:
+    return bytes([byte]) if byte in _STAY_IN_AN_ADDRESS else escape % byte
+
+
 def _plain(key: _Key) -> _Form:
     return _form(key, zip(_without_escapes(key.text), _hidden(key.text), range(len(key.text)), strict=True))
+
+
+def _encoded(key: _Key) -> Generator[_Form]:
+    text, hidden = key.text, _hidden(key.text)
+    for escape in (b"%%%02X", b"%%%02x"):
+        yield _form(key, _spelled(text, hidden, partial(_in_an_address, escape)))
+    for before in range(3):
+        yield _form(key, _in_base64(text, hidden, before))
+    for number in (b"%02x", b"%02X"):
+        yield _form(key, _spelled(text, hidden, number.__mod__))
+    # Numbers without a zero, since a piece of the mask would be none in JSON when it starts with one.
+    as_long = bytes(byte if not _IS_LETTER[byte] else 111 if byte >= 100 else 88 for byte in text)
+    yield _form(key, _spelled(text, as_long, b"%d".__mod__))
 
 
 @final
@@ -182,7 +217,8 @@ def _numbers(letters: bytes, start: int, size: int) -> memoryview[int]:
 def _runs(keys: Sequence[_Key]) -> _Runs:
     forms: dict[bytes, _Form] = {}
     room = _MOST_LETTERS
-    for form in map(_plain, keys):
+    encoded = (_encoded(key) for key in keys if len(key.text) <= _LONGEST_ENCODED)
+    for form in chain(map(_plain, keys), chain.from_iterable(encoded)):
         room -= len(form.letters)
         if room < 0:
             break
