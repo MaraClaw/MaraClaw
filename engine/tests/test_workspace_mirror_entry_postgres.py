@@ -57,6 +57,42 @@ async def test_upsert_inserts_a_row_that_list_for_agent_returns_keyed_by_path(de
     assert replace(stored[entry.path], synced_at=None) == entry
 
 
+async def test_get_paths_returns_the_rows_of_these_paths_of_one_agent(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    agent_id, other_id = await scenario.agent("owner"), await scenario.agent("owner")
+    names = ["workspace/a.md", "workspace/b.md", "workspace/c.md"]
+    for agent, path in ((agent_id, names[0]), (agent_id, names[1]), (other_id, names[2])):
+        await workspace_mirror_entry_dao.upsert(_entry(agent, path))
+
+    stored = await workspace_mirror_entry_dao.get_paths(agent_id, names[1:])
+    assert {path: replace(row, synced_at=None) for path, row in stored.items()} == {
+        names[1]: _entry(agent_id, names[1])
+    }
+    assert await workspace_mirror_entry_dao.get_paths(agent_id, []) == {}
+
+
+async def test_a_change_of_the_engine_is_expected_and_then_recorded(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    agent_id, other_id = await scenario.agent("owner"), await scenario.agent("owner")
+    changed, untouched, refused = _entry(agent_id, "workspace/a.md"), _entry(agent_id, "workspace/b.md"), "workspace/c"
+    skipped = replace(_entry(agent_id, refused), local_ino=0, skip_reason="refused")
+    for row in (changed, untouched, skipped, _entry(other_id, changed.path)):
+        await workspace_mirror_entry_dao.upsert(row)
+
+    await workspace_mirror_entry_dao.expect_change(agent_id, [changed.path])
+    expected = await workspace_mirror_entry_dao.list_expected(agent_id)
+    assert [(row.path, row.local_size, row.content_sha256) for row in expected] == [(changed.path, 5, "a" * 64)]
+
+    now = replace(expected[0], local_ino=9, local_size=6, local_mtime_ns=7, local_ctime_ns=8, content_sha256="b" * 64)
+    await workspace_mirror_entry_dao.record_files(agent_id, [now])
+    rows = await workspace_mirror_entry_dao.list_for_agent(agent_id)
+    assert rows[changed.path] == now
+    assert replace(rows[untouched.path], synced_at=None) == untouched
+    assert await workspace_mirror_entry_dao.list_expected(agent_id) == []
+    others = await workspace_mirror_entry_dao.list_for_agent(other_id)
+    assert replace(others[changed.path], synced_at=None) == _entry(other_id, changed.path)
+
+
 @pytest.mark.parametrize("skip_reason", ["too_large", "refused"])
 async def test_a_row_without_hash_or_stored_object_round_trips_its_nulls(
     deletion_scenario: DeletionScenario, skip_reason: MirrorSkipReason
