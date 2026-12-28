@@ -12,11 +12,11 @@ from app.services.storage_runtime.channel_files import delete_matching_guest_fil
 # still hold everything their database held, auth profiles included.
 # 2026.12.7 and 2026.12.8 copy `openclaw.json` too, but only when a startup config migration is planned (read from
 # their packages, not run), so the `openclaw.json` pattern below stays.
-CONVERGENCE_COPIES: Final = (
-    "openclaw.json.pre-*.convergence",
+CONVERGENCE_COPIES_OF_DATABASES: Final = (
     "state/openclaw.sqlite.pre-*.convergence",
     "agents/main/agent/openclaw-agent.sqlite.pre-*.convergence",
 )
+CONVERGENCE_COPIES: Final = ("openclaw.json.pre-*.convergence", *CONVERGENCE_COPIES_OF_DATABASES)
 
 
 def remove_convergence_copies(agent_dir: Path) -> None:

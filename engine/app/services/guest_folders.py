@@ -9,6 +9,7 @@ The guest runs as the same user, so it can take the engine's rights on these fol
 import ctypes
 import errno
 import os
+import shutil
 import stat
 import sys
 from contextlib import ExitStack, suppress
@@ -40,7 +41,7 @@ OWN_FOLDERS: Final = (
     "gogcli/data",
 )
 # What the engine itself has to read, and can only replace whole or not at all.
-_OWN_FILES: Final = (
+OWN_FILES: Final = (
     "openclaw.json",
     *(f"{name}{suffix}" for name in (AGENT_DB, STATE_DB) for suffix in ("", *SIDECARS)),
 )
@@ -85,6 +86,18 @@ def _regain(name: str | Path, info: os.stat_result, rights: int, parent: int | N
         os.chmod(name, stat.S_IMODE(info.st_mode) | rights, dir_fd=parent)
 
 
+def remove_guest_folder(folder: Path) -> None:
+    """Remove a folder that a guest filled, or a copy of one: nothing goes out of one that its owner may not write."""
+    _regain(folder, folder.stat(), 0o700)
+    for _path, names, _files, parent in os.fwalk(folder):
+        for name in names:
+            # A link to a folder is listed as well, and is not one to follow.
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                _regain(name, info, 0o700, parent)
+    shutil.rmtree(folder)
+
+
 def _instead(folder: int, below: int) -> int:
     os.close(folder)
     return below
@@ -104,6 +117,21 @@ def _look(folder: int, name: str) -> PurePosixPath | bool:
         _regain(name, info, 0o700, folder)
         return True
     return False
+
+
+def regain_way(agent_dir: Path, path: PurePosixPath) -> None:
+    """Give the owner its rights on each folder on the way to ``path``, up to the first link or what is no folder.
+
+    `PermissionError` for the folder of another user. What is at ``path`` itself stays as it is.
+    """
+    folder = os.open(agent_dir, _DIRECTORY)
+    try:
+        for name in path.parts[:-1]:
+            if _look(folder, name) is not True:
+                return
+            folder = _instead(folder, os.open(name, _DIRECTORY, dir_fd=folder))
+    finally:
+        os.close(folder)
 
 
 def follow(agent_dir: Path, path: PurePosixPath, copied: Copied | None = None) -> Way:
@@ -260,7 +288,8 @@ def _moved(ways: _Ways, target: PurePosixPath, path: PurePosixPath) -> None:
             ways[other] = way._replace(folder=path.joinpath(*way.folder.parts[len(above) :]))
 
 
-def _regain_file(agent_dir: Path, path: PurePosixPath) -> None:
+def regain_file(agent_dir: Path, path: PurePosixPath) -> None:
+    """Give the engine its rights on a file of the guest back; no folder and no link gets any."""
     with ExitStack() as stack:
         parent = _enter_parent(stack, agent_dir, path, create=False)
         info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
@@ -374,9 +403,9 @@ def put_back_guest_folders(
             if container_kept and (not unsettled(exc) or (isinstance(way, Way) and way.outside is not None)):
                 links.append(path)
         left.add(path)
-    for path in map(PurePosixPath, _OWN_FILES):
+    for path in map(PurePosixPath, OWN_FILES):
         with suppress(OSError):  # not there, or in a folder that stays as it is
-            _regain_file(agent_dir, path)
+            regain_file(agent_dir, path)
     if raises and fault is not None:
         raise fault
     return links

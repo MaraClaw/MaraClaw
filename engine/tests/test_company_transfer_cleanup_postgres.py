@@ -308,10 +308,13 @@ async def test_failing_intent_backs_off_while_the_backlog_behind_it_drains_in_th
 async def test_due_page_lists_only_due_intents_the_role_may_finish_oldest_first(
     transfer_scenario: AdmissionScenario,
 ) -> None:
-    # Given paid and free intents, one backed off and one completed.
+    # Given paid and free intents, one that has failed before, one backed off and one completed.
     scenario = transfer_scenario
     request_id = await submit_paid(scenario)
     oldest = await seed_intent(scenario, request_id)
+    await scenario.db.execute(
+        "UPDATE company_transfer_runtime_cleanup SET attempts=3 WHERE agent_id=%(id)s", {"id": oldest}
+    )
     free = await seed_intent(scenario, request_id, "free")
     newest = await seed_intent(scenario, request_id)
     waiting = await seed_intent(scenario, request_id)
@@ -320,12 +323,12 @@ async def test_due_page_lists_only_due_intents_the_role_may_finish_oldest_first(
     await cleanup.complete(finished, request_id)
     # When a process that cannot attest connector shutdown reads the queue, it sees only paid work.
     assert await cleanup.due(connector=False) == [
-        TransferCleanupRecord(oldest, request_id, TransferChoice.PAID),
+        TransferCleanupRecord(oldest, request_id, TransferChoice.PAID, attempts=3),
         TransferCleanupRecord(newest, request_id, TransferChoice.PAID),
     ]
     # Then the connector owner also sees the free intent, in due order.
     assert await cleanup.due(connector=True) == [
-        TransferCleanupRecord(oldest, request_id, TransferChoice.PAID),
+        TransferCleanupRecord(oldest, request_id, TransferChoice.PAID, attempts=3),
         TransferCleanupRecord(free, request_id, TransferChoice.FREE),
         TransferCleanupRecord(newest, request_id, TransferChoice.PAID),
     ]

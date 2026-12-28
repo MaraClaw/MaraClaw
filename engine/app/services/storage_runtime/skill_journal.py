@@ -44,6 +44,10 @@ class SkillReplacementBlockedError(Exception):
     """A skill folder cannot be replaced or published now: someone else holds it, or a repair left something in doubt."""
 
 
+class SkillReplacementBusyError(SkillReplacementBlockedError):
+    """Someone else holds the folder right now."""
+
+
 class _Record(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 
@@ -151,11 +155,11 @@ def skill_folder_of(rel: str) -> str | None:
 
 
 def folder_guard(agent_dir: Path, folder: str) -> AbstractAsyncContextManager[None]:
-    """Exclusive hold on one folder's replacement and repair; `SkillReplacementBlockedError` while another process has it.
+    """Exclusive hold on one folder's replacement and repair; `SkillReplacementBusyError` while another process has it.
 
     The hold is a flock, so it ends with the process that took it, and a stop never leaves a folder held.
     """
-    busy = SkillReplacementBlockedError(f"Skill {folder!r} is being replaced or repaired right now; try again shortly")
+    busy = SkillReplacementBusyError(f"Skill {folder!r} is being replaced or repaired right now; try again shortly")
     name = hashlib.sha256(folder.encode()).hexdigest()[:16]
     return agent_flock(_canonical(agent_dir), f"skill-{name}", wait_seconds=0, busy=busy)
 

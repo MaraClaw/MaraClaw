@@ -35,6 +35,8 @@ No foreign keys, so accounting outlives the agent, user and tenant rows. The usa
 
 `quota_transfer.require_destination_storage`, called by `company_transfer_disposition.apply_disposition` for paid transfers before any migration write, locks the moving agents' usage rows inside the transfer transaction and refuses with 409 `transfer_destination_storage_exceeded` when charged bytes (reservations included) or the largest known object exceed the destination organization's tier. A writer that reserved earlier is therefore counted; a writer that arrives later waits for the transfer to finish and then reserves against the destination tier.
 
+The cleanup after a transfer reads every stored file of the agent and puts back those in which it replaced a [copy of a key](company-admissions.md#copies-of-the-companys-keys) (`guest_secret_objects.py`). It does so through the managed store, each on the condition that the object is still the version it read. A cleaned file is as long as before; an archive is packed anew and can get a little longer, and one that the plan has no room for then stays as it is and is named in the log. The new version also goes into the file's row in the mirror's manifest, or the next pass would take it for a change in storage. The digest of the clean file goes there before the write, so that an attempt after a stop knows the engine's own file by it.
+
 ## HTTP contract (`app/main.py`)
 
 `StorageQuotaError` subclasses carry `status_code` and a safe `detail` of `code`, `message` and byte counts (never keys, provider text or credentials): 413 `storage_file_too_large`, 507 `storage_quota_exceeded`, 503 `storage_accounting_unavailable` / `storage_accounting_pending` / `storage_delete_incomplete`, 400 `storage_key_invalid`.

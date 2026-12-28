@@ -316,6 +316,18 @@ def test_restore_replaces_new_state_and_discards_it_only_on_drop(tmp_path):
     assert not snapshot_path(agent_dir, run_id).exists()
 
 
+def test_a_snapshot_with_a_folder_that_the_guest_has_closed_is_dropped(tmp_path: Path) -> None:
+    # Given a snapshot of an agent that may not write into one of its own folders.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid.uuid4()
+    (agent_dir / "workspace").chmod(0o500)
+    snapshot = commit_snapshot(agent_dir, run_id)
+    # When it is dropped.
+    drop_snapshot(agent_dir, run_id, strict=True)
+    # Then nothing is left of it, and the folder that a link in it leads to is as the guest wants it.
+    assert not snapshot.exists()
+    assert (agent_dir / "workspace").stat().st_mode & 0o777 == 0o500
+
+
 def test_restore_resumes_after_crash_between_the_two_renames(tmp_path):
     # Given step one (agent dir -> discard) finished and the process died before step two.
     agent_dir, run_id = _agent_dir(tmp_path), uuid.uuid4()

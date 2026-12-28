@@ -5,10 +5,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import ClassVar, Final
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from app.core.domain.documents import DocumentOcrState
-from app.core.json_types import datetime_from_row
+from app.core.json_types import datetime_from_row, str_from_row, uuid_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
@@ -366,6 +366,32 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                 {"id": claim.id, "claim_token": claim.claim_token},
             )
         return None if row is None else DocumentOcrCheckpoint.from_row(row)
+
+    async def checkpoint_texts(self, agent_id: UUID) -> dict[UUID, str]:
+        """The texts that the agent's jobs keep, by job, whoever holds these.
+
+        Only a job that has not ended has one, so there are ``OWNER_OUTSTANDING_LIMIT`` of them at most.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                """SELECT job_id, markdown FROM document_ocr_checkpoints
+                   WHERE job_id IN (SELECT id FROM document_ocr_jobs WHERE agent_id = %(agent_id)s)""",
+                {"agent_id": agent_id},
+            )
+        return {uuid_from_row(row["job_id"]): str_from_row(row["markdown"]) for row in rows}
+
+    async def replace_checkpoint_texts(self, texts: Mapping[UUID, str]) -> int:
+        """Write another text into the checkpoints of these jobs, and return how many of them were still there."""
+        if not texts:
+            return 0
+        async with self.session() as db:
+            rows = await db.fetchall(
+                """UPDATE document_ocr_checkpoints AS c SET markdown = t.markdown
+                   FROM unnest(%(ids)s::uuid[], %(texts)s::text[]) AS t(job_id, markdown)
+                   WHERE c.job_id = t.job_id RETURNING c.job_id""",
+                {"ids": list(texts), "texts": list(texts.values())},
+            )
+        return len(rows)
 
 
 document_ocr_job_dao = DocumentOcrJobDAO()

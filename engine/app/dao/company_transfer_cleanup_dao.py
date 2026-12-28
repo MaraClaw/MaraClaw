@@ -27,7 +27,7 @@ def transfer_pending_sql(agent_id_sql: str) -> str:
 class CompanyTransferCleanupDAO(BaseDAO[TransferCleanupRecord]):
     table = "company_transfer_runtime_cleanup"
     pk = "agent_id"
-    columns = ("agent_id", "transfer_request_id", "choice")
+    columns = ("agent_id", "transfer_request_id", "choice", "attempts")
     record_factory = staticmethod(TransferCleanupRecord.from_row)
 
     async def due(self, *, connector: bool) -> list[TransferCleanupRecord]:
@@ -37,7 +37,7 @@ class CompanyTransferCleanupDAO(BaseDAO[TransferCleanupRecord]):
         """
         async with self.session() as db:
             rows = await db.fetchall(
-                "SELECT agent_id,transfer_request_id,choice FROM company_transfer_runtime_cleanup "
+                "SELECT agent_id,transfer_request_id,choice,attempts FROM company_transfer_runtime_cleanup "
                 "WHERE state='pending' AND next_attempt_at<=statement_timestamp() AND (choice='paid' OR %(connector)s) "
                 "ORDER BY next_attempt_at,agent_id LIMIT 100",
                 {"connector": connector},

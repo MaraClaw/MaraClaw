@@ -321,30 +321,26 @@ agent's directory, and it does not let one block the agent:
   login tables, and the MCP logins except those at servers that stay in `openclaw.json`. The user
   signs in again at a server that only a plugin declares, or whose address has a variable that only
   the old container knew. A free transfer deletes all MCP logins and OpenClaw's secret store as
-  well. A transfer also looks for exact copies of the company's keys, and of the secrets it deletes,
-  in every other row, such as a chat in which the agent quoted one, and puts `[removed]` in their
-  place, also in the search index, in the long events that OpenClaw compresses and in its archived
-  sessions. One of more than 1 GiB of text cannot be looked through, so it is removed, and the log
-  says so. Another long word with a digit in the address or the arguments of a removed MCP server
-  counts as a secret too. The engine does not find a key of fewer than 16 characters, one that is
-  encoded, split or cut short, or a copy in another file: the workspace, or the logs in
-  `openclaw-agent.sqlite.trajectories`. So replace a key that an agent may have passed on. When a
-  database is damaged or altered so that this cannot be done, or its pages lead to each other
-  without end, the engine writes it anew with everything that can still be read, except the logins.
-  That may take a minute, and for a large database as much longer as a slow disk needs. It also
-  takes free space of twice the size of the database; without that the cleanup is tried again later.
-  The log names the database, how many of its tables lost rows and how many indexes, views, triggers
-  and virtual tables were left out. A view with the name of a login table always is. All this runs
-  in a process of its own, which the engine ends when it takes too long. It can need 1.7 GiB of
-  memory, for archived sessions near OpenClaw's limit of 256 MB. After the first such end the
-  database is written anew without its indexes, which OpenClaw makes again when it starts. After the
-  second one it is removed, and so is one with nothing readable in it or one in which a login is
-  still found. Everywhere else the engine reads only the tables it needs, and runs nothing that the
-  agent wrote into the database: no function, trigger, check or view. It gives up on a database
-  after 30 seconds, or a minute when the agent drew out the step that SQLite is in, and gives SQLite
-  at most 512 MiB of memory for all agents together. A database that takes more, whose tables need
-  such a function to be read, or that has any table or index defined in more than 12 KiB of SQL
-  (OpenClaw's longest has 5), is unreadable to it.
+  well. A [copy of a key](company-admissions.md#copies-of-the-companys-keys) in any other row, such
+  as a chat in which the agent quoted one, is replaced, also in the search index, in the long events
+  that OpenClaw compresses and in its archived sessions. One of more than 1 GiB of text cannot be
+  looked through, so it is removed, and the log says so. When a database is damaged or altered so
+  that this cannot be done, or its pages lead to each other without end, the engine writes it anew
+  with everything that can still be read, except the logins. That may take a minute, and for a large
+  database as much longer as a slow disk needs. It also takes free space of twice the size of the
+  database; without that the cleanup is tried again later. The log names the database, how many of
+  its tables lost rows and how many indexes, views, triggers and virtual tables were left out. A
+  view with the name of a login table always is. All this runs in a process of its own, which the
+  engine ends when it takes too long. It can need 1.7 GiB of memory, for archived sessions near
+  OpenClaw's limit of 256 MB. After the first such end the database is written anew without its
+  indexes, which OpenClaw makes again when it starts. After the second one it is removed, and so is
+  one with nothing readable in it or one in which a login is still found. Everywhere else the engine
+  reads only the tables it needs, and runs nothing that the agent wrote into the database: no
+  function, trigger, check or view. It gives up on a database after 30 seconds, or a minute when the
+  agent drew out the step that SQLite is in, and gives SQLite at most 512 MiB of memory for all
+  agents together. A database that takes more, whose tables need such a function to be read, or that
+  has any table or index defined in more than 12 KiB of SQL (OpenClaw's longest has 5), is
+  unreadable to it.
 - **The gateway key.** The database holds only its hash, so a lost key comes back from the
   environment of the stopped container. When that container is gone or holds another key, the
   start mints a new one and the old one stops working, as after
@@ -1212,8 +1208,10 @@ after a push that was deferred while the guest was busy. The engine retries such
 [shared-openclaw-runtime.md](shared-openclaw-runtime.md)); a later hot write or a guest
 restart clears the refusal. Every guest holds every enabled company model's key in
 `openclaw.json` and the copies OpenClaw keeps beside it; the company transfer's credential
-scrub removes them, and replaces exact copies of them in the agent's databases. Subscription rows are not catalog rows (their logins live in the
-guest's OpenClaw auth store, not in `env.vars`), but the scrub removes those logins too.
+scrub removes them, and replaces
+[copies of them elsewhere](company-admissions.md#copies-of-the-companys-keys). Subscription
+rows are not catalog rows (their logins live in the guest's OpenClaw auth store, not in
+`env.vars`), but the scrub removes those logins too.
 
 Proven live on 2026.12.1 against the mock provider: custom (keyed and keyless), deepseek,
 openai-response (keyed), and openai, xai, vllm and sglang (`baseUrl` only; openai and xai also
@@ -2091,7 +2089,8 @@ image differs, the new guest may migrate state one way. Its task first commits
 a copy of the agent directory under `_upgrade_snapshots/<id>` (a fixed id per agent,
 distinct from upgrade run ids), clears the pin with a compare-and-set and starts on
 the configured image. A published start drops the snapshot (`guest_published`; the recovery adds
-no second cleanup). The recovery is forward-only: a recorded failure, a yield to shutdown or a
+no second cleanup), and so does the cleanup after a company transfer, because the old company's keys
+are in it. The recovery is forward-only: a recorded failure, a yield to shutdown or a
 cancellation leaves the guest, the pin and the snapshot as they are at that moment, and the operation
 retries from there. Only a Stop (or the agent ceasing to qualify) that the task sees after it cleared the
 pin rolls back: it removes the writer, restores the snapshot, re-pins the old image (committed) only if

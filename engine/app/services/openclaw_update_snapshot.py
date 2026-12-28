@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from app.services.guest_folders import remove_guest_folder
 from app.services.host_disk_headroom import Reservation, reserve_headroom, tree_bytes
 
 
@@ -119,4 +120,4 @@ def drop_snapshot(agent_dir: Path, run_id: UUID, *, strict: bool = False) -> Non
     ):
         if strict or path.exists():
             with suppress(FileNotFoundError):
-                shutil.rmtree(path)
+                remove_guest_folder(path)

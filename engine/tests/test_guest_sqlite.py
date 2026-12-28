@@ -4,7 +4,9 @@ import errno
 import json
 import multiprocessing
 import os
+import resource
 import sqlite3
+import struct
 import threading
 from collections.abc import Callable, Generator
 from contextlib import closing, suppress
@@ -32,10 +34,12 @@ from guest_config_fakes import (
     auth_store_row,
     endless_columns,
     endless_view,
+    leave_a_change_half_done,
     memory_is_limited,
     plant_database_that_is_its_journal,
     plant_function_in_statistics,
     plant_journal,
+    plant_journal_of_a_long_database,
     plant_journal_with_nothing_to_roll_back,
     repeat_rows,
     store_profiles,
@@ -173,6 +177,125 @@ def test_a_journal_never_has_a_writer_delete_another_agents_file(
     with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (7,)
         assert "mine-access" not in str(db.execute("SELECT * FROM config_machine_state").fetchall())
+
+
+@pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])
+def test_a_writer_first_takes_back_what_a_killed_guest_has_left_half_done(
+    agents: tuple[Path, Path], writer: str
+) -> None:
+    mine, _ = agents
+    leave_a_change_half_done(mine / STATE_DATABASE)
+    assert b"behind" in (mine / STATE_DATABASE).read_bytes()
+
+    _write(writer, mine)
+
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("SELECT body, count(*) FROM notes GROUP BY body").fetchall() == [("before " * 300, 200)]
+
+
+@pytest.fixture
+def no_file_of_a_terabyte() -> Generator[None]:
+    """Have the system refuse a longer one, as Linux does where it keeps the folders of the agents."""
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024**4, before[1]))
+    yield
+    resource.setrlimit(resource.RLIMIT_FSIZE, before)
+
+
+@pytest.mark.usefixtures("no_file_of_a_terabyte")
+@pytest.mark.parametrize("page_size", [65536, 0])
+@pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])
+def test_a_journal_that_makes_a_database_too_long_does_not_stop_every_writer(
+    agents: tuple[Path, Path], writer: str, page_size: int
+) -> None:
+    mine, _ = agents
+    plant_journal_of_a_long_database(mine / STATE_DATABASE, 0xFFFFFFFF, page_size)
+
+    _write(writer, mine)
+
+    assert not (mine / f"{STATE_DATABASE}-journal").exists()
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert "mine-access" not in str(db.execute("SELECT * FROM config_machine_state").fetchall())
+
+
+def test_the_journal_of_the_longest_database_there_can_be_is_used(
+    agents: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine, _ = agents
+    leave_a_change_half_done(mine / STATE_DATABASE)
+    monkeypatch.setattr(guest_sqlite, "_LONGEST", (mine / STATE_DATABASE).stat().st_size)
+
+    _write("login-edit", mine)
+
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("SELECT body, count(*) FROM notes GROUP BY body").fetchall() == [("before " * 300, 200)]
+
+
+def wal_header(magic: int, version: int) -> bytes:
+    """How a ``-wal`` starts, with the sum that SQLite looks at before it looks at the version."""
+    start = struct.pack(">6I", magic, version, 4096, 0, 1, 2)
+    one = two = 0
+    for first, second in struct.iter_unpack(">2I" if magic & 1 else "<2I", start):
+        one = (one + first + two) & 0xFFFFFFFF
+        two = (two + second + one) & 0xFFFFFFFF
+    return start + struct.pack(">2I", one, two)
+
+
+@pytest.mark.parametrize("magic", [0x377F0682, 0x377F0683])
+@pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])
+def test_a_log_of_another_version_does_not_stop_every_writer(
+    agents: tuple[Path, Path], writer: str, magic: int
+) -> None:
+    """SQLite opens no database beside one, so there is nothing in it that anybody could still read."""
+    mine, _ = agents
+    log = mine / f"{STATE_DATABASE}-wal"
+    _ = log.write_bytes(wal_header(magic, 3_007_001) + bytes(4_120))
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db, pytest.raises(sqlite3.OperationalError) as refused:
+        _ = db.execute("PRAGMA user_version").fetchone()
+    assert refused.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+
+    _write(writer, mine)
+
+    assert not log.exists()
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert "mine-access" not in str(db.execute("SELECT * FROM config_machine_state").fetchall())
+
+
+@pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])
+def test_a_writer_keeps_the_rows_that_are_only_in_the_log(agents: tuple[Path, Path], writer: str) -> None:
+    mine, _ = agents
+    with closing(sqlite3.connect(mine / STATE_DATABASE, isolation_level=None)) as db:
+        for statement in ("journal_mode=WAL", "wal_autocheckpoint=0"):
+            _ = db.execute(f"PRAGMA {statement}").fetchall()
+        _ = db.execute("CREATE TABLE notes(body)")
+        _ = db.execute("INSERT INTO notes VALUES ('only in the log')")
+        left = {name: (mine / name).read_bytes() for name in (STATE_DATABASE, f"{STATE_DATABASE}-wal")}
+    for name, data in left.items():
+        _ = (mine / name).write_bytes(data)
+    assert b"only in the log" not in left[STATE_DATABASE]
+
+    _write(writer, mine)
+
+    with closing(sqlite3.connect(mine / STATE_DATABASE)) as db:
+        assert db.execute("SELECT body FROM notes").fetchall() == [("only in the log",)]
+        assert "mine-access" not in str(db.execute("SELECT * FROM config_machine_state").fetchall())
+
+
+@pytest.mark.parametrize(
+    "data",
+    [wal_header(0x377F0682, 3_007_001)[:31], wal_header(0x377F0684, 3_007_001) + bytes(4_120)],
+    ids=["short", "another file"],
+)
+def test_a_file_that_sqlite_does_not_take_for_a_log_is_left_to_it(agents: tuple[Path, Path], data: bytes) -> None:
+    mine, _ = agents
+    log = mine / f"{STATE_DATABASE}-wal"
+    _ = log.write_bytes(data)
+
+    with open_guest_database(mine, STATE_DATABASE) as database, database.connect(writable=True, tables=None) as db:
+        assert log.read_bytes() == data
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
 
 
 @pytest.mark.parametrize("writer", ["login-edit", "credential-scrub"])

@@ -1,5 +1,7 @@
 import fcntl
-from collections.abc import AsyncGenerator, Mapping
+import os
+import threading
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -22,12 +24,18 @@ from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.llm import LLMModelRecord
 from app.runtime.tasks import LoopProgress
 from app.services import company_transfer_cleanup as service, openclaw_release_backoff as backoff, workspace_mirror
+from app.services.agent_runtime_loss import recovery_snapshot_id
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
 from app.services.docker_capacity import DockerBusyError
 from app.services.guest_secret_copies import MARKER, SecretCopies
+from app.services.isolated_calls import IsolatedCalls
+from app.services.llm import get_model_api_key
 from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
+from app.services.openclaw_update_snapshot import snapshot_path
+from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError
+from app.services.storage_runtime.skill_journal import SkillReplacementBlockedError
 from im_token_cache_fakes import captured_app_log
 from state_snapshot_fakes import MemoryStore
 from test_openclaw_release_backoff import Clock
@@ -89,6 +97,9 @@ def queued(monkeypatch: pytest.MonkeyPatch, *items: TransferCleanupRecord) -> li
         (SnapshotDeleteError("storage failed"), ("retry", "snapshot_delete_failed")),
         (OSError("disk failed"), ("retry", "OSError")),
         (MemoryError(), ("retry", "MemoryError")),
+        (ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2"), ("retry", "ClientError")),
+        (StorageAccountingUnavailableError(), ("retry", "StorageAccountingUnavailableError")),
+        (SkillReplacementBlockedError("it is in use"), ("retry", "SkillReplacementBlockedError")),
         ("docker_unavailable", ("defer",)),
         (WorkspaceLockTimeoutError("workspace busy"), ("defer",)),
         (DockerBusyError(), ("defer",)),
@@ -139,7 +150,9 @@ async def test_missing_docker_cannot_complete_recorded_container_cleanup(
     assert await service.complete_cleanup(item) == "docker_unavailable"
 
 
-@pytest.mark.parametrize("failure", [DbError("database failed"), RuntimeError("runtime failed")])
+@pytest.mark.parametrize(
+    "failure", [DbError("database failed"), RuntimeError("runtime failed"), LookupError("nobody expected this one")]
+)
 async def test_item_and_settlement_failures_do_not_abort_remaining_items(
     monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
@@ -157,7 +170,7 @@ async def test_item_and_settlement_failures_do_not_abort_remaining_items(
 
     async def retry(agent_id: object, _request_id: object, _error: str) -> None:
         attempts.append(agent_id)
-        raise DbError("attempt persistence failed")
+        raise failure
 
     monkeypatch.setattr(service, "complete_cleanup", complete)
     monkeypatch.setattr(service.cleanup, "retry", retry)
@@ -243,8 +256,11 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
 
         yield SimpleNamespace(fetchall=fetchall)
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
+    def scrub(_agent_dir: Path, *, source_secrets: SecretCopies, **_options: object) -> None:
         events.append("scrub")
+
+    async def no_rows(_agent_id: object, _agent_dir: Path, _store: object) -> None:
+        return None
 
     async def no_models(*, tenant_id: object) -> list[LLMModelRecord]:
         return []
@@ -277,6 +293,8 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
     monkeypatch.setattr(service.llm_model_dao, "list_readable", no_models)
     monkeypatch.setattr(service, "stop_free_transfer_connectors", allowed)
     monkeypatch.setattr(service, "scrub_credentials", scrub)
+    monkeypatch.setattr(service, "record_own_changes", no_rows)
+    monkeypatch.setattr(service, "invalidate_agent_context", allowed)
     monkeypatch.setattr(workspace_mirror, "get_storage_backend", lambda: store)
     return item, events, store, agent_dir
 
@@ -294,6 +312,82 @@ async def test_transfer_cleanup_deletes_the_agents_snapshots_after_the_scrub(
     assert len(store.objects) == 1
 
 
+async def test_no_copy_of_the_whole_folder_is_left_that_the_engine_would_put_back(
+    snapshot_transfer: SnapshotTransfer,
+) -> None:
+    # Given the folder as it was before the agent got a new container, with one in it that the guest has closed, and
+    # what a failed upgrade has left for a person.
+    item, events, _store, agent_dir = snapshot_transfer
+    recovery, upgrade = (snapshot_path(agent_dir, run_id) for run_id in (recovery_snapshot_id(item.agent_id), uuid4()))
+    for snapshot in (recovery, upgrade):
+        (snapshot / "workspace").mkdir(parents=True)
+        _ = (snapshot / "workspace/notes.md").write_text("a key")
+        (snapshot / "workspace").chmod(0o500)
+    # When the cleanup runs.
+    _ = await service.reconcile_transfer_cleanup()
+    # Then only the one that a later start could put back is gone.
+    assert (recovery.exists(), upgrade.exists()) == (False, True)
+    assert events[-1] == "complete"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root looks into any folder")
+async def test_a_copy_of_the_whole_folder_that_nobody_can_look_for_leaves_the_transfer_cleanup_pending(
+    snapshot_transfer: SnapshotTransfer,
+) -> None:
+    # Given a folder for these copies that the engine may not look into.
+    item, events, _store, agent_dir = snapshot_transfer
+    snapshots = snapshot_path(agent_dir, recovery_snapshot_id(item.agent_id)).parent
+    snapshots.mkdir(mode=0, parents=True)
+    # When the cleanup runs, Then it does not take that for a folder without one.
+    _ = await service.reconcile_transfer_cleanup()
+    snapshots.chmod(0o700)
+    assert events == ["scrub", ("retry", "PermissionError")]
+
+
+async def test_a_prompt_has_no_text_from_before_the_scrub(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent whose files were read for a prompt a moment ago.
+    item, events, _store, _agent_dir = snapshot_transfer
+
+    async def forget(agent_id: UUID) -> None:
+        events.append(("forget", agent_id))
+
+    monkeypatch.setattr(service, "invalidate_agent_context", forget)
+    # When the cleanup runs, Then the next prompt reads them again, as they are after the scrub.
+    _ = await service.reconcile_transfer_cleanup()
+    assert events[:2] == ["scrub", ("forget", item.agent_id)]
+
+
+@pytest.mark.parametrize(("attempts", "is_patient"), [(0, True), (7, True), (8, False), (100, False)])
+async def test_only_the_first_attempts_wait_for_what_may_pass(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch, attempts: int, is_patient: bool
+) -> None:
+    # Given a cleanup that has already failed some times.
+    item, _events, _store, _agent_dir = snapshot_transfer
+    _ = queued(monkeypatch, replace(item, attempts=attempts))
+    patience: list[bool] = []
+
+    def scrub(
+        _agent_dir: Path,
+        *,
+        source_secrets: SecretCopies,
+        elsewhere: Callable[[SecretCopies, IsolatedCalls], None],
+        **_options: object,
+    ) -> None:
+        elsewhere(source_secrets, IsolatedCalls())
+
+    def clean(*_arguments: object, is_patient: bool) -> None:
+        patience.append(is_patient)
+
+    monkeypatch.setattr(service, "scrub_credentials", scrub)
+    monkeypatch.setattr(service, "clean_elsewhere", clean)
+    # When the cleanup runs again.
+    _ = await service.reconcile_transfer_cleanup()
+    # Then it is no longer patient after eight failures, which is some 20 minutes.
+    assert patience == [is_patient]
+
+
 async def test_a_long_scrub_does_not_make_the_loop_look_stuck(
     snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -303,7 +397,7 @@ async def test_a_long_scrub_does_not_make_the_loop_look_stuck(
     progress = LoopProgress(service.PROGRESS_BUDGET_SECONDS, lambda: now[0])
     stale: list[bool] = []
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
+    def scrub(_agent_dir: Path, *, source_secrets: SecretCopies, **_options: object) -> None:
         now[0] += 2 * service.PROGRESS_BUDGET_SECONDS
         stale.append(progress.stale())
 
@@ -353,9 +447,15 @@ async def test_the_scrub_gets_the_keys_of_the_source_company(
         assert tenant_id == target
         return []
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
+    def scrub(_agent_dir: Path, *, source_secrets: SecretCopies, **_options: object) -> None:
         events.append(source_secrets.without(" ".join([*keys, "sk-the-key-of-another"])))
 
+    def read(model: LLMModelRecord) -> str:
+        read_in.add(threading.get_ident())
+        return get_model_api_key(model)
+
+    read_in: set[int] = set()
+    monkeypatch.setattr(service, "get_model_api_key", read)
     monkeypatch.setattr(service.company_transfer_dao, "get", transfer_row)
     monkeypatch.setattr(service.llm_model_dao, "list_readable", readable)
     monkeypatch.setattr(service.llm_model_dao, "list_enabled", enabled)
@@ -369,6 +469,8 @@ async def test_the_scrub_gets_the_keys_of_the_source_company(
     assert events[-1] == "complete"
     assert [place for place, key in enumerate(keys) if key in "".join(log)] == []
     assert str(rows[0].id) in "".join(log)
+    # And the event loop did not wait for that, however long a key is.
+    assert threading.get_ident() not in read_in
 
 
 @pytest.mark.parametrize("role", ["worker", "connector"])

@@ -6,6 +6,7 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 
 from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
+from app.services.storage_runtime.channel_files import GuestStamp
 from app.services.workspace_mirror_scope import (
     MAX_FILE_BYTES,
     SETTLE_SECONDS,
@@ -58,7 +59,7 @@ def scope_directories() -> tuple[str, ...]:
     return tuple(directories)
 
 
-def local_matches(entry: WorkspaceMirrorEntryRecord, local: LocalFile) -> bool:
+def local_matches(entry: WorkspaceMirrorEntryRecord, local: LocalFile | GuestStamp) -> bool:
     recorded = (entry.local_ino, entry.local_size, entry.local_mtime_ns, entry.local_ctime_ns)
     return recorded == (local.ino, local.size, local.mtime_ns, local.ctime_ns)
 

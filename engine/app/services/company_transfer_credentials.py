@@ -1,30 +1,25 @@
 import os
-import shutil
 import sqlite3
-import stat
 from collections import Counter
-from collections.abc import Generator, Set as AbstractSet
-from contextlib import contextmanager
-from functools import partial
-from itertools import batched, chain
+from collections.abc import Callable, Generator, Iterable, Sequence
+from itertools import chain
 from json import dumps
-from pathlib import Path
-from tempfile import gettempdir
-from time import monotonic
+from pathlib import Path, PurePosixPath
 from typing import Final, final
 
-from pydantic import TypeAdapter
-
-from app.config import get_settings
-from app.core.json_types import json_loads_object, json_object_from
+from app.core.json_types import JsonObject, json_loads_object, json_object_from
 from app.core.logging import logger
-from app.services import host_disk_headroom
 from app.services.gogcli_runtime import gogcli_secret_file
+from app.services.guest_database_copies import (
+    give_time,
+    has_damaged_pages,
+    is_in_files,
+    replace_copies,
+    take_over,
+    writing_only,
+)
 from app.services.guest_database_rebuild import (
-    ARCHIVE_CHUNKS,
-    CHUNKED_ARCHIVES,
     UNREADABLE,
-    FullTextIndex,
     fold,
     has_login,
     plain_columns,
@@ -35,43 +30,40 @@ from app.services.guest_database_rebuild import (
     rebuild_bare,
     rebuild_without_logins,
     remove_database,
-    renew_chunked_archives,
-    schema_entries,
     seconds_for,
-    split_schema,
     stored_bytes,
-    tell_secrets,
 )
-from app.services.guest_folders import put_back_guest_folders
+from app.services.guest_folders import OWN_FILES, put_back_guest_folders, regain_file, remove_guest_folder
 from app.services.guest_resource_config import set_unreadable_config_aside
-from app.services.guest_secret_copies import (
-    ARCHIVE,
-    NO_SECRETS,
-    OF_AN_ARCHIVE,
-    READ_AGAIN,
-    SHORTEST_SECRET,
-    LoginRules,
-    SecretCopies,
-    config_secrets,
-    login_rules,
-    login_secrets,
-)
+from app.services.guest_secret_copies import NO_SECRETS, LoginRules, SecretCopies, login_rules
+from app.services.guest_secret_files import clean_folder
+from app.services.guest_secret_sources import file_secrets, login_secrets
+from app.services.guest_secret_texts import clean_texts
 from app.services.isolated_calls import IsolatedCalls, LostCallError
-from app.services.openclaw_convergence import CONVERGENCE_COPIES
-from app.services.storage_runtime.channel_files import guest_file_blocked, open_guest_file, write_guest_file
-from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
+from app.services.openclaw_convergence import CONVERGENCE_COPIES_OF_DATABASES
+from app.services.storage_runtime.channel_files import guest_file_blocked, read_guest_file, write_guest_file
+from app.services.storage_runtime.guest_sqlite import open_guest_database
+from app.services.workspace_mirror_local import unsettled
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
+# Where another version of OpenClaw kept its logins, and the configs that a newer one has replaced.
+_OLD_LOGINS: Final = (
+    "agents/main/agent/auth-profiles.json",
+    "credentials/oauth.json",
+    "agents/main/agent/auth-profiles.json.*",
+    "credentials/oauth.json.*",
+    "openclaw.json.*",
+)
+_FOLDERS_OF_THE_USER: Final = ("credentials", "gogcli/data")  # with logins that only a paid transfer leaves
 _UNFINISHED: Final = ".maraclaw-credential-scrub"
 _STAGED: Final = ".mirror-*"  # see `open_guest_stage`
-_LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row; parsed, it takes several times that
-_MOST_ARGUMENTS: Final = 100  # SQLite takes 127 for a function
-_READ_CHUNK: Final = 1024 * 1024
-_answers: Final = TypeAdapter(list[tuple[str]])
+_LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row or a file; parsed, it takes several times that
 # How many times `seconds_for` a call for one database may take. Each of its steps ends by itself after one or two of
 # them, so only a call that is stuck in one is killed.
 _READING: Final = 2
 _WRITING: Final = 10
+
+type Elsewhere = Callable[[SecretCopies, IsolatedCalls], None]
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -86,69 +78,21 @@ def credential_path(root: Path, relative: str) -> Path:
     return path
 
 
-def _regain_folders(folder: Path) -> None:
-    """Give the owner, which the engine and the guest both run as, its rights on ``folder`` and on those in it back."""
-    if folder.stat().st_mode & 0o700 != 0o700:
-        folder.chmod(0o700)
-    for _path, names, _files, parent in os.fwalk(folder):
-        for name in names:
-            # A link to a folder is listed as well, and is not one to follow.
-            mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
-            if stat.S_ISDIR(mode) and mode & 0o700 != 0o700:
-                os.chmod(name, 0o700, dir_fd=parent)
-
-
 def remove_artifact(root: Path, relative: str) -> None:
     path = credential_path(root, relative)
     if path.is_dir() and not path.is_symlink():
-        _regain_folders(path)
-        shutil.rmtree(path)
+        remove_guest_folder(path)
     else:
         path.unlink(missing_ok=True)
 
 
+def _matching(root: Path, *patterns: str) -> list[str]:
+    return [path.relative_to(root).as_posix() for pattern in patterns for path in root.glob(pattern)]
+
+
 def _remove_all(root: Path, *patterns: str) -> None:
-    for pattern in patterns:
-        for path in list(root.glob(pattern)):
-            remove_artifact(root, path.relative_to(root).as_posix())
-
-
-def _in_tables_only(tables: AbstractSet[str], action: int, name: str | None, *_rest: str | None) -> int:
-    """SQLite's authorizer for a write to ``tables``.
-
-    A virtual table keeps its rows in others, and an index of the words in them that a DELETE leaves as it is. A table
-    whose name has capitals is not OpenClaw's either. Both are left to the rebuild.
-    """
-    writes = action in {sqlite3.SQLITE_DELETE, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE}
-    return sqlite3.SQLITE_DENY if writes and name not in tables else sqlite3.SQLITE_OK
-
-
-@contextmanager
-def _writing_only(db: sqlite3.Connection, *tables: str) -> Generator[None]:
-    db.set_authorizer(partial(_in_tables_only, frozenset(tables)))
-    try:
-        yield
-    finally:
-        db.set_authorizer(None)
-
-
-def _too_much(end: float) -> bool:
-    """A progress handler: True, which interrupts the statement, after ``end`` or when the disk runs full.
-
-    A VACUUM copies a row as often as a page leads to it, and a search of a table finds it as often, which a guest can
-    have go on for days (see `GuestDatabase.connect`). The rebuild takes each row once.
-    """
-    free = host_disk_headroom.disk_usage(Path(gettempdir())).free
-    return monotonic() >= end or free < get_settings().HOST_DISK_HEADROOM_BYTES
-
-
-def _give_time(db: sqlite3.Connection, database: GuestDatabase) -> None:
-    """Let what comes next take as long as a database of twice the size may, and no longer.
-
-    What is not done by then is done by the rebuild, which has to leave out what it finds no time for. So on a slow host
-    that is not to get a healthy database.
-    """
-    db.set_progress_handler(partial(_too_much, monotonic() + seconds_for(2 * stored_bytes(database))), 20)
+    for relative in _matching(root, *patterns):
+        remove_artifact(root, relative)
 
 
 def _logins_in(db: sqlite3.Connection, rules: LoginRules) -> Generator[str]:
@@ -162,7 +106,7 @@ def _logins_in(db: sqlite3.Connection, rules: LoginRules) -> Generator[str]:
                 continue
             for row in read_rows(db, quoted_sql(t"SELECT {columns} FROM main.{table} NOT INDEXED")):
                 if not rule.column or rule.covers(row[names.index(rule.column)]):
-                    yield from login_secrets(table, names, row)
+                    yield from login_secrets(names, row)
         except UNREADABLE as error:
             raise_what_may_pass(error)
 
@@ -181,27 +125,25 @@ def _login_secrets(agent_dir: Path, relative: str, rules: LoginRules) -> SecretC
         return NO_SECRETS
 
 
-def _is_in_files(agent_dir: Path, relative: str, copies: SecretCopies, *, traces: bool) -> bool:
-    """Whether a secret, or with ``traces`` a part of one, is anywhere in the bytes of a database and its sidecars.
-
-    True as well when the time is up before they are read: the guest can have a file of any length. Never while a
-    connection is open, since closing a file drops SQLite's locks on it.
-    """
-    if not copies:
-        return False
-    found = copies.traced if traces else copies.seen
-    for suffix in ("", *SIDECARS):
+def _in_files(agent_dir: Path, names: Iterable[str], *, free: bool, source_tool_names: Iterable[str]) -> Generator[str]:
+    """What may be a secret in those of the files that can be read."""
+    for name in names:
         try:
-            with open_guest_file(agent_dir, f"{relative}{suffix}") as (fd, stamp):
-                end = monotonic() + seconds_for(min(stamp.size, os.fstat(fd).st_blocks * 512))
-                before = b""
-                while chunk := os.read(fd, _READ_CHUNK):
-                    if found(before + chunk) or monotonic() >= end:
-                        return True
-                    before = (before + chunk)[-READ_AGAIN:]
-        except FileNotFoundError:
+            regain_file(agent_dir, PurePosixPath(name))
+            text = read_guest_file(agent_dir, name, _LONGEST_LOGIN)
+        except OSError as error:
+            if not unsettled(error):
+                raise
+        except ValueError:  # it is too long to be one
             continue
-    return False
+        else:
+            yield from file_secrets(name, text, free=free, source_tool_names=source_tool_names)
+
+
+def _file_secrets(
+    agent_dir: Path, names: Sequence[str], *, free: bool, source_tool_names: Iterable[str]
+) -> SecretCopies:
+    return SecretCopies(of_guest=_in_files(agent_dir, names, free=free, source_tool_names=source_tool_names))
 
 
 def _delete_logins(db: sqlite3.Connection, rules: LoginRules) -> list[str]:
@@ -227,100 +169,9 @@ def _delete_logins(db: sqlite3.Connection, rules: LoginRules) -> list[str]:
             # guest's schema has SQLite compare or decode the key.
             delete += f" NOT INDEXED WHERE maraclaw_login('{table}', CAST({rule.column} AS BLOB))"
             kept.append(table)
-        with _writing_only(db, table):
+        with writing_only(db, table):
             _ = db.execute(delete)
     return kept
-
-
-def _replace_in_table(db: sqlite3.Connection, table: str, copies: SecretCopies) -> tuple[int, int]:
-    """Put the marker in place of each secret in a table, and say how many rows it changed, and how many are gone.
-
-    Those have a compressed text that is too long to look through. Two rows that are the same without their secrets,
-    where the table allows only one, become one.
-    """
-    seen = unknown = 0
-
-    def is_held(*values: bytes | None) -> bool | None:
-        nonlocal seen, unknown
-        held = copies.held(*values)
-        seen += held is True
-        unknown += held is None
-        return held
-
-    db.create_function("maraclaw_held", -1, is_held)
-    columns = plain_columns(db, table)
-    if not columns:
-        raise sqlite3.DatabaseError("the schema has a table that SQLite does not know")
-    # As bytes, since a text of the guest need not be one that Python can decode, and has to stay as it is.
-    values = [
-        f"CASE WHEN typeof({name}) IN ('text', 'blob') AND octet_length({name}) >= {SHORTEST_SECRET}"
-        f" THEN CAST({name} AS BLOB) END"
-        for name in map(_quoted, columns)
-    ]
-    found = " OR ".join(f"maraclaw_held({', '.join(some)})" for some in batched(values, _MOST_ARGUMENTS, strict=False))
-    archive = next((column for column in columns if fold(column) == ARCHIVE), None)
-    clean = ", ".join(_without_copies(column, archive) for column in columns)
-    with _writing_only(db, table):
-        change = quoted_sql(t"UPDATE OR REPLACE main.{table} NOT INDEXED SET ")
-        changed = db.execute(f"{change}{clean} WHERE {found}").rowcount
-        missed, gone = seen > changed, 0
-        if endless := unknown:
-            delete = quoted_sql(t"DELETE FROM main.{table} NOT INDEXED ")
-            gone = db.execute(f"{delete} WHERE ({found}) IS NULL").rowcount
-            missed |= endless > gone
-    if missed:
-        # SQLite reads all rows first, and then looks for each by its key, which can miss one in the wrong place.
-        raise sqlite3.DatabaseError("a row with a secret was not found again")
-    return changed, gone
-
-
-def _without_copies(column: str, archive: str | None) -> str:
-    """The part of an UPDATE that takes the secrets out of a column, which can say something of the ``archive`` beside it."""
-    name = _quoted(column)
-    if archive is not None and fold(column) in OF_AN_ARCHIVE:
-        return f"{name} = maraclaw_renewed('{fold(column)}', {name}, {_quoted(archive)})"
-    return (
-        f"{name} = CASE typeof({name}) WHEN 'text' THEN CAST(maraclaw_clean(CAST({name} AS BLOB)) AS TEXT)"
-        f" WHEN 'blob' THEN maraclaw_clean({name}) ELSE {name} END"
-    )
-
-
-def _quoted(name: str) -> str:
-    return quoted_sql(t"{name}")
-
-
-def _replace_copies(db: sqlite3.Connection, copies: SecretCopies) -> tuple[int, int]:
-    """Put the marker in place of each secret in every table, and take its words out of the full-text indexes.
-
-    Answers how many of those have no words left, since nobody could make them anew, and how many rows are gone.
-    """
-    entries = [entry for _, entry in schema_entries(db)]
-    if any(copies.without_company(sql) != sql for *_, sql in entries):
-        raise sqlite3.DatabaseError("a secret is in the schema")
-    tell_secrets(db, copies)
-    tables, virtual, _ = split_schema(entries)
-    indexes = FullTextIndex.among(virtual)
-    words = {fold(part) for index in indexes for part in index.parts}
-    counts = {fold(name): _replace_in_table(db, name, copies) for name, _ in tables if fold(name) not in words}
-    changed = {name for name, count in counts.items() if any(count)}
-    if ARCHIVE_CHUNKS in changed:
-        with _writing_only(db, CHUNKED_ARCHIVES):
-            renew_chunked_archives(db)
-    emptied = 0
-    for index in indexes:
-        if index.is_outdated(db, changed):
-            with _writing_only(db, index.name, index.content, *index.parts):
-                emptied += not index.renew(db)
-    return emptied, sum(gone for _, gone in counts.values())
-
-
-def _has_damaged_pages(db: sqlite3.Connection) -> bool:
-    """Whether a change can cost more than it says: with a page in two rows, one of them is the end of the other.
-
-    What else SQLite finds, such as a word that is missing in an index, does no harm to a row.
-    """
-    answers = _answers.validate_python(db.execute("PRAGMA main.quick_check(1)").fetchall())
-    return any(answer.startswith("*** in database") for (answer,) in answers)
 
 
 def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopies, *, vacuum: bool) -> None:
@@ -330,24 +181,20 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
     """
     try:
         # What OpenClaw deleted or replaced is still in the free pages, and only a VACUUM takes it from there.
-        vacuum = vacuum or _is_in_files(agent_dir, relative, copies, traces=True)
+        vacuum = vacuum or (len(copies) > 0 and is_in_files(agent_dir, relative, copies.traced))
         with (
             open_guest_database(agent_dir, relative) as database,
             database.connect(writable=True, timeout=5, tables=None) as db,
         ):
-            # They are the guest's, and could refuse, or change other rows.
-            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
-            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, False)
-            _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)  # it guards the tables of a full-text index
-            _ = db.execute("PRAGMA ignore_check_constraints=ON")
+            take_over(db)
             if db.execute("PRAGMA encoding").fetchall() != [("UTF-8",)]:
                 raise sqlite3.DatabaseError("the texts are not in UTF-8")
-            _give_time(db, database)
-            if _has_damaged_pages(db):
+            give_time(db, database)
+            if has_damaged_pages(db):
                 raise sqlite3.DatabaseError("the pages are damaged")
             with db:
                 kept = _delete_logins(db, rules)
-                emptied, gone = _replace_copies(db, copies) if copies else (0, 0)
+                emptied, gone = replace_copies(db, copies) if copies else (0, 0)
             # Before what can fail, and have the database written anew from what is left.
             if emptied:
                 logger.warning(
@@ -361,7 +208,7 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
                     relative,
                     agent_dir.name,
                 )
-            _give_time(db, database)
+            give_time(db, database)
             if vacuum or db.total_changes:
                 for table in kept:
                     # OpenClaw asks an index for the row, and the guest can have it lead to a row with another name.
@@ -372,8 +219,8 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
             if has_login(db, rules):
                 # In a damaged page a row can be where SQLite does not look for it after it has deleted another one.
                 raise sqlite3.DatabaseError("a login is left")
-        if _is_in_files(agent_dir, relative, copies, traces=False):
-            # The guest can hide a table or a row from SQLite, but not from the one that reads the file.
+        if copies and is_in_files(agent_dir, relative, copies.shown):
+            # A guest or damage can hide a table, a row or the end of one from SQLite, but not from who reads the file.
             raise sqlite3.DatabaseError("a copy of a secret is left")
     except UNREADABLE as error:
         rebuild_without_logins(agent_dir, relative, error, rules, copies)
@@ -451,30 +298,117 @@ class _Databases:
         _remove_all(self._agent_dir, f"{Path(relative).parent}/{_STAGED}")
 
 
-def _clean_databases(
-    agent_dir: Path, rules: LoginRules, copies: SecretCopies, of_config: SecretCopies, *, again: bool
-) -> None:
+def _once_each(agent_dir: Path, *patterns: str) -> tuple[list[str], int]:
+    """Each file that ``patterns`` name, but once however many names the guest gave it, and what they take."""
+    found: dict[tuple[int, int, bool], tuple[str, int]] = {}
+    for name in _matching(agent_dir, *patterns):
+        info = (agent_dir / name).lstat()
+        size = min(info.st_size, info.st_blocks * 512, _LONGEST_LOGIN)
+        # What is looked for in it depends on its name: see `file_secrets`.
+        found.setdefault((info.st_dev, info.st_ino, name.startswith("openclaw.json")), (name, size))
+    return [name for name, _ in found.values()], sum(size for _, size in found.values())
+
+
+def _secrets_of_files(
+    agent_dir: Path, calls: IsolatedCalls, *, free: bool, source_tool_names: frozenset[str]
+) -> SecretCopies:
+    """What ``openclaw.json`` tells, and then `_OLD_LOGINS`.
+
+    Nothing when that costs two processes: whatever names a secret in one of them goes all the same.
+    """
+    found: list[SecretCopies] = []
+    for whose, patterns in (("openclaw.json", ["openclaw.json"]), ("the old logins", _OLD_LOGINS)):
+        names, size = _once_each(agent_dir, *patterns)
+        for _ in range(2 if names else 0):
+            try:
+                secrets = calls.call(
+                    _READING * seconds_for(size),
+                    _file_secrets,
+                    agent_dir,
+                    names,
+                    free=free,
+                    source_tool_names=source_tool_names,
+                )
+            except LostCallError as error:
+                logger.warning(
+                    "[CompanyTransfer] lost the process for {} of guest {}: {}", whose, agent_dir.name, error
+                )
+            else:
+                found.append(secrets)
+                break
+    return SecretCopies(of_guest=chain.from_iterable(found))
+
+
+def _clean_copies(
+    agent_dir: Path,
+    config: JsonObject,
+    copies: SecretCopies,
+    elsewhere: Elsewhere | None,
+    calls: IsolatedCalls,
+    *,
+    free: bool,
+    source_tool_names: frozenset[str],
+    again: bool,
+) -> SecretCopies:
+    """Clean everything but what `scrub_credentials` replaces or removes whole, and return the secrets it knew.
+
+    What is not in the databases comes first. The next attempt finds the same secrets as long as they have their logins.
+    """
     agent_database, state_database = _DATABASES
-    with IsolatedCalls() as calls:
-        databases = _Databases(agent_dir, calls)
-        of_state, of_agent = (databases.secrets(name, rules) for name in (state_database, agent_database))
-        known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_config))
-        if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_config}):
-            # The next attempt would not know these once the agent's database has lost its logins, so their copies in
-            # the other one go first. Nor would it know what only that one tells, once it is removed.
-            databases.clean(state_database, {}, only_there, vacuum=False, keep=True)
-        databases.clean(agent_database, rules, known, vacuum=again)
-        databases.clean(state_database, rules, known, vacuum=True)
+    rules = login_rules(config, free=free, source_tool_names=source_tool_names)
+    databases = _Databases(agent_dir, calls)
+    of_state, of_agent = (databases.secrets(name, rules) for name in (state_database, agent_database))
+    of_files = _secrets_of_files(agent_dir, calls, free=free, source_tool_names=source_tool_names)
+    known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_files))
+    if known and elsewhere is not None:
+        elsewhere(known, calls)
+    goes = (*_matching(agent_dir, *_OLD_LOGINS), *(_FOLDERS_OF_THE_USER if free else ()))
+    clean_folder(agent_dir, known, calls, whose=f"guest {agent_dir.name}", but={*OWN_FILES, *goes})
+    if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_files}):
+        # The next attempt would not know these once the agent's database has lost its logins, so their copies in the
+        # other one go first. Nor would it know what only that one tells, once it is removed.
+        databases.clean(state_database, {}, only_there, vacuum=False, keep=True)
+    databases.clean(agent_database, rules, known, vacuum=again)
+    databases.clean(state_database, rules, known, vacuum=True)
+    return known
+
+
+def _keep_config_of_user(
+    agent_dir: Path, config: JsonObject, copies: SecretCopies, calls: IsolatedCalls, source_tool_names: Iterable[str]
+) -> None:
+    """Write ``openclaw.json`` anew without what is the company's in it, and without copies in what is the user's."""
+    for section in ("env", "models", "auth"):
+        config.pop(section, None)
+    mcp = json_object_from(config.get("mcp"))
+    servers = json_object_from(mcp.get("servers"))
+    for name in source_tool_names:
+        servers.pop(name, None)
+    if mcp:
+        config["mcp"] = {**mcp, "servers": servers}
+    text = dumps(config)
+    changed, left = clean_texts({"openclaw.json": text}, copies.spelled, calls) if copies else ({}, [])
+    if left:
+        remove_artifact(agent_dir, "openclaw.json")
+        logger.error("[CompanyTransfer] removed openclaw.json of guest {}: it cost two processes", agent_dir.name)
+        return
+    # In one step: on a full disk, a write into the file itself would leave the user with the start of it.
+    _ = write_guest_file(agent_dir, "openclaw.json", changed.get("openclaw.json", text).encode())
 
 
 def scrub_credentials(
-    agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies = NO_SECRETS
+    agent_dir: Path,
+    *,
+    free: bool,
+    source_tool_names: frozenset[str],
+    source_secrets: SecretCopies = NO_SECRETS,
+    elsewhere: Elsewhere | None = None,
 ) -> None:
     """Take the logins of the company that an agent leaves out of its files, and with ``free`` the user's own as well.
 
-    ``source_secrets`` are the company's keys. A copy of one in the agent's databases is replaced, and so is one of a
-    secret that ``openclaw.json`` or a login in these databases tells. The files in which an older OpenClaw kept its
-    logins are removed without being read.
+    ``source_secrets`` are the company's keys. A copy of one in the agent's folder is replaced, and so is one of a
+    secret that ``openclaw.json``, a login in OpenClaw's databases or a file with the logins of an older OpenClaw tells.
+    ``elsewhere`` gets all of these, to do the same with what is kept of the agent outside of its folder. An attempt
+    that fails can be made again from the start: what tells a secret goes only after the copies of it.
     """
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")
@@ -485,57 +419,43 @@ def scrub_credentials(
     again = os.path.lexists(agent_dir / _UNFINISHED)
     if not again and agent_dir.is_dir():
         _ = write_guest_file(agent_dir, _UNFINISHED, b"")
-    for relative in ("openclaw.json", *(f"{name}{suffix}" for name in _DATABASES for suffix in ("", *SIDECARS))):
+    for relative in OWN_FILES:
         if guest_file_blocked(agent_dir, relative):
             remove_artifact(agent_dir, relative)
     # The keys in it cannot be told from the rest, so all of it goes with what else was moved aside.
     set_unreadable_config_aside(agent_dir / "openclaw.json")
-    for relative in (
-        ".maraclaw-gateway-key",
-        ".openclaw-hooks-token",
-        ".openclaw-gateway-token",
-        "agents/main/agent/auth-profiles.json",
-        "credentials/oauth.json",
-    ):
+    for relative in (".maraclaw-gateway-key", ".openclaw-hooks-token", ".openclaw-gateway-token"):
         remove_artifact(agent_dir, relative)
     _remove_all(
         agent_dir,
-        "openclaw.json.*",
         ".maraclaw-displaced-*",
-        "agents/main/agent/auth-profiles.json.*",
-        "credentials/oauth.json.*",
         # The staged copy of a file above or of a database, left by an engine that stopped before it replaced one.
         *(f"{folder}/{_STAGED}" for folder in (".", "agents/main/agent", "credentials", "state")),
         "state/openclaw.sqlite.pre-startup-migration-*.bak",
         # The copies OpenClaw makes before it converges a new build still hold the profile rows the live databases
         # lose below.
-        *CONVERGENCE_COPIES,
+        *CONVERGENCE_COPIES_OF_DATABASES,
     )
     config_path = agent_dir / "openclaw.json"
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-    _clean_databases(
-        agent_dir,
-        login_rules(previous, free=free, source_tool_names=source_tool_names),
-        source_secrets,
-        SecretCopies(of_guest=config_secrets(previous, free=free, source_tool_names=source_tool_names)),
-        again=again,
-    )
-    # Last: until here the next attempt finds the same secrets in it.
+    with IsolatedCalls() as calls:
+        known = _clean_copies(
+            agent_dir,
+            previous,
+            source_secrets,
+            elsewhere,
+            calls,
+            free=free,
+            source_tool_names=source_tool_names,
+            again=again,
+        )
+        # Last: until here the next attempt finds the same secrets in these.
+        if not free and config_path.exists():
+            _keep_config_of_user(agent_dir, previous, known, calls, source_tool_names)
     if free:
-        remove_artifact(agent_dir, "openclaw.json")
-        remove_artifact(agent_dir, "credentials")
-        remove_artifact(agent_dir, "gogcli/data")
+        for relative in ("openclaw.json", *_FOLDERS_OF_THE_USER):
+            remove_artifact(agent_dir, relative)
         secret = gogcli_secret_file(agent_dir.name)
         remove_artifact(secret.parent.parent.parent, f"{secret.parent.parent.name}/{secret.parent.name}")
-    elif config_path.exists():
-        for section in ("env", "models", "auth"):
-            previous.pop(section, None)
-        mcp = json_object_from(previous.get("mcp"))
-        servers = json_object_from(mcp.get("servers"))
-        for name in source_tool_names:
-            servers.pop(name, None)
-        if mcp:
-            previous["mcp"] = {**mcp, "servers": servers}
-        # In one step: on a full disk, a write into the file itself would leave the user with the start of it.
-        _ = write_guest_file(agent_dir, "openclaw.json", dumps(previous).encode())
+    _remove_all(agent_dir, *_OLD_LOGINS)
     remove_artifact(agent_dir, _UNFINISHED)

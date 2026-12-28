@@ -22,6 +22,7 @@ evidence for a person.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
@@ -399,12 +400,16 @@ def _journaled_store(storage: StorageBackend) -> StorageBackend:
     return storage.primary if isinstance(storage, FallbackStorageBackend) else storage
 
 
-async def settle_skill_replacements(agent_dir: Path, storage: StorageBackend | None = None) -> frozenset[str]:
+async def settle_skill_replacements(
+    agent_dir: Path, storage: StorageBackend | None = None, *, may_pass: Callable[[Exception], bool] | None = None
+) -> frozenset[str]:
     """Finish or undo every replacement of one agent's skills that an earlier process left; the folders still unsettled.
 
     The caller holds its own locks (a start, the guest-write section and the mirror lock), so this takes only each
     folder's guard, without waiting. A folder stays unsettled while another process holds that guard, or while an object
     in it was changed after the stop and must not be overwritten; nothing may publish or consume it meanwhile.
+
+    An error that ``may_pass``, as the caller sees it, is raised instead of leaving the folder unsettled.
     """
     unsettled: set[str] = set()
     for folder in await anyio.to_thread.run_sync(journaled_folders, agent_dir):
@@ -412,12 +417,16 @@ async def settle_skill_replacements(agent_dir: Path, storage: StorageBackend | N
             async with folder_guard(agent_dir, folder):
                 store = _journaled_store(get_storage_backend() if storage is None else storage)
                 await _settle(store, agent_dir, folder)
-        except SkillReplacementBlockedError as blocked:
-            logger.warning(f"Skill {folder} of agent {agent_dir.name} stays unpublished: {blocked}")
-            unsettled.add(folder)
         except Exception as error:
+            if may_pass is not None and may_pass(error):
+                raise
             logger.warning(
-                f"Skill {folder} of agent {agent_dir.name} could not be settled: {type(error).__name__}: {error}"
+                f"Skill {folder} of agent {agent_dir.name} "
+                + (
+                    f"stays unpublished: {error}"
+                    if isinstance(error, SkillReplacementBlockedError)
+                    else f"could not be settled: {type(error).__name__}: {error}"
+                )
             )
             unsettled.add(folder)
     return frozenset(unsettled)

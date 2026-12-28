@@ -117,6 +117,20 @@ async def complete(token: UUID, extracted: str) -> None:
             raise UploadConflictError("Upload ownership changed during extraction; retry this attachment")
 
 
+async def forget_extracted(agent_id: UUID) -> int:
+    """Drop the text of each of the agent's uploads, as `claim` does after 7 days, and return how many had one.
+
+    It is only read when the same upload is sent again, which then has to be attached anew.
+    """
+    async with connection_ctx() as db:
+        rows = await db.fetchall(
+            """UPDATE chat_uploads SET extracted=NULL WHERE agent_id=%(agent_id)s AND extracted IS NOT NULL
+               RETURNING upload_id""",
+            {"agent_id": agent_id},
+        )
+    return len(rows)
+
+
 async def release(token: UUID) -> None:
     async with connection_ctx() as db:
         await db.execute("UPDATE chat_uploads SET claim_token=NULL, lease_until=NULL WHERE claim_token=%s", (token,))

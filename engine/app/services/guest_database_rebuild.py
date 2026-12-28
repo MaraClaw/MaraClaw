@@ -542,13 +542,14 @@ class _Copy:
             archive = row[names.index(ARCHIVE)] if ARCHIVE in names else None
             clean = tuple(self.copies.renewed(name, value, archive) for name, value in zip(names, row, strict=True))
             # One that is still there goes over two columns, as it can in a damaged row.
-            if not as_it_is and not self.copies.seen(_stored(clean)):
+            if not as_it_is and not self.copies.seen(b"".join(_stored(clean))):
                 yield clean
 
     def _has_copy(self, row: tuple[object, ...]) -> bool | None:
         """`SecretCopies.held`, also of a secret that goes over two columns."""
-        packed = self.copies.packed(*(value for value in row if isinstance(value, bytes)))
-        return self.copies.seen(_stored(row)) if packed is False else packed
+        stored = _stored(row)
+        held = self.copies.held(*stored)
+        return self.copies.seen(b"".join(stored)) if held is False else held
 
     def _archives(self) -> None:
         """`renew_chunked_archives`, as far as the guest's tables are OpenClaw's."""
@@ -609,11 +610,9 @@ class _Copy:
         return whole
 
 
-def _stored(row: Iterable[object]) -> bytes:
+def _stored(row: Iterable[object]) -> list[bytes]:
     """The texts and blobs of a row as SQLite keeps them, one after the other."""
-    return b"".join(
-        value.encode() if isinstance(value, str) else value for value in row if isinstance(value, (str, bytes))
-    )
+    return [value.encode() if isinstance(value, str) else value for value in row if isinstance(value, (str, bytes))]
 
 
 def _text(raw: bytes) -> str:
