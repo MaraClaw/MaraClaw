@@ -143,7 +143,7 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
     """
     try:
         # What OpenClaw deleted or replaced is still in the free pages, and only a VACUUM takes it from there.
-        vacuum = vacuum or is_in_files(agent_dir, relative, copies, traces=True)
+        vacuum = vacuum or (len(copies) > 0 and is_in_files(agent_dir, relative, copies.traced))
         with (
             open_guest_database(agent_dir, relative) as database,
             database.connect(writable=True, timeout=5, tables=None) as db,
@@ -181,8 +181,8 @@ def _clean(agent_dir: Path, relative: str, rules: LoginRules, copies: SecretCopi
             if has_login(db, rules):
                 # In a damaged page a row can be where SQLite does not look for it after it has deleted another one.
                 raise sqlite3.DatabaseError("a login is left")
-        if is_in_files(agent_dir, relative, copies, traces=False):
-            # The guest can hide a table or a row from SQLite, but not from the one that reads the file.
+        if copies and is_in_files(agent_dir, relative, copies.shown):
+            # A guest or damage can hide a table, a row or the end of one from SQLite, but not from who reads the file.
             raise sqlite3.DatabaseError("a copy of a secret is left")
     except UNREADABLE as error:
         rebuild_without_logins(agent_dir, relative, error, rules, copies)

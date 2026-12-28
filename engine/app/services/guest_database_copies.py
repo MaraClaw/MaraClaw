@@ -5,7 +5,7 @@ What only its raw bytes show, SQLite does not find: a row it does not lead to, o
 
 import os
 import sqlite3
-from collections.abc import Generator, Set as AbstractSet
+from collections.abc import Callable, Generator, Set as AbstractSet
 from contextlib import contextmanager
 from functools import partial
 from itertools import batched
@@ -33,7 +33,6 @@ from app.services.guest_database_rebuild import (
     tell_secrets,
 )
 from app.services.guest_secret_copies import ARCHIVE, OF_AN_ARCHIVE, READ_AGAIN, SecretCopies
-from app.services.guest_secret_sources import SHORTEST_SECRET
 from app.services.storage_runtime.channel_files import open_guest_file
 from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
 
@@ -88,15 +87,12 @@ def give_time(db: sqlite3.Connection, database: GuestDatabase) -> None:
     db.set_progress_handler(partial(_too_much, monotonic() + seconds_for(2 * stored_bytes(database))), 20)
 
 
-def is_in_files(agent_dir: Path, relative: str, copies: SecretCopies, *, traces: bool) -> bool:
-    """Whether a secret, or with ``traces`` a part of one, is anywhere in the bytes of a database and its sidecars.
+def is_in_files(agent_dir: Path, relative: str, found: Callable[[bytes], bool]) -> bool:
+    """Whether what ``found`` looks for, such as `SecretCopies.shown`, is in the bytes of a database and its sidecars.
 
     True as well when the time is up before they are read: the guest can have a file of any length. Never while a
     connection is open, since closing a file drops SQLite's locks on it.
     """
-    if not copies:
-        return False
-    found = copies.traced if traces else copies.seen
     for suffix in ("", *SIDECARS):
         try:
             with open_guest_file(agent_dir, f"{relative}{suffix}") as (fd, stamp):
@@ -132,7 +128,7 @@ def _replace_in_table(db: sqlite3.Connection, table: str, copies: SecretCopies) 
         raise sqlite3.DatabaseError("the schema has a table that SQLite does not know")
     # As bytes, since a text of the guest need not be one that Python can decode, and has to stay as it is.
     values = [
-        f"CASE WHEN typeof({name}) IN ('text', 'blob') AND octet_length({name}) >= {SHORTEST_SECRET}"
+        f"CASE WHEN typeof({name}) IN ('text', 'blob') AND octet_length({name}) >= {copies.shortest}"
         f" THEN CAST({name} AS BLOB) END"
         for name in map(_quoted, columns)
     ]

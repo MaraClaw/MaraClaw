@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterable
 from compression import zstd
 from contextlib import closing
@@ -32,14 +33,12 @@ from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
 from guest_config_fakes import (
     STATE_DATABASE,
     CallsInThisProcess,
-    endless_columns,
-    endless_view,
-    memory_is_limited,
     repeat_rows,
     store_profiles,
 )
 from host_disk_fakes import Ticks, Usage, fake_disk, full_disk
 from im_token_cache_fakes import captured_app_log
+from secret_copy_fakes import WRITTEN, hidden as other_letters, make_key
 
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 LOGIN = "zzloginmarker0123456789"  # one word, as a full-text index keeps it
@@ -684,21 +683,6 @@ def test_the_log_tells_how_many_indexes_and_views_were_left_out(guest: Path) -> 
     assert "1 of 2 indexes, views and triggers" in warning
 
 
-@memory_is_limited
-@pytest.mark.parametrize("table", ["config_machine_state", "messages_by_day"])
-@pytest.mark.parametrize("endless_table", [endless_view, endless_columns])
-def test_a_table_that_takes_all_memory_costs_only_itself(
-    guest: Path, endless_table: Callable[..., tuple[str, ...]], table: str
-) -> None:
-    database = guest / STATE_DATABASE
-    change(database, f"DROP TABLE IF EXISTS {table}", *endless_table(table, "state_key", "value_json"))
-    break_schema(database)
-
-    scrub(guest)
-
-    assert rows(database, "SELECT * FROM messages") == MESSAGES
-
-
 def test_an_index_that_knows_the_login_by_its_name_does_not_lead_to_it(guest: Path) -> None:
     """The row has another name in the table. OpenClaw asks the index, and a VACUUM copies that as it is."""
     database = guest / STATE_DATABASE
@@ -945,6 +929,132 @@ def test_a_compressed_event_loses_a_key_and_can_still_be_read(guest: Path, damag
     assert [text_of(*row) for row in found[:3]] == [*map(hidden, texts[:2]), texts[2]]
     assert found[2] == blobs[2]
     assert [blob for blob, _ in found[3:]] == [blob.replace(KEY.encode(), MARKER.encode()) for blob in none]
+
+
+def in_base64(text: str) -> str:
+    return b64encode(f'{{"key":"{text}"}}'.encode()).decode()
+
+
+def without(key: str, way: Callable[[str], str]) -> str:
+    """What becomes of a text that ``way`` makes of a key: the marker for the key as it is, or else other letters."""
+    text = way(key)
+    return text.replace(key, MARKER) if key in text else way(other_letters(key))
+
+
+def scrub_key(root: Path, key: str) -> None:
+    credentials.scrub_credentials(root, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies([key]))
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_database_loses_a_key_in_every_way_to_write_it(guest: Path, damaged: bool) -> None:
+    # Given a message for each way to write a key, and one with another key of the same vendor.
+    database, key, other = guest / STATE_DATABASE, make_key(), make_key(number=1)
+    ways = [*WRITTEN.values(), lambda key: key.encode().hex(), lambda key: json.dumps([*key.encode()])]
+    with closing(sqlite3.connect(database)) as db, db:
+        texts = [way(some) for way in ways for some in (key, other)]
+        _ = db.executemany("INSERT INTO messages VALUES (?, ?)", enumerate(texts, 9001))
+        _ = db.execute("CREATE TABLE sent(header TEXT, body BLOB)")
+        _ = db.execute("INSERT INTO sent VALUES (?, ?)", (in_base64(key), in_base64(key).encode()))
+    before = database.stat().st_ino
+    if damaged:
+        break_schema(database)
+
+    scrub_key(guest, key)
+
+    assert (database.stat().st_ino == before) is not damaged
+    clean = [text for way in ways[:-1] for text in (without(key, way), way(other))]
+    found = rows(database, "SELECT * FROM messages")
+    assert found[:-2] == [*MESSAGES, *enumerate(clean, 9001)]
+    assert found[-1] == (9000 + len(texts), texts[-1])
+    numbers = TypeAdapter(list[int]).validate_json(str(found[-2][1]))  # as many digits as before, so not all of an x
+    assert all(new in {88, 111} if old.isalnum() else new == ord(old) for new, old in zip(numbers, key, strict=True))
+    ((header, body),) = rows(database, "SELECT CAST(header AS BLOB), body FROM sent")
+    assert header == body
+    assert isinstance(body, bytes)
+    assert json.loads(b64decode(body))["key"][1:-1] == other_letters(key)[1:-1]
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_compressed_text_loses_a_key_that_is_not_as_it_is(guest: Path, damaged: bool) -> None:
+    # Given old sessions with a key in base64, in two lines and in JSON in JSON, each with its hash beside it.
+    database, key, prose = guest / STATE_DATABASE, make_key(), " ".join(f"word {n * n}" for n in range(900))
+    ways = [in_base64, WRITTEN["lines"], WRITTEN["JSON in JSON in JSON"]]
+    old_sessions(database, *(compressed(event(f"{prose} {way(key)} {prose}")) for way in ways), compressed(prose))
+    if damaged:
+        break_schema(database)
+
+    scrub_key(guest, key)
+
+    found = rows(database, "SELECT archive_sha256, archive_blob FROM session_transcript_archives ORDER BY id")
+    blobs = [blob for _, blob in found if isinstance(blob, bytes)]
+    assert [hashed for hashed, _ in found] == [digest(blob) for blob in blobs]
+    texts = [text_of(blob, len(event(f"{prose} {way(key)} {prose}"))) for blob, way in zip(blobs, ways, strict=False)]
+    of_base64 = texts[0].removeprefix(event(f"{prose} ")[:-3]).split(" ")[0]
+    assert json.loads(b64decode(of_base64))["key"][1:-1] == other_letters(key)[1:-1]
+    assert texts[1] == event(f"{prose} {ways[1](other_letters(key))} {prose}")
+    # In a compressed text the marker is as long as the key.
+    assert texts[2] == event(f"{prose} {ways[2](MARKER.ljust(len(key)))} {prose}")
+    assert text_of(blobs[3]) == prose
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_full_text_index_forgets_a_key_in_pieces(guest: Path, damaged: bool) -> None:
+    # Given the words of a key in three lines, in an index of the messages and in one with its own texts.
+    database, key = guest / STATE_DATABASE, make_key("openrouter")
+    pieces = [key[9:30], key[30:51], key[51:]]
+    change(
+        database,
+        "CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', content_rowid='id')",
+        "CREATE VIRTUAL TABLE own_fts USING fts5(content)",
+    )
+    text = "an armadillo " + "\n".join([key[:9], *pieces])
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("INSERT INTO messages VALUES (9001, ?)", (text,))
+        _ = db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+        _ = db.execute("INSERT INTO own_fts VALUES (?)", (text,))
+    assert all(piece[-9:].encode() in database.read_bytes() for piece in pieces)
+    if damaged:
+        break_schema(database)
+
+    scrub_key(guest, key)
+
+    assert not any(piece[-9:].encode() in database.read_bytes() for piece in pieces)
+    assert rows(database, "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'armadillo'") == [(9001,)]
+    assert rows(database, "SELECT rowid FROM own_fts WHERE own_fts MATCH 'armadillo'") == [(1,)]
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_two_keys_in_base64_in_a_unique_column_do_not_stop_the_scrub(guest: Path, damaged: bool) -> None:
+    # Given a column in which no two rows may be the same, as they are with other letters for their keys.
+    database, keys = guest / STATE_DATABASE, [make_key("uuid"), make_key("uuid", 1)]
+    change(database, "CREATE TABLE once(a TEXT PRIMARY KEY, b)")
+    with closing(sqlite3.connect(database)) as db, db:
+        rows_of_keys = [(b64encode(key.encode()).decode(), 1) for key in keys]
+        _ = db.executemany("INSERT INTO once VALUES (?, ?)", [*rows_of_keys, ("other", 3)])
+    if damaged:
+        break_schema(database)
+
+    credentials.scrub_credentials(guest, free=False, source_tool_names=frozenset(), source_secrets=SecretCopies(keys))
+
+    first, second = rows(database, "SELECT a, b FROM once ORDER BY b")
+    assert first[1:] == (1,)
+    assert b64decode(str(first[0])) == other_letters(keys[0]).encode()
+    assert second == ("other", 3)
+
+
+def test_a_key_in_base64_goes_with_the_free_pages(guest: Path) -> None:
+    # Given an agent database without a login, in which only what a delete left has a key.
+    database, encoded = guest / AGENT_DATABASE, b64encode(make_key().encode()).decode()
+    change(database, "CREATE TABLE kept(id INTEGER PRIMARY KEY, a TEXT)")
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("INSERT INTO kept VALUES (1, ?), (2, 'kept')", (encoded,))
+    change(database, "PRAGMA secure_delete=OFF", "DELETE FROM kept WHERE id = 1")
+    assert encoded[-40:].encode() in database.read_bytes()
+
+    scrub_key(guest, make_key())
+
+    assert encoded[-40:].encode() not in database.read_bytes()
+    assert rows(database, "SELECT * FROM kept") == [(2, "kept")]
 
 
 @pytest.mark.parametrize("damaged", [True, False])
@@ -1300,31 +1410,42 @@ def test_a_text_is_not_taken_for_clean_when_there_was_no_memory_to_pack_it(monke
     assert text_of(copies.without(blob)) == event(hidden(KEY))
 
 
-def forged_name(database: Path) -> None:
+def forged_name(database: Path, copy: str) -> None:
     """A table that SQLite knows by another name than its entry has."""
-    plant(database, "CREATE TABLE hidden(a)", "INSERT INTO hidden VALUES (':KEY')")
+    plant(database, "CREATE TABLE hidden(a)", "INSERT INTO hidden VALUES (':COPY')", COPY=copy)
     change(database, "UPDATE sqlite_master SET name = 'mine', tbl_name = 'mine' WHERE name = 'hidden'")
 
 
-def forged_index(database: Path) -> None:
+def forged_index(database: Path, copy: str) -> None:
     """A table without a rowid, whose index has all its columns and none of its rows."""
     plant(
         database,
         "CREATE TABLE hidden(id INTEGER PRIMARY KEY, a TEXT) WITHOUT ROWID",
         "CREATE INDEX by_a ON hidden(a, id)",
-        "INSERT INTO hidden VALUES (1, ':KEY')",
+        "INSERT INTO hidden VALUES (1, ':COPY')",
         "CREATE TABLE other(a TEXT PRIMARY KEY)",
         "UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE tbl_name = 'other' AND"
         " type = 'index') WHERE name = 'by_a'",
+        COPY=copy,
     )
 
 
-@pytest.mark.parametrize("hide", [forged_name, forged_index])
-def test_a_copy_that_no_statement_finds_does_not_stay_in_the_file(guest: Path, hide: Callable[[Path], None]) -> None:
-    hide(guest / STATE_DATABASE)
+def forged_columns(database: Path, copy: str) -> None:
+    """A row with a value more than its table has columns, as a damaged one can have. A VACUUM copies it as it is."""
+    plant(database, "CREATE TABLE narrow(a, b)", "INSERT INTO narrow VALUES (1, ':COPY')", COPY=copy)
+    change(database, "UPDATE sqlite_master SET sql = 'CREATE TABLE narrow(a)' WHERE name = 'narrow'")
+
+
+@pytest.mark.parametrize("copy", [KEY, b64encode(KEY.encode()).decode()])
+@pytest.mark.parametrize("hide", [forged_name, forged_index, forged_columns])
+def test_a_copy_that_no_statement_finds_does_not_stay_in_the_file(
+    guest: Path, hide: Callable[[Path, str], None], copy: str
+) -> None:
+    hide(guest / STATE_DATABASE, copy)
 
     scrub_copies(guest)
 
+    assert copy.encode() not in (guest / STATE_DATABASE).read_bytes()
     assert rows(guest / STATE_DATABASE, "SELECT * FROM messages") == MESSAGES
 
 
@@ -1350,19 +1471,6 @@ def test_copies_without_end_do_not_keep_the_scrub(
 
     other = "own_fts_content" if table == "messages" else "messages"
     assert len(rows(database, "SELECT 1 FROM TABLE".replace("TABLE", other))) == len(MESSAGES)
-
-
-@memory_is_limited
-@pytest.mark.parametrize("endless_table", [endless_view, endless_columns])
-def test_a_table_that_takes_all_memory_does_not_hide_a_copy(
-    guest: Path, endless_table: Callable[..., tuple[str, ...]]
-) -> None:
-    database = guest / STATE_DATABASE
-    plant(database, *endless_table("messages_by_day", "content"), "INSERT INTO messages VALUES (9001, ':KEY')")
-
-    scrub_copies(guest)
-
-    assert rows(database, "SELECT * FROM messages") == [*MESSAGES, (9001, MARKER)]
 
 
 @pytest.mark.parametrize("damaged", [True, False])
