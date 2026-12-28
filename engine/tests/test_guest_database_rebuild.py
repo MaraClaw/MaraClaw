@@ -22,6 +22,7 @@ from pydantic import TypeAdapter
 
 from app.services import (
     company_transfer_credentials as credentials,
+    guest_database_copies,
     guest_database_rebuild as rebuild,
     guest_secret_copies,
     host_disk_headroom,
@@ -579,7 +580,7 @@ def test_a_healthy_database_is_not_rebuilt(guest: Path) -> None:
 
 def slow(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every look at the clock takes ten seconds."""
-    monkeypatch.setattr(credentials, "monotonic", partial(next, count(step=10)))
+    monkeypatch.setattr(guest_database_copies, "monotonic", partial(next, count(step=10)))
 
 
 def grows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -639,7 +640,7 @@ def test_a_slow_host_costs_a_large_database_neither_a_row_nor_its_index(
 ) -> None:
     # Given a host on which the scrub takes ``times`` as long as the size of the database says.
     clock, database = SlowHost(), guest / STATE_DATABASE
-    for module in (credentials, rebuild):
+    for module in (guest_database_copies, rebuild):
         monkeypatch.setattr(module, "monotonic", clock)
     monkeypatch.setattr(rebuild, "_SECONDS", 0)
     monkeypatch.setattr(rebuild, "_BYTES_PER_SECOND", 1)
