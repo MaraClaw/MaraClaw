@@ -3,7 +3,7 @@
 import json
 import random
 import tracemalloc
-from base64 import b32encode, b64encode, encodebytes
+from base64 import b32encode, b64encode, encodebytes, urlsafe_b64encode
 from collections.abc import Callable
 from hashlib import sha256
 from urllib.parse import quote
@@ -83,6 +83,7 @@ def _in_config(config: JsonObject) -> SecretCopies:
         _server(env={"CRM_DATABASE": f"Server=db.example.com;Uid=bob;Pwd={SHORT};Trust=True"}),
         _server(env={"CRM_JSON": json.dumps({"db": [{"password": SHORT, "user": "bob"}], "next": "nobody"})}),
         _server(env={"CRM_JSON": json.dumps({"dbPassword": SHORT, "next": "nobody"}, separators=(",", ":"))}),
+        _server(env={"CRM_JSON": json.dumps({"The password:": SHORT})}),
         _server(env={"CRM_SECRET": "\n" + json.dumps({"password": SHORT}, indent=2)}),
         _server(args=["-c", f"crm --user-password {SHORT}"]),
         _server(args=["-c", f"crm --environment Name=DB_PASSWORD,Value={SHORT}"]),
@@ -312,7 +313,7 @@ def test_a_word_that_many_programs_are_told_is_no_secret(word: str) -> None:
     ("value", "counts"),
     [(MODEL, False), ("db-1.c9akciq32rgw.example.com", False), ("build-2024-a8Fk2", False), (make_key(), True)],
 )
-@pytest.mark.parametrize("place", ["a variable", "an argument", "an address", "an address in a variable"])
+@pytest.mark.parametrize("place", ["a variable", "an argument", "an address", "an address in a variable", "JSON"])
 def test_what_nothing_names_as_a_secret_has_to_look_like_a_key_in_a_file(place: str, value: str, counts: bool) -> None:
     # Given a value in a place where anything can be, and a file of the user that has it as well.
     config = {
@@ -614,6 +615,19 @@ def test_the_name_of_a_secret_is_one_whatever_else_it_says(config: JsonObject) -
     assert [*found] == [SHORT]
 
 
+@pytest.mark.parametrize("place", ["a variable", "an option"])
+def test_each_key_in_a_list_has_the_name_of_that(place: str) -> None:
+    # Given a document with a list of keys, of which only the name says that they are some.
+    keys = [make_key("mistral", number) for number in range(3)]
+    text = json.dumps({"tokens": keys})
+    config = _server(env={"CRM": text}) if place == "a variable" else _server(args=[f"--config={text}"])
+    copies = _in_config(config).only_hidden()
+    # When the engine looks for a part of each in a file of the user.
+    clean = [copies.without(f"({key[4:28]})") for key in keys]
+    # Then it finds all of them.
+    assert clean == [f"({hidden(key)[4:28]})" for key in keys]
+
+
 def test_a_long_word_of_a_header_counts_in_the_databases() -> None:
     # Given a header with a word that nothing names as a secret, and that does not look like a key.
     found = _in_config(_server(headers={"X-Crm": "northwind correct-horse-battery-staple"}))
@@ -695,7 +709,35 @@ def _putty(number: int) -> tuple[str, str, str, str]:
     return file, private, public[:64], f"{_public(key)} bob@example.com\n"
 
 
-@pytest.mark.parametrize("make", [_putty])
+def _for_an_address(data: bytes) -> str:
+    return urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _jwk(number: int) -> tuple[str, str, str, str]:
+    """The same for a key in JSON, with which a server signs its logins."""
+    key = _ed25519(number)
+    raw = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    x, d = _for_an_address(raw), _for_an_address(key.private_bytes_raw())
+    public = {"kty": "OKP", "crv": "Ed25519", "kid": sha256(raw).hexdigest(), "x": x}
+    return json.dumps(public | {"d": d}), d, x, json.dumps({"keys": [public]})
+
+
+def _jwk_like_a_name(number: int) -> tuple[str, str, str, str]:
+    """One whose private half looks more like a name than like a key, as one in three hundred does."""
+    return _jwk((325, 677)[number])
+
+
+def _jwk_of_rsa(_number: int) -> tuple[str, str, str, str]:
+    numbers = generate_private_key(65537, 2048).private_numbers()
+    n, d, p = (
+        _for_an_address(number.to_bytes((number.bit_length() + 7) // 8))
+        for number in (numbers.public_numbers.n, numbers.d, numbers.p)
+    )
+    public = {"kty": "RSA", "use": "sig", "kid": sha256(n.encode()).hexdigest(), "n": n, "e": "AQAB"}
+    return json.dumps(public | {"d": d, "p": p}), d, n, json.dumps({"keys": [public]})
+
+
+@pytest.mark.parametrize("make", [_putty, _jwk, _jwk_like_a_name, _jwk_of_rsa])
 @pytest.mark.parametrize("place", ["a variable", "a variable in one line", "a file"])
 def test_the_public_half_in_the_file_of_a_key_is_no_secret(
     make: Callable[[int], tuple[str, str, str, str]], place: str

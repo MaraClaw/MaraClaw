@@ -90,6 +90,9 @@ _OF_SOMETHING_ELSE: Final = re.compile(
 _OF_A_SECRET: Final = re.compile(
     r"api[-_. ]?key|pass(?:word|wd|phrase)|secret|token(?!iz)|credential|(?<![a-z])keys?(?![a-z])", re.IGNORECASE
 ).finditer
+# The names in a private key as JSON has it: of what only it has, and of what its public half has as well.
+_OF_THE_PRIVATE_HALF: Final = frozenset({"d", "dp", "dq", "k", "p", "q", "qi"})
+_OF_THE_PUBLIC_HALF: Final = frozenset({"n", "e", "x", "y", "kid", "x5c", "x5t", "x5t#S256"})
 
 # An address, a variable, a folder of the container and a time zone stand in the config beside the keys, and the word
 # that a server without a key gets for one (`guest_provider_placeholder`). So does the public key of an SSH server. And a
@@ -214,7 +217,7 @@ def secrets_in(texts: Iterable[str]) -> Generator[str]:
     One that something names as a secret only after it came up as less than that comes once more.
     """
     kinds: dict[str, int] = {}
-    for text in filter(_is_secret, chain.from_iterable(map(_taken_apart, texts))):
+    for text in filter(_is_secret, chain.from_iterable(_taken_apart(text, set()) for text in texts)):
         kind = isinstance(text, Whole) + isinstance(text, OfAnything)
         if kind < kinds.get(text, 3):
             kinds[text] = kind
@@ -235,9 +238,23 @@ def _is_secret(text: str) -> bool:
     )
 
 
-def _taken_apart(text: str) -> Iterable[str]:
-    """``text``, or in place of one with private keys each of these."""
-    return [*_private_keys(text)] or [type(text)(text.strip())]
+def _taken_apart(text: str, seen: set[tuple[type[str], str]]) -> Generator[str]:
+    """``text``, or in place of a document or a private key what is a secret in it.
+
+    ``seen`` has the texts that were taken apart before. A guest can have the same one in a document many times, and in
+    that one as often the next one.
+    """
+    kind = type(text)
+    if (kind, text) in seen:
+        return
+    seen.add((kind, text))
+    if text.lstrip().startswith(("{", "[")) and (document := _document(text)) is not None:
+        for secret in _document_secrets(document):
+            yield from _taken_apart(secret, seen)
+    elif keys := [*_private_keys(text)]:
+        yield from keys
+    else:
+        yield kind(text.strip())
 
 
 def _private_keys(text: str) -> Generator[str]:
@@ -283,6 +300,9 @@ def _strings(values: Iterable[object]) -> Generator[str]:
 def _value_secrets(name: str, value: str) -> Generator[str]:
     """What may be a secret in a ``value`` with this ``name``: a key, a file of settings, a program or a command."""
     is_named = _names_a_secret(name)
+    if value.lstrip().startswith(("{", "[")) and _document(value) is not None:
+        yield value if is_named else OfAnything(value)  # which is taken apart
+        return
     if _PRIVATE_KEY.search(value):
         yield value  # and here only the keys count
     text = _PUBLIC("\n", _PRIVATE_KEY.sub("\n", value))
@@ -297,10 +317,13 @@ def _value_secrets(name: str, value: str) -> Generator[str]:
             yield from _word_secrets(tag[1], tag[2], is_named=True)
     for login in islice(_LOGINS_OF_POSTGRES(settings), _MOST_SETTINGS):
         yield from _as_written_and_read(login[1], 1)
+    is_of_a_key = "kty" in value
     for before, word in _words(name, text):
         if address := _ADDRESS(word):
             yield from _address_secrets(address)
-        else:
+        elif is_of_a_key and before in _OF_THE_PRIVATE_HALF:
+            yield word
+        elif not (is_of_a_key and before in _OF_THE_PUBLIC_HALF):
             yield from filter(looks_like_a_key, _long(before, word))
 
 
@@ -411,6 +434,38 @@ def _document(text: str | bytes) -> object:
         return json_loads_value(text)
     except ValueError, RecursionError:
         return None
+
+
+def _document_secrets(document: object) -> Generator[str]:
+    """What may be a secret in a document that has other things in it as well, whose names say what they are."""
+    waiting = [("", document)]
+    while waiting:
+        name, item = waiting.pop()
+        if isinstance(item, str):
+            yield from _value_secrets(name, item)
+        elif is_str_dict(item):
+            private, public = (_OF_THE_PRIVATE_HALF, _OF_THE_PUBLIC_HALF) if "kty" in item else ((), ())
+            waiting.extend(
+                ("secret" if key in private else key, value)
+                for key, value in _with_its_name(item).items()
+                if key not in public
+            )
+        elif is_any_list(item):
+            yield from _argument_secrets(_strings(item), name)
+            waiting.extend((name, some) for some in item if not isinstance(some, str))
+
+
+def _with_its_name(item: Mapping[str, object]) -> Mapping[str, object]:
+    """``item`` with the value of a variable under the name that stands beside it, as a list of variables has both."""
+    names = {name.lower(): name for name in item}
+    of_the_name, of_the_value = names.get("name", names.get("key")), names.get("value")
+    if of_the_name is None or of_the_value is None:
+        return item
+    name = item[of_the_name]
+    if not isinstance(name, str) or looks_like_a_key(name):
+        return item
+    others = {key: value for key, value in item.items() if key not in {of_the_name, of_the_value}}
+    return {**others, name: item[of_the_value]}
 
 
 def _named_secrets(document: object) -> Generator[str]:
