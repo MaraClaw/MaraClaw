@@ -9,6 +9,7 @@ The guest runs as the same user, so it can take the engine's rights on these fol
 import ctypes
 import errno
 import os
+import shutil
 import stat
 import sys
 from contextlib import ExitStack, suppress
@@ -83,6 +84,18 @@ def _regain(name: str | Path, info: os.stat_result, rights: int, parent: int | N
     """Give the owner, which both the engine and the guest run as, the ``rights`` the guest took away."""
     if info.st_mode & rights != rights:
         os.chmod(name, stat.S_IMODE(info.st_mode) | rights, dir_fd=parent)
+
+
+def remove_guest_folder(folder: Path) -> None:
+    """Remove a folder that a guest filled, or a copy of one: nothing goes out of one that its owner may not write."""
+    _regain(folder, folder.stat(), 0o700)
+    for _path, names, _files, parent in os.fwalk(folder):
+        for name in names:
+            # A link to a folder is listed as well, and is not one to follow.
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                _regain(name, info, 0o700, parent)
+    shutil.rmtree(folder)
 
 
 def _instead(folder: int, below: int) -> int:
