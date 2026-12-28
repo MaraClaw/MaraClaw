@@ -14,25 +14,42 @@ import errno
 import os
 import stat
 from collections.abc import Callable, Container, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field
+from contextlib import ExitStack, closing, contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Final
+from time import monotonic
+from typing import Final, Protocol, final
 
+from app.core.logging import logger
+from app.services.guest_database_rebuild import (
+    seconds_for,
+)
 from app.services.guest_secret_copies import SecretCopies
 from app.services.guest_secret_spellings import SpelledSecrets
 from app.services.host_disk_headroom import reserve_headroom
+from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.storage_runtime.channel_files import (
     _enter_parent,
     _relative,
+    delete_matching_guest_files,
     open_guest_file,
     open_guest_stage,
 )
+from app.services.storage_runtime.local_contained import MAX_DEPTH
 
+_SECONDS: Final = 600.0  # for one call, beside what its bytes take: a few of them can unpack to a GiB
+_SECONDS_FOR_ALL: Final = 3_600.0  # beside what the bytes take, so that a large folder is done to its end
+_BYTES_PER_SECOND: Final = 2_000_000
+_MOST_FILES: Final = 1_000  # in one call
+_MOST_BYTES: Final = 256 * 1024 * 1024  # in one call, but for a file that has more by itself
 _MOST_ADDED: Final = 1024**3  # to the disk, by new files that are longer than the old ones or stand beside them
+_MOST_WAITING: Final = 100_000  # names of files whose other names are not found yet
+_MOST_NAMED: Final = 20  # in the log
 _PIECE: Final = 1024 * 1024
+_STAGED: Final = ".mirror-*"  # see `open_guest_stage`
 _OF_THE_OWNER: Final = 0o600
+_OF_THE_OWNER_OF_A_FOLDER: Final = 0o700
 _OF_THE_DISK: Final = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO})
 _NO_RIGHT: Final = "the engine has no right to it"
 _DAMAGED: Final = "it is damaged"
@@ -256,3 +273,253 @@ def _separate(call: _Call, name: str) -> None:
                     start += len(piece)
             os.ftruncate(new, stamp.size)
             _ = stage.publish(expected=stamp)
+
+
+@dataclass(frozen=True, slots=True)
+class GuestFile:
+    name: str
+    size: int  # on the disk; 0 for a file that came before under another name
+    mode: int
+    is_shared: bool = False  # it has another name under which it has to stay as it is
+
+
+class _Sized(Protocol):
+    @property
+    def size(self) -> int: ...
+
+
+def in_batches[F: _Sized](files: Iterable[F]) -> Generator[Sequence[F]]:
+    """As many files at a time as one process gets to clean."""
+    batch: list[F] = []
+    size = 0
+    for file in files:
+        if batch and (len(batch) == _MOST_FILES or size + file.size > _MOST_BYTES):
+            yield batch
+            batch = []
+            size = 0
+        batch.append(file)
+        size += file.size
+    if batch:
+        yield batch
+
+
+@final
+class FileCleaning:
+    """Has the copies taken out of files, some at a time, and keeps for the log what came of all of them.
+
+    No file that a guest can make stops this or has it go on for ever. It raises what may pass by itself, like a full
+    disk, and the whole of it can be done again then.
+    """
+
+    def __init__(self, copies: SecretCopies, calls: IsolatedCalls) -> None:
+        self.replaced: int = 0
+        self.is_late: bool = False  # nothing more is done then
+        self._copies = copies
+        self._calls = calls
+        self._started = monotonic()
+        self._size = 0
+        self._added = 0  # to the disk
+        self._left = 0
+        self._named: list[tuple[str, str]] = []  # the first ones of those that are left
+
+    def clean(self, root: Path, files: Sequence[GuestFile]) -> Cleaned:
+        """Clean some files below ``root``; when that costs the process, first the one half of them and then the other.
+
+        The answer does not have what the process did that was lost, so a file can be clean that is not named in it.
+        """
+        self._size += sum(file.size for file in files)
+        replaced: list[str] = []
+        left: list[tuple[str, str]] = []
+        waiting = [files]
+        while waiting:
+            some = waiting.pop()
+            self.is_late = monotonic() - self._started >= _SECONDS_FOR_ALL + self._size / _BYTES_PER_SECOND
+            if self.is_late:
+                break
+            seconds = _SECONDS + seconds_for(sum(file.size for file in some))
+            shared = frozenset(file.name for file in some if file.is_shared)
+            work = partial(clean_files, shared=shared, room=max(0, _MOST_ADDED - self._added))
+            before = _on_the_disk(root, some)
+            try:
+                cleaned = self._calls.call(seconds, work, root, [file.name for file in some], self._copies)
+            except LostCallError:
+                _tidy(root, some)
+                middle = len(some) // 2
+                if middle:
+                    waiting += some[middle:], some[:middle]
+                else:
+                    left.append((some[0].name, "it cost a process"))
+            else:
+                replaced += cleaned.replaced
+                left += cleaned.left
+            self._added += _growth(before, _on_the_disk(root, some))
+        return Cleaned(tuple(replaced), tuple(left))
+
+    def leave(self, name: str, reason: str) -> None:
+        """Keep in mind that this one may have a copy left."""
+        self._left += 1
+        if len(self._named) < _MOST_NAMED:
+            self._named.append((name, reason))
+
+    def log(self, whose: str) -> None:
+        if self.replaced:
+            logger.info("[CompanyTransfer] replaced the copies of a secret in {} files of {}", self.replaced, whose)
+        if self._left:
+            logger.warning(
+                "[CompanyTransfer] {} files of {} may have a copy of a secret left: {}",
+                self._left,
+                whose,
+                ", ".join(f"{self._without_copies(name)!r} ({reason})" for name, reason in self._named),
+            )
+        if self.is_late:
+            logger.warning(
+                "[CompanyTransfer] stopped looking for copies of a secret in the files of {}: the time is up, and the"
+                " rest was not looked at",
+                whose,
+            )
+
+    def _without_copies(self, name: str) -> str:
+        """The guest can name a file after a key."""
+        return os.fsdecode(self._copies.spelled.masked(os.fsencode(name)))
+
+
+def _by_folder(root: Path, files: Iterable[GuestFile]) -> Generator[tuple[PurePosixPath, int, list[GuestFile]]]:
+    """These files by the folder that they are in, which is open."""
+    folders: dict[PurePosixPath, list[GuestFile]] = {}
+    for file in files:
+        folders.setdefault(PurePosixPath(file.name).parent, []).append(file)
+    for path, some in folders.items():
+        with ExitStack() as stack:
+            yield path, _enter_parent(stack, root, path / "_", create=False), some
+
+
+def _tidy(root: Path, files: Iterable[GuestFile]) -> None:
+    """Take away what a lost process has left beside these files, and give each its mode back."""
+    for path, folder, some in _by_folder(root, files):
+        _ = delete_matching_guest_files(root, path.as_posix(), _STAGED)
+        for file in some:
+            _set_mode(folder, PurePosixPath(file.name).name, file.mode)
+
+
+def _on_the_disk(root: Path, files: Iterable[GuestFile]) -> dict[_FileId, tuple[int, int]]:
+    """What each file behind these names takes on the disk, and how many other names it has."""
+    found: dict[_FileId, tuple[int, int]] = {}
+    for _, folder, some in _by_folder(root, files):
+        for name in {PurePosixPath(file.name).name for file in some}:
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except OSError as error:  # there is none, or the name is too long for one
+                _raise_for_the_disk(error)
+                continue
+            size, others = found.get(_identity(info), (_stored(info), info.st_nlink))
+            found[_identity(info)] = size, others - 1
+    return found
+
+
+def _growth(before: dict[_FileId, tuple[int, int]], after: dict[_FileId, tuple[int, int]]) -> int:
+    """How much more files take on the disk. One that lost all names that were looked at is still there under another."""
+    gone = sum(size for identity, (size, others) in before.items() if identity in after or not others)
+    return sum(size for size, _ in after.values()) - gone
+
+
+def _shared(linked: dict[_FileId, list[GuestFile]]) -> Generator[GuestFile]:
+    """Take these files out, each of which has another name that has to stay as it is, for all that is known."""
+    while linked:
+        _, same = linked.popitem()
+        yield from (replace(file, is_shared=True) for file in same)
+
+
+@final
+class _Folder:
+    """The files in the folder of a guest that are to be cleaned."""
+
+    def __init__(self, root: Path, but: Container[str], cleaning: FileCleaning) -> None:
+        self._root = root
+        self._but = but
+        self._cleaning = cleaning
+
+    def clean(self) -> None:
+        with closing(in_batches(self._files())) as batches:
+            for batch in batches:
+                cleaned = self._cleaning.clean(self._root, batch)
+                self._cleaning.replaced += len(cleaned.replaced)
+                for name, reason in cleaned.left:
+                    self._cleaning.leave(name, reason)
+                if self._cleaning.is_late:
+                    return
+
+    def _files(self) -> Generator[GuestFile]:
+        """Every file that has something in it, but no link, pipe or device, and none behind a link.
+
+        One with several names comes once all of them are found, or at the end when some are not, as those for somebody
+        else or in a folder that is not looked into. It also comes as one of those when too many names wait.
+        """
+        linked: dict[_FileId, list[GuestFile]] = {}
+        waiting = 0
+        for path, folders, names, folder in os.fwalk(self._root, onerror=self._not_entered):
+            here = PurePosixPath(path).relative_to(self._root)
+            folders[:] = [name for name in folders if self._may_enter(here / name, folder)]
+            if folders and len(here.parts) >= MAX_DEPTH:
+                folders.clear()
+                self._cleaning.leave(here.as_posix(), "the folders in it are nested too deep")
+            for name in names:
+                with suppress(FileNotFoundError):
+                    info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                    relative = (here / name).as_posix()
+                    if not stat.S_ISREG(info.st_mode) or not info.st_size or relative in self._but:
+                        continue
+                    same = linked.setdefault(_identity(info), [])
+                    same.append(GuestFile(relative, 0 if same else _stored(info), stat.S_IMODE(info.st_mode)))
+                    waiting += 1
+                    if len(same) == info.st_nlink:
+                        waiting -= len(same)
+                        yield from linked.pop(_identity(info))
+                    elif waiting >= _MOST_WAITING:
+                        waiting = 0
+                        yield from _shared(linked)
+        yield from _shared(linked)
+
+    def _may_enter(self, path: PurePosixPath, parent: int) -> bool:
+        """Whether to look into a folder. Its owner, which is the engine as well as the guest, gets its rights back."""
+        try:
+            mode = os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode
+            if not stat.S_ISDIR(mode) or path.as_posix() in self._but:
+                return False
+            if mode & _OF_THE_OWNER_OF_A_FOLDER != _OF_THE_OWNER_OF_A_FOLDER:
+                os.chmod(path.name, stat.S_IMODE(mode) | _OF_THE_OWNER_OF_A_FOLDER, dir_fd=parent)
+            # The mode does not say it for the folder of another user, nor where macOS has a list of who may not.
+            folder = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                _ = os.stat(".", dir_fd=folder)
+            finally:
+                os.close(folder)
+        except PermissionError:
+            self._cleaning.leave(path.as_posix(), _NO_RIGHT)
+            return False
+        return True
+
+    def _not_entered(self, error: OSError) -> None:
+        raise error
+
+
+def clean_folder(
+    root: Path, copies: SecretCopies, calls: IsolatedCalls, *, whose: str, but: Container[str] = ()
+) -> None:
+    """Take every copy of a secret out of the files in ``root``, and say in the log which may have one left.
+
+    ``but`` names what stays untouched, from ``root`` on. ``whose`` the folder is, only the log says. The folders in
+    ``root`` get the rights of their owner back. See `FileCleaning` for what stops this.
+    """
+    if not copies:
+        return
+    try:
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(mode):
+        raise NotADirectoryError(errno.ENOTDIR, "Expected the folder of a guest", str(root))
+    if mode & _OF_THE_OWNER_OF_A_FOLDER != _OF_THE_OWNER_OF_A_FOLDER:
+        root.chmod(stat.S_IMODE(mode) | _OF_THE_OWNER_OF_A_FOLDER)
+    cleaning = FileCleaning(copies, calls)
+    _Folder(root, but, cleaning).clean()
+    cleaning.log(whose)

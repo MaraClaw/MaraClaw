@@ -1,19 +1,52 @@
 """What the engine takes out of the files that a guest left in its folder, and what it leaves as it was."""
 
+import errno
+import gzip
+import json
+import os
+import random
+import sqlite3
+import stat
+import tempfile
+from asyncio import create_subprocess_exec
+from asyncio.subprocess import PIPE
+from base64 import b64decode, b64encode
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from compression import zstd
+from contextlib import closing
+from itertools import count
 from pathlib import Path
 from typing import Final
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import pytest
+from pydantic import TypeAdapter
 
-from app.services import guest_secret_files as files
-from app.services.guest_secret_copies import SecretCopies
+from app.services import guest_secret_files as files, guest_secret_spellings
+from app.services.guest_secret_copies import NO_SECRETS, SecretCopies
+from app.services.isolated_calls import IsolatedCalls, LostCallError
+from app.services.storage_runtime.local_contained import MAX_DEPTH
+from guest_config_fakes import CallsInThisProcess
 from host_disk_fakes import private_ledger
-from secret_copy_fakes import make_key
+from im_token_cache_fakes import captured_app_log
+from secret_copy_fakes import WRITTEN, WRITTEN_WITH_OTHERS, hidden, make_key
 
 KEY: Final = make_key()
 SHORT: Final = "hunter2"
 COPIES: Final = SecretCopies([KEY, SHORT])
 TEXT: Final = f"PORT=1\nAPI_KEY={KEY}\nDB_PASSWORD={SHORT}\nNEXT=2\n"
+CLEAN: Final = f"PORT=1\nAPI_KEY={hidden(KEY)}\nDB_PASSWORD=xxxxxxx\nNEXT=2\n"
+ROWS: Final = TypeAdapter(list[tuple[object, ...]])
+
+type Statement = str | tuple[str, Sequence[object]]
+
+
+@pytest.fixture
+def calls(monkeypatch: pytest.MonkeyPatch) -> IsolatedCalls:
+    """Calls without the other process, which would not see what a test replaces."""
+    monkeypatch.setattr(IsolatedCalls, "call", CallsInThisProcess.call)
+    _ = private_ledger(monkeypatch)
+    return IsolatedCalls()
 
 
 @pytest.fixture
@@ -23,8 +56,776 @@ def root(tmp_path: Path) -> Path:
     return folder
 
 
+def clean(root: Path, calls: IsolatedCalls, *but: str, copies: SecretCopies = COPIES) -> str:
+    """Clean the folder, and answer what the engine says of it in its log."""
+    with captured_app_log() as log:
+        files.clean_folder(root, copies, calls, whose="guest 7", but=but)
+    return "".join(line for line in log if "[CompanyTransfer]" in line)
+
+
+def shown_in(root: Path) -> list[str]:
+    """The files that still show a copy in their bytes."""
+    found = (path for path in root.rglob("*") if path.is_file() and not path.is_symlink())
+    return sorted(path.name for path in found if COPIES.spelled.shown(path.read_bytes()))
+
+
+def look(path: Path) -> tuple[bytes, int, int, int]:
+    """All that has to stay the same of a file in which nothing is replaced."""
+    info = path.lstat()
+    return path.read_bytes(), info.st_ino, info.st_mode, info.st_mtime_ns
+
+
+def execute(db: sqlite3.Connection, statements: Iterable[Statement]) -> None:
+    for statement in statements:
+        sql, values = (statement, ()) if isinstance(statement, str) else statement
+        _ = db.execute(sql, values)
+
+
+def run(database: Path, *statements: Statement) -> None:
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+        execute(db, ("PRAGMA secure_delete=OFF", *statements))
+
+
+def ask(database: Path, query: str) -> list[tuple[object, ...]]:
+    with closing(sqlite3.connect(database)) as db:
+        return ROWS.validate_python(db.execute(query).fetchall())
+
+
+def make_gzip(path: Path, text: bytes = TEXT.encode()) -> None:
+    _ = path.write_bytes(gzip.compress(text))
+
+
+def make_zstd(path: Path, text: bytes = TEXT.encode()) -> None:
+    _ = path.write_bytes(zstd.compress(text))
+
+
+def make_zip(path: Path, text: bytes = TEXT.encode(), kind: int = ZIP_DEFLATED) -> None:
+    with ZipFile(path, "w", kind) as archive:
+        archive.writestr(ZipInfo("first.txt"), b"first")
+        member = ZipInfo("notes/second.txt", (2024, 2, 29, 12, 30, 58))
+        member.compress_type = kind
+        archive.writestr(member, text)
+
+
+def make_database(path: Path, text: str = TEXT) -> None:
+    run(
+        path,
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+        ("INSERT INTO notes(body) VALUES ('kept'), (?)", (text,)),
+        "CREATE INDEX by_body ON notes(body)",
+    )
+
+
 def make_plain(path: Path) -> None:
     _ = path.write_text(TEXT, encoding="utf-8")
+
+
+def is_clean(path: Path, kind: str) -> bool:
+    """Whether everything is there but the copies."""
+    if kind == "database":
+        return ask(path, "SELECT body FROM notes ORDER BY id") == [("kept",), (CLEAN,)]
+    if kind == "zip":
+        with ZipFile(path) as archive:
+            return [archive.read(info) for info in archive.infolist()] == [b"first", CLEAN.encode()]
+    data = path.read_bytes()
+    unpacked = gzip.decompress(data) if kind == "gzip" else zstd.decompress(data) if kind == "zstd" else data
+    return unpacked == CLEAN.encode()
+
+
+@pytest.mark.parametrize(
+    ("name", "encode"),
+    [
+        (".env", str.encode),
+        ("run.sh", lambda text: f"#!/bin/sh\n{text}exec app\n".encode()),
+        ("log.jsonl", lambda text: b"\n".join(json.dumps({"n": n, "text": text}).encode() for n in range(3))),
+        ("notes.txt", lambda text: text.partition("DB_PASSWORD")[0].encode("utf-16")),
+        ("core.bin", lambda text: bytes(range(256)) + b"\xff\n" + text.encode() + b"\0\xfe" + bytes(range(256))),
+    ],
+)
+def test_a_copy_in_a_file_is_replaced_where_it_stands(
+    root: Path, calls: IsolatedCalls, name: str, encode: Callable[[str], bytes]
+) -> None:
+    # Given a file with a key and a password in it, that others may read.
+    path = root / name
+    _ = path.write_bytes(encode(TEXT))
+    path.chmod(0o754)
+    before = path.stat()
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then only their letters are others, and it is the same file with the same mode.
+    after = path.stat()
+    assert path.read_bytes() == encode(CLEAN)
+    assert (after.st_ino, after.st_mode, after.st_size) == (before.st_ino, before.st_mode, before.st_size)
+    assert "in 1 files of guest 7" in log
+    assert "WARNING" not in log
+
+
+def test_a_key_is_replaced_in_every_way_to_write_it(root: Path, calls: IsolatedCalls) -> None:
+    # Given a file for each way to write a key.
+    ways = {**WRITTEN, **WRITTEN_WITH_OTHERS}
+    for number, way in enumerate(ways.values()):
+        _ = (root / f"{number}.txt").write_text(f"before\n{way(KEY)}\nbehind\n", encoding="utf-8")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then each file is as if a key without a meaning had been written there.
+    assert f"in {len(ways)} files" in log
+    assert shown_in(root) == []
+    for number, way in enumerate(WRITTEN.values()):
+        assert (root / f"{number}.txt").read_text(encoding="utf-8") == f"before\n{way(hidden(KEY))}\nbehind\n"
+
+
+@pytest.mark.parametrize(
+    ("encode", "decode"),
+    [(b64encode, b64decode), (lambda text: text.hex().encode(), lambda text: bytes.fromhex(text.decode()))],
+)
+def test_a_copy_in_base64_or_hex_is_replaced(
+    root: Path, calls: IsolatedCalls, encode: Callable[[bytes], bytes], decode: Callable[[bytes], bytes]
+) -> None:
+    # Given a text with a key, in an encoding that a program can undo.
+    path = root / "secret.yaml"
+    text = f"PORT=1\nAPI_KEY={KEY}\nNEXT=2\n".encode()
+    _ = path.write_bytes(b"data: " + encode(text) + b"\nkind: Secret\n")
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then the key is gone, and what stands around it can still be decoded.
+    assert shown_in(root) == []
+    first, second, rest = path.read_bytes().split(b"\n", 2)
+    decoded = decode(first.removeprefix(b"data: "))
+    assert (len(decoded), second, rest) == (len(text), b"kind: Secret", b"")
+    assert decoded.startswith(b"PORT=1\nAPI_KEY=")
+    assert decoded.endswith(b"\nNEXT=2\n")
+
+
+def test_a_copy_over_the_border_of_two_windows_is_replaced(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a file that is read in many small windows, with a key at every distance from the end of one.
+    monkeypatch.setattr(files, "_PIECE", 700)
+    monkeypatch.setattr(guest_secret_spellings, "_AT_ONCE", 1024)
+    monkeypatch.setattr(guest_secret_spellings, "_READ_AGAIN", 512)
+    monkeypatch.setattr(guest_secret_spellings, "_LONGEST_COPY", 1024)
+    path = root / "long.txt"
+    text = "".join(f"{'word ' * (40 + n % 7)}{'.' * n}{KEY}\n" for n in range(300))
+    _ = path.write_text(text, encoding="utf-8")
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then none of them is left, and nothing else is another.
+    assert path.read_text(encoding="utf-8") == text.replace(KEY, hidden(KEY))
+
+
+def test_a_folder_that_belongs_to_somebody_else_is_named(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a folder whose mode the engine may not change.
+    for name in ("theirs", "ours"):
+        (root / name).mkdir()
+        make_plain(root / name / ".env")
+    (root / "theirs").chmod(0o500)
+    change = os.chmod
+
+    def chmod(path: str, mode: int, *, dir_fd: int | None = None) -> None:
+        if path == "theirs":
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        change(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the log names it, and the others are clean.
+    assert "'theirs' (the engine has no right to it)" in log
+    assert is_clean(root / "ours/.env", "plain")
+
+
+def test_a_folder_that_the_engine_may_not_enter_is_named(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a folder of another user, whose mode says nothing of it, below another one.
+    for name in ("work/theirs", "work/ours"):
+        (root / name).mkdir(parents=True)
+        make_plain(root / name / ".env")
+    opened = os.open
+
+    def refuse(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == "theirs":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return opened(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", refuse)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the log names it, and the others are clean.
+    assert "'work/theirs' (the engine has no right to it)" in log
+    assert shown_in(root / "work/ours") == []
+    assert "in 1 files" in log
+
+
+@pytest.mark.parametrize("right", ["list", "search", "list,search"])
+async def test_a_folder_that_the_system_locks_is_named(root: Path, calls: IsolatedCalls, right: str) -> None:
+    # Given a folder that the system lets nobody list or enter, also its owner, as macOS can.
+    (locked := root / "work/theirs").mkdir(parents=True)
+    make_plain(locked / ".env")
+    make_plain(root / "work/.env")
+    denied = await create_subprocess_exec("/bin/chmod", "+a", f"everyone deny {right}", locked, stderr=PIPE)
+    _ = await denied.communicate()
+    if denied.returncode != 0:
+        pytest.skip("the mode is all that can lock a folder here")
+    # When the folder is cleaned.
+    try:
+        log = clean(root, calls)
+    finally:
+        freed = await create_subprocess_exec("/bin/chmod", "-N", locked)
+        _ = await freed.wait()
+    # Then the log names it, and the others are clean.
+    assert "'work/theirs' (the engine has no right to it)" in log
+    assert is_clean(root / "work/.env", "plain")
+
+
+def test_a_folder_on_a_disk_that_fails_is_for_the_caller(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a folder that cannot be read, which may pass.
+    (root / "folder").mkdir()
+    make_plain(root / "folder/.env")
+    opened = os.open
+
+    def fail(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == "folder":
+            raise OSError(errno.EIO, "The disk fails")
+        return opened(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", fail)
+    # When the folder is cleaned, then the caller hears of it.
+    with pytest.raises(OSError, match="The disk fails"):
+        _ = clean(root, calls)
+
+
+def test_what_is_no_file_is_not_touched(root: Path, calls: IsolatedCalls, tmp_path: Path) -> None:
+    # Given links that lead out of the folder, and a pipe that nobody writes to.
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o500)
+    outside.chmod(0o700)
+    make_plain(outside / ".env")
+    outside.chmod(0o500)
+    (root / "file").symlink_to(outside / ".env")
+    (root / "folder").symlink_to(outside, target_is_directory=True)
+    (root / "nowhere").symlink_to(tmp_path / "nowhere")
+    os.mkfifo(root / "pipe")
+    make_plain(root / ".env")
+    before = look(outside / ".env")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then only the file in it is, and what is outside is as it was.
+    assert look(outside / ".env") == before
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+    assert (root / "file").is_symlink()
+    assert (root / "pipe").is_fifo()
+    assert is_clean(root / ".env", "plain")
+    assert "in 1 files" in log
+    assert "WARNING" not in log
+
+
+@pytest.mark.parametrize("what", ["link", "file"])
+def test_a_folder_that_is_none_is_refused(root: Path, calls: IsolatedCalls, tmp_path: Path, what: str) -> None:
+    # Given a link, or a file, where the folder should be.
+    make_plain(root / ".env")
+    place = tmp_path / "place"
+    if what == "link":
+        place.symlink_to(root, target_is_directory=True)
+    else:
+        make_plain(place)
+    # When it is cleaned, then the caller hears of it.
+    with pytest.raises(NotADirectoryError):
+        _ = clean(place, calls)
+    # And nothing has changed.
+    assert shown_in(root) == [".env"]
+
+
+def test_a_folder_that_is_not_there_has_nothing_to_clean(root: Path, calls: IsolatedCalls) -> None:
+    # Given an agent that never had a folder.
+    # When it is cleaned, then nothing is said.
+    assert clean(root / "none", calls) == ""
+
+
+def test_the_rest_is_clean_when_folders_are_nested_too_deep(root: Path, calls: IsolatedCalls) -> None:
+    # Given folders in folders, with a file in the last one that is looked at, and one in the next.
+    deepest = root / "/".join("d" * MAX_DEPTH)
+    (deepest / "d").mkdir(parents=True)
+    for folder in (deepest / "d", deepest, root):
+        make_plain(folder / ".env")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then all but the last are clean, and the log says where there is more.
+    assert is_clean(root / ".env", "plain")
+    assert is_clean(deepest / ".env", "plain")
+    assert shown_in(root) == [".env"]
+    assert f"'{'/'.join('d' * MAX_DEPTH)}' (the folders in it are nested too deep)" in log
+
+
+@pytest.mark.parametrize("costly", [0, 3, 7])
+def test_a_file_that_costs_a_process_is_named_and_the_others_are_clean(
+    root: Path, monkeypatch: pytest.MonkeyPatch, costly: int
+) -> None:
+    # Given a file with which every process dies, in the middle of its work on that file.
+    names = [f"{number}.env" for number in range(8)]
+    for name in names:
+        make_plain(root / name)
+    (root / names[costly]).chmod(0o400)
+    lost: list[int] = []
+
+    def call(
+        _self: IsolatedCalls,
+        _seconds: float,
+        function: Callable[[Path, Sequence[str], SecretCopies], files.Cleaned],
+        folder: Path,
+        some: Sequence[str],
+        copies: SecretCopies,
+    ) -> files.Cleaned:
+        if names[costly] in some:
+            lost.append(len(some))
+            (root / names[costly]).chmod(0o600)
+            _ = (root / ".mirror-left").write_text(TEXT, encoding="utf-8")
+            raise LostCallError("its process ended with -9")
+        return function(folder, some, copies)
+
+    monkeypatch.setattr(IsolatedCalls, "call", call)
+    # When the folder is cleaned.
+    log = clean(root, IsolatedCalls())
+    # Then it took a few processes to find it, it is as it was, and nothing that they wrote is left.
+    assert lost == [8, 4, 2, 1]
+    assert shown_in(root) == [names[costly]]
+    assert (root / names[costly]).read_text(encoding="utf-8") == TEXT
+    assert stat.S_IMODE((root / names[costly]).stat().st_mode) == 0o400
+    assert f"'{names[costly]}' (it cost a process)" in log
+    assert "in 7 files" in log
+
+
+def _of_its_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Have a real child process keep its reservations and its files where the test does."""
+    monkeypatch.setenv("STORAGE_LOCAL_ROOT", str(private_ledger(monkeypatch)))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
+def test_the_next_process_goes_on_after_one_that_was_lost(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two files, with one of which a real process ends.
+    _of_its_own(monkeypatch, tmp_path)
+    make_plain(root / "first.env")
+    make_plain(root / "costly")
+    real = IsolatedCalls.call
+
+    def call(
+        self: IsolatedCalls,
+        seconds: float,
+        function: Callable[[Path, Sequence[str], SecretCopies], files.Cleaned],
+        folder: Path,
+        some: Sequence[str],
+        copies: SecretCopies,
+    ) -> files.Cleaned:
+        if "costly" in some:
+            return real(self, seconds, os._exit, 3)
+        return real(self, seconds, function, folder, some, copies)
+
+    monkeypatch.setattr(IsolatedCalls, "call", call)
+    # When the folder is cleaned.
+    with IsolatedCalls() as calls:
+        log = clean(root, calls)
+    # Then the other one is clean.
+    assert is_clean(root / "first.env", "plain")
+    assert "'costly' (it cost a process)" in log
+
+
+def test_an_error_of_the_process_itself_is_for_the_caller(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given an engine that is about to stop, with all its processes.
+    make_plain(root / ".env")
+
+    def call(*_arguments: object) -> None:
+        raise ChildProcessError("Somebody stopped the process of a call")
+
+    monkeypatch.setattr(IsolatedCalls, "call", call)
+    # When the folder is cleaned, then the caller hears of it.
+    with pytest.raises(ChildProcessError):
+        _ = clean(root, IsolatedCalls())
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT, errno.EIO])
+def test_a_disk_that_refuses_a_change_is_for_the_caller(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    # Given a disk that takes no byte more.
+    make_plain(root / ".env")
+    (root / ".env").chmod(0o400)
+
+    def pwrite(*_arguments: object) -> int:
+        raise OSError(code, "The disk refuses")
+
+    monkeypatch.setattr(os, "pwrite", pwrite)
+    # When the folder is cleaned, then the caller hears of it, and the file has its mode.
+    with pytest.raises(OSError, match="The disk refuses"):
+        _ = clean(root, calls)
+    assert stat.S_IMODE((root / ".env").stat().st_mode) == 0o400
+
+
+@pytest.mark.parametrize("names", [1, 2])
+def test_a_file_of_a_terabyte_with_holes_is_read_only_where_it_has_data(
+    root: Path, calls: IsolatedCalls, names: int
+) -> None:
+    # Given a file that is a terabyte long and takes a few blocks, with a key in the middle and at its end.
+    path = root / "disk.img"
+    size, places = 1 << 40, (1 << 39, (1 << 40) - len(TEXT))
+    with path.open("wb") as file:
+        _ = file.truncate(size)
+        for place in places:
+            _ = os.pwrite(file.fileno(), TEXT.encode(), place)
+    if names == 2:
+        (root / "openclaw.json").hardlink_to(path)
+    # When the folder is cleaned.
+    log = clean(root, calls, "openclaw.json")
+    # Then both are gone, and it still has its holes.
+    info = path.stat()
+    with path.open("rb") as file:
+        assert [os.pread(file.fileno(), len(TEXT), place) for place in places] == [CLEAN.encode()] * 2
+    assert info.st_size == size
+    assert info.st_blocks * 512 < 64 * 1024 * 1024
+    assert "in 1 files" in log
+
+
+def test_what_somebody_else_cleans_stays_as_it_is(root: Path, calls: IsolatedCalls) -> None:
+    # Given files that somebody else cleans, one of them in a folder, and one with the same name elsewhere.
+    kept = [root / "openclaw.json", root / "state/openclaw.sqlite", root / "kept/a/.env"]
+    for path in (*kept, root / "workspace/openclaw.json"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        make_plain(path)
+    before = [look(path) for path in kept]
+    # When the folder is cleaned but for those.
+    log = clean(root, calls, "openclaw.json", "state/openclaw.sqlite", "kept")
+    # Then only the other one is clean.
+    assert [look(path) for path in kept] == before
+    assert is_clean(root / "workspace/openclaw.json", "plain")
+    assert "in 1 files" in log
+
+
+def test_a_folder_without_a_copy_stays_as_it_is(root: Path, calls: IsolatedCalls) -> None:
+    # Given a file of each kind without a copy, one that others may not read, and one that is empty.
+    make_plain(root / "plain")
+    _ = (root / "plain").write_text("nothing", encoding="utf-8")
+    make_gzip(root / "gzip", b"nothing")
+    make_zstd(root / "zstd", b"nothing")
+    make_zip(root / "zip", b"nothing")
+    make_database(root / "database", "nothing")
+    (root / "empty").touch()
+    (root / "plain").chmod(0o400)
+    before = {path: look(path) for path in root.iterdir()}
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then every file is the same, and the log says nothing.
+    assert {path: look(path) for path in root.iterdir()} == before
+    assert log == ""
+
+
+def test_without_a_secret_nothing_is_read(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a company that has no key.
+    make_plain(root / ".env")
+
+    def call(*_arguments: object) -> None:
+        raise AssertionError("a file was read")
+
+    monkeypatch.setattr(IsolatedCalls, "call", call)
+    # When the folder is cleaned, then nothing happens.
+    assert clean(root, IsolatedCalls(), copies=NO_SECRETS) == ""
+
+
+def test_a_large_folder_is_cleaned_in_many_calls(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given more files than go into one call, by their number and by their bytes.
+    monkeypatch.setattr(files, "_MOST_FILES", 4)
+    monkeypatch.setattr(files, "_MOST_BYTES", 100_000)
+    sizes = {f"{number}.txt": size for number, size in enumerate([40_000] * 5 + [300_000] + [10] * 11)}
+    for name, size in sizes.items():
+        _ = (root / name).write_bytes(b"." * size)
+    asked: list[tuple[float, list[str]]] = []
+
+    def call(
+        _self: IsolatedCalls,
+        seconds: float,
+        function: Callable[[Path, Sequence[str], SecretCopies], files.Cleaned],
+        folder: Path,
+        some: Sequence[str],
+        copies: SecretCopies,
+    ) -> files.Cleaned:
+        asked.append((seconds, [*some]))
+        return function(folder, some, copies)
+
+    monkeypatch.setattr(IsolatedCalls, "call", call)
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then each file is in one call, and only the one that is too large has a call with more bytes.
+    assert sorted(name for _, some in asked for name in some) == sorted(sizes)
+    assert all(len(some) <= 4 for _, some in asked)
+    assert [some for _, some in asked if sum(map(sizes.__getitem__, some)) > 100_000] == [["5.txt"]]
+    # And each has ten minutes, and as long as its bytes take.
+    assert [seconds for seconds, _ in asked] == pytest.approx(
+        [660 + sum(map(sizes.__getitem__, some)) / 2_000_000 for _, some in asked]
+    )
+
+
+@pytest.mark.parametrize("bytes_per_second", [2_000_000, 0.01])
+def test_nothing_more_is_started_once_the_time_is_up(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, bytes_per_second: float
+) -> None:
+    # Given files of which one takes half an hour, on a disk that is slow enough for this, or not.
+    monkeypatch.setattr(files, "_MOST_FILES", 1)
+    monkeypatch.setattr(files, "_BYTES_PER_SECOND", bytes_per_second)
+    clock = count(0, 1_800)
+    monkeypatch.setattr(files, "monotonic", lambda: float(next(clock)))
+    for number in range(5):
+        make_plain(root / f"{number}.env")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then a guest cannot hold the engine for days, and a large folder is still done to its end.
+    in_time = bytes_per_second == 0.01
+    assert len(shown_in(root)) == (0 if in_time else 3)
+    assert ("the time is up, and the rest was not looked at" in log) is not in_time
+
+
+def test_a_file_with_many_names_is_cleaned_once_for_all_of_them(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a file with forty names in several folders, more than go into one call.
+    monkeypatch.setattr(files, "_MOST_FILES", 15)
+    first = root / "first.bin"
+    _ = first.write_bytes(TEXT.encode() + b"." * 200_000)
+    names = [root / f"{number % 3}/{number}.bin" for number in range(39)]
+    for name in names:
+        name.parent.mkdir(exist_ok=True)
+        name.hardlink_to(first)
+    before = first.stat()
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is still one file, which takes no more room, and is clean under each name.
+    after = first.stat()
+    assert (after.st_ino, after.st_nlink, after.st_blocks) == (before.st_ino, 40, before.st_blocks)
+    assert {name.stat().st_ino for name in names} == {before.st_ino}
+    assert first.read_bytes() == CLEAN.encode() + b"." * 200_000
+    assert "WARNING" not in log
+
+
+@pytest.mark.parametrize("kept", ["openclaw.json", "credentials", "locked"])
+def test_a_file_that_has_to_stay_under_one_name_is_clean_under_the_others(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, kept: str
+) -> None:
+    # Given a file with a few names, of which one is for somebody else, or in a folder that nobody may look into.
+    monkeypatch.setattr(files, "_MOST_FILES", 2)
+    stays = root / kept if kept.endswith(".json") else root / kept / "a/deep.json"
+    stays.parent.mkdir(parents=True, exist_ok=True)
+    make_plain(stays)
+    names = [root / f"{number}.env" for number in range(5)]
+    for name in names:
+        name.hardlink_to(stays)
+    before = look(stays)
+    change = os.chmod
+
+    def chmod(path: str, mode: int, *, dir_fd: int | None = None) -> None:
+        if path == "locked":
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        change(path, mode, dir_fd=dir_fd)
+
+    if kept == "locked":
+        (root / kept).chmod(0o500)
+        monkeypatch.setattr(os, "chmod", chmod)
+    # When the folder is cleaned but for that name.
+    _ = clean(root, calls, "openclaw.json", "credentials")
+    # Then only the others are clean.
+    assert look(stays) == before
+    assert all(is_clean(name, "plain") for name in names)
+
+
+def test_names_that_wait_for_others_do_not_take_all_memory(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given many files in many folders, each with a second name that is for somebody else.
+    monkeypatch.setattr(files, "_MOST_WAITING", 5)
+    monkeypatch.setattr(files, "_MOST_FILES", 1)
+    for name in ("openclaw", *map(str, range(24))):
+        (root / name).mkdir()
+    for number in range(24):
+        make_plain(root / f"{number}/.env")
+        (root / f"openclaw/{number}").hardlink_to(root / f"{number}/.env")
+    found: list[str] = []
+    found_before_a_call: list[int] = []
+    walk, call = os.fwalk, IsolatedCalls.call
+
+    def walk_and_count(top: Path, *, onerror: Callable[[OSError], object]) -> Iterator[tuple[object, ...]]:
+        for path, *others in walk(top, onerror=onerror):
+            found.append(path)
+            yield path, *others
+
+    def count_and_call(self: IsolatedCalls, seconds: float, function: Callable[..., files.Cleaned], *args: object):
+        found_before_a_call.append(len(found))
+        return call(self, seconds, function, *args)
+
+    monkeypatch.setattr(os, "fwalk", walk_and_count)
+    monkeypatch.setattr(IsolatedCalls, "call", count_and_call)
+    # When the folder is cleaned but for that one.
+    _ = clean(root, calls, "openclaw")
+    # Then the first are clean long before the last are found.
+    assert len(found_before_a_call) == 24
+    assert found_before_a_call[0] < len(found) / 2
+    assert all(is_clean(root / f"{number}/.env", "plain") for number in range(24))
+
+
+def test_a_name_that_is_found_after_the_others_were_cleaned_is_clean_as_well(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given many files with a second name, which is the one for somebody else or in a folder that comes at any time.
+    monkeypatch.setattr(files, "_MOST_WAITING", 5)
+    for folder in ("a", "openclaw", "z"):
+        (root / folder).mkdir()
+    for number in range(12):
+        make_plain(root / f"a/{number}.env")
+        (root / ("openclaw" if number % 2 else "z") / f"{number}.env").hardlink_to(root / f"a/{number}.env")
+    stays = {path: look(path) for path in (root / "openclaw").iterdir()}
+    # When the folder is cleaned but for one folder.
+    log = clean(root, calls, "openclaw")
+    # Then all others are clean, and those for somebody else are as they were.
+    assert {path: look(path) for path in (root / "openclaw").iterdir()} == stays
+    assert all(is_clean(path, "plain") for folder in ("a", "z") for path in (root / folder).iterdir())
+    assert "WARNING" not in log
+
+
+def _taken(root: Path) -> int:
+    """What the files in a folder take on the disk, each once."""
+    return sum({info.st_ino: info.st_blocks * 512 for info in map(Path.stat, root.iterdir())}.values())
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("kind", ["plain"])
+def test_the_names_of_a_file_do_not_fill_the_disk(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # Given a file with many names, each of which gets a file of its own, and that is no longer when it is made anew.
+    most = 400_000
+    monkeypatch.setattr(files, "_MOST_ADDED", most)
+    monkeypatch.setattr(files, "_MOST_FILES", 4)
+    noise = random.Random("noise").randbytes(75_000).hex()
+    make: dict[str, Callable[[Path], object]] = {
+        "gzip": lambda path: make_gzip(path, f"{TEXT}{noise}".encode()),
+        "zstd": lambda path: make_zstd(path, f"{TEXT}{noise}".encode()),
+        "zip": lambda path: make_zip(path, f"{TEXT}{noise}".encode()),
+        "database": lambda path: make_database(path, f"{TEXT}{noise}"),
+        "plain": lambda path: path.write_text(f"{TEXT}{noise[:80_000]}", encoding="utf-8"),
+    }
+    _ = make[kind](root / "0")
+    for number in range(1, 20):
+        (root / f"{number}").hardlink_to(root / "0")
+    size = _taken(root)
+    # When the folder is cleaned, and one of the names is for somebody else.
+    log = clean(root, calls, "0")
+    # Then as many are clean as there is room for, and the log counts the others.
+    cleaned = {path.name for path in root.iterdir() if path.stat().st_ino != (root / "0").stat().st_ino}
+    assert _taken(root) - size <= most
+    assert (len(cleaned) + 1) * size > most
+    assert f"in {len(cleaned)} files of guest 7" in log
+    assert f"{19 - len(cleaned)} files of guest 7 may have a copy" in log
+    assert "(a clean one would take too much of the disk)" in log
+
+
+def test_what_a_lost_process_has_added_counts(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given room for a few names, and a process that dies after it gave the first of them a file of its own.
+    _ = private_ledger(monkeypatch)
+    monkeypatch.setattr(files, "_MOST_ADDED", 250_000)
+    monkeypatch.setattr(files, "_MOST_FILES", 1)
+    text = TEXT.encode() + b"." * 100_000
+    _ = (root / "openclaw.json").write_bytes(text)
+    for number in range(4):
+        (root / f"{number}").hardlink_to(root / "openclaw.json")
+    lost: list[str] = []
+
+    def call(
+        _self: IsolatedCalls,
+        _seconds: float,
+        function: Callable[[Path, Sequence[str], SecretCopies], files.Cleaned],
+        folder: Path,
+        some: Sequence[str],
+        copies: SecretCopies,
+    ) -> files.Cleaned:
+        cleaned = function(folder, some, copies)
+        if not lost:
+            lost.extend(some)
+            raise LostCallError("its process ended with -9")
+        return cleaned
+
+    monkeypatch.setattr(IsolatedCalls, "call", call)
+    # When the folder is cleaned.
+    log = clean(root, IsolatedCalls(), "openclaw.json")
+    # Then there was room for one more.
+    assert "in 1 files of guest 7" in log
+    assert log.count("(it cost a process)") == 1
+    assert log.count("(a clean one would take too much of the disk)") == 2
+
+
+@pytest.mark.parametrize("kind", ["plain", "gzip", "zstd", "zip"])
+def test_a_file_is_not_looked_at_once_more_for_each_of_its_names(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # Given a file with many names and no copy in it, one of them for somebody else.
+    make: dict[str, Callable[[Path], object]] = {
+        "plain": lambda path: path.write_bytes(b"nothing " * 20_000),
+        "gzip": lambda path: make_gzip(path, b"nothing " * 20_000),
+        "zstd": lambda path: make_zstd(path, b"nothing " * 20_000),
+        "zip": lambda path: make_zip(path, b"nothing " * 20_000),
+    }
+    _ = make[kind](root / "0")
+    for number in range(1, 30):
+        (root / f"{number}").hardlink_to(root / "0")
+    before = look(root / "0")
+    read: list[int] = []
+    pread = os.pread
+
+    def count_bytes(file: int, size: int, offset: int) -> bytes:
+        data = pread(file, size, offset)
+        read.append(len(data))
+        return data
+
+    monkeypatch.setattr(os, "pread", count_bytes)
+    # When the folder is cleaned but for that one.
+    log = clean(root, calls, "0")
+    # Then its bytes were read once, beside the few that say what each name is.
+    assert sum(read) < 2 * len(before[0]) + 30 * 100
+    assert look(root / "0") == before
+    assert log == ""
+
+
+def test_the_time_for_a_file_with_many_names_is_that_of_one(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a file of eight megabytes with fifty names.
+    _ = (root / "0").write_bytes(b"." * 8_000_000)
+    for number in range(1, 50):
+        (root / f"{number}").hardlink_to(root / "0")
+    asked: list[float] = []
+
+    def call(
+        _self: IsolatedCalls,
+        seconds: float,
+        function: Callable[[Path, Sequence[str], SecretCopies], files.Cleaned],
+        folder: Path,
+        some: Sequence[str],
+        copies: SecretCopies,
+    ) -> files.Cleaned:
+        asked.append(seconds)
+        return function(folder, some, copies)
+
+    monkeypatch.setattr(IsolatedCalls, "call", call)
+    clock = iter([0.0, 3_600 + 3.9, 3_600 + 4.1])
+    monkeypatch.setattr(files, "monotonic", lambda: next(clock))
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then one call was enough, with the time that its bytes take once, and so has the whole of it.
+    assert asked == pytest.approx([660 + 4], abs=0.1)
+    assert "the time is up" not in log
 
 
 def test_a_file_that_is_gone_is_no_failure(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
