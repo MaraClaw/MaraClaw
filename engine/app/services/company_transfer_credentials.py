@@ -1,13 +1,13 @@
 import os
 import sqlite3
 from collections import Counter
-from collections.abc import Generator
+from collections.abc import Generator, Iterable, Sequence
 from itertools import chain
 from json import dumps
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final, final
 
-from app.core.json_types import json_loads_object, json_object_from
+from app.core.json_types import JsonObject, json_loads_object, json_object_from
 from app.core.logging import logger
 from app.services.gogcli_runtime import gogcli_secret_file
 from app.services.guest_database_copies import (
@@ -33,21 +33,30 @@ from app.services.guest_database_rebuild import (
     seconds_for,
     stored_bytes,
 )
-from app.services.guest_folders import OWN_FILES, put_back_guest_folders, remove_guest_folder
+from app.services.guest_folders import OWN_FILES, put_back_guest_folders, regain_file, remove_guest_folder
 from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.guest_secret_copies import NO_SECRETS, LoginRules, SecretCopies, login_rules
 from app.services.guest_secret_files import clean_folder
-from app.services.guest_secret_sources import config_secrets, login_secrets
+from app.services.guest_secret_sources import file_secrets, login_secrets
 from app.services.isolated_calls import IsolatedCalls, LostCallError
-from app.services.openclaw_convergence import CONVERGENCE_COPIES
-from app.services.storage_runtime.channel_files import guest_file_blocked, write_guest_file
+from app.services.openclaw_convergence import CONVERGENCE_COPIES_OF_DATABASES
+from app.services.storage_runtime.channel_files import guest_file_blocked, read_guest_file, write_guest_file
 from app.services.storage_runtime.guest_sqlite import open_guest_database
+from app.services.workspace_mirror_local import unsettled
 
 _DATABASES: Final = ("agents/main/agent/openclaw-agent.sqlite", "state/openclaw.sqlite")
+# Where another version of OpenClaw kept its logins, and the configs that a newer one has replaced.
+_OLD_LOGINS: Final = (
+    "agents/main/agent/auth-profiles.json",
+    "credentials/oauth.json",
+    "agents/main/agent/auth-profiles.json.*",
+    "credentials/oauth.json.*",
+    "openclaw.json.*",
+)
 _FOLDERS_OF_THE_USER: Final = ("credentials", "gogcli/data")  # with logins that only a paid transfer leaves
 _UNFINISHED: Final = ".maraclaw-credential-scrub"
 _STAGED: Final = ".mirror-*"  # see `open_guest_stage`
-_LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row; parsed, it takes several times that
+_LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row or a file; parsed, it takes several times that
 # How many times `seconds_for` a call for one database may take. Each of its steps ends by itself after one or two of
 # them, so only a call that is stuck in one is killed.
 _READING: Final = 2
@@ -74,10 +83,13 @@ def remove_artifact(root: Path, relative: str) -> None:
         path.unlink(missing_ok=True)
 
 
+def _matching(root: Path, *patterns: str) -> list[str]:
+    return [path.relative_to(root).as_posix() for pattern in patterns for path in root.glob(pattern)]
+
+
 def _remove_all(root: Path, *patterns: str) -> None:
-    for pattern in patterns:
-        for path in list(root.glob(pattern)):
-            remove_artifact(root, path.relative_to(root).as_posix())
+    for relative in _matching(root, *patterns):
+        remove_artifact(root, relative)
 
 
 def _logins_in(db: sqlite3.Connection, rules: LoginRules) -> Generator[str]:
@@ -108,6 +120,27 @@ def _login_secrets(agent_dir: Path, relative: str, rules: LoginRules) -> SecretC
     except UNREADABLE as error:
         raise_what_may_pass(error)
         return NO_SECRETS
+
+
+def _in_files(agent_dir: Path, names: Iterable[str], *, free: bool, source_tool_names: Iterable[str]) -> Generator[str]:
+    """What may be a secret in those of the files that can be read."""
+    for name in names:
+        try:
+            regain_file(agent_dir, PurePosixPath(name))
+            text = read_guest_file(agent_dir, name, _LONGEST_LOGIN)
+        except OSError as error:
+            if not unsettled(error):
+                raise
+        except ValueError:  # it is too long to be one
+            continue
+        else:
+            yield from file_secrets(name, text, free=free, source_tool_names=source_tool_names)
+
+
+def _file_secrets(
+    agent_dir: Path, names: Sequence[str], *, free: bool, source_tool_names: Iterable[str]
+) -> SecretCopies:
+    return SecretCopies(of_guest=_in_files(agent_dir, names, free=free, source_tool_names=source_tool_names))
 
 
 def _delete_logins(db: sqlite3.Connection, rules: LoginRules) -> list[str]:
@@ -262,36 +295,89 @@ class _Databases:
         _remove_all(self._agent_dir, f"{Path(relative).parent}/{_STAGED}")
 
 
+def _once_each(agent_dir: Path, *patterns: str) -> tuple[list[str], int]:
+    """Each file that ``patterns`` name, but once however many names the guest gave it, and what they take."""
+    found: dict[tuple[int, int, bool], tuple[str, int]] = {}
+    for name in _matching(agent_dir, *patterns):
+        info = (agent_dir / name).lstat()
+        size = min(info.st_size, info.st_blocks * 512, _LONGEST_LOGIN)
+        # What is looked for in it depends on its name: see `file_secrets`.
+        found.setdefault((info.st_dev, info.st_ino, name.startswith("openclaw.json")), (name, size))
+    return [name for name, _ in found.values()], sum(size for _, size in found.values())
+
+
+def _secrets_of_files(
+    agent_dir: Path, calls: IsolatedCalls, *, free: bool, source_tool_names: frozenset[str]
+) -> SecretCopies:
+    """What ``openclaw.json`` tells, and then `_OLD_LOGINS`.
+
+    Nothing when that costs two processes: whatever names a secret in one of them goes all the same.
+    """
+    found: list[SecretCopies] = []
+    for whose, patterns in (("openclaw.json", ["openclaw.json"]), ("the old logins", _OLD_LOGINS)):
+        names, size = _once_each(agent_dir, *patterns)
+        for _ in range(2 if names else 0):
+            try:
+                secrets = calls.call(
+                    _READING * seconds_for(size),
+                    _file_secrets,
+                    agent_dir,
+                    names,
+                    free=free,
+                    source_tool_names=source_tool_names,
+                )
+            except LostCallError as error:
+                logger.warning(
+                    "[CompanyTransfer] lost the process for {} of guest {}: {}", whose, agent_dir.name, error
+                )
+            else:
+                found.append(secrets)
+                break
+    return SecretCopies(of_guest=chain.from_iterable(found))
+
+
 def _clean_copies(
-    agent_dir: Path, rules: LoginRules, copies: SecretCopies, of_config: SecretCopies, *, free: bool, again: bool
+    agent_dir: Path,
+    config: JsonObject,
+    copies: SecretCopies,
+    calls: IsolatedCalls,
+    *,
+    free: bool,
+    source_tool_names: frozenset[str],
+    again: bool,
 ) -> None:
     """Clean everything but what `scrub_credentials` replaces or removes whole.
 
     What is not in the databases comes first. The next attempt finds the same secrets as long as they have their logins.
     """
     agent_database, state_database = _DATABASES
-    with IsolatedCalls() as calls:
-        databases = _Databases(agent_dir, calls)
-        of_state, of_agent = (databases.secrets(name, rules) for name in (state_database, agent_database))
-        known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_config))
-        goes = _FOLDERS_OF_THE_USER if free else ()
-        clean_folder(agent_dir, known, calls, whose=f"guest {agent_dir.name}", but={*OWN_FILES, *goes})
-        if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_config}):
-            # The next attempt would not know these once the agent's database has lost its logins, so their copies in
-            # the other one go first. Nor would it know what only that one tells, once it is removed.
-            databases.clean(state_database, {}, only_there, vacuum=False, keep=True)
-        databases.clean(agent_database, rules, known, vacuum=again)
-        databases.clean(state_database, rules, known, vacuum=True)
+    rules = login_rules(config, free=free, source_tool_names=source_tool_names)
+    databases = _Databases(agent_dir, calls)
+    of_state, of_agent = (databases.secrets(name, rules) for name in (state_database, agent_database))
+    of_files = _secrets_of_files(agent_dir, calls, free=free, source_tool_names=source_tool_names)
+    known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_files))
+    goes = (*_matching(agent_dir, *_OLD_LOGINS), *(_FOLDERS_OF_THE_USER if free else ()))
+    clean_folder(agent_dir, known, calls, whose=f"guest {agent_dir.name}", but={*OWN_FILES, *goes})
+    if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_files}):
+        # The next attempt would not know these once the agent's database has lost its logins, so their copies in the
+        # other one go first. Nor would it know what only that one tells, once it is removed.
+        databases.clean(state_database, {}, only_there, vacuum=False, keep=True)
+    databases.clean(agent_database, rules, known, vacuum=again)
+    databases.clean(state_database, rules, known, vacuum=True)
 
 
 def scrub_credentials(
-    agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies = NO_SECRETS
+    agent_dir: Path,
+    *,
+    free: bool,
+    source_tool_names: frozenset[str],
+    source_secrets: SecretCopies = NO_SECRETS,
 ) -> None:
     """Take the logins of the company that an agent leaves out of its files, and with ``free`` the user's own as well.
 
     ``source_secrets`` are the company's keys. A copy of one in the agent's folder is replaced, and so is one of a
-    secret that ``openclaw.json`` or a login in these databases tells. The files in which an older OpenClaw kept its
-    logins are removed without being read.
+    secret that ``openclaw.json``, a login in OpenClaw's databases or a file with the logins of an older OpenClaw tells.
+    An attempt that fails can be made again from the start: what tells a secret goes only after the copies of it.
     """
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")
@@ -307,38 +393,31 @@ def scrub_credentials(
             remove_artifact(agent_dir, relative)
     # The keys in it cannot be told from the rest, so all of it goes with what else was moved aside.
     set_unreadable_config_aside(agent_dir / "openclaw.json")
-    for relative in (
-        ".maraclaw-gateway-key",
-        ".openclaw-hooks-token",
-        ".openclaw-gateway-token",
-        "agents/main/agent/auth-profiles.json",
-        "credentials/oauth.json",
-    ):
+    for relative in (".maraclaw-gateway-key", ".openclaw-hooks-token", ".openclaw-gateway-token"):
         remove_artifact(agent_dir, relative)
     _remove_all(
         agent_dir,
-        "openclaw.json.*",
         ".maraclaw-displaced-*",
-        "agents/main/agent/auth-profiles.json.*",
-        "credentials/oauth.json.*",
         # The staged copy of a file above or of a database, left by an engine that stopped before it replaced one.
         *(f"{folder}/{_STAGED}" for folder in (".", "agents/main/agent", "credentials", "state")),
         "state/openclaw.sqlite.pre-startup-migration-*.bak",
         # The copies OpenClaw makes before it converges a new build still hold the profile rows the live databases
         # lose below.
-        *CONVERGENCE_COPIES,
+        *CONVERGENCE_COPIES_OF_DATABASES,
     )
     config_path = agent_dir / "openclaw.json"
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-    _clean_copies(
-        agent_dir,
-        login_rules(previous, free=free, source_tool_names=source_tool_names),
-        source_secrets,
-        SecretCopies(of_guest=config_secrets(previous, free=free, source_tool_names=source_tool_names)),
-        free=free,
-        again=again,
-    )
-    # Last: until here the next attempt finds the same secrets in it.
+    with IsolatedCalls() as calls:
+        _clean_copies(
+            agent_dir,
+            previous,
+            source_secrets,
+            calls,
+            free=free,
+            source_tool_names=source_tool_names,
+            again=again,
+        )
+    # Last: until here the next attempt finds the same secrets in these.
     if free:
         for relative in ("openclaw.json", *_FOLDERS_OF_THE_USER):
             remove_artifact(agent_dir, relative)
@@ -355,4 +434,5 @@ def scrub_credentials(
             previous["mcp"] = {**mcp, "servers": servers}
         # In one step: on a full disk, a write into the file itself would leave the user with the start of it.
         _ = write_guest_file(agent_dir, "openclaw.json", dumps(previous).encode())
+    _remove_all(agent_dir, *_OLD_LOGINS)
     remove_artifact(agent_dir, _UNFINISHED)

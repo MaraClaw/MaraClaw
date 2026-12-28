@@ -273,7 +273,8 @@ def _moved(ways: _Ways, target: PurePosixPath, path: PurePosixPath) -> None:
             ways[other] = way._replace(folder=path.joinpath(*way.folder.parts[len(above) :]))
 
 
-def _regain_file(agent_dir: Path, path: PurePosixPath) -> None:
+def regain_file(agent_dir: Path, path: PurePosixPath) -> None:
+    """Give the engine its rights on a file of the guest back; no folder and no link gets any."""
     with ExitStack() as stack:
         parent = _enter_parent(stack, agent_dir, path, create=False)
         info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
@@ -389,7 +390,7 @@ def put_back_guest_folders(
         left.add(path)
     for path in map(PurePosixPath, OWN_FILES):
         with suppress(OSError):  # not there, or in a folder that stays as it is
-            _regain_file(agent_dir, path)
+            regain_file(agent_dir, path)
     if raises and fault is not None:
         raise fault
     return links
