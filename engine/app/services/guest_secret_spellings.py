@@ -216,6 +216,22 @@ def _own_letters(text: bytes) -> tuple[bytes | None, int]:
     return own, sum(map(int.__and__, own, text.translate(_IS_LETTER), strict=True)) if own is not None else 0
 
 
+def looks_like_a_key(text: str) -> bool:
+    """Whether ``text`` is a key though nothing says so: long, and random in more than a few letters between words."""
+    written = text.encode(errors="replace")  # out of JSON it can have half a letter in it
+    parts = (part[0] for part in _PARTS.finditer(_without_escapes(written)))
+    return (
+        sum(len(part) for part in parts if not _is_a_name(part)) >= SHORTEST_PIECE
+        and _own_letters(written)[1] >= SHORTEST_PIECE
+    )
+
+
+def _is_a_name(part: bytes) -> bool:
+    """Whether ``part`` is made of words, maybe with a number and a few letters between them: ``S3StorageBackend``."""
+    has_capitals_inside = not (part.islower() or part.isupper())
+    return _IS_OF_WORDS(part) is not None or (has_capitals_inside and len(part) >= 3 * sum(1 for _ in _WORDS(part)))
+
+
 def _own_characters(text: bytes) -> bytes | None:
     """A 1 for each character of ``text`` that is not the same in others, or None when it can be made of words.
 
