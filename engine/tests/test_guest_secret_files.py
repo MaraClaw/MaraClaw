@@ -13,6 +13,8 @@ import stat
 import struct
 import tarfile
 import tempfile
+import warnings
+import zipapp
 import zlib
 from asyncio import create_subprocess_exec
 from asyncio.subprocess import PIPE
@@ -23,7 +25,7 @@ from contextlib import closing
 from itertools import count
 from pathlib import Path
 from typing import Final
-from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_ZSTANDARD, ZipFile, ZipInfo
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_ZSTANDARD, ZipFile, ZipInfo
 
 import pytest
 from pydantic import TypeAdapter
@@ -495,6 +497,57 @@ def make_document(path: Path, text: str) -> None:
     _ = path.write_bytes(path.read_bytes().replace(placeholder.encode(), NAME.encode()))
 
 
+def test_a_document_is_the_same_but_for_the_copies(root: Path, calls: IsolatedCalls) -> None:
+    # Given a document with a key in most of its members.
+    path = root / "report.docx"
+    make_document(path, TEXT)
+    make_document(expected := root.parent / "expected.docx", CLEAN)
+    assert path.read_bytes().count(NAME.encode()) == 2
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it has the same members in the same order, with all that stands beside each, and the bytes of their names.
+    assert members(path) == members(expected)
+    assert path.read_bytes().count(NAME.encode()) == 2
+    assert path.read_bytes()[30:38] == b"mimetype"
+    with ZipFile(path) as archive:
+        assert archive.comment == "một lời".encode()
+        assert archive.testzip() is None
+    assert "in 1 files" in log
+
+
+def test_a_copy_beside_the_members_of_an_archive_is_replaced(root: Path, calls: IsolatedCalls) -> None:
+    # Given an archive with a key in its comment, in that of a member, and in the name of one.
+    path = root / "keys.zip"
+    with ZipFile(path, "w") as archive:
+        archive.comment = f"key={KEY}".encode()
+        member = ZipInfo(f"{KEY}.txt")
+        member.comment = f"key={KEY}".encode()
+        archive.writestr(member, b"nothing")
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then each has the letters of the hidden key.
+    with ZipFile(path) as archive:
+        assert archive.comment == f"key={hidden(KEY)}".encode()
+        assert [(info.filename, info.comment) for info in archive.infolist()] == [
+            (f"{hidden(KEY)}.txt", f"key={hidden(KEY)}".encode())
+        ]
+    assert shown_in(root) == []
+
+
+def test_two_members_with_one_name_are_both_kept(root: Path, calls: IsolatedCalls) -> None:
+    # Given an archive to which a file was added twice.
+    path = root / "twice.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr(ZipInfo("a.txt"), TEXT)
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr(ZipInfo("a.txt"), f"{TEXT}again")
+    # When the folder is cleaned, then nobody is warned: a warning would have the name in it.
+    with warnings.catch_warnings(action="error"):
+        _ = clean(root, calls)
+    # And both are there.
+    assert [row[-1] for row in members(path)] == [CLEAN.encode(), f"{CLEAN}again".encode()]
+
+
 def _in_the_name_of_a_gzip_file(path: Path) -> None:
     with path.open("wb") as file, gzip.GzipFile(f"{KEY}.txt", "wb", fileobj=file) as packed:
         _ = packed.write(b"nothing")
@@ -504,11 +557,19 @@ def _in_a_frame_that_is_skipped(path: Path) -> None:
     _ = path.write_bytes(zstd.compress(b"nothing") + struct.pack("<II", 0x184D2A50, len(TEXT)) + TEXT.encode())
 
 
+def _in_a_member_that_was_removed(path: Path) -> None:
+    with ZipFile(path, "w") as archive:
+        archive.writestr(ZipInfo("first.txt"), b"nothing")
+        archive.writestr(ZipInfo("removed.txt"), TEXT)
+        del archive.infolist()[1]
+
+
 @pytest.mark.parametrize(
     ("make", "read"),
     [
         (_in_the_name_of_a_gzip_file, lambda path: gzip.decompress(path.read_bytes())),
         (_in_a_frame_that_is_skipped, lambda path: zstd.decompress(path.read_bytes())),
+        (_in_a_member_that_was_removed, lambda path: ZipFile(path).read("first.txt")),
     ],
 )
 def test_a_copy_that_nobody_unpacks_is_gone_from_an_archive(
@@ -542,6 +603,22 @@ def test_equal_archives_are_equal_afterwards(root: Path, calls: IsolatedCalls) -
         assert (root / f"first.{kind}").stat().st_ino != (root / f"second.{kind}").stat().st_ino
 
 
+def _with_password(path: Path) -> None:
+    make_zip(path, kind=0)
+    data = bytearray(path.read_bytes())
+    for start, flags in ((b"PK\3\4", 6), (b"PK\1\2", 8)):
+        data[data.rfind(start) + flags] |= 1
+    _ = path.write_bytes(data)
+
+
+def _in_an_unknown_way(path: Path) -> None:
+    make_zip(path)
+    data = bytearray(path.read_bytes())
+    for start, method in ((b"PK\3\4", 8), (b"PK\1\2", 10)):
+        data[data.rfind(start) + method] = 9
+    _ = path.write_bytes(data)
+
+
 def _damaged(make: Callable[[Path], None]) -> Callable[[Path], None]:
     def damaged(path: Path) -> None:
         make(path)
@@ -571,8 +648,14 @@ def _long(make: Callable[[Path, bytes], None]) -> Callable[[Path], None]:
         (_cut(make_gzip), "it is damaged"),
         (_damaged(make_zstd), "it is damaged"),
         (_cut(make_zstd), "it is damaged"),
+        (_damaged(make_zip), "it is damaged"),
+        (_cut(make_zip), "it is damaged"),
+        (_with_password, "it has a password"),
+        (_in_an_unknown_way, "it is packed in a way that the engine does not know"),
+        (lambda path: make_zip(path, kind=ZIP_LZMA), "it is packed in a way that the engine does not know"),
         (_long(make_gzip), "its text is too long"),
         (_long(make_zstd), "its text is too long"),
+        (_long(make_zip), "its text is too long"),
     ],
 )
 def test_an_archive_that_cannot_be_read_to_its_end_stays_as_it_is(
@@ -589,6 +672,22 @@ def test_an_archive_that_cannot_be_read_to_its_end_stays_as_it_is(
     assert look(root / "archive") == before
     assert f"'archive' ({reason})" in log
     assert is_clean(root / ".env", "plain")
+
+
+def test_an_archive_with_too_many_members_stays_as_it_is(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an archive whose list of members takes more memory than there is for one.
+    monkeypatch.setattr(files, "_LONGEST_LIST", 100_000)
+    with ZipFile(root / "many.zip", "w") as archive:
+        for number in range(2_000):
+            archive.writestr(ZipInfo(f"{number}.txt"), KEY)
+    before = look(root / "many.zip")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is the same, and the log says why.
+    assert look(root / "many.zip") == before
+    assert "'many.zip' (it has too many members)" in log
 
 
 type _Members = Sequence[tuple[str, bytes | str]]
@@ -616,6 +715,18 @@ def zip_of(members: Mapping[str, bytes]) -> bytes:
         return file.getvalue()
 
 
+def _only_member(data: bytes) -> bytes:
+    with ZipFile(io.BytesIO(data)) as archive:
+        assert archive.testzip() is None
+        return archive.read("only")
+
+
+PACKED: Final[Mapping[str, tuple[Callable[[bytes], bytes], Callable[[bytes], bytes]]]] = {
+    "as it is": (bytes, bytes),
+    "gzip": (gzip.compress, gzip.decompress),
+    "zstd": (zstd.compress, zstd.decompress),
+    "zip": (lambda data: zip_of({"only": data}), _only_member),
+}
 IN_A_NAME: Final = make_key("deepseek", 7)
 IN_ONE_FIELD: Final = make_key("mistral")  # as long as the place for the name of an owner
 FORMS: Final = {"ustar": tarfile.USTAR_FORMAT, "gnu": tarfile.GNU_FORMAT, "pax": tarfile.PAX_FORMAT}
@@ -630,6 +741,39 @@ def _with_names(key: str, text: str) -> _Members:
         (f"{key}/{'x' * 99}", b"in the name of a folder"),
         ("notes/last.txt", b"." * 507 + text.encode()),
     ]
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("packed", PACKED)
+def test_a_packed_folder_can_be_unpacked_when_a_key_was_in_a_name(
+    root: Path, calls: IsolatedCalls, packed: str, form: str
+) -> None:
+    # Given a tar archive with a key in the name of a file, of a folder and behind a link, and in the texts.
+    pack, unpack = PACKED[packed]
+    path = root / "backup"
+    _ = path.write_bytes(pack(tar_of(_with_names(IN_A_NAME, TEXT), FORMS[form])))
+    # When the folder is cleaned.
+    log = clean(root, calls, copies=SecretCopies([KEY, SHORT, IN_A_NAME]))
+    # Then it is the one that `tarfile` writes of the same files without the copies, with a right sum in every header.
+    assert unpack(path.read_bytes()) == tar_of(_with_names(hidden(IN_A_NAME), CLEAN), FORMS[form])
+    assert "in 1 files" in log
+    assert "WARNING" not in log
+
+
+@pytest.mark.parametrize("packed", PACKED)
+def test_a_tar_archive_in_a_tar_archive_can_be_unpacked(root: Path, calls: IsolatedCalls, packed: str) -> None:
+    # Given a tar archive in another one, with a key in a name there.
+    pack, unpack = PACKED[packed]
+    path = root / "backup"
+
+    def both(key: str, text: str) -> bytes:
+        return tar_of([("inner.tar", tar_of(_with_names(key, text))), ("last.txt", text.encode())])
+
+    _ = path.write_bytes(pack(both(IN_A_NAME, TEXT)))
+    # When the folder is cleaned.
+    _ = clean(root, calls, copies=SecretCopies([KEY, SHORT, IN_A_NAME]))
+    # Then both are as if the key had never been there.
+    assert unpack(path.read_bytes()) == both(hidden(IN_A_NAME), CLEAN)
 
 
 @pytest.mark.parametrize("letters", [8, 11, 16, 20])
@@ -776,6 +920,70 @@ def test_a_file_whose_parts_a_database_checks_stays_as_it_is(
 
 
 @pytest.mark.parametrize(
+    "inner",
+    [
+        zip_of({"a.txt": TEXT.encode()}),
+        gzip.compress(TEXT.encode(), 0),
+        zstd.compress(KEY.encode() + b"\n"),
+        b"#!/usr/bin/env python3\n" + zip_of({"__main__.py": TEXT.encode()}),
+        b"MZ" + bytes(range(256)) * 5_000 + zip_of({"empty": b"", "setup.ini": TEXT.encode()}) + b"a certificate",
+    ],
+    ids=["zip", "gzip", "zstd", "a program", "an installer"],
+)
+@pytest.mark.parametrize("packed", PACKED)
+def test_an_archive_in_an_archive_is_not_damaged(root: Path, calls: IsolatedCalls, inner: bytes, packed: str) -> None:
+    # Given an archive with another one in it, in whose bytes a key can be seen, and one in which there is no key.
+    pack, unpack = PACKED[packed]
+    _ = (root / "dirty").write_bytes(pack(tar_of([("inner", inner), ("notes.txt", TEXT.encode())])))
+    honest = zip_of({"a.txt": b"nothing"})
+    _ = (root / "honest").write_bytes(pack(tar_of([("inner", honest), ("notes.txt", TEXT.encode())])))
+    before = look(root / "dirty")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the first stays, since the sum in the inner one would be wrong, and the other is clean.
+    assert look(root / "dirty") == before
+    assert "'dirty' (there is a copy in a packed file that has a sum of its text)" in log
+    assert unpack((root / "honest").read_bytes()) == tar_of([("inner", honest), ("notes.txt", CLEAN.encode())])
+
+
+@pytest.mark.parametrize("packed", PACKED)
+def test_a_zip_archive_in_the_middle_of_a_file_is_not_damaged(root: Path, calls: IsolatedCalls, packed: str) -> None:
+    # Given a letter with an archive in it, too far from its end to be one itself, and one with a key only before that.
+    pack, unpack = PACKED[packed]
+    end = b"\n" + b"Yours sincerely\n" * 5_000
+    _ = (root / "inside").write_bytes(pack(b"Dear Bob\n" + zip_of({"a.txt": TEXT.encode()}) + end))
+    honest = zip_of({"a.txt": b"nothing"}) + end
+    _ = (root / "before").write_bytes(pack(TEXT.encode() + honest))
+    before = look(root / "inside")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the first stays, since the sum in the archive would be wrong, and the other is clean.
+    assert look(root / "inside") == before
+    assert "'inside' (there is a copy in a packed file that has a sum of its text)" in log
+    assert unpack((root / "before").read_bytes()) == CLEAN.encode() + honest
+
+
+def test_the_start_of_a_zip_archive_is_found_over_the_border_of_two_windows(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given programs that are read in small windows, whose archive starts at every distance from the end of one. Such a
+    # start has 30 letters, so that every third of them is enough.
+    monkeypatch.setattr(files, "_PIECE", 700)
+    monkeypatch.setattr(guest_secret_spellings, "_AT_ONCE", 1024)
+    monkeypatch.setattr(guest_secret_spellings, "_READ_AGAIN", 512)
+    monkeypatch.setattr(guest_secret_spellings, "_LONGEST_COPY", 1024)
+    inner = zip_of({"a.txt": b"." * 3_000 + TEXT.encode()})
+    for size in range(1, 3_000, 9):
+        _ = (root / f"{size}.gz").write_bytes(gzip.compress(b"#" * size + inner))
+    before = {path: look(path) for path in root.iterdir()}
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then all of them stay.
+    assert {path: look(path) for path in root.iterdir()} == before
+    assert f"{len(before)} files of guest 7 may have a copy" in log
+
+
+@pytest.mark.parametrize(
     "start",
     [
         b"GIF8\0PK\3\4" + bytes(40) + b"PK\3\4 is a zip archive\n",
@@ -793,6 +1001,67 @@ def test_the_word_for_a_kind_of_files_makes_none(root: Path, calls: IsolatedCall
     _ = clean(root, calls)
     # Then the key is gone.
     assert (root / "words").read_bytes() == start + CLEAN.encode()
+
+
+_ANY_SUM: Final = bytes.fromhex("8a1f03c4")  # which no test here has to be right
+
+
+def _record_of_leveldb(data: bytes) -> bytes:
+    return _ANY_SUM + struct.pack("<HB", len(data), 1) + data
+
+
+def _log_of_leveldb(text: bytes) -> bytes:
+    """The last changes in the storage of a browser: two values of a site."""
+    values = b"".join(
+        b"\1" + bytes([len(name)]) + name + bytes([len(value)]) + value
+        for name, value in (
+            (b"_https://crm.example.com\0\1first", b"\1one"),
+            (b"_https://crm.example.com\0\1second", b"\1" + text),
+        )
+    )
+    return _record_of_leveldb(struct.pack("<QI", 7, 2) + values)
+
+
+def _list_of_leveldb(text: bytes) -> bytes:
+    """Which files there are, with the first name and the last name in each."""
+    order = b"\1\x1aleveldb.BytewiseComparator"
+    return _record_of_leveldb(order + b"\2\3\3\4\4\7") + _record_of_leveldb(b"\7\0\5" + b"\x40" + text)
+
+
+def _table_of_leveldb(text: bytes) -> bytes:
+    """The older values: a block with some, and where to find the others."""
+    return b"\0\x20" + text + b"\0" + _ANY_SUM + b"\x80\x20\x08" + bytes(37) + bytes.fromhex("57fb808b247547db")
+
+
+def _table_of_rocksdb(text: bytes) -> bytes:
+    """A program with more to store has the same files, in which another number stands at the end."""
+    return _table_of_leveldb(text)[:-8] + bytes.fromhex("f7cff485b741e288")
+
+
+def _log_of_rocksdb(text: bytes) -> bytes:
+    """With the number of a family of names before the first of them."""
+    return _record_of_leveldb(struct.pack("<QI", 7, 1) + b"\5\1\4name" + bytes([len(text)]) + text)
+
+
+@pytest.mark.parametrize(
+    "make", [_log_of_leveldb, _list_of_leveldb, _table_of_leveldb, _log_of_rocksdb, _table_of_rocksdb]
+)
+@pytest.mark.parametrize("packed", PACKED)
+@pytest.mark.parametrize("wrap", [bytes, lambda data: tar_of([("a.txt", b"first"), ("inner", data)])], ids=["", "tar"])
+def test_the_storage_of_a_browser_is_not_damaged(
+    root: Path, calls: IsolatedCalls, make: Callable[[bytes], bytes], packed: str, wrap: Callable[[bytes], bytes]
+) -> None:
+    # Given a file of LevelDB with a key in it. A browser that finds a wrong sum there drops all that it has stored.
+    pack, _ = PACKED[packed]
+    _ = (root / "000003").write_bytes(pack(wrap(make(KEY.encode()))))
+    _ = (root / "000004").write_bytes(pack(wrap(make(b"nothing"))))
+    before = [look(root / name) for name in ("000003", "000004")]
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is the same, and the log names it, but not the one without a key.
+    assert [look(root / name) for name in ("000003", "000004")] == before
+    assert "1 files of guest 7 may have a copy" in log
+    assert "'000003' (there is a copy in the pages of a database)" in log
 
 
 def _with_a_tar_at_a_multiple_of_its_blocks(start: bytes = b"") -> bytes:
@@ -879,6 +1148,75 @@ def test_a_packed_file_that_the_engine_cannot_unpack_stays_as_it_is(
     # Then it can still be unpacked, and the log names it.
     assert look(root / "packed") == before
     assert "'packed' (there is a copy in a packed file that has a sum of its text)" in log
+
+
+@pytest.mark.parametrize("text", [TEXT, "nothing"])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda text: zip_of({"first.txt": text.encode()}) + zip_of({"second.txt": text.encode()}),
+        lambda text: zip_of({"first.txt": text.encode()}) + zip_of({}),
+        lambda text: zip_of({"first.txt": text.encode()}) + b"behind it",
+        lambda text: zip_of({"first.txt": text.encode()}) + gzip.compress(text.encode()),
+    ],
+    ids=["another zip", "an empty zip", "a text", "a gzip file"],
+)
+def test_a_zip_archive_with_something_beside_it_stays_as_it_is(
+    root: Path, calls: IsolatedCalls, make: Callable[[str], bytes], text: str
+) -> None:
+    # Given an archive with something in the same file that is in no list of its members, and that it would lose.
+    path = root / "both.zip"
+    _ = path.write_bytes(make(text))
+    make_zip(root / "one.zip")
+    before = look(path)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is the same, and the log says that a part of it was not looked at.
+    assert look(path) == before
+    assert "'both.zip' (something is in it that is none of its members)" in log
+    assert is_clean(root / "one.zip", "zip")
+
+
+def _a_program(path: Path, text: str) -> None:
+    """What ``python -m zipapp`` makes: a line for the system, and the archive behind it."""
+    _program(path, text, compressed=False)
+
+
+def _a_compressed_program(path: Path, text: str) -> None:
+    _program(path, text, compressed=True)
+
+
+def _program(path: Path, text: str, *, compressed: bool) -> None:
+    source = path.parent.parent / "source"
+    source.mkdir()
+    _ = (source / "__main__.py").write_text(f"SETTINGS = '''{text}'''\n", encoding="utf-8")
+    zipapp.create_archive(source, path, "/usr/bin/env python3", compressed=compressed)
+
+
+def _an_installer(path: Path, text: str) -> None:
+    """The numbers in the archive say where a member would be without the program in front of it."""
+    _ = path.write_bytes(b"MZ" + bytes(range(256)) * 300 + zip_of({"setup.ini": text.encode()}))
+
+
+@pytest.mark.parametrize("text", [TEXT, "nothing"])
+@pytest.mark.parametrize("make", [_a_program, _a_compressed_program, _an_installer])
+def test_a_zip_archive_behind_something_else_stays_as_it_is(
+    root: Path, calls: IsolatedCalls, make: Callable[[Path, str], None], text: str
+) -> None:
+    # Given an archive behind a program that unpacks it, and that a new archive would not have.
+    path = root / "tool"
+    make(path, text)
+    make_zip(root / "one.zip")
+    before = look(path)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is the same and can be unpacked, and the log names it, also without a copy, since nobody looked for one.
+    assert look(path) == before
+    with ZipFile(path) as archive:
+        assert archive.testzip() is None
+    assert "1 files of guest 7 may have a copy" in log
+    assert "'tool' (something is in it that is none of its members)" in log
+    assert is_clean(root / "one.zip", "zip")
 
 
 def test_a_text_that_only_ends_like_a_zip_archive_is_clean(root: Path, calls: IsolatedCalls) -> None:
@@ -1039,7 +1377,7 @@ def test_an_error_of_the_process_itself_is_for_the_caller(root: Path, monkeypatc
         _ = clean(root, IsolatedCalls())
 
 
-@pytest.mark.parametrize("kind", ["gzip", "zstd"])
+@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip"])
 def test_a_full_disk_is_for_the_caller(
     root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -1341,7 +1679,7 @@ def _taken(root: Path) -> int:
 
 
 @pytest.mark.filterwarnings("error")
-@pytest.mark.parametrize("kind", ["gzip", "zstd", "plain"])
+@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip", "plain"])
 def test_the_names_of_a_file_do_not_fill_the_disk(
     root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -1404,6 +1742,22 @@ def test_what_a_lost_process_has_added_counts(root: Path, monkeypatch: pytest.Mo
     assert "in 1 files of guest 7" in log
     assert log.count("(it cost a process)") == 1
     assert log.count("(a clean one would take too much of the disk)") == 2
+
+
+def test_an_archive_with_a_hole_of_terabytes_needs_the_room_that_it_takes(root: Path, calls: IsolatedCalls) -> None:
+    # Given an archive whose list of members comes after a hole of eight terabytes.
+    path = root / "hole.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr(ZipInfo("notes.txt"), TEXT)
+        archive.start_dir = 1 << 43
+    assert path.stat().st_size > 1 << 43
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is clean, without the hole.
+    with ZipFile(path) as archive:
+        assert archive.read("notes.txt") == CLEAN.encode()
+    assert path.stat().st_size < 1024
+    assert "in 1 files" in log
 
 
 @pytest.mark.parametrize("kind", ["plain", "gzip", "zstd", "zip"])
@@ -1492,7 +1846,7 @@ def test_a_file_that_is_gone_is_no_failure(root: Path, monkeypatch: pytest.Monke
     assert cleaned == files.Cleaned((".env",), ())
 
 
-@pytest.mark.parametrize("kind", ["gzip", "zstd"])
+@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip", "docx"])
 def test_no_damage_stops_the_others(root: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     # Given many files, each with other bytes at random places or with its end cut off.
     _ = private_ledger(monkeypatch)

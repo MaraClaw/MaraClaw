@@ -2,7 +2,7 @@
 
 A key is not only in OpenClaw's databases and its config. A program of the guest writes it into a log, a user into a
 script, and a backup has all of them once more. So the engine looks at the bytes of every file, whatever its name says,
-and unpacks what is packed with gzip or zstd. An archive in an archive is not opened, but for a tar archive.
+and unpacks what is packed with gzip, zstd or zip. An archive in an archive is not opened, but for a tar archive.
 
 These are the files of the user. The letters of a copy are replaced by as many others (`SpelledSecrets`), so that
 everything else stays where it is, and a file without a copy is not touched. What cannot be cleaned without a loss, or
@@ -18,10 +18,12 @@ import re
 import stat
 import struct
 import tarfile
+import warnings
 import zlib
 from collections.abc import Buffer, Callable, Container, Generator, Iterable, Sequence
 from compression import zstd
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from io import BufferedReader, BufferedWriter, FileIO
@@ -30,6 +32,7 @@ from math import inf
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import BinaryIO, Final, Literal, Protocol, final, override
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_STORED, ZIP_ZSTANDARD, BadZipFile, ZipFile, ZipInfo, is_zipfile
 
 from app.core.logging import logger
 from app.services.guest_database_rebuild import (
@@ -58,6 +61,7 @@ _MOST_WAITING: Final = 100_000  # names of files whose other names are not found
 _MOST_NAMED: Final = 20  # in the log
 _PIECE: Final = 1024 * 1024
 _LONGEST_TEXT: Final = 1024**3  # in one archive, whose few bytes can stand for any number
+_LONGEST_LIST: Final = 16 * 1024 * 1024  # bytes that say what is in a zip archive; in memory they take 15 times that
 _STAGED: Final = ".mirror-*"  # see `open_guest_stage`
 _OF_THE_OWNER: Final = 0o600
 _OF_THE_OWNER_OF_A_FOLDER: Final = 0o700
@@ -66,6 +70,8 @@ _GZIP: Final = b"\x1f\x8b"
 # A frame with a text, or one of the sixteen kinds that a reader skips and that some programs write first.
 _ZSTD: Final = (b"\x28\xb5\x2f\xfd", *(bytes((kind, 0x2A, 0x4D, 0x18)) for kind in range(0x50, 0x60)))
 _ZIP: Final = b"PK\x03\x04"
+_ZIP_END: Final = b"PK\x05\x06"
+_ZIP_END_SIZE: Final = 22  # without the comment behind it
 # These are not unpacked. A short text can still be in one as it is, and so can one that has no shorter form.
 _OTHERS: Final = (
     b"\xfd7zXZ\0",
@@ -115,7 +121,11 @@ _TAR_AT: Final = 257
 _SUM: Final = slice(148, 156)
 # The name of the member, that behind a link, those of the owner and of the group, and the folders before the first.
 _NAMES_IN_A_HEADER: Final = (slice(0, 100), slice(157, 257), slice(265, 297), slice(297, 329), slice(345, 500))
+_NAME_IS_UTF_8: Final = 0x800  # a flag of a member in a zip archive
+# Not LZMA: an archive can have it take four GiB of memory, and nobody packs a document with it.
+_ZIP_METHODS: Final = frozenset({ZIP_STORED, ZIP_DEFLATED, ZIP_BZIP2, ZIP_ZSTANDARD})
 _OF_THE_DISK: Final = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO})
+_UNKNOWN_METHOD: Final = "it is packed in a way that the engine does not know"
 _NO_RIGHT: Final = "the engine has no right to it"
 _DAMAGED: Final = "it is damaged"
 _NO_ROOM: Final = "a clean one would take too much of the disk"
@@ -132,6 +142,8 @@ class _LeftError(Exception):
 _FAILURES: Final = (
     MemoryError,
     OSError,
+    RuntimeError,
+    BadZipFile,
     EOFError,
     OverflowError,
     ValueError,
@@ -145,6 +157,8 @@ _REASONS: Final = (
     (gzip.BadGzipFile, _DAMAGED),
     (OSError, "it cannot be read"),
     (MemoryError, "there is no memory for it"),
+    (NotImplementedError, _UNKNOWN_METHOD),
+    (RuntimeError, "it has a password"),
 )
 
 
@@ -183,12 +197,14 @@ def clean_files(
     call = _Call(root, copies.only_hidden(), shared, room)
     replaced: list[str] = []
     left: list[tuple[str, str]] = []
-    for name in names:
-        outcome = _outcome(partial(_clean, call, name))
-        if isinstance(outcome, str):
-            left.append((name, outcome))
-        elif outcome:
-            replaced.append(name)
+    # A warning has the name of a member in it, which the guest chose.
+    with warnings.catch_warnings(action="ignore"):
+        for name in names:
+            outcome = _outcome(partial(_clean, call, name))
+            if isinstance(outcome, str):
+                left.append((name, outcome))
+            elif outcome:
+                replaced.append(name)
     return Cleaned(tuple(replaced), tuple(left))
 
 
@@ -223,7 +239,7 @@ def _clean(call: _Call, name: str) -> _Outcome:
         identity = _identity(os.fstat(file))
         outcome = call.outcomes.get(identity)
         if outcome is None:
-            pack = _packer(start)
+            pack = _packer(file, start)
             work = (
                 partial(_clean_in_place, call, name, folder)
                 if pack is None
@@ -235,9 +251,17 @@ def _clean(call: _Call, name: str) -> _Outcome:
         return outcome
 
 
-def _packer(start: bytes) -> _Pack | None:
-    """What can unpack a file that starts so; None for one that is no archive, or a tar archive."""
-    return next((pack for starts, pack in _PACKS if start.startswith(starts)), None)
+def _packer(file: int, start: bytes) -> _Pack | None:
+    """What can unpack a file that starts so; None for one that is no archive, or a tar archive.
+
+    A zip archive has its list at the end, and can have anything in front of it, such as the program that unpacks it. So
+    a tar archive with one as its last member looks like that too.
+    """
+    pack = next((pack for starts, pack in _PACKS if start.startswith(starts)), None)
+    if pack is not None or _is_header(os.pread(file, _BLOCK, 0)):
+        return pack
+    with _Archive(FileIO(file, closefd=False)) as archive:
+        return _pack_zip if is_zipfile(archive) else None
 
 
 def _identity(info: os.stat_result) -> _FileId:
@@ -460,12 +484,29 @@ class _Text:
             self.has_copy |= clean is not part
             yield clean
 
+    def masked(self, data: bytes) -> bytes:
+        """What stands beside a text, like the name of a member."""
+        clean = self._spelled.masked(data)
+        self.has_copy |= clean is not data
+        return clean
+
     def _unpacked(self, packed: _Readable) -> Generator[bytes]:
         while piece := packed.read(_PIECE):
             self.size += len(piece)
             if self.size > _LONGEST_TEXT:
                 raise _LeftError("its text is too long")
             yield piece
+
+
+@final
+class _Archive(BufferedReader):
+    """An archive, of which nothing is read at once that says itself that it is very long."""
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        if size is None or not 0 <= size <= _LONGEST_LIST:
+            raise _LeftError("it has too many members")
+        return super().read(size)
 
 
 @final
@@ -494,7 +535,7 @@ type _Pack = Callable[[BinaryIO, BinaryIO | None, _Text], None]
 def _clean_archive(call: _Call, name: str, pack: _Pack) -> bool:
     """Write an archive anew when there is a copy in it. Two that are the same are the same afterwards as well."""
     spelled = call.hidden.spelled
-    with open_guest_file(call.root, name) as (file, stamp), BufferedReader(FileIO(file, closefd=False)) as archive:
+    with open_guest_file(call.root, name) as (file, stamp), _Archive(FileIO(file, closefd=False)) as archive:
         text = _Text(spelled)
         pack(archive, None, text)
         # A copy can also be where nobody unpacks it, as in the name of a gzip file, or in a member that was removed.
@@ -536,10 +577,75 @@ def _pack_zstd(archive: BinaryIO, new: BinaryIO | None, text: _Text) -> None:
                 _ = packed.write(part)
 
 
+def _pack_zip(archive: BinaryIO, new: BinaryIO | None, text: _Text) -> None:
+    with ZipFile(archive) as old, nullcontext() if new is None else ZipFile(new, "w") as packed:
+        # The list is that of the last archive in the file. What stands before or behind that one is not in it.
+        _ = archive.seek(-_ZIP_END_SIZE - len(old.comment), os.SEEK_END)
+        first = min((info.header_offset for info in old.infolist()), default=old.start_dir)
+        if archive.read(len(_ZIP_END)) != _ZIP_END or first:
+            raise _LeftError("something is in it that is none of its members")
+        comment = text.masked(old.comment)
+        if packed is not None:
+            packed.comment = comment
+        for number, info in enumerate(old.infolist()):
+            if info.compress_type not in _ZIP_METHODS:
+                raise _LeftError(_UNKNOWN_METHOD)
+            member = _member(number, info, text)
+            with old.open(info) as body, nullcontext() if packed is None else packed.open(member, "w") as written:
+                member.external_attr = info.external_attr  # `ZipFile` has put a mode there if there was none
+                for part in text.clean(body):
+                    if written is not None:
+                        _ = written.write(part)
+
+
 _PACKS: Final[tuple[tuple[bytes | tuple[bytes, ...], _Pack], ...]] = (
+    (_ZIP, _pack_zip),
     (_GZIP, _pack_gzip),
     (_ZSTD, _pack_zstd),
 )
+
+
+@final
+class _MemberName(str):
+    """The name of a member as the bytes that are in the archive.
+
+    macOS writes UTF-8 and does not say so. `ZipFile` then takes the bytes for letters of an old code page, and would
+    write those as UTF-8. It asks a name for its bytes, and gets the old ones here.
+    """
+
+    __slots__ = ("is_utf_8", "raw")
+    is_utf_8: bool  # as the archive says
+    raw: bytes
+
+    @override
+    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+        if self.is_utf_8 and encoding == "ascii":
+            # Python 3.15.2 asks for this first, and does not say UTF-8 of a name that has such a form.
+            raise UnicodeEncodeError(encoding, self, 0, len(self), "the archive says that it is UTF-8")
+        return self.raw
+
+
+def _member(number: int, info: ZipInfo, text: _Text) -> ZipInfo:
+    """What stands beside a member, for the new archive. Its sizes and its place there, `ZipFile` finds itself."""
+    member = copy(info)
+    # `ZipFile` warns of two members with the same name, and says that a name with other letters is UTF-8.
+    name = member.filename = _MemberName(number)
+    name.is_utf_8 = info.flag_bits & _NAME_IS_UTF_8 != 0
+    name.raw = text.masked(info.orig_filename.encode("utf-8" if name.is_utf_8 else "cp437"))
+    member.comment = text.masked(info.comment)
+    member.extra = text.masked(b"".join(_fields_but_sizes(info.extra)))
+    member.file_size = 0
+    return member
+
+
+def _fields_but_sizes(extra: bytes) -> Generator[bytes]:
+    """The extra fields of a member but the one with its sizes in the old archive, for one of more than 4 GiB."""
+    start = 0
+    while start < len(extra):
+        end = start + 4 + int.from_bytes(extra[start + 2 : start + 4], "little")
+        if extra[start : start + 2] != b"\1\0":
+            yield extra[start:end]
+        start = end
 
 
 @dataclass(frozen=True, slots=True)
