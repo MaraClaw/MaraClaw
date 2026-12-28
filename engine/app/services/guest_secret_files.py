@@ -12,12 +12,15 @@ Only while no guest runs on the folder: nothing here looks for a file that chang
 
 import errno
 import os
+import re
 import stat
+import tarfile
 from collections.abc import Callable, Container, Generator, Iterable, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import groupby
+from itertools import chain, groupby
+from math import inf
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Final, Literal, Protocol, final
@@ -51,6 +54,53 @@ _PIECE: Final = 1024 * 1024
 _STAGED: Final = ".mirror-*"  # see `open_guest_stage`
 _OF_THE_OWNER: Final = 0o600
 _OF_THE_OWNER_OF_A_FOLDER: Final = 0o700
+_SQLITE: Final = b"SQLite format 3\0"
+_GZIP: Final = b"\x1f\x8b"
+# A frame with a text, or one of the sixteen kinds that a reader skips and that some programs write first.
+_ZSTD: Final = (b"\x28\xb5\x2f\xfd", *(bytes((kind, 0x2A, 0x4D, 0x18)) for kind in range(0x50, 0x60)))
+_ZIP: Final = b"PK\x03\x04"
+# These are not unpacked. A short text can still be in one as it is, and so can one that has no shorter form.
+_OTHERS: Final = (
+    b"\xfd7zXZ\0",
+    b"\x04\x22\x4d\x18",  # LZ4
+    b"7z\xbc\xaf\x27\x1c",
+    b"Rar!\x1a\x07",
+    b"\x89PNG\r\n\x1a\n",
+    *(b"DIRC\0\0\0", b"PACK\0\0\0"),  # the index of Git, and many files; one by itself is in the next form
+    *(b"x\x01", b"x\x9c", b"x\xda"),  # zlib
+)
+# How the files of a database start that checks each page and each entry of a log.
+_OF_A_DATABASE: Final = (
+    rb"\x37\x7f\x06[\x82\x83]|\xd9\xd5\x05\xf9\x20\xa1\x63\xd7",  # a ``-wal`` and a ``-journal`` of SQLite
+    rb"REDIS\d{4}|VALKEY\d{3}",
+    rb"[\s\S]{8}DUCK[\s\S]{4}\x00{4}|d\x00be\x00",  # DuckDB
+    rb"[\s\S]{10}[\x00-\x07]\x00[\s\S]{6}\x04\x20|[\s\S]\xd1[\x02-\x0f]\x00[\s\S]{32}\x00\x20\x00\x00",  # PostgreSQL
+    # MySQL and MariaDB: a page, the first one of all tables, a log of pages, and one of the changes.
+    rb"[\s\S]{24}(?:\x00[\x02-\x0f]|E[\xbd-\xbf])\x00{8}|[\s\S]{4}\x00{4}[\s\S]{16}\x00\x08",
+    rb"(?:\x00{3}[\s\S]|Phys)[\s\S]{12}(?:MySQL|MariaDB) \d|\xfebin",
+    rb"A\xd8\x01\x00|[\s\S]{16}d\x10\x10\x00",  # MongoDB
+)
+# What LevelDB and RocksDB write, as a browser does for its sites. The last changes start with the number of the first
+# one and how many there are, and the list of the files with the order of the names. Before that stand a sum, a length
+# and a kind. A file with older values has only an end of its own.
+_LEVELDB: Final = (
+    rb"[\s\S]{5}[\x00-\x7f][\x01\x02](?:[\s\S]{5}\x00{3}[\s\S]{2}\x00{2}[\x00-\x1f]|\x01[\x01-\x7f][ -~]{4})"
+)
+_LEVELDB_ENDS: Final = (b"\x57\xfb\x80\x8b\x24\x75\x47\xdb", b"\xf7\xcf\xf4\x85\xb7\x41\xe2\x88")
+# How a text starts whose parts are checked against each other, and what the log says of a copy in it. With another
+# letter in it a program refuses it or leaves out what follows, and a browser drops all that it has stored.
+_IN_PAGES: Final = "there is a copy in the pages of a database"
+_IN_A_SUM: Final = "there is a copy in a packed file that has a sum of its text"
+_CHECKED: Final = (
+    (re.compile(b"|".join((re.escape(_SQLITE), *_OF_A_DATABASE, _LEVELDB))).match, _IN_PAGES),
+    (re.compile(b"|".join(map(re.escape, (_ZIP, _GZIP, *_ZSTD, *_OTHERS)))).match, _IN_A_SUM),
+)
+# A member of a zip archive somewhere in a text, as behind the program that unpacks it: which version of that it needs,
+# how it is packed, and that it has a name.
+_ZIP_INSIDE: Final = re.compile(
+    rb"PK\x03\x04[\x00-\x3f]\x00[\s\S]{2}[\x00-\x0e\x5d-\x63]\x00[\s\S]{16}(?!\x00\x00)[\s\S][\x00-\x0f]"
+).search
+_ZIP_INSIDE_SIZE: Final = 28
 # In a tar archive the header of a member is one block, and starts at a multiple of its size.
 _BLOCK: Final = 512
 _TAR: Final = b"ustar"
@@ -237,15 +287,37 @@ def _windows(
     """A text, of which there can be parts with holes between them, as it is and without copies, piece by piece.
 
     The first number says where a piece is. In a tar archive no copy goes from a member into the header of the next, and
-    the names in a header are clean as well.
+    the names in a header are clean as well. Raises when there is a copy in a text of which no letter may change, at its
+    end at the latest.
     """
+    reason, end = None, inf  # why no letter may change in the text of a member, and where that ends
     for start, pieces in parts:
         for is_header, group in groupby(_at_headers(pieces), lambda found: found[0]):
             some = (piece for _, piece in group)
-            headers = ((header, _without_names(header, spelled)) for header in some)
-            for part, clean in headers if is_header else spelled.in_windows(some):
+            if is_header:
+                pairs = ((header, _without_names(header, spelled)) for header in some)
+            else:
+                first = next(some)
+                reason = reason or next((why for starts, why in _CHECKED if starts(first)), None)
+                pairs = spelled.in_windows(chain([first], some))
+            has_copy = False
+            before = last = b""  # the end of the pieces so far, as it is and without the zeros behind a member
+            for part, clean in pairs:
+                since = 0  # where the reason starts to count
+                # A database can have a tar archive in a row, whose headers are not those of the one around it.
+                if is_header and (reason is None or start >= end):
+                    reason, end = None, start + _BLOCK + _size_of_member(part)
+                elif reason is None and (found := _ZIP_INSIDE(before + part)):
+                    reason, since = _IN_A_SUM, max(0, found.start() - len(before))
+                if reason and clean[since:] != part[since:]:
+                    raise _LeftError(reason)
                 yield start, part, clean
                 start += len(part)
+                has_copy |= clean is not part
+                before = (before + part)[1 - _ZIP_INSIDE_SIZE :]
+                last = (last + part.rstrip(b"\0"))[-8:]
+            if has_copy and last in _LEVELDB_ENDS:
+                raise _LeftError(_IN_PAGES)
 
 
 def _at_headers(pieces: Iterable[bytes]) -> Generator[tuple[bool, bytes]]:
@@ -279,6 +351,14 @@ def _is_header(block: bytes) -> bool:
         return int(block[_SUM].partition(b"\0")[0], 8) in {_sum(block, "B"), _sum(block, "b")}
     except ValueError:
         return False
+
+
+def _size_of_member(header: bytes) -> int:
+    """How long the text behind a header is; 0 when it says so in a way that nobody reads."""
+    try:
+        return tarfile.TarInfo.frombuf(header, "utf-8", "surrogateescape").size
+    except tarfile.TarError:
+        return 0
 
 
 def _sum(header: bytes, kind: Literal["B", "b"]) -> int:

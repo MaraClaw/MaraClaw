@@ -4,17 +4,20 @@ import errno
 import gzip
 import io
 import json
+import lzma
 import os
 import random
 import shutil
 import sqlite3
 import stat
+import struct
 import tarfile
 import tempfile
+import zlib
 from asyncio import create_subprocess_exec
 from asyncio.subprocess import PIPE
 from base64 import b64decode, b64encode
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from compression import zstd
 from contextlib import closing
 from itertools import count
@@ -402,6 +405,15 @@ def tar_of(members: _Members, form: int = tarfile.PAX_FORMAT) -> bytes:
         return file.getvalue()
 
 
+def zip_of(members: Mapping[str, bytes]) -> bytes:
+    """A zip archive in which these files are as they are."""
+    with io.BytesIO() as file:
+        with ZipFile(file, "w") as archive:
+            for name, content in members.items():
+                archive.writestr(ZipInfo(name), content)
+        return file.getvalue()
+
+
 IN_A_NAME: Final = make_key("deepseek", 7)
 IN_ONE_FIELD: Final = make_key("mistral")  # as long as the place for the name of an owner
 FORMS: Final = {"ustar": tarfile.USTAR_FORMAT, "gnu": tarfile.GNU_FORMAT, "pax": tarfile.PAX_FORMAT}
@@ -514,6 +526,197 @@ def test_a_key_that_a_name_cuts_does_not_reach_into_the_numbers(root: Path, call
             (100, 0o644, 4),
             (8, 0o644, len(TEXT)),
         ]
+
+
+# How a file starts whose parts a program checks, as these wrote it.
+_STARTS_OF_A_DATABASE: Final = {
+    "a log of SQLite": "377f0682",
+    "another log of SQLite": "377f0683",
+    "a journal of SQLite": "d9d505f920a163d7",
+    "Redis": b"REDIS0012".hex(),
+    "Valkey": b"VALKEY080".hex(),
+    "DuckDB": "31d30ba9ff7e30c6 4455434b e703000000000000",
+    "a log of DuckDB": "6400626500026600",
+    "PostgreSQL": "090000001027e062 d9eb 0000 f8021003 0020 0420",
+    "a log of PostgreSQL": "18d10700 01000000 0000006209000000 3800000000000000 27808ad49421316b 00000001 00200000",
+    "a table of MySQL": "a8a4bd1c 00000000 00016250 00000001 0000000001c5cd87 0008 0000000000000000 00000002",
+    "all tables of MySQL": "d7e87fa7 00000000 00016250 00000001 0000000001375800 0008 0000000001c600d9 00000000",
+    "what MySQL writes twice": "10f7bba7 00000005 00000000 00000000 0000000001c5fcf4 0007 0000000000000000 00000000",
+    "a table that MySQL writes twice": "5b1c9e20 00000004 ffffffff ffffffff 0000000001c5cd87 45bf 0000000000000000 00000002",
+    "a log of MySQL": "00000006 8dfdb2b9 0000000001c1d800 4d7953514c20392e372e34 00000000",
+    "the changes of MySQL": "fe62696e 52a7316b 0f 01000000 7b000000 7f000000 0000 0400 392e372e34 00000000",
+    "a table of MariaDB": "00000000 00000000 ffffffff ffffffff 000000000000b688 0008 0000000000000000 00000008",
+    "a log of MariaDB": "50687973 00000000 0000000000003000 4d6172696144422031322e332e34 00000000",
+    "MongoDB": "41d80100 0100 0000 d80823b7 00000000 0000000000000000",
+    "a log of MongoDB": "80000000 325daef0 0000 0000 00000000 64101000 0500 0000 0000400600000000",
+}
+
+
+@pytest.mark.parametrize("kind", _STARTS_OF_A_DATABASE)
+@pytest.mark.parametrize("text", [TEXT, "nothing"])
+def test_a_file_whose_parts_a_database_checks_stays_as_it_is(
+    root: Path, calls: IsolatedCalls, kind: str, text: str
+) -> None:
+    # Given such a file, like the log of a database of SQLite that is elsewhere, and one with holes.
+    data = bytes.fromhex(_STARTS_OF_A_DATABASE[kind]) + b"\0" * 600 + text.encode()
+    _ = (root / "app.sqlite-wal").write_bytes(data)
+    with (root / "long-wal").open("wb") as file:
+        _ = file.write(data[:600])
+        _ = file.seek(1 << 24)
+        _ = file.write(text.encode())
+    before = [look(root / name) for name in ("app.sqlite-wal", "long-wal")]
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is the same, and the log names it when there is a copy in it.
+    assert [look(root / name) for name in ("app.sqlite-wal", "long-wal")] == before
+    named = [f"'{name}' (there is a copy in the pages of a database)" in log for name in ("app.sqlite-wal", "long-wal")]
+    assert named == [text == TEXT] * 2
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        b"GIF8\0PK\3\4" + bytes(40) + b"PK\3\4 is a zip archive\n",
+        b"REDIS0_URL=redis://cache-0.example.com\n",
+        b"VALKEY_PORT=6379\n",
+        b"Donald  DUCK is a name\n",
+        b"# of the server MySQL 9.7\n",
+        b"# of a new one: MariaDB 12.3\n",
+    ],
+)
+def test_the_word_for_a_kind_of_files_makes_none(root: Path, calls: IsolatedCalls, start: bytes) -> None:
+    # Given a file that starts almost as one that a program checks, and has a key behind that.
+    _ = (root / "words").write_bytes(start + TEXT.encode())
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then the key is gone.
+    assert (root / "words").read_bytes() == start + CLEAN.encode()
+
+
+def _with_a_tar_at_a_multiple_of_its_blocks(start: bytes = b"") -> bytes:
+    """A zip archive in which a tar archive is as it is, with its first header where one in a tar archive could be."""
+    return start + zip_of({"n" * (512 - 30 - len(start)): tar_of([("notes.txt", TEXT.encode())])})
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: tar_of([("inner.zip", _with_a_tar_at_a_multiple_of_its_blocks()), ("last.txt", b"nothing")]),
+        lambda: tar_of([("tool", _with_a_tar_at_a_multiple_of_its_blocks(b"#!/bin/sh\n")), ("last.txt", b"nothing")]),
+        lambda: bytes.fromhex("377f0682") + bytes(508) + tar_of([("notes.txt", TEXT.encode())]),
+    ],
+    ids=["zip in tar", "a program in tar", "wal"],
+)
+def test_a_tar_archive_in_what_must_not_change_does_not_end_that(
+    root: Path, calls: IsolatedCalls, make: Callable[[], bytes]
+) -> None:
+    # Given a text that has a sum of its parts, with a tar archive in it whose headers look like those around it.
+    _ = (root / "backup").write_bytes(make())
+    before = look(root / "backup")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it stays, and the log names it.
+    assert look(root / "backup") == before
+    assert "'backup' (there is a copy in " in log
+
+
+def test_what_follows_a_file_that_must_not_change_is_clean(root: Path, calls: IsolatedCalls) -> None:
+    # Given such a zip archive without a key, and a text with one behind it.
+    inner = zip_of({"n" * (512 - 30): tar_of([("notes.txt", b"nothing")])})
+    _ = (root / "backup.tar").write_bytes(tar_of([("inner.zip", inner), ("last.txt", TEXT.encode())]))
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the text is clean.
+    assert (root / "backup.tar").read_bytes() == tar_of([("inner.zip", inner), ("last.txt", CLEAN.encode())])
+    assert "WARNING" not in log
+
+
+def _between_what_cannot_be_packed(text: bytes) -> bytes:
+    """A file that a program leaves as it is when it packs it, as it does with a picture."""
+    return b"".join((random.Random(1).randbytes(20_000), text, random.Random(2).randbytes(20_000)))
+
+
+def _picture_with_words(text: bytes) -> bytes:
+    """A picture of which a program says how it was made."""
+    chunks = (b"IHDR" + struct.pack(">2L5B", 1, 1, 8, 0, 0, 0, 0), b"tEXtparameters\0" + text, b"IEND")
+    return b"\x89PNG\r\n\x1a\n" + b"".join(
+        struct.pack(">L", len(chunk) - 4) + chunk + struct.pack(">L", zlib.crc32(chunk)) for chunk in chunks
+    )
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        lzma.compress(KEY.encode()),
+        bytes.fromhex("04224d18") + b"..." + KEY.encode(),
+        b"7z" + bytes.fromhex("bcaf271c") + KEY.encode(),
+        b"Rar!" + bytes.fromhex("1a07") + KEY.encode(),
+        zlib.compress(b"blob 40051\0" + _between_what_cannot_be_packed(KEY.encode()), 1),
+        zlib.compress(_between_what_cannot_be_packed(KEY.encode())),
+        zlib.compress(_between_what_cannot_be_packed(KEY.encode()), 9),
+        b"PACK"
+        + struct.pack(">2L", 2, 1)
+        + b"\xb3\x9c\x12"
+        + zlib.compress(_between_what_cannot_be_packed(KEY.encode())),
+        _picture_with_words(KEY.encode()),
+        b"DIRC" + struct.pack(">2L", 2, 1) + bytes(60) + struct.pack(">H", len(KEY)) + KEY.encode() + bytes(24),
+    ],
+    ids=["xz", "lz4", "7z", "rar", "a file in git", "zlib", "zlib at its best", "a pack of git", "png", "index of git"],
+)
+def test_a_packed_file_that_the_engine_cannot_unpack_stays_as_it_is(
+    root: Path, calls: IsolatedCalls, data: bytes
+) -> None:
+    # Given a packed file of another kind, in which a short text is as it was before.
+    assert KEY.encode() in data
+    _ = (root / "packed").write_bytes(data)
+    before = look(root / "packed")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it can still be unpacked, and the log names it.
+    assert look(root / "packed") == before
+    assert "'packed' (there is a copy in a packed file that has a sum of its text)" in log
+
+
+def test_a_text_that_only_ends_like_a_zip_archive_is_clean(root: Path, calls: IsolatedCalls) -> None:
+    # Given texts that end with the letters by which one finds the list of an archive, or with a list of nothing there is.
+    ends = {"letters": b"PK\5\6", "list": struct.pack("<4s4H2LH", b"PK\5\6", 0, 0, 1, 1, 4_000_000_000, 0, 0)}
+    for name, end in ends.items():
+        _ = (root / name).write_bytes(TEXT.encode() + end)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then they are clean like any other text.
+    assert {name: (root / name).read_bytes() for name in ends} == {
+        name: CLEAN.encode() + end for name, end in ends.items()
+    }
+    assert "in 2 files" in log
+    assert "WARNING" not in log
+
+
+def test_a_tar_archive_that_ends_with_a_zip_archive_is_clean(root: Path, calls: IsolatedCalls) -> None:
+    # Given a tar archive with a key in one file, and a zip archive without one as the last.
+    last = zip_of({"b.txt": b"nothing"})
+    _ = (root / "both.tar").write_bytes(tar_of([("a.txt", TEXT.encode()), ("b.zip", last)]))
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the first is clean, and the other is as it was.
+    assert (root / "both.tar").read_bytes() == tar_of([("a.txt", CLEAN.encode()), ("b.zip", last)])
+    assert "WARNING" not in log
+
+
+def test_an_empty_zip_archive_is_no_reason_for_a_warning(root: Path, calls: IsolatedCalls) -> None:
+    # Given an archive without a member, and one that has a key in the words beside its list.
+    _ = (root / "empty.zip").write_bytes(zip_of({}))
+    with ZipFile(root / "words.zip", "w") as archive:
+        archive.comment = TEXT.encode()
+    before = look(root / "empty.zip")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the first is the same, the other has clean words, and the log names none.
+    assert look(root / "empty.zip") == before
+    with ZipFile(root / "words.zip") as archive:
+        assert (archive.namelist(), archive.comment) == ([], CLEAN.encode())
+    assert "in 1 files" in log
+    assert "WARNING" not in log
 
 
 @pytest.mark.parametrize("costly", [0, 3, 7])
