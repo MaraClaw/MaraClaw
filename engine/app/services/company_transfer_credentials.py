@@ -47,13 +47,11 @@ from app.services.guest_secret_copies import (
     NO_SECRETS,
     OF_AN_ARCHIVE,
     READ_AGAIN,
-    SHORTEST_SECRET,
     LoginRules,
     SecretCopies,
-    config_secrets,
     login_rules,
-    login_secrets,
 )
+from app.services.guest_secret_sources import SHORTEST_SECRET, config_secrets, login_secrets
 from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.openclaw_convergence import CONVERGENCE_COPIES
 from app.services.storage_runtime.channel_files import guest_file_blocked, open_guest_file, write_guest_file
