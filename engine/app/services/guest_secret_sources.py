@@ -1,27 +1,65 @@
-"""Which values are secrets of the source company: what a config or a login names as one, and what may be one.
+"""Which values are secrets of the source company: what a config, a login or a file names as one, and what may be one.
 
 Most of them come from files that the guest writes. That is why there are limits here: a guest that names a common word
-as a key, or thousands of them, changes its own texts with it and nothing else.
+as a key, or thousands of them, changes its own texts with it and nothing else. A short value is only a secret when the
+place it comes from says so.
+
+A value that nothing names as a secret is one as a whole at most, and only when its name does not say what else it is.
+Others have a part of it as well: the id of a cloud, the name of a host, or what every file of its kind starts with.
 """
 
 import re
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from itertools import chain, pairwise
-from typing import Final
+from string import punctuation, whitespace
+from typing import ClassVar, Final, final
 from urllib.parse import unquote
 
-from app.core.json_types import JsonObject, is_any_list, is_str_dict, json_loads_value, json_object_from
+from app.core.json_types import is_any_list, is_str_dict, json_loads_value, mapping_from_row
+from app.services.guest_secret_spellings import SHORTEST_PIECE, SHORTEST_WORD, looks_like_a_key
 
-SHORTEST_SECRET: Final = 16
 _LONGEST_SECRET: Final = 8_192
-# An address, the name of a variable, a folder of the container and a time zone stand in the config beside the keys.
-_IS_NO_SECRET: Final = re.compile(
-    r"[a-z][a-z0-9+.-]*://|\$\{|/home/"
-    r"|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)/[a-z_/]+\Z",
-    re.IGNORECASE,
-).match
-_NOT_IN_A_NAME: Final = re.compile(r"[^a-z0-9]+")
-_SECRET_NAMES: Final = frozenset(
+_LONGEST_VALUE: Final = 128 * 1024  # of a variable or an argument; Linux starts no program with a longer one
+_LONGEST_NAME: Final = 128  # of which the end says whether it names a secret
+
+# How the name of a secret ends. The public half of a key is none, nor what .NET calls a token of that.
+_ENDS_OF_NAMES: Final = (
+    "access",
+    r"(?<!public)(?<!public[-_. ])(?<!publishable)(?<!publishable[-_. ])key",
+    "passphrase",
+    "pass[-_. ]phrase",
+    "password",
+    "pass[-_. ]word",
+    "refresh",
+    "salt",
+    "secret",
+    "(?<!publickey)token",
+)
+# And with which word of its own. Not with the end of another one: `--compat` names no secret.
+_LAST_WORDS_OF_NAMES: Final = (
+    "auth",
+    "authorization",
+    "basic",
+    "bearer",
+    "pass",
+    "passwd",
+    "pat",
+    "pwd",
+    "sig",
+    "signature",
+)
+_NAMED: Final = "|".join(
+    [*map("(?<={})".format, _ENDS_OF_NAMES), *map("(?<=(?<![a-z0-9]){})".format, _LAST_WORDS_OF_NAMES)]
+)
+_IS_NAMED: Final = re.compile(_NAMED, re.IGNORECASE).match
+# But the key of a project or of a row says which one it is, and one of nothing can do that too.
+_IS_OF_A_THING: Final = re.compile(
+    r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))"
+    r"(?i:(?:board|cache|foreign|issue|object|parameter|partition|project|range|row|sort|space|tag|team)[-_. ]?key)\Z"
+).search
+_IS_OF_NOTHING: Final = re.compile(r"\W*key\W*", re.IGNORECASE).fullmatch
+# The names of a login, in which a secret has one of its own.
+_NAMES_OF_A_LOGIN: Final = frozenset(
     {
         "access",
         "accesstoken",
@@ -29,6 +67,7 @@ _SECRET_NAMES: Final = frozenset(
         "clientsecret",
         "idtoken",
         "key",
+        "passphrase",
         "password",
         "refresh",
         "refreshtoken",
@@ -36,52 +75,190 @@ _SECRET_NAMES: Final = frozenset(
         "token",
     }
 )
-# What else stands before one in the arguments of a program, or in a header among them. Not the end of another word:
-# `--compat` names no secret.
-_WORDS_BEFORE_A_SECRET: Final = frozenset({"auth", "authorization", "basic", "bearer", "pass", "passwd", "pat", "pwd"})
-_PLAIN_HEADERS: Final = frozenset({"accept", "accept-language", "content-type", "user-agent"})
-# The user and the password, the path and the query. `urlsplit` refuses an address that is only a little wrong.
-_ADDRESS: Final = re.compile(
-    r"\s*[a-z][a-z0-9+.-]*://(?:([^/?#]*)@)?[^/?#]*([^?#]*)(?:\?([^#]*))?", re.IGNORECASE
+_NOT_IN_A_NAME: Final = re.compile(r"[^a-z0-9]+")
+# In the name of what looks like a key and is none, or what others have as well. A key or a secret can have an id that is
+# one.
+_OF_SOMETHING_ELSE: Final = re.compile(
+    r"(?i:(?<!in)voice|model|version|commit|digest|revision|scope|audience|publi(?:c|shable)[-_. ]?key(?:s|token)?"
+    r"|(?:bucket|checksum|e-?mail|fingerprint|host(?:name)?|image|rev|sha(?:-?\d+)?|tag|thumbprint|user(?:name)?)\Z"
+    r"|(?:uu|gu)id\Z|(?:\A|(?<!key)(?<!secret)(?<!session)[\W_])ids?\Z|-m\Z)"
+    r"|(?<=[a-z0-9])(?<!(?i:key))(?<!(?i:secret))(?<!(?i:session))I[dD]s?\Z"
+).finditer
+# Many a name has the word for a secret somewhere, as in `API_KEY_OF_THE_CRM`. Then what looks like a key is one.
+_OF_A_SECRET: Final = re.compile(
+    r"api[-_. ]?key|pass(?:word|wd|phrase)|secret|token(?!iz)|credential|(?<![a-z])keys?(?![a-z])", re.IGNORECASE
+).finditer
+
+# An address, a variable, a folder of the container and a time zone stand in the config beside the keys, and the word
+# that a server without a key gets for one (`guest_provider_placeholder`). So does the public key of an SSH server. And a
+# program says where it takes a secret from.
+_IS_NO_SECRET: Final = re.compile(
+    r"[a-z][a-z0-9+.-]*://|/home/|[a-z]+-local\Z|AAAA[a-z0-9+/]{2}(?:NzaC1|VjZHNhL|NrL)"
+    r"|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)/[a-z_/]+\Z"
+    r"|\$[{(]|(?-i:\$[A-Z_][A-Z0-9_]*\Z)|(?:os\.(?:environ|getenv)|(?:process|deno|import\.meta)\.env)\b",
+    re.IGNORECASE,
 ).match
-# A header and JSON are one argument. An address or a variable in them is one word.
-_WORDS: Final = re.compile(r"\$\{[^{}]*\}|[a-z][a-z0-9+.-]*://[^\s\"'`]+|[^\s\"'`{}\[\],;:=]+", re.IGNORECASE).findall
-# An option and a package, with the numbers of their versions, come up in honest texts as well.
+_IS_A_VARIABLE: Final = re.compile(r"\$?[a-z]+(?:[-_][a-z]+)*", re.IGNORECASE).fullmatch
+# Where a key is, and how to sign in with it. A key in base64 can start like a path.
+_IS_A_PLACE_OR_A_WAY: Final = re.compile(
+    r"(?:~|\.{1,2}|[a-z]:)?[\\/][\w.@\\/-]*|[\w.@\\/-]+\.(?:cer|crt|csv|der|env|jks|json|key|p12|p8|pem|pfx|pub|txt|ya?ml)"
+    r"|oauth\d|(?:s?cram-)?(?:md|sha-?)\d+(?:-plus)?|[ehpr]s\d{3}",
+    re.IGNORECASE,
+).fullmatch
+_OF_EVERYBODY: Final = frozenset({"d-FL95Q19q7MQmFpd7hHD0Ty", "ZmssLNjJy2998hD4CTg2ejr2"})  # who logs in with `gcloud`
+_PLAIN_HEADERS: Final = frozenset({"accept", "accept-language", "content-type", "user-agent"})
+# An option, a package and an image with their versions, and the address of a mail come up in honest texts as well.
 _OF_A_PROGRAM: Final = re.compile(
-    r"--[a-z][a-z0-9-]*|@[\w.-]+/[\w.-]+(?:@[\w.~^-]+)?|[a-z0-9._-]+@[~^]?\d+\.[\w.-]+"
+    r"--[a-z][a-z0-9-]*|@[\w.-]+/[\w.-]+(?:@[\w.~^-]+)?|[\w.+-]+@[~^]?[\w-]+(?:\.[\w-]+)+"
+    r"|[^\s@#]+[@#][0-9a-f]{40}|[^\s@]+@sha\d+:[0-9a-f]+|sha\d+-[a-z0-9+/]+=*",
+    re.IGNORECASE,
 ).fullmatch
 _DIGIT: Final = re.compile(r"\d").search
-_STORE_OF_THE_USER: Final = "secret_store_entries"
+_LETTER_OR_DIGIT: Final = re.compile(r"[^\W_]").search
+
+# The user and the password, the path and the query. `urlsplit` refuses an address that is only a little wrong.
+_ADDRESS: Final = re.compile(
+    r"\s*(?:jdbc:)?[a-z][a-z0-9+.-]*://(?:([^/?#]*)@)?[^/?#]*([^?#]*)(?:\?([^#]*))?", re.IGNORECASE
+).match
+_TOKEN_OF_A_BOT: Final = re.compile(r"/bot(\d+:[\w-]{30,})").search  # as Telegram has it in a path
+# A header, a command and JSON are one argument each. An address or a variable in them is one word.
+_WORDS: Final = re.compile(
+    r"\$\{[^{}]*\}|(?:jdbc:)?[a-z][a-z0-9+.-]*://[^\s\"'`]+|[^\s\"'`{}\[\]()<>,;:=|&]+", re.IGNORECASE
+).finditer
+
+# And ``-e NAME`` gives a program one that is known elsewhere.
+_IS_TAKEN_OVER: Final = re.compile(r"(?<!\S)--?[A-Za-z][A-Za-z-]*[ \t]+[A-Z][A-Z0-9_]*\Z").search
+_IS_A_NAME: Final = re.compile(r"[\w.-]++").fullmatch
+_NEXT_SETTING: Final = re.compile(r"(?:[,;&]|(?<!\\)\\++[nrt])[\"'`\\]*+[\w.-]++[\"'`\\]*+[:=]").search
+
+
+class Whole(str):
+    """A secret of which only all its letters are a copy, since a part of it may be no secret."""
+
+    __slots__: ClassVar[tuple[str, ...]] = ()
+
+
+@final
+class OfAnything(Whole):
+    """A long value out of a place for anything, which nothing there names as a secret.
+
+    It counts in OpenClaw's own databases, and in a file of the user only when it `looks_like_a_key`.
+    """
+
+    __slots__: ClassVar[tuple[str, ...]] = ()
+
+
+def secrets_in(texts: Iterable[str]) -> Generator[str]:
+    """What is a secret in ``texts``, each one once and as soon as it comes: there can be more than there is memory for.
+
+    One that something names as a secret only after it came up as less than that comes once more.
+    """
+    kinds: dict[str, int] = {}
+    for text in filter(_is_secret, (type(text)(text.strip()) for text in texts)):
+        kind = isinstance(text, Whole) + isinstance(text, OfAnything)
+        if kind < kinds.get(text, 3):
+            kinds[text] = kind
+            yield text
 
 
 def _is_secret(text: str) -> bool:
     return (
-        SHORTEST_SECRET <= len(text) <= _LONGEST_SECRET
+        SHORTEST_WORD <= len(text) <= _LONGEST_SECRET
         and text.isprintable()  # which also says that it has a form in UTF-8
         and " " not in text
         and _IS_NO_SECRET(text) is None
+        # The name of one stands where it should be, as in ``"apiKey": "OPENAI_API_KEY"`` or after ``--header token``.
+        and not (_IS_A_VARIABLE(text) and _names_a_secret(text))
+        and not (_IS_A_PLACE_OR_A_WAY(text) and not looks_like_a_key(text))
+        and text not in _OF_EVERYBODY
     )
 
 
-def secrets_in(texts: Iterable[str]) -> Generator[str]:
-    """Each secret once, as soon as it comes: the guest can have a login go on for longer than there is memory."""
-    seen: set[str] = set()
-    for text in filter(_is_secret, map(str.strip, texts)):
-        if text not in seen:
-            seen.add(text)
-            yield text
+def _names_a_secret(name: str) -> bool:
+    name = name[-_LONGEST_NAME:].rstrip(punctuation + whitespace)
+    return _IS_NAMED(name, len(name)) is not None and _IS_OF_A_THING(name) is None
 
 
-def servers_in(config: JsonObject) -> JsonObject:
-    return json_object_from(json_object_from(config.get("mcp")).get("servers"))
+def _last_words(name: str) -> tuple[int, int]:
+    """Where the last word in ``name`` ends that is for a secret, and the last one that is for something else, or -1."""
+    of_a_secret, of_something_else = (
+        max((word.end() for word in words(name[-_LONGEST_NAME:])), default=-1)
+        for words in (_OF_A_SECRET, _OF_SOMETHING_ELSE)
+    )
+    return of_a_secret, of_something_else
 
 
-def as_text(value: object) -> str:
-    return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+def _long(name: str, word: str, written: str = "") -> Generator[str]:
+    """``word`` when it can be a key, out of a place where anything can be, and as what its ``name`` makes of it.
+
+    The last word of that says what it is: `MODEL_API_KEY_1` has one, and `API_KEY_VERSION` has not. In an address it can
+    be ``written`` in another way.
+    """
+    of_a_secret, of_something_else = _last_words(name)
+    if 0 <= of_something_else >= of_a_secret or _OF_A_PROGRAM(word):
+        return
+    kind = str if of_a_secret >= 0 and looks_like_a_key(word) else OfAnything
+    yield from (text for text in (kind(word), OfAnything(written)) if len(text) >= SHORTEST_PIECE)
 
 
 def _strings(values: Iterable[object]) -> Generator[str]:
-    return (value for value in values if isinstance(value, str))
+    """The texts among ``values`` that a program can get. Any longer one would take twenty times its length in words."""
+    return (value for value in values if isinstance(value, str) and len(value) <= _LONGEST_VALUE)
+
+
+def _value_secrets(name: str, value: str) -> Generator[str]:
+    """What may be a secret in a ``value`` with this ``name``."""
+    is_named = _names_a_secret(name)
+    if len(value.split(maxsplit=1)) == 1 and not _ADDRESS(value):
+        yield from _word_secrets(name, value.strip(), is_named=is_named)
+    for before, word in _words(name, value):
+        if address := _ADDRESS(word):
+            yield from _address_secrets(address)
+        else:
+            yield from filter(looks_like_a_key, _long(before, word))
+
+
+def _word_secrets(name: str, word: str, *, is_named: bool) -> Generator[str]:
+    """What may be a secret in the value of a setting that is no address."""
+    if is_named and (_DIGIT(word) or _IS_OF_NOTHING(name[-_LONGEST_NAME:]) is None):
+        yield word
+    elif is_named or _DIGIT(word):
+        yield from _long(name, word)
+
+
+def _words(name: str, text: str) -> Generator[tuple[str, str]]:
+    """Each word of ``text`` with the one before it, which can be its name. The first one has that of the text."""
+    for found in _WORDS(text):
+        word = found[0].strip("\\")
+        if _LETTER_OR_DIGIT(word):  # and not what stands before each in a list
+            yield name, word
+            name = word
+
+
+def _address_secrets(address: re.Match[str], *, of_models: bool = False) -> Generator[str]:
+    """What may be a key in an address: the password, a value of the query, or a name that has a digit.
+
+    The last does not count in one ``of_models``, where it can be the name of a model.
+    """
+    login, path, query = address.groups(default="")
+    user, _, password = login.partition(":")
+    asked = [(name, value) for name, _, value in (part.partition("=") for part in query.split("&"))]
+    for named in (password, *(value for name, value in asked if _names_a_secret(name))):
+        yield unquote(named)
+        yield Whole(named)  # in which the start that all keys of a kind have does not look like one
+    if bot := _TOKEN_OF_A_BOT(path):
+        yield path[bot.start(1) : bot.end(1)]
+    names = () if of_models else (pair for pair in pairwise(["", user, *path.split("/")]) if _DIGIT(pair[1]))
+    for name, value in chain((pair for pair in asked if not _names_a_secret(pair[0])), names):
+        yield from _long(name, unquote(value), value)
+
+
+def _document(text: str | bytes) -> object:
+    """The JSON in ``text``; None when there is none, or one that is nested too deep to be a login."""
+    try:
+        return json_loads_value(text)
+    except ValueError, RecursionError:
+        return None
 
 
 def _named_secrets(document: object) -> Generator[str]:
@@ -93,95 +270,112 @@ def _named_secrets(document: object) -> Generator[str]:
             for name, value in item.items():
                 if not isinstance(value, str):
                     waiting.append(value)
-                elif _NOT_IN_A_NAME.sub("", name.lower()) in _SECRET_NAMES:
-                    yield value
+                elif _NOT_IN_A_NAME.sub("", name[-_LONGEST_NAME:].lower()) in _NAMES_OF_A_LOGIN:
+                    yield from _strings([value])
         elif is_any_list(item):
             waiting.extend(item)
 
 
+def _variable_secrets(variables: object) -> Generator[str]:
+    for name, given in mapping_from_row(variables).items():
+        for value in _strings([given]):
+            yield from _value_secrets(name, value)
+            if not _DIGIT(value):
+                yield from _long(name, value)
+
+
 def _header_secrets(headers: object) -> Generator[str]:
     """What the headers say, each word by itself: the word before a key says what it is for."""
-    for name, value in json_object_from(headers).items():
-        if isinstance(value, str) and name.lower() not in _PLAIN_HEADERS:
-            yield from value.split()
+    for name, given in mapping_from_row(headers).items():
+        for value in _strings([given]) if name.lower() not in _PLAIN_HEADERS else ():
+            words = value.split()
+            if len(words) == 2 and _names_a_secret(name):
+                yield words[1]
+            yield from _value_secrets(name, value)
+            yield from chain.from_iterable(_long(name, word) for word in words)
 
 
-def _address_secrets(address: re.Match[str], *, of_models: bool = False) -> Generator[str]:
-    """What may be a key in an address: the password, a value of the query but a version, or a name that has a digit.
-
-    The last does not count in one ``of_models``, where it can be the name of a model.
-    """
-    user, path, query = address.groups(default="")
-    name, _, password = user.partition(":")
-    names = () if of_models else filter(_DIGIT, (name, *path.split("/")))
-    asked = (part.partition("=") for part in query.split("&"))
-    for text in (password, *(value for key, _, value in asked if "version" not in key.lower()), *names):
-        yield text
-        yield unquote(text)
+def _is_one_value(value: str) -> bool:
+    """Whether all of ``value`` belongs to the option before it: a document, or a word that is not the next setting."""
+    return value.lstrip().startswith(("{", "[")) or (len(value.split()) == 1 and _NEXT_SETTING(value) is None)
 
 
-def _names_a_secret(name: str) -> bool:
-    words = _NOT_IN_A_NAME.sub(" ", name.lower()).split()
-    return "".join(words).endswith(tuple(_SECRET_NAMES)) or not _WORDS_BEFORE_A_SECRET.isdisjoint(words[-1:])
-
-
-def _argument_secrets(arguments: Iterable[str]) -> Generator[str]:
-    """What may be a key in the arguments of a program: a word with a digit in it, or behind the name of a secret."""
-    before = ""
+def _argument_secrets(arguments: Iterable[str], name: str = "") -> Generator[str]:
+    """What may be a secret in the arguments of a program, or in a list with this ``name``."""
+    before = name
     for argument in arguments:
         if argument.startswith("--"):  # the one before it has no value, like `--no-auth`
-            before = ""
-        name, _, value = argument.partition("=")
-        # Those at the end belong to a key in base64, and behind the name of a secret all of it is one.
-        if _ADDRESS(argument) or not value.strip("=") or _names_a_secret(before):
-            name, value = before, argument
-        for named, word in chain([(name, value)], pairwise([name, *_strings(_WORDS(value))])):
-            if address := _ADDRESS(word):
-                yield from _address_secrets(address)
-            elif _names_a_secret(named) or (_DIGIT(word) and not _OF_A_PROGRAM(word)):
-                yield word
-        before = argument
+            before = name
+        option, _, value = argument.partition("=")
+        # Those at the end belong to a key in base64, and behind the name of a secret all of it is one. An address, a
+        # document, a command, and a file of a key or of settings can have some as well.
+        if not value.strip("=") or _names_a_secret(before) or not (_IS_A_NAME(option) and _is_one_value(value)):
+            option, value = before, argument
+        yield from _value_secrets(option, value)
+        # In a header or in JSON, the word before a secret says that it is one.
+        words = [word for _, word in _words(option, value)]
+        yield from (word for named, word in pairwise(words) if _names_a_secret(named) and not _ADDRESS(word))
+        of_a_secret, of_something_else = _last_words(argument)
+        names_a_secret = _names_a_secret(argument) and not _IS_TAKEN_OVER(
+            f"{before[-_LONGEST_NAME:]} {argument[-_LONGEST_NAME:]}"
+        )
+        says_something = argument.startswith("-") or names_a_secret or 0 <= of_something_else >= of_a_secret
+        # The file of a key starts like an option and ends like the name of a secret, but has more than one word.
+        before = argument if says_something and len(argument.split(maxsplit=1)) == 1 else name
 
 
 def _server_secrets(server: object) -> Generator[str]:
-    fields = json_object_from(server)
+    fields = mapping_from_row(server)
     yield from _header_secrets(fields.get("headers"))
-    yield from _strings(json_object_from(fields.get("env")).values())
+    yield from _variable_secrets(fields.get("env"))
     yield from _named_secrets(fields)
-    url, arguments = fields.get("url"), fields.get("args")
-    if isinstance(url, str) and (address := _ADDRESS(url)):
+    for address in filter(None, map(_ADDRESS, _strings([fields.get("url")]))):
         yield from _address_secrets(address)
+    arguments = fields.get("args")
     if is_any_list(arguments):
         yield from _argument_secrets(_strings(arguments))
 
 
-def config_secrets(config: JsonObject, *, free: bool, source_tool_names: Iterable[str]) -> Generator[str]:
+def servers_in(config: Mapping[str, object]) -> Mapping[str, object]:
+    return mapping_from_row(mapping_from_row(config.get("mcp")).get("servers"))
+
+
+def config_secrets(config: Mapping[str, object], *, free: bool, source_tool_names: Iterable[str]) -> Generator[str]:
     """What may be a secret of the source company in ``openclaw.json``; for a free transfer also the user's own."""
     servers = servers_in(config)
     for name in source_tool_names:
         yield from _server_secrets(servers.get(name))
-    for provider in json_object_from(json_object_from(config.get("models")).get("providers")).values():
-        fields = json_object_from(provider)
+    for provider in mapping_from_row(mapping_from_row(config.get("models")).get("providers")).values():
+        fields = mapping_from_row(provider)
         yield from _strings([fields.get("apiKey")])
         yield from _header_secrets(fields.get("headers"))
         for address in filter(None, map(_ADDRESS, _strings([fields.get("baseUrl")]))):
             yield from _address_secrets(address, of_models=True)
-    env = json_object_from(config.get("env"))
-    yield from _strings(chain(json_object_from(env.get("vars")).values(), env.values()))
+    env = mapping_from_row(config.get("env"))
+    yield from chain(_variable_secrets(env.get("vars")), _variable_secrets(env))
     if free:
         for server in servers.values():
             yield from _server_secrets(server)
 
 
-def login_secrets(table: str, columns: Sequence[str], row: Sequence[object]) -> Generator[str]:
+def as_text(value: object) -> str:
+    return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+
+
+def login_secrets(columns: Sequence[str], row: Sequence[object]) -> Generator[str]:
     """What may be a secret in a row of a login table: a value of the user's store, or in the JSON of a login."""
     for column, value in zip(columns, row, strict=True):
         if not isinstance(value, (str, bytes)):
             continue
-        if table == _STORE_OF_THE_USER and column.lower() == "value":
-            yield as_text(value)
-        try:
-            document = json_loads_value(value)
-        except ValueError, RecursionError:  # it is no JSON, or nested too deep to be a login
-            continue
+        if column == "value":
+            yield from _strings([as_text(value)])
+        yield from _named_secrets(_document(value))
+
+
+def file_secrets(name: str, text: bytes, *, free: bool, source_tool_names: Iterable[str]) -> Generator[str]:
+    """What may be a secret in a file in which another OpenClaw kept its logins, or in an ``openclaw.json``."""
+    document = _document(text)
+    if name.startswith("openclaw.json"):
+        yield from config_secrets(mapping_from_row(document), free=free, source_tool_names=source_tool_names)
+    else:
         yield from _named_secrets(document)

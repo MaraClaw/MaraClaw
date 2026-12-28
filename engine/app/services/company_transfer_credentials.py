@@ -89,7 +89,7 @@ def _logins_in(db: sqlite3.Connection, rules: LoginRules) -> Generator[str]:
                 continue
             for row in read_rows(db, quoted_sql(t"SELECT {columns} FROM main.{table} NOT INDEXED")):
                 if not rule.column or rule.covers(row[names.index(rule.column)]):
-                    yield from login_secrets(table, names, row)
+                    yield from login_secrets(names, row)
         except UNREADABLE as error:
             raise_what_may_pass(error)
 

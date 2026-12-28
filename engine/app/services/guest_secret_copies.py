@@ -22,8 +22,8 @@ from itertools import chain, islice
 from typing import Final, final, overload, override
 
 from app.core.json_types import JsonObject, json_object_from
-from app.services.guest_secret_sources import as_text, secrets_in, servers_in
-from app.services.guest_secret_spellings import SHORTEST_PIECE, SpelledSecrets
+from app.services.guest_secret_sources import OfAnything, Whole, as_text, secrets_in, servers_in
+from app.services.guest_secret_spellings import SHORTEST_PIECE, SpelledSecrets, looks_like_a_key
 
 # Shorter than any secret, so none can be in it, and of characters that need no escape in JSON.
 MARKER: Final = "[removed]"
@@ -124,8 +124,17 @@ class SecretCopies:
         self._of_company = [text for text in long if text in company]
         self._may_start = _first_letters([secret for _, secret in self._replaced])
         self._traces = tuple(chain.from_iterable(map(_traces, long)))
-        # The same secrets, to be found in other ways to write them.
-        self.spelled = SpelledSecrets(company, of_guest=self._secrets)
+        # The same secrets, to be found in other ways to write them, and the short ones. What nothing names as a secret
+        # has to look like one: a file of the user can well have the name of a model in it.
+        self.spelled = SpelledSecrets(
+            (text for text in company if not isinstance(text, Whole)),
+            of_guest=(text for text in self._secrets if not isinstance(text, Whole)),
+            whole=(
+                text
+                for text in self._secrets
+                if isinstance(text, Whole) and (not isinstance(text, OfAnything) or looks_like_a_key(text))
+            ),
+        )
         # The last frame, and what came of it: an archive is asked for again for each column beside it.
         self._looked: tuple[bytes, _Text | None] = b"", None
         self._cleaned: bytes | None = None

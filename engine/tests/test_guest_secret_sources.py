@@ -1,0 +1,592 @@
+"""Which values in a guest's files are secrets: what a name says of one, and what is in a text, a document or a file."""
+
+import json
+import tracemalloc
+from base64 import b64encode
+from collections.abc import Callable
+from hashlib import sha256
+
+import pytest
+
+from app.core.json_types import JsonObject, JsonValue, json_object_from
+from app.services.guest_secret_copies import SecretCopies
+from app.services.guest_secret_sources import config_secrets, file_secrets, login_secrets
+from app.services.isolated_calls import IsolatedCalls
+from guest_config_fakes import another_process
+from secret_copy_fakes import hidden, make_key
+
+__all__ = ["another_process"]
+
+SHORT = "hunter2"
+MODEL = "gpt-4o-2024-08-06"
+SERVERS = frozenset({"crm"})
+
+
+def _server(**fields: JsonValue) -> JsonObject:
+    server: JsonObject = {**fields}
+    return {"mcp": {"servers": {"crm": server}}}
+
+
+def _in_config(config: JsonObject) -> SecretCopies:
+    return SecretCopies(of_guest=config_secrets(config, free=False, source_tool_names=SERVERS))
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"models": {"providers": {"mine": {"apiKey": SHORT}}}},
+        {"models": {"providers": {"mine": {"apiKey": f"  {SHORT}\n"}}}},
+        {"models": {"providers": {"mine": {"headers": {"X-Api-Key": SHORT}}}}},
+        {"models": {"providers": {"mine": {"baseUrl": f"https://bob:{SHORT}@llm.example.com/v1"}}}},
+        {"env": {"DB_PASSWORD": SHORT}},
+        {"env": {"KEY": SHORT}},
+        _server(args=["--key", SHORT]),
+        *({"env": {name: SHORT}} for name in ("WORKSPACE_KEY", "STEAM_KEY", "PROJECT_KEY_PASSWORD")),
+        {"env": {"vars": {"SMTP_PASS": SHORT}}},
+        _server(env={"CRM_TOKEN": SHORT}),
+        _server(headers={"Authorization": f"Bearer {SHORT}"}),
+        _server(headers={"Authorization": SHORT}),
+        _server(headers={"X-Auth-Token": SHORT}),
+        _server(url=f"https://bob:{SHORT}@crm.example.com/mcp"),
+        _server(url=f"https://crm.example.com/mcp?version=2&api_key={SHORT}"),
+        _server(args=["--password", SHORT]),
+        _server(args=[f"--password={SHORT}"]),
+        _server(args=["login", "password", SHORT]),
+        _server(args=["--set", "password", SHORT]),
+        _server(args=["set", "DB_PASSWORD", SHORT]),
+        _server(args=["-c", f"crm set DB_PASSWORD {SHORT}"]),
+        _server(args=["--header", f"Authorization: Bearer {SHORT}"]),
+        _server(args=[f"postgresql://bob:{SHORT}@db.example.com/crm"]),
+        _server(args=["--config", json.dumps({"db": {"password": SHORT}, "limit": "a=b"})]),
+        _server(args=["--config", json.dumps({"db": {"password": SHORT}, "limit": "a=b"}, separators=(",", ":"))]),
+        _server(args=["-c", f"PGPASSWORD={SHORT} crm -h db-1 -U crm"]),
+        _server(args=["--config", f"DB_PASSWORD={SHORT}\nDB_PORT_1=5432\n"]),
+        _server(oauth={"clientSecret": SHORT}),
+        _server(env={"DATABASE_URL": f"postgresql://bob:{SHORT}@db.example.com/crm"}),
+        _server(env={"DATABASE_URL": f"jdbc:postgresql://db.example.com/crm?user=bob&password={SHORT}"}),
+        _server(args=["-c", f"crm --user-password {SHORT}"]),
+        _server(env={"NONCE_SALT": SHORT}),
+        _server(args=["-c", f'connect(password="{SHORT}")']),
+    ],
+)
+def test_a_short_value_is_a_secret_where_its_place_says_so(config: JsonObject) -> None:
+    # Given a password of seven letters in a place that is for a secret.
+    # When the engine looks for the secrets in the config.
+    found = _in_config(config)
+    # Then it is one, and the only one, but for a login that has it behind the name of a user.
+    assert {secret.rpartition(":")[2] for secret in found if len(secret) < 16} == {SHORT}
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"env": {"MODE": SHORT, "PORT": "8080-1", "vars": {"REGION": "us-east-1"}}},
+        {
+            "models": {
+                "providers": {"mine": {"headers": {"X-Region": SHORT}, "baseUrl": f"https://{SHORT}.example.com"}}
+            }
+        },
+        _server(env={"MODE": SHORT}),
+        _server(headers={"X-Mode": SHORT, "Accept": SHORT, "Content-Type": SHORT}),
+        _server(headers={"X-Title": f"Northwind {SHORT}", "Authorization": "Digest username=bob-7, realm=crm"}),
+        _server(headers={"Accept": "application/vnd.crm.v3+json", "User-Agent": "northwind-crm/2024.12.28-beta"}),
+        _server(url=f"https://crm.example.com/{SHORT}?page={SHORT}&api_version={SHORT}"),
+        _server(args=["-y", f"@acme/{SHORT}", "--mode", SHORT, f"--name={SHORT}"], command=SHORT),
+        _server(args=["run", "-u", "1000:1000", "--user=1000:1001", "acme/crm"], command="docker"),
+        _server(args=["-c", "docker run -u 1000:1000 --user 1000:1000 acme/crm"]),
+        _server(args=["run", "-u", "node:node", "acme/crm"], command="docker"),
+        _server(env={"CRM": '<add key="PageSize" value="250" />\n<entry key="page_size">250</entry>\n'}),
+        _server(env={"CRM": json.dumps([{"key": "page-size-2", "value": "250-a"}])}),
+        # A key that says which row, tag or project it is.
+        _server(env={"JIRA_PROJECT_KEY": "CRM2", "SONAR_PROJECT_KEY": "acme:crm-2"}),
+        _server(env={"CRM": "sonar.sources=src\nsonar.projectKey=crm-2\n"}),
+        _server(args=["--partition-key", "user-2", "--sort-key=created-2", "--key", "created_at"]),
+        _server(env={"CRM": "<key>PageSize</key>\n<integer>250</integer>\n"}),
+        _server(env={"CRM": json.dumps({"ParameterKey": "crm-2", "ParameterValue": "t3.micro", "Key": "user-id"})}),
+        _server(env={"CRM": "tags:\n  - Key: Stage-2\n    Value: crm-2\n"}),
+        _server(env={"SSH_KEY": "~/.ssh/id_ed25519", "PWD": "/app/crm-1", "TLS_KEY": "./crm-1", "CA_KEY": "../crm-1"}),
+        _server(args=["--key", "crm-1.pem", "--ssl-key=C:\\certs\\crm-1", "--token", "run/crm-1.txt"]),
+        _server(env={"CRM": "auth: oauth2\nkey: x-api-key\nsmtp-auth: CRAM-MD5\njwt-auth: HS256\n"}),
+        _server(env={"CRM": "sasl-auth: scram-sha-256\npg-auth: SCRAM-SHA-256-PLUS\n"}),
+        _server(env={"MODE": b64encode(b"mode-1").decode()}),
+        _server(args=["run", "-i", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server"]),
+        _server(args=["run", "--env", "GITHUB_TOKEN", "acme/crm:1.2.3"]),
+        _server(env={"AUTH": "https://crm-1.example.com/v2", "CRM_LOGIN": "https://crm-1.example.com/v2"}),
+        _server(env={"CRM": "jdbc:postgresql://db-1.example.com:5432/crm"}),
+        _server(env={"CRM_NOTE": "See https://crm.example.com/reset-password before anything else"}),
+    ],
+)
+def test_a_short_value_is_no_secret_anywhere_else(config: JsonObject) -> None:
+    # Given the same word in places that are for anything.
+    # When the engine looks for the secrets in the config.
+    found = _in_config(config)
+    # Then there is none.
+    assert [*found] == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("", "abc", "vllm-local", "OPENAI_API_KEY", "$GITHUB_TOKEN", "access_token", "${DB_PASSWORD}", "a b c d e f"),
+        "/home/node/.cache/9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+    ],
+)
+def test_what_only_stands_for_a_secret_is_none(text: str) -> None:
+    # Given a config in which the name of a variable, or a word for the lack of a key, is where a key could be.
+    # When the engine looks for the secrets in it.
+    found = _in_config({"models": {"providers": {"mine": {"apiKey": text}}}, "env": {"MY_KEY": text}})
+    # Then there is none, and the word stays in every text.
+    assert [*found] == []
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        _server(env={"OPENAI_MODEL": MODEL, "MODEL_NAME": "Llama-3.2-11B-Vision-Instruct-Q4_K_M"}),
+        {"env": {"vars": {"TTS_VOICE_ID": make_key("mistral")[:20]}}},
+        _server(args=["--model", "Qwen/Qwen2.5-Coder-32B-Instruct", "--embedding-model=all-MiniLM-L6-v2-onnx"]),
+        _server(args=["-m", MODEL, "--config", json.dumps({"model": MODEL, "models": [MODEL]})]),
+        _server(args=["set", "model", MODEL]),
+        _server(url=f"https://crm.example.com/mcp?model={MODEL}"),
+        _server(headers={"X-Model": MODEL}),
+    ],
+)
+def test_the_name_of_a_model_or_of_a_voice_is_no_secret(config: JsonObject) -> None:
+    # Given a server that has one, which looks like a key and stands in many a script.
+    # When the engine looks for the secrets in the config.
+    found = _in_config(config)
+    # Then there is none.
+    assert [*found] == []
+
+
+_MANY = 1_000_000
+_FILLED_BY_A_GUEST: dict[str, Callable[[], JsonObject]] = {
+    "a variable": lambda: {"env": {"NOTE": "a1 " * _MANY}},
+    "the name of a variable": lambda: {"env": {"a1 " * _MANY: "1"}},
+    "a variable of a server": lambda: _server(env={"NOTE": "a1 " * _MANY}),
+    "a header": lambda: _server(headers={"X-Note": "a1 " * _MANY}),
+    "the name of a header": lambda: _server(headers={"a1 " * _MANY: "1"}),
+    "an argument": lambda: _server(args=["a1 " * _MANY]),
+    "the lines of a key": lambda: _server(args=["-----BEGIN", *["a1 " * 1_000] * (_MANY // 1_000), "-----END"]),
+    "a key without its end": lambda: _server(args=["-----BEGIN", *["a1 " * 1_000] * (_MANY // 1_000)]),
+    "the path of an address": lambda: _server(url="https://crm.example.com" + "/a1" * _MANY),
+    "the query of an address": lambda: _server(url="https://crm.example.com/?" + "a=1&" * _MANY),
+    "a login": lambda: _server(oauth={"token": "a1 " * _MANY}),
+    "the key of a model": lambda: {"models": {"providers": {"mine": {"apiKey": "a1 " * _MANY}}}},
+    "the address of a model": lambda: {
+        "models": {"providers": {"mine": {"baseUrl": "https://llm.example.com/?" + "a=1&" * _MANY}}}
+    },
+}
+
+
+@pytest.mark.parametrize("place", _FILLED_BY_A_GUEST)
+def test_a_text_that_no_program_can_get_costs_no_memory(place: str) -> None:
+    # Given a config with a text of some megabytes in one place, and with a password in another one.
+    config = _FILLED_BY_A_GUEST[place]()
+    config["env"] = {**json_object_from(config.get("env")), "DB_PASSWORD": SHORT}
+    # When the engine looks for the secrets in it.
+    tracemalloc.start()
+    try:
+        found = _in_config(config)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # Then it finds the password, and has not cut the text into its words, which take twenty times as much as itself.
+    assert [*found] == [SHORT]
+    assert peak < 2 * 4 * _MANY, f"it took {peak} bytes"
+
+
+def test_a_letter_that_no_file_can_have_ends_nothing() -> None:
+    # Given a config with half a letter in a password, as only a guest writes it, and with another password.
+    config: JsonObject = {"env": {"CRM_PASSWORD": f"{SHORT}\ud800", "DB_PASSWORD": SHORT}}
+    # When the engine looks for the secrets in it.
+    found = _in_config(config)
+    # Then the other one is all that it finds.
+    assert [*found] == [SHORT]
+
+
+def test_the_end_of_a_long_name_says_that_it_is_for_a_secret() -> None:
+    # Given a variable with a short password and two with a key, whose names say so at the end of more letters than
+    # anybody types. Those of the keys start like that of a model, and one of them has another word behind it.
+    first, second = make_key("mistral"), make_key("mistral", 1)
+    name = "_".join(["MODEL", *["CRM"] * 50])
+    values = {"PASSWORD": SHORT, "API_KEY_1": first, "API_KEY_2": f"{second} eu-1"}
+    copies = _in_config(_server(env={f"{name}_{end}": value for end, value in values.items()})).only_hidden()
+    # When the engine looks for the password, and for a part of each key, in a file of the user.
+    clean = copies.without(f"password: {SHORT}\nsee {first[4:28]}\nsee {second[4:28]}\n")
+    # Then it finds all of them.
+    assert clean == f"password: {hidden(SHORT)}\nsee {hidden(first)[4:28]}\nsee {hidden(second)[4:28]}\n"
+
+
+def test_the_name_of_a_package_or_of_an_option_is_no_secret() -> None:
+    # Given a server that is started as many others are, with numbers in what it is told.
+    arguments: list[JsonValue] = ["-y", "@modelcontextprotocol/server-postgres@0.6.2", "mcp-server-fetch@2025.4.7"]
+    # When the engine looks for the secrets in its arguments.
+    found = _in_config(_server(args=[*arguments, "--experimental-http2-streams"]))
+    # Then there is none.
+    assert [*found] == []
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        f"registry.example.com/crm@sha256:{sha256(b'one').hexdigest()}",
+        f"sha512-{b64encode(bytes(range(64))).decode()}",
+        f"github:northwind/crm#{sha256(b'it').hexdigest()[:40]}",
+        "mcp-server-fetch-2@^1.20.3",
+        "agent-1a2b3c4d@northwind-2024.example.com",
+    ],
+)
+def test_a_word_that_many_programs_are_told_is_no_secret(word: str) -> None:
+    # Given a server that gets one by itself, also with the end of a line behind it.
+    configs = [_server(env={"CRM": word}), _server(env={"CRM": f"{word}\n"}), _server(args=["get", word])]
+    # When the engine looks for the secrets in each config.
+    found = [[*_in_config(config)] for config in configs]
+    # Then there is none.
+    assert found == [[], [], []]
+
+
+@pytest.mark.parametrize(
+    ("value", "counts"),
+    [(MODEL, False), ("db-1.c9akciq32rgw.example.com", False), ("build-2024-a8Fk2", False), (make_key(), True)],
+)
+@pytest.mark.parametrize("place", ["a variable", "an argument", "an address", "an address in a variable"])
+def test_what_nothing_names_as_a_secret_has_to_look_like_a_key_in_a_file(place: str, value: str, counts: bool) -> None:
+    # Given a value in a place where anything can be, and a file of the user that has it as well.
+    config = {
+        "a variable": _server(env={"CRM": value}),
+        "an argument": _server(args=["serve", value]),
+        "an address": _server(url=f"https://crm.example.com/{value}/mcp"),
+        "an address in a variable": _server(env={"CRM": f"https://crm.example.com/{value}/mcp"}),
+        "JSON": _server(env={"CRM": json.dumps({"crm": value})}),
+    }[place]
+    text = f'connect("{value}")\n'.encode()
+    # When the engine looks for the secrets in the config, and for copies of them.
+    found = _in_config(config)
+    # Then only a key is taken out of that file, and a value of OpenClaw's own databases has neither.
+    assert (found.only_hidden().without(text) != text) is counts
+    assert found.held(text) is True
+    assert value.encode() not in found.without(text)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -H 'X-Token: {}' https://api.example.com/?a=1",
+        "crm --token {} --region=eu",
+        "crm {} --region=eu",
+        "MODE=fast crm {}",
+        "curl -d 'user=bob&k={}&x=1' https://api.example.com/",
+        "crm <(echo {}) | sort",
+        "git clone https://x-access-token:{}@github.com/northwind-2024/crm.git",
+        "curl -u {}: https://api.example.com/v1/charges",
+        "curl -s https://api.telegram.org/bot8412067953:AA{}/getMe",
+    ],
+)
+@pytest.mark.parametrize("key", [make_key("mistral"), "hVqTzKdWmXrBnGyLpJfCsRwQxZtMkHvN"])
+def test_a_key_in_a_command_is_a_secret_wherever_it_stands(command: str, key: str) -> None:
+    # Given a server that is started with a command in one argument, which has settings in it as well as a key. Not each
+    # key has a number in it.
+    copies = _in_config(_server(args=["-c", command.format(key)]))
+    # When the copies of the key are hidden.
+    clean = copies.only_hidden().without(f"The key is {key}.")
+    # Then that is gone, and nothing else.
+    assert clean == f"The key is {hidden(key)}."
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "export CRM_TOKEN=$(cat /run/crm)",
+        'export CRM_TOKEN="$(cat /run/crm)"',
+        "export CRM_TOKEN=$CRM_LOGIN_2",
+        "export CRM_TOKEN=${CRM_LOGIN_2:-a-word-for-none}",
+        "token = os.environ['CRM_LOGIN_2']",
+        'token = os.environ.get("CRM_LOGIN_2")',
+        "token = os.getenv('CRM_LOGIN_2')",
+        "const token = process.env.CRM_LOGIN_2;",
+        "const crm = { token: process.env['CRM_LOGIN_2'] };",
+        "const crm = { token: Deno.env.get('CRM_LOGIN_2') };",
+        "const token = import.meta.env.CRM_LOGIN_2",
+    ],
+)
+def test_where_a_program_takes_a_secret_from_is_none(line: str) -> None:
+    # Given a server that is started with a script, and a user who has the same line in another one.
+    copies = _in_config(_server(args=["-c", f"set -e\n{line}\nexec crm\n"])).only_hidden()
+    # When the engine looks for copies in that.
+    clean = copies.without(f"{line}\n")
+    # Then there is none.
+    assert clean == f"{line}\n"
+
+
+def test_a_key_in_a_table_is_one_whatever_stands_beside_it() -> None:
+    # Given a server with a table in a variable, which starts in the same way as a host that OpenSSH hides.
+    key = make_key("mistral")
+    copies = _in_config(_server(env={"CRM_NOTE": f"|1|crm|{key}|\n|2|erp||\n"})).only_hidden()
+    # When the engine looks for the key in it.
+    clean = copies.without(f"see {key}")
+    # Then it finds it.
+    assert clean == f"see {hidden(key)}"
+
+
+def test_a_key_that_has_a_value_beside_it_is_a_secret() -> None:
+    # Given a document in which a key stands where the name of a variable could be.
+    copies = _in_config(_server(env={"CRM": json.dumps([{"key": make_key(), "value": "crm"}])})).only_hidden()
+    # When the engine looks for it in a file of the user.
+    clean = copies.without(f"see {make_key()}")
+    # Then it finds it.
+    assert clean == f"see {hidden(make_key())}"
+
+
+def test_a_key_that_starts_like_a_path_is_one() -> None:
+    # Given a key in base64 with a slash at its start, as every 64th has one, and with another one.
+    key = "/".join(["", make_key("mistral")[:20], make_key("mistral")[20:]])
+    copies = _in_config(_server(env={"CRM_KEY": key})).only_hidden()
+    # When the engine looks for it in a file of the user.
+    clean = copies.without(f"see {key}")
+    # Then it finds it.
+    assert clean == f"see {hidden(key)}"
+
+
+def test_a_name_counts_when_it_is_a_password_in_another_place() -> None:
+    # Given a value that comes up where anything can be, and then as a password.
+    found = _in_config(_server(env={"CRM": "build-2024-a8Fk2", "CRM_PASSWORD": "build-2024-a8Fk2"}))
+    # Then a copy of it in a file is one of the password.
+    assert found.only_hidden().held(b"It is build-2024-a8Fk2 since today.") is True
+
+
+def _in_base64(text: str) -> str:
+    return b64encode(text.encode()).decode()
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        *(_server(headers={"Authorization": f"{scheme} {{}}"}) for scheme in ("Basic", "Bearer", "Token")),
+        _server(env={"CRM_AUTH": "{}"}),
+        _server(env={"CRM_TOKEN": "8412067953:AA{}"}),
+    ],
+)
+def test_a_part_of_a_key_is_a_copy_whatever_stands_before_it(config: JsonObject) -> None:
+    # Given a key where a login could be, or behind a number, as for a bot.
+    key = make_key("openrouter")
+    copies = _in_config(json_object_from(json.loads(json.dumps(config).replace("{}", key)))).only_hidden()
+    # When the engine looks for a part of the key in a file of the user.
+    clean = copies.without(f"see {key[10:50]}\n")
+    # Then it finds it.
+    assert clean == f"see {hidden(key)[10:50]}\n"
+
+
+def test_the_scheme_of_a_header_is_no_secret() -> None:
+    # Given headers that say how to log in, and then with what.
+    headers: JsonObject = {"Authorization": f"Bearer {make_key()}", "X-Token": f"token-v1 {SHORT}"}
+    # When the engine looks for the secrets in them.
+    found = _in_config(_server(headers=headers))
+    # Then only the second word of each is one.
+    assert [*found] == [make_key(), SHORT]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"name": "db", "value": SHORT},
+        {"store_key": "main", "store_json": json.dumps({"profiles": {"a": {"key": SHORT}}})},
+        {"store_key": "main", "store_json": json.dumps({"profiles": [{"name": "a", "key": SHORT}]})},
+        {"store_key": "crm", "store_json": json.dumps({"tokens": {"access_token": SHORT}})},
+    ],
+)
+def test_a_short_value_of_a_login_is_a_secret(row: dict[str, object]) -> None:
+    # Given a login with a password of seven letters.
+    # When the engine looks for the secrets in it.
+    found = SecretCopies(of_guest=login_secrets([*row], [*row.values()]))
+    # Then it is one.
+    assert [*found] == [SHORT]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"env": {"MODEL_API_KEY": SHORT}},
+        _server(headers={"X-Invoice-Api-Key": SHORT}),
+        _server(headers={"X-Voice-Token": SHORT}),
+        _server(headers={"X-Model-Api-Key": SHORT}),
+        _server(url=f"https://crm.example.com/mcp?voice_key={SHORT}"),
+        _server(args=["--model-token", SHORT]),
+    ],
+)
+def test_the_name_of_a_secret_is_one_whatever_else_it_says(config: JsonObject) -> None:
+    # Given a password whose name has the word for a model or a voice in it as well.
+    # When the engine looks for the secrets in the config.
+    found = _in_config(config)
+    # Then it is one.
+    assert [*found] == [SHORT]
+
+
+def test_a_long_word_of_a_header_counts_in_the_databases() -> None:
+    # Given a header with a word that nothing names as a secret, and that does not look like a key.
+    found = _in_config(_server(headers={"X-Crm": "northwind correct-horse-battery-staple"}))
+    # When the engine looks for it in a text of OpenClaw, and in a file of the user.
+    text = b"It is correct-horse-battery-staple."
+    held = found.held(text), found.only_hidden().held(text)
+    # Then it finds it in the first.
+    assert held == (True, False)
+
+
+def test_the_name_in_an_address_stays_one_that_nothing_names_as_a_secret() -> None:
+    # Given an address with a long name in which one sign is written as an address does it.
+    copies = _in_config(_server(url="https://crm.example.com/northwind%2Dschools-2024/mcp")).only_hidden()
+    # When the engine looks for copies in a file of the user.
+    text = "password: northwind-schools-2024\n"
+    # Then there is none, though it would be one if it were a secret.
+    assert copies.without(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "REDIS_PASSWORD=\nREDIS_PORT_1=6379\nAWS_SECRET_ACCESS_KEY=\nAWS_DEFAULT_REGION_1=us-east-1\n",
+        "REDIS_PASSWORD=''\nREDIS_PORT_1=6379\n",
+        'REDIS_PASSWORD="" # there is none\nREDIS_PORT_1=6379\n',
+        "export REDIS_PASSWORD=   #there-is-none-yet\nexport REDIS_PORT_1=6379\n",
+        "crm --password --verbose-level-2 --port-1 5432\n",
+        "DB_PASSWORD= crm-1 --port_1 5432\n",
+        "ENV DB_PASSWORD= PORT_1=5432\n",
+        "host=db-1 password= user=crm-1",
+        "RUN API_TOKEN= NPM_1=2 npm run build-1\n",
+        "password:\n  host_1: db.example.com\n  port_1: 5432\n",
+        "password: ''\nuser_1: bob\n",
+        "{password: '', user_1: 'bob'}",
+        "password=&user_1=bob&next_1=2",
+        "Server=db.example.com;Pwd=;Uid_1=bob;Trust=True",
+        "const { password, user_1 } = config_1;",
+        "redacted = ['password', 'first_name_1', 'api_key', 'credit_card_1']",
+        "machine crm.example.com login bob password\nmachine db_1.example.com login eve\n",
+    ],
+)
+@pytest.mark.parametrize("place", ["a variable", "a variable in base64"])
+def test_the_name_behind_an_empty_setting_is_no_secret(text: str, place: str) -> None:
+    # Given a file with the name of a secret that has no value, and a user with the same example of one.
+    configs = {
+        "a variable": _server(env={"CRM": text}),
+        "a variable in base64": _server(env={"CRM": _in_base64(text)}),
+        "an argument": _server(args=[text]),
+        "an option": _server(args=[f"--config={text}"]),
+    }
+    copies = _in_config(configs[place]).only_hidden()
+    # When the engine looks for copies in that.
+    clean = copies.without(text)
+    # Then every other name is still there.
+    assert clean == text
+
+
+@pytest.mark.parametrize(("written", "password"), [("hunter%212", "hunter!2"), ("100%ab1x", "100%ab1x")])
+def test_a_password_in_an_address_counts_as_it_is_written_and_as_it_is_read(written: str, password: str) -> None:
+    # Given a password in an address, with a sign as an address has it, or as nobody should write it there.
+    copies = _in_config(_server(env={"DATABASE_URL": f"postgresql://bob:{written}@db.example.com/crm"}))
+    # When the engine looks for copies in a file of the user.
+    clean = copies.only_hidden().without(f"DB_PASSWORD={password}\n")
+    # Then the password is gone from there.
+    assert clean == f"DB_PASSWORD={hidden(password)}\n"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("BOARD_KEY", "cache-key", "foreignKey", "ISSUE_KEY", "s3ObjectKey", "ParameterKey", "partition key"),
+        *("jiraProjectKey", "RANGE_KEY", "row.key", "sortKey", "SPACE_KEY", "TagKey", "LINEAR_TEAM_KEY"),
+    ],
+)
+def test_the_key_of_a_thing_says_which_one_it_is(name: str) -> None:
+    # Given a server that gets one, and a random value with the same name.
+    copies, others = (_in_config(_server(env={name: value})) for value in ("crm-2", make_key("mistral")))
+    # When the engine looks for the secrets in the config.
+    # Then only the random one is a secret.
+    assert [*copies] == []
+    assert others.only_hidden().held(make_key("mistral").encode()) is True
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"env": {"KEY": "correct-horse-battery-staple"}},
+        _server(args=["--key", "correct-horse-battery-staple"]),
+    ],
+)
+def test_words_behind_nothing_but_key_count_only_where_openclaw_has_them(config: JsonObject) -> None:
+    # Given a config with a password of words, or the name of something, behind a name that says neither.
+    copies = _in_config(config)
+    # When the engine looks for it in a text of OpenClaw and in a file of the user.
+    file = "key: correct-horse-battery-staple\n"
+    held, clean = copies.held(file.encode()), copies.only_hidden().without(file)
+    # Then it finds it only in the first.
+    assert (held, clean) == (True, file)
+
+
+def _nested() -> str:
+    """Files in base64 in each other, in each of which the next one stands three times."""
+    value = "TOKEN=a1B2c3D4e5F6g7H8\nNAME=northwind-2024\n"
+    while len(value) < 24_000:
+        packed = _in_base64(value)
+        value = f"token={packed}\nBasic {packed}\npassword: '{packed}'\n"
+    return _in_base64(value)
+
+
+def _packed_again(value: str) -> str:
+    while len(value) < 90_000:
+        value = _in_base64(f"token={value}")
+    return value
+
+
+_HOLDING_UP: dict[str, Callable[[], str]] = {
+    "files in each other": _nested,
+    "files in each other, one in each": lambda: _packed_again("TOKEN=a1B2c3D4e5F6g7H8\n"),
+    "names without a value": lambda: "password=" * 14_000,
+    "a value without an end": lambda: "password='" * 12_000,
+    "an address without an end": lambda: "a" * 128_000,
+    "addresses": lambda: "a://" * 32_000,
+    "lines of keys": lambda: "-----BEGIN PRIVATE KEY-----\n" * 4_500,
+    "a key without an end": lambda: "-----BEGIN PRIVATE KEY-----" + "\\n" * 60_000,
+    "names of keys": lambda: "-----BEGIN " * 11_000 + "A" * 5_000,
+    "lines of PuTTY": lambda: "Public-Lines: 1\n" * 8_000,
+    "backslashes": lambda: "password" + "\\" * 120_000,
+    "blanks": lambda: "password" + " " * 120_000,
+    "commas": lambda: "password=" + ",a" * 60_000,
+    "words": lambda: "a1B2c3D4e5F6g7H8 " * 7_500,
+    "values with one long name": lambda: json.dumps({"auth" * 15_000: ["a1b2"] * 3_000}),
+    "tags": lambda: "<password>" * 12_000,
+    "logins for PostgreSQL": lambda: "a:5432:" * 17_000,
+    "keys with a value": lambda: 'key="a" value=' * 9_000,
+    "a key without an end of its value": lambda: "key=" + "a" * 120_000,
+    "keys in a row before a value": lambda: "key=" * 32_000 + "a value=",
+    "a path": lambda: "password=" + "/a." * 40_000 + "!",
+}
+
+
+def _found_in(value: str) -> int:
+    names = ("NOTE_1", "NOTE_2", "NOTE_3", "NOTE_TOKEN", "NOTE_PASSWORD")
+    config = _server(
+        env={**dict.fromkeys(names, value), "DB_PASSWORD": SHORT},
+        args=["--note", value, "--key", value],
+        headers={"X-Id" * 1_000_000: value},  # a name can be as long as the file
+    )
+    return len(_in_config(config))
+
+
+@pytest.mark.parametrize("text", _HOLDING_UP)
+def test_a_value_that_a_guest_made_up_holds_nobody_up(another_process: IsolatedCalls, text: str) -> None:
+    # Given variables with a text on which a careless search takes time without an end.
+    value = _HOLDING_UP[text]()
+    assert 50_000 < len(value) < 130_000
+    # When the engine looks for the secrets in them, in another process.
+    found = another_process.call(10, _found_in, value)
+    # Then that ends, and the password beside them is found.
+    assert found >= 1
+
+
+def test_an_old_config_can_be_nested_as_deep_as_it_likes() -> None:
+    # Given a config with lists in each other, and with a password.
+    text = f'{{"env": {{"A": {"[" * 900}{"]" * 900}, "DB_PASSWORD": "{SHORT}"}}}}'
+    # When the engine looks for the secrets in it.
+    found = file_secrets("openclaw.json.bak", text.encode(), free=False, source_tool_names=())
+    # Then it finds the password.
+    assert [*found] == [SHORT]

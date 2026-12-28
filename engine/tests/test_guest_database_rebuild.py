@@ -33,6 +33,9 @@ from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase
 from guest_config_fakes import (
     STATE_DATABASE,
     CallsInThisProcess,
+    endless_columns,
+    endless_view,
+    memory_is_limited,
     repeat_rows,
     store_profiles,
 )
@@ -683,6 +686,21 @@ def test_the_log_tells_how_many_indexes_and_views_were_left_out(guest: Path) -> 
     assert "1 of 2 indexes, views and triggers" in warning
 
 
+@memory_is_limited
+@pytest.mark.parametrize("table", ["config_machine_state", "messages_by_day"])
+@pytest.mark.parametrize("endless_table", [endless_view, endless_columns])
+def test_a_table_that_takes_all_memory_costs_only_itself(
+    guest: Path, endless_table: Callable[..., tuple[str, ...]], table: str
+) -> None:
+    database = guest / STATE_DATABASE
+    change(database, f"DROP TABLE IF EXISTS {table}", *endless_table(table, "state_key", "value_json"))
+    break_schema(database)
+
+    scrub(guest)
+
+    assert rows(database, "SELECT * FROM messages") == MESSAGES
+
+
 def test_an_index_that_knows_the_login_by_its_name_does_not_lead_to_it(guest: Path) -> None:
     """The row has another name in the table. OpenClaw asks the index, and a VACUUM copies that as it is."""
     database = guest / STATE_DATABASE
@@ -972,6 +990,26 @@ def test_a_database_loses_a_key_in_every_way_to_write_it(guest: Path, damaged: b
     assert header == body
     assert isinstance(body, bytes)
     assert json.loads(b64decode(body))["key"][1:-1] == other_letters(key)[1:-1]
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_short_password_goes_where_a_text_says_what_it_is(guest: Path, damaged: bool) -> None:
+    # Given the password of a mailbox of the company, which is also a word of a chat.
+    database = guest / STATE_DATABASE
+    _ = (guest / "openclaw.json").write_text(json.dumps({"env": {"vars": {"SMTP_PASS": "hunter2"}}}), encoding="utf-8")
+    texts = ["export SMTP_PASS=hunter2", '{"password": "hunter2"}', "the password is hunter2.", "I like hunter2"]
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.executemany("INSERT INTO messages VALUES (?, ?)", enumerate(texts, 9001))
+        _ = db.execute("CREATE TABLE notes(a TEXT, b TEXT)")
+        _ = db.execute("INSERT INTO notes VALUES (?, 'next')", (texts[0],))
+    if damaged:
+        break_schema(database)
+
+    scrub(guest)
+
+    clean = [*(text.replace("hunter2", "xxxxxxx") for text in texts[:3]), texts[3]]
+    assert rows(database, "SELECT * FROM messages") == [*MESSAGES, *enumerate(clean, 9001)]
+    assert rows(database, "SELECT * FROM notes") == [(clean[0], "next")]
 
 
 @pytest.mark.parametrize("damaged", [True, False])
@@ -1436,11 +1474,13 @@ def forged_columns(database: Path, copy: str) -> None:
     change(database, "UPDATE sqlite_master SET sql = 'CREATE TABLE narrow(a)' WHERE name = 'narrow'")
 
 
-@pytest.mark.parametrize("copy", [KEY, b64encode(KEY.encode()).decode()])
+@pytest.mark.parametrize("copy", [KEY, b64encode(KEY.encode()).decode(), "DB_PASSWORD=hunter2"])
 @pytest.mark.parametrize("hide", [forged_name, forged_index, forged_columns])
 def test_a_copy_that_no_statement_finds_does_not_stay_in_the_file(
     guest: Path, hide: Callable[[Path, str], None], copy: str
 ) -> None:
+    server = {"url": "https://pool.example", "env": {"DB_PASSWORD": "hunter2"}}
+    _ = (guest / "openclaw.json").write_text(json.dumps({"mcp": {"servers": {"pool": server}}}), encoding="utf-8")
     hide(guest / STATE_DATABASE, copy)
 
     scrub_copies(guest)
@@ -1471,6 +1511,19 @@ def test_copies_without_end_do_not_keep_the_scrub(
 
     other = "own_fts_content" if table == "messages" else "messages"
     assert len(rows(database, "SELECT 1 FROM TABLE".replace("TABLE", other))) == len(MESSAGES)
+
+
+@memory_is_limited
+@pytest.mark.parametrize("endless_table", [endless_view, endless_columns])
+def test_a_table_that_takes_all_memory_does_not_hide_a_copy(
+    guest: Path, endless_table: Callable[..., tuple[str, ...]]
+) -> None:
+    database = guest / STATE_DATABASE
+    plant(database, *endless_table("messages_by_day", "content"), "INSERT INTO messages VALUES (9001, ':KEY')")
+
+    scrub_copies(guest)
+
+    assert rows(database, "SELECT * FROM messages") == [*MESSAGES, (9001, MARKER)]
 
 
 @pytest.mark.parametrize("damaged", [True, False])
