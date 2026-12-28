@@ -5,7 +5,7 @@ import os
 import signal
 import sqlite3
 import tempfile
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from compression import zstd
 from contextlib import closing, nullcontext
 from itertools import count, repeat
@@ -18,19 +18,22 @@ from uuid import uuid4
 import pytest
 from pydantic import TypeAdapter
 
-from app.services import company_transfer_credentials as credentials
+from app.services import company_transfer_credentials as credentials, guest_secret_sources
 from app.services.guest_secret_copies import MARKER, SecretCopies
+from app.services.guest_secret_spellings import SpelledSecrets
 from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.storage_runtime import guest_sqlite
 from app.services.storage_runtime.guest_sqlite import _Connection, distrust_schema
 from guest_config_fakes import STATE_DATABASE, memory_is_limited, store_profiles, write_schema
 from host_disk_fakes import private_ledger
 from im_token_cache_fakes import captured_app_log
+from secret_copy_fakes import hidden, make_key
 
 AGENT_DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 KEY = "sk-company-0123456789abcdef"
 LOGIN = "state-login-0123456789abcdef"
 OF_AGENT = "agent-login-0123456789abcdef"  # each is in one of the databases as a login, and in both as a copy
+OF_SERVER = make_key("mistral")  # of one of the company's servers
 ROWS = TypeAdapter(list[tuple[object, ...]])
 SAID = [(f"message {n} {'with some words ' * 9}",) for n in range(2000)]
 
@@ -60,9 +63,9 @@ def guest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Path]:
     assert [*tmp_path.glob("maraclaw-*"), *root.rglob(".mirror-*")] == []
 
 
-def scrub(root: Path, *known: str) -> None:
+def scrub(root: Path, *known: str, servers: Iterable[str] = ()) -> None:
     secrets = SecretCopies([KEY, *known])
-    credentials.scrub_credentials(root, free=False, source_tool_names=frozenset(), source_secrets=secrets)
+    credentials.scrub_credentials(root, free=False, source_tool_names=frozenset(servers), source_secrets=secrets)
 
 
 def rows(database: Path, query: str) -> list[tuple[object, ...]]:
@@ -83,6 +86,25 @@ def assert_is_clean(root: Path, *, with_index: bool | None) -> None:
     assert rows(root / AGENT_DATABASE, "SELECT * FROM auth_profile_store") == []
     stored = b"".join(path.read_bytes() for path in root.rglob("*") if path.is_file())
     assert [place for place, secret in enumerate((KEY, LOGIN, OF_AGENT)) if secret.encode() in stored] == []
+
+
+def test_the_engine_does_not_look_through_the_config_itself(guest: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a server of the company with a key of its own, and one of the user with a copy of that and of another key.
+    servers = {"crm": {"env": {"CRM_TOKEN": OF_SERVER}}, "mine": {"env": {"NOTE": f"it is {KEY}, {OF_SERVER}"}}}
+    _ = (guest / "openclaw.json").write_text(json.dumps({"mcp": {"servers": servers}}))
+
+    def refuse(*_arguments: object, **_options: object) -> None:
+        raise AssertionError("the engine looked through it itself")
+
+    # When the credentials are scrubbed.
+    with monkeypatch.context() as patch:
+        patch.setattr(SpelledSecrets, "masked", refuse)
+        patch.setattr(guest_secret_sources, "_server_secrets", refuse)
+        scrub(guest, servers={"crm"})
+    # Then another process has read the one, and has taken both out of the other.
+    assert json.loads((guest / "openclaw.json").read_text()) == {
+        "mcp": {"servers": {"mine": {"env": {"NOTE": f"it is {hidden(KEY)}, {hidden(OF_SERVER)}"}}}}
+    }
 
 
 def test_a_healthy_pair_is_cleaned_in_another_process(guest: Path, monkeypatch: pytest.MonkeyPatch) -> None:

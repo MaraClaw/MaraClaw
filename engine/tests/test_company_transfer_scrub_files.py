@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 from pydantic import TypeAdapter
 
-from app.services import company_transfer_credentials as credentials
+from app.services import company_transfer_credentials as credentials, guest_secret_texts
 from app.services.guest_database_rebuild import seconds_for
 from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.isolated_calls import LostCallError
@@ -267,6 +267,34 @@ def test_an_old_login_file_full_of_keys_hides_none_of_the_config(guest: Path) ->
 
 
 @pytest.mark.parametrize("lost", [1, 2])
+def test_a_config_that_costs_two_processes_goes(guest: Path, monkeypatch: pytest.MonkeyPatch, lost: int) -> None:
+    # Given a config with a copy, in which the search for it costs one or two processes.
+    mine = {"env": {"NOTE": KEY}}
+    write(guest / "openclaw.json", {"mcp": {"servers": {**COMPANY_SERVER, "mine": mine}}})
+    calls: list[int] = []
+    call = CallsInThisProcess.call
+
+    def dying[**P, T](
+        self: CallsInThisProcess, seconds: float, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        if function is guest_secret_texts._masked:
+            calls.append(1)
+            if len(calls) <= lost:
+                raise LostCallError("its process ended with -9")
+        return call(self, seconds, function, *args, **kwargs)
+
+    monkeypatch.setattr(CallsInThisProcess, "call", dying)
+    # When a paid transfer has its credentials scrubbed.
+    log = scrub(guest)
+    # Then it is clean, or gone, which the log says.
+    config = guest / "openclaw.json"
+    assert config.exists() is (lost == 1)
+    assert ("removed openclaw.json" in log) is (lost == 2)
+    if lost == 1:
+        assert json.loads(config.read_text()) == {"mcp": {"servers": {"mine": {"env": {"NOTE": hidden(KEY)}}}}}
+
+
+@pytest.mark.parametrize("lost", [1, 2])
 @pytest.mark.parametrize(
     ("name", "said"), [("openclaw.json", "openclaw.json"), ("openclaw.json.bak", "the old logins")]
 )
@@ -327,6 +355,26 @@ def test_an_attempt_after_a_failure_still_knows_what_an_old_login_file_tells(
     assert (guest / NOTES).read_text() == f"It was {hidden(LOGIN)}."
     assert said(guest) == [f"it was {MARKER}"]
     assert not (guest / "agents/main/agent/auth-profiles.json").exists()
+
+
+def test_the_config_that_stays_has_no_copy_of_a_key(guest: Path) -> None:
+    # Given a server of the user that has the same key and the same password as one of the company.
+    def mine(key: str, password: str) -> dict[str, object]:
+        return {
+            "url": "https://mine.example/mcp",
+            "headers": {"Authorization": f"Bearer {key}", "X-Note": "Ghi chú"},
+            "env": {"DB_PASSWORD": password, "TZ": "Asia/Ho_Chi_Minh"},
+        }
+
+    servers = {**COMPANY_SERVER, "mine": mine(KEY, PASSWORD)}
+    write(guest / "openclaw.json", {"gateway": {"port": 1}, "mcp": {"servers": servers}})
+    # When a paid transfer has its credentials scrubbed.
+    _ = scrub(guest)
+    # Then only the letters of those two are others.
+    assert json.loads((guest / "openclaw.json").read_text()) == {
+        "gateway": {"port": 1},
+        "mcp": {"servers": {"mine": mine(hidden(KEY), hidden(PASSWORD))}},
+    }
 
 
 @pytest.mark.parametrize("free", [True, False])

@@ -38,6 +38,7 @@ from app.services.guest_resource_config import set_unreadable_config_aside
 from app.services.guest_secret_copies import NO_SECRETS, LoginRules, SecretCopies, login_rules
 from app.services.guest_secret_files import clean_folder
 from app.services.guest_secret_sources import file_secrets, login_secrets
+from app.services.guest_secret_texts import clean_texts
 from app.services.isolated_calls import IsolatedCalls, LostCallError
 from app.services.openclaw_convergence import CONVERGENCE_COPIES_OF_DATABASES
 from app.services.storage_runtime.channel_files import guest_file_blocked, read_guest_file, write_guest_file
@@ -345,8 +346,8 @@ def _clean_copies(
     free: bool,
     source_tool_names: frozenset[str],
     again: bool,
-) -> None:
-    """Clean everything but what `scrub_credentials` replaces or removes whole.
+) -> SecretCopies:
+    """Clean everything but what `scrub_credentials` replaces or removes whole, and return the secrets it knew.
 
     What is not in the databases comes first. The next attempt finds the same secrets as long as they have their logins.
     """
@@ -364,6 +365,29 @@ def _clean_copies(
         databases.clean(state_database, {}, only_there, vacuum=False, keep=True)
     databases.clean(agent_database, rules, known, vacuum=again)
     databases.clean(state_database, rules, known, vacuum=True)
+    return known
+
+
+def _keep_config_of_user(
+    agent_dir: Path, config: JsonObject, copies: SecretCopies, calls: IsolatedCalls, source_tool_names: Iterable[str]
+) -> None:
+    """Write ``openclaw.json`` anew without what is the company's in it, and without copies in what is the user's."""
+    for section in ("env", "models", "auth"):
+        config.pop(section, None)
+    mcp = json_object_from(config.get("mcp"))
+    servers = json_object_from(mcp.get("servers"))
+    for name in source_tool_names:
+        servers.pop(name, None)
+    if mcp:
+        config["mcp"] = {**mcp, "servers": servers}
+    text = dumps(config)
+    changed, left = clean_texts({"openclaw.json": text}, copies.spelled, calls) if copies else ({}, [])
+    if left:
+        remove_artifact(agent_dir, "openclaw.json")
+        logger.error("[CompanyTransfer] removed openclaw.json of guest {}: it cost two processes", agent_dir.name)
+        return
+    # In one step: on a full disk, a write into the file itself would leave the user with the start of it.
+    _ = write_guest_file(agent_dir, "openclaw.json", changed.get("openclaw.json", text).encode())
 
 
 def scrub_credentials(
@@ -408,7 +432,7 @@ def scrub_credentials(
     config_path = agent_dir / "openclaw.json"
     previous = json_loads_object(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     with IsolatedCalls() as calls:
-        _clean_copies(
+        known = _clean_copies(
             agent_dir,
             previous,
             source_secrets,
@@ -417,22 +441,13 @@ def scrub_credentials(
             source_tool_names=source_tool_names,
             again=again,
         )
-    # Last: until here the next attempt finds the same secrets in these.
+        # Last: until here the next attempt finds the same secrets in these.
+        if not free and config_path.exists():
+            _keep_config_of_user(agent_dir, previous, known, calls, source_tool_names)
     if free:
         for relative in ("openclaw.json", *_FOLDERS_OF_THE_USER):
             remove_artifact(agent_dir, relative)
         secret = gogcli_secret_file(agent_dir.name)
         remove_artifact(secret.parent.parent.parent, f"{secret.parent.parent.name}/{secret.parent.name}")
-    elif config_path.exists():
-        for section in ("env", "models", "auth"):
-            previous.pop(section, None)
-        mcp = json_object_from(previous.get("mcp"))
-        servers = json_object_from(mcp.get("servers"))
-        for name in source_tool_names:
-            servers.pop(name, None)
-        if mcp:
-            previous["mcp"] = {**mcp, "servers": servers}
-        # In one step: on a full disk, a write into the file itself would leave the user with the start of it.
-        _ = write_guest_file(agent_dir, "openclaw.json", dumps(previous).encode())
     _remove_all(agent_dir, *_OLD_LOGINS)
     remove_artifact(agent_dir, _UNFINISHED)
