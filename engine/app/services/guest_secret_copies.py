@@ -13,6 +13,7 @@ piece, since a whole session can be longer than there is memory.
 import re
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from compression import zstd
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -138,6 +139,18 @@ class SecretCopies:
     @override
     def __repr__(self) -> str:
         return f"<{len(self)} secrets>"
+
+    def only_hidden(self) -> SecretCopies:
+        """The same secrets for a file of the user, where only `SpelledSecrets` says what is a copy of one.
+
+        `without` then puts other letters in place of each, and no marker. So everything keeps its length there, and a
+        long word that a guest named as a secret stays a word.
+        """
+        hidden = copy(self)
+        hidden._replaced, hidden._of_company, hidden._traces = [], [], ()
+        hidden._may_start = _first_letters([])
+        hidden._looked, hidden._cleaned = (b"", None), None
+        return hidden
 
     @property
     def shortest(self) -> int:

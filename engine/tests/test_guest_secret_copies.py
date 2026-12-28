@@ -1,6 +1,7 @@
 """Which copies of a secret `SecretCopies` finds in a value of OpenClaw's databases, and what it puts in their place."""
 
 from base64 import b64encode
+from compression import zstd
 
 import pytest
 
@@ -65,3 +66,17 @@ def test_the_names_in_a_schema_stay_when_a_short_secret_is_one_of_them() -> None
     clean = SecretCopies(["crm_2024", make_key()]).without_company(sql)
     # Then it is the same.
     assert clean == sql
+
+
+def test_a_file_of_the_user_keeps_its_lengths_and_its_words() -> None:
+    # Given a key of the company, and a long word that a guest has named as a secret.
+    key, word = make_key(), "customerIdentifierNumber"
+    copies = SecretCopies([key], of_guest=[word]).only_hidden()
+    value, frame = f"{word} = {key}".encode(), zstd.compress(f"{word} = {key}".encode())
+    # When both are taken out of a value, and out of one that is compressed.
+    clean, clean_frame = copies.without(value), copies.without(frame)
+    # Then the key has other letters, and the word is there: only behind the name of a secret it would be one.
+    assert clean == f"{word} = {hidden(key)}".encode()
+    assert zstd.decompress(clean_frame) == clean
+    assert (copies.held(value), copies.held(frame), copies.held(clean, clean_frame)) == (True, True, False)
+    assert not copies.seen(value)
