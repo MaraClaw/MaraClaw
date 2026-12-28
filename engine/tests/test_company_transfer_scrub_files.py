@@ -1,4 +1,4 @@
-"""What the scrub of a transferred agent does beside its databases: its files and its old logins."""
+"""What the scrub of a transferred agent does beside its databases: its files, its old logins, and what is elsewhere."""
 
 import json
 import os
@@ -15,8 +15,8 @@ from pydantic import TypeAdapter
 from app.services import company_transfer_credentials as credentials, guest_secret_texts
 from app.services.guest_database_rebuild import seconds_for
 from app.services.guest_secret_copies import MARKER, SecretCopies
-from app.services.isolated_calls import LostCallError
-from guest_config_fakes import STATE_DATABASE, CallsInThisProcess, store_profiles
+from app.services.isolated_calls import IsolatedCalls, LostCallError
+from guest_config_fakes import STATE_DATABASE, CallsInThisProcess, store_profiles, stored_profiles
 from host_disk_fakes import private_ledger
 from im_token_cache_fakes import captured_app_log
 from secret_copy_fakes import files_with, hidden, make_key
@@ -76,7 +76,9 @@ def files_in(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
-def scrub(root: Path, *, free: bool = False) -> str:
+def scrub(
+    root: Path, *, free: bool = False, elsewhere: Callable[[SecretCopies, IsolatedCalls], None] | None = None
+) -> str:
     """Scrub the folder of an agent whose company has one key and one server, and answer what the log says."""
     with captured_app_log() as log:
         credentials.scrub_credentials(
@@ -84,6 +86,7 @@ def scrub(root: Path, *, free: bool = False) -> str:
             free=free,
             source_tool_names=frozenset(COMPANY_SERVER),
             source_secrets=SecretCopies([KEY]),
+            elsewhere=elsewhere,
         )
     return "".join(log)
 
@@ -330,7 +333,7 @@ def test_a_file_with_logins_that_costs_two_processes_goes_unread(
     assert log.count(f"lost the process for {said} of guest") == lost
 
 
-@pytest.mark.parametrize("step", ["files", "database"])
+@pytest.mark.parametrize("step", ["elsewhere", "files", "database"])
 def test_an_attempt_after_a_failure_still_knows_what_an_old_login_file_tells(
     guest: Path, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -348,13 +351,49 @@ def test_an_attempt_after_a_failure_still_knows_what_an_old_login_file_tells(
         if step == "database":
             patch.setattr(credentials, "_clean", fail)
         with pytest.raises(OSError, match="the disk is full"):
-            _ = scrub(guest)
+            _ = scrub(guest, elsewhere=fail if step == "elsewhere" else None)
     # When there is another one.
     _ = scrub(guest)
     # Then no copy is left, and neither is the file.
     assert (guest / NOTES).read_text() == f"It was {hidden(LOGIN)}."
     assert said(guest) == [f"it was {MARKER}"]
     assert not (guest / "agents/main/agent/auth-profiles.json").exists()
+
+
+@pytest.mark.parametrize("step", ["elsewhere", "files"])
+def test_nothing_that_tells_a_secret_goes_before_the_copies_of_it(
+    guest: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # Given secrets in the config, in a login, in an old login file and from the company, and copies of them.
+    write(guest / "openclaw.json", {"mcp": {"servers": COMPANY_SERVER}})
+    store_profiles(guest, "xai:default", access=LOGIN)
+    old = make_key("uuid", 2)
+    write(guest / "credentials/oauth.json", {"openai": {"refresh": old}})
+    write(guest / NOTES, f"{KEY} {LOGIN} {old} password: {PASSWORD}".encode())
+    before = files_in(guest)
+    known: list[set[str]] = []
+
+    def fail(*_arguments: object, **_options: object) -> None:
+        raise OSError("the disk is full")
+
+    def look(copies: SecretCopies, _calls: IsolatedCalls) -> None:
+        known.append(set(copies))
+        if step == "elsewhere":
+            fail()
+
+    # When what is elsewhere, or a file of the user, cannot be cleaned.
+    with monkeypatch.context() as patch:
+        if step == "files":
+            patch.setattr(credentials, "clean_folder", fail)
+        with pytest.raises(OSError, match="the disk is full"):
+            _ = scrub(guest, elsewhere=look)
+    # Then the one who cleans elsewhere was told every secret, and all is still there for the next attempt.
+    assert known == [{KEY, LOGIN, old, PASSWORD}]
+    assert stored_profiles(guest)["xai:default"]["access"] == LOGIN
+    assert {name: text for name, text in files_in(guest).items() if name in before} == before
+    _ = scrub(guest, elsewhere=lambda copies, _calls: known.append(set(copies)))
+    assert known[1] == known[0]
+    assert (guest / NOTES).read_text() == f"{hidden(KEY)} {hidden(LOGIN)} {hidden(old)} password: {hidden(PASSWORD)}"
 
 
 def test_the_config_that_stays_has_no_copy_of_a_key(guest: Path) -> None:

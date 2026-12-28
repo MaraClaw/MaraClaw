@@ -255,8 +255,11 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
 
         yield SimpleNamespace(fetchall=fetchall)
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
+    def scrub(_agent_dir: Path, *, source_secrets: SecretCopies, **_options: object) -> None:
         events.append("scrub")
+
+    async def no_rows(_agent_id: object, _agent_dir: Path, _store: object) -> None:
+        return None
 
     async def no_models(*, tenant_id: object) -> list[LLMModelRecord]:
         return []
@@ -289,6 +292,7 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
     monkeypatch.setattr(service.llm_model_dao, "list_readable", no_models)
     monkeypatch.setattr(service, "stop_free_transfer_connectors", allowed)
     monkeypatch.setattr(service, "scrub_credentials", scrub)
+    monkeypatch.setattr(service, "record_own_changes", no_rows)
     monkeypatch.setattr(service, "invalidate_agent_context", allowed)
     monkeypatch.setattr(workspace_mirror, "get_storage_backend", lambda: store)
     return item, events, store, agent_dir
@@ -363,7 +367,7 @@ async def test_a_long_scrub_does_not_make_the_loop_look_stuck(
     progress = LoopProgress(service.PROGRESS_BUDGET_SECONDS, lambda: now[0])
     stale: list[bool] = []
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
+    def scrub(_agent_dir: Path, *, source_secrets: SecretCopies, **_options: object) -> None:
         now[0] += 2 * service.PROGRESS_BUDGET_SECONDS
         stale.append(progress.stale())
 
@@ -413,7 +417,7 @@ async def test_the_scrub_gets_the_keys_of_the_source_company(
         assert tenant_id == target
         return []
 
-    def scrub(_agent_dir: Path, *, free: bool, source_tool_names: frozenset[str], source_secrets: SecretCopies) -> None:
+    def scrub(_agent_dir: Path, *, source_secrets: SecretCopies, **_options: object) -> None:
         events.append(source_secrets.without(" ".join([*keys, "sk-the-key-of-another"])))
 
     def read(model: LLMModelRecord) -> str:

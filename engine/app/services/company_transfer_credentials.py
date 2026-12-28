@@ -1,7 +1,7 @@
 import os
 import sqlite3
 from collections import Counter
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from itertools import chain
 from json import dumps
 from pathlib import Path, PurePosixPath
@@ -62,6 +62,8 @@ _LONGEST_LOGIN: Final = 16 * 1024 * 1024  # of a row or a file; parsed, it takes
 # them, so only a call that is stuck in one is killed.
 _READING: Final = 2
 _WRITING: Final = 10
+
+type Elsewhere = Callable[[SecretCopies, IsolatedCalls], None]
 
 
 def credential_path(root: Path, relative: str) -> Path:
@@ -341,6 +343,7 @@ def _clean_copies(
     agent_dir: Path,
     config: JsonObject,
     copies: SecretCopies,
+    elsewhere: Elsewhere | None,
     calls: IsolatedCalls,
     *,
     free: bool,
@@ -357,6 +360,8 @@ def _clean_copies(
     of_state, of_agent = (databases.secrets(name, rules) for name in (state_database, agent_database))
     of_files = _secrets_of_files(agent_dir, calls, free=free, source_tool_names=source_tool_names)
     known = SecretCopies(copies, of_guest=chain(of_state, of_agent, of_files))
+    if known and elsewhere is not None:
+        elsewhere(known, calls)
     goes = (*_matching(agent_dir, *_OLD_LOGINS), *(_FOLDERS_OF_THE_USER if free else ()))
     clean_folder(agent_dir, known, calls, whose=f"guest {agent_dir.name}", but={*OWN_FILES, *goes})
     if only_there := SecretCopies(of_guest=set(of_agent) - {*copies, *of_state, *of_files}):
@@ -396,12 +401,14 @@ def scrub_credentials(
     free: bool,
     source_tool_names: frozenset[str],
     source_secrets: SecretCopies = NO_SECRETS,
+    elsewhere: Elsewhere | None = None,
 ) -> None:
     """Take the logins of the company that an agent leaves out of its files, and with ``free`` the user's own as well.
 
     ``source_secrets`` are the company's keys. A copy of one in the agent's folder is replaced, and so is one of a
     secret that ``openclaw.json``, a login in OpenClaw's databases or a file with the logins of an older OpenClaw tells.
-    An attempt that fails can be made again from the start: what tells a secret goes only after the copies of it.
+    ``elsewhere`` gets all of these, to do the same with what is kept of the agent outside of its folder. An attempt
+    that fails can be made again from the start: what tells a secret goes only after the copies of it.
     """
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")
@@ -436,6 +443,7 @@ def scrub_credentials(
             agent_dir,
             previous,
             source_secrets,
+            elsewhere,
             calls,
             free=free,
             source_tool_names=source_tool_names,

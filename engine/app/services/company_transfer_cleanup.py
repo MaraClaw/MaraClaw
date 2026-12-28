@@ -24,6 +24,7 @@ from app.services.agent_runtime_loss import recovery_snapshot_id
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, delete_agent_snapshots
 from app.services.company_transfer_connectors import can_attest_connector_shutdown, stop_free_transfer_connectors
+from app.services.company_transfer_copies import clean_elsewhere
 from app.services.company_transfer_credentials import scrub_credentials
 from app.services.docker_capacity import DockerBusyError, background_docker
 from app.services.enterprise_llm import company_provider_rows
@@ -37,6 +38,8 @@ from app.services.openclaw_update_gate import (
     assert_no_active_run,
 )
 from app.services.openclaw_update_snapshot import drop_snapshot
+from app.services.workspace_mirror import primary_store
+from app.services.workspace_mirror_own_changes import record_own_changes
 
 PROGRESS_BUDGET_SECONDS: Final = 300.0
 # Busy or unavailable rather than broken: the intent waits a short fixed delay and spends no attempt.
@@ -61,13 +64,21 @@ async def _company_secrets(tenant_id: UUID) -> SecretCopies:
 
 
 async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str], secrets: SecretCopies) -> None:
-    # It has limits of its own, which grow with the guest's databases and can end later than the budget of a pass.
+    agent_dir = agent_manager._agent_dir(agent_id)
+    scrub = partial(
+        scrub_credentials,
+        agent_dir,
+        free=free,
+        source_tool_names=source_names,
+        source_secrets=secrets,
+        elsewhere=partial(clean_elsewhere, agent_dir, agent_id, is_patient=True),
+    )
+    store = primary_store()
+    # It has limits of its own, which grow with the guest's files and can end later than the budget of a pass.
     with loop_progress().exempt():
-        await to_thread.run_sync(
-            lambda: scrub_credentials(
-                agent_manager._agent_dir(agent_id), free=free, source_tool_names=source_names, source_secrets=secrets
-            )
-        )
+        await to_thread.run_sync(scrub)
+        if store is not None:
+            await record_own_changes(agent_id, agent_dir, store)
     # A prompt may have been made of these files a moment ago.
     await invalidate_agent_context(agent_id)
 
@@ -97,20 +108,25 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
                 {"source": transfer.source_tenant_id},
             )
         source_names = frozenset(str_from_row(row["mcp_server_name"]) for row in names)
-        secrets = await _company_secrets(transfer.source_tenant_id)
+        scrub = partial(
+            _scrub,
+            agent.id,
+            source_names=source_names,
+            secrets=await _company_secrets(transfer.source_tenant_id),
+        )
         match item.choice:
             case TransferChoice.FREE:
                 connector_error = await stop_free_transfer_connectors(agent.id)
                 if connector_error is not None:
                     return connector_error
-                await _scrub(agent.id, free=True, source_names=source_names, secrets=secrets)
+                await scrub(free=True)
             case TransferChoice.PAID:
                 models = await llm_model_dao.list_enabled(tenant_id=transfer.target_tenant_id)
                 primary = next((model for model in models if model.id == agent.primary_model_id), None)
                 primary = primary or next(iter(models), None)
                 fallback = next((model for model in models if model.id == agent.fallback_model_id), None)
                 catalog = company_provider_rows(models, transfer.target_tenant_id)
-                await _scrub(agent.id, free=False, source_names=source_names, secrets=secrets)
+                await scrub(free=False)
                 _guest_config_fingerprints.pop(str(agent.id), None)
                 _ = await to_thread.run_sync(
                     lambda: agent_manager.write_guest_config(agent, primary=primary, fallback=fallback, catalog=catalog)
