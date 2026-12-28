@@ -1,7 +1,8 @@
 """Take every copy of a secret out of the files in a folder that a guest filled.
 
 A key is not only in OpenClaw's databases and its config. A program of the guest writes it into a log, a user into a
-script, and a backup has all of them once more. So the engine looks at the bytes of every file, whatever its name says.
+script, and a backup has all of them once more. So the engine looks at the bytes of every file, whatever its name says,
+and unpacks what is packed with gzip or zstd. An archive in an archive is not opened, but for a tar archive.
 
 These are the files of the user. The letters of a copy are replaced by as many others (`SpelledSecrets`), so that
 everything else stays where it is, and a file without a copy is not touched. What cannot be cleaned without a loss, or
@@ -11,19 +12,24 @@ Only while no guest runs on the folder: nothing here looks for a file that chang
 """
 
 import errno
+import gzip
 import os
 import re
 import stat
+import struct
 import tarfile
-from collections.abc import Callable, Container, Generator, Iterable, Sequence
-from contextlib import ExitStack, closing, contextmanager, suppress
+import zlib
+from collections.abc import Buffer, Callable, Container, Generator, Iterable, Sequence
+from compression import zstd
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
+from io import BufferedReader, BufferedWriter, FileIO
 from itertools import chain, groupby
 from math import inf
 from pathlib import Path, PurePosixPath
 from time import monotonic
-from typing import Final, Literal, Protocol, final
+from typing import BinaryIO, Final, Literal, Protocol, final, override
 
 from app.core.logging import logger
 from app.services.guest_database_rebuild import (
@@ -51,6 +57,7 @@ _MOST_ADDED: Final = 1024**3  # to the disk, by new files that are longer than t
 _MOST_WAITING: Final = 100_000  # names of files whose other names are not found yet
 _MOST_NAMED: Final = 20  # in the log
 _PIECE: Final = 1024 * 1024
+_LONGEST_TEXT: Final = 1024**3  # in one archive, whose few bytes can stand for any number
 _STAGED: Final = ".mirror-*"  # see `open_guest_stage`
 _OF_THE_OWNER: Final = 0o600
 _OF_THE_OWNER_OF_A_FOLDER: Final = 0o700
@@ -125,11 +132,17 @@ class _LeftError(Exception):
 _FAILURES: Final = (
     MemoryError,
     OSError,
+    EOFError,
+    OverflowError,
     ValueError,
+    struct.error,
+    zlib.error,
+    zstd.ZstdError,
 )
 # What the log says of it. The first that fits counts.
 _REASONS: Final = (
     (PermissionError, _NO_RIGHT),
+    (gzip.BadGzipFile, _DAMAGED),
     (OSError, "it cannot be read"),
     (MemoryError, "there is no memory for it"),
 )
@@ -206,13 +219,25 @@ def _clean(call: _Call, name: str) -> _Outcome:
     with ExitStack() as stack:
         folder = _enter_parent(stack, call.root, path, create=False)
         file = stack.enter_context(_with_rights(folder, path.name))
+        start = os.pread(file, len(_SQLITE), 0)
         identity = _identity(os.fstat(file))
         outcome = call.outcomes.get(identity)
         if outcome is None:
-            outcome = _outcome(partial(_clean_in_place, call, name, folder))
+            pack = _packer(start)
+            work = (
+                partial(_clean_in_place, call, name, folder)
+                if pack is None
+                else partial(_clean_archive, call, name, pack)
+            )
+            outcome = _outcome(work)
             if _identity(os.stat(path.name, dir_fd=folder, follow_symlinks=False)) == identity:
                 call.outcomes[identity] = outcome
         return outcome
+
+
+def _packer(start: bytes) -> _Pack | None:
+    """What can unpack a file that starts so; None for one that is no archive, or a tar archive."""
+    return next((pack for starts, pack in _PACKS if start.startswith(starts)), None)
 
 
 def _identity(info: os.stat_result) -> _FileId:
@@ -415,6 +440,106 @@ def _separate(call: _Call, name: str) -> None:
                     start += len(piece)
             os.ftruncate(new, stamp.size)
             _ = stage.publish(expected=stamp)
+
+
+class _Readable(Protocol):
+    def read(self, size: int, /) -> bytes: ...
+
+
+@final
+class _Text:
+    """What is in one archive: how much was unpacked so far, and whether a copy came up in it."""
+
+    def __init__(self, spelled: SpelledSecrets) -> None:
+        self.size: int = 0
+        self.has_copy: bool = False
+        self._spelled = spelled
+
+    def clean(self, packed: _Readable) -> Generator[bytes]:
+        for _, part, clean in _windows([(0, self._unpacked(packed))], self._spelled):
+            self.has_copy |= clean is not part
+            yield clean
+
+    def _unpacked(self, packed: _Readable) -> Generator[bytes]:
+        while piece := packed.read(_PIECE):
+            self.size += len(piece)
+            if self.size > _LONGEST_TEXT:
+                raise _LeftError("its text is too long")
+            yield piece
+
+
+@final
+class _New(BufferedWriter):
+    """The new file of an archive, for which a guest can have it take a hundred times the room of the old one.
+
+    What there is no room for is not written. An error here would come up once more in what a packer does at its end.
+    """
+
+    def __init__(self, file: int, most: int) -> None:
+        super().__init__(FileIO(file, "wb", closefd=False))
+        self.is_full: bool = False
+        self._most = most
+
+    @override
+    def write(self, buffer: Buffer, /) -> int:
+        size = memoryview(buffer).nbytes
+        self.is_full |= self.tell() + size > self._most
+        return size if self.is_full else super().write(buffer)
+
+
+# Unpacks an archive to its end, and packs it anew without the copies when there is a file for that.
+type _Pack = Callable[[BinaryIO, BinaryIO | None, _Text], None]
+
+
+def _clean_archive(call: _Call, name: str, pack: _Pack) -> bool:
+    """Write an archive anew when there is a copy in it. Two that are the same are the same afterwards as well."""
+    spelled = call.hidden.spelled
+    with open_guest_file(call.root, name) as (file, stamp), BufferedReader(FileIO(file, closefd=False)) as archive:
+        text = _Text(spelled)
+        pack(archive, None, text)
+        # A copy can also be where nobody unpacks it, as in the name of a gzip file, or in a member that was removed.
+        shown = (clean is not part for _, some in _pieces(file) for part, clean in spelled.in_windows(some))
+        if not text.has_copy and not any(shown):
+            return False
+        _ = archive.seek(0)
+        size = _stored(os.fstat(file))  # not its length, which can be any with a hole in it
+        most = call.room + (size if stamp.nlink == 1 else 0)  # the old one goes, unless it has another name
+        with reserve_headroom(call.root, size), open_guest_stage(call.root, name) as stage:
+            with _New(stage.stream.fileno(), most) as new:
+                pack(archive, new, _Text(spelled))
+            if new.is_full:
+                raise _LeftError(_NO_ROOM)
+            call.room = most - os.fstat(stage.stream.fileno()).st_size
+            _ = stage.publish(expected=stamp)
+    return True
+
+
+def _pack_gzip(archive: BinaryIO, new: BinaryIO | None, text: _Text) -> None:
+    with (
+        gzip.GzipFile(fileobj=archive, mode="rb") as old,
+        # Without the time and the name of the file, which would be in it otherwise.
+        nullcontext() if new is None else gzip.GzipFile("", "wb", fileobj=new, mtime=0) as packed,
+    ):
+        for part in text.clean(old):
+            if packed is not None:
+                _ = packed.write(part)
+
+
+def _pack_zstd(archive: BinaryIO, new: BinaryIO | None, text: _Text) -> None:
+    options: dict[int, int] = {zstd.CompressionParameter.checksum_flag: 1}
+    with (
+        zstd.ZstdFile(archive) as old,
+        nullcontext() if new is None else zstd.ZstdFile(new, "wb", options=options) as packed,
+    ):
+        for part in text.clean(old):
+            if packed is not None:
+                _ = packed.write(part)
+
+
+_PACKS: Final[tuple[tuple[bytes | tuple[bytes, ...], _Pack], ...]] = (
+    (_GZIP, _pack_gzip),
+    (_ZSTD, _pack_zstd),
+)
 
 
 @dataclass(frozen=True, slots=True)
