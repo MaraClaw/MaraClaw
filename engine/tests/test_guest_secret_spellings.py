@@ -9,6 +9,18 @@ from string import ascii_letters, digits
 from uuid import UUID
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, generate_private_key
+from cryptography.hazmat.primitives.serialization import (
+    BestAvailableEncryption,
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+from cryptography.hazmat.primitives.serialization.pkcs12 import serialize_key_and_certificates
 
 from app.services import guest_secret_spellings as spellings
 from app.services.guest_secret_spellings import SpelledSecrets
@@ -214,6 +226,306 @@ def test_another_key_of_the_same_vendor_stays(kind: str) -> None:
     assert clean is text
 
 
+def test_another_private_key_of_the_same_kind_stays() -> None:
+    # Given two private keys, which start in the same way and have the same exponent in the middle.
+    ours, theirs = (
+        generate_private_key(65537, 2048).private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())
+        for _ in range(2)
+    )
+    secrets = SpelledSecrets([b64encode(ours).decode()])
+    # When the copies of one are hidden in a file that has both.
+    files = encodebytes(ours), encodebytes(theirs)
+    found = [secrets.masked(file) for file in files]
+    # Then only that one is.
+    assert found[0] != files[0]
+    assert found[1] is files[1]
+
+
+def _pem(der: bytes) -> str:
+    return encodebytes(der).decode()
+
+
+type _PrivateKey = RSAPrivateKey | EllipticCurvePrivateKey | Ed25519PrivateKey
+
+
+_MAKE_PRIVATE: dict[str, Callable[[], _PrivateKey]] = {
+    "rsa": lambda: generate_private_key(65537, 2048),
+    "ec": lambda: ec.generate_private_key(ec.SECP256R1()),
+    "ec384": lambda: ec.generate_private_key(ec.SECP384R1()),
+    "ec521": lambda: ec.generate_private_key(ec.SECP521R1()),
+    "ed25519": Ed25519PrivateKey.generate,
+}
+
+
+@pytest.mark.parametrize(
+    "private_format", [PrivateFormat.PKCS8, PrivateFormat.TraditionalOpenSSL, PrivateFormat.OpenSSH]
+)
+@pytest.mark.parametrize("kind", _MAKE_PRIVATE)
+def test_the_public_half_of_a_private_key_stays(kind: str, private_format: PrivateFormat) -> None:
+    # Given a private key, whose file has its public half in it.
+    key = _MAKE_PRIVATE[kind]()
+    if private_format is PrivateFormat.OpenSSH:
+        lines = key.private_bytes(Encoding.PEM, private_format, NoEncryption()).decode().splitlines()[1:-1]
+        ours = b64decode("".join(lines))
+    elif kind == "ed25519" and private_format is PrivateFormat.TraditionalOpenSSL:
+        pytest.skip("there is no such format")
+    else:
+        ours = key.private_bytes(Encoding.DER, private_format, NoEncryption())
+    secrets = SpelledSecrets([b64encode(ours).decode()])
+    # When its copies are hidden in its own file, and in those that anybody may have.
+    public = key.public_key()
+    info = public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    texts = [public.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode() + " bob@example.com\n"]
+    texts += [_pem(b"-" * before + info + b"-" * 9) for before in range(3)]
+    found = [secrets.masked(text.encode()).decode() for text in (*texts, _pem(ours))]
+    # Then only the private key is hidden.
+    assert found[:-1] == texts
+    assert found[-1] != _pem(ours)
+    # And also where only the lines are left that no public half has.
+    seed = _pem(ours)[-200:] if kind == "rsa" else _pem(ours)
+    assert secrets.shown(seed.encode())
+
+
+@pytest.mark.parametrize("private_format", [PrivateFormat.PKCS8, PrivateFormat.TraditionalOpenSSL])
+@pytest.mark.parametrize("kind", ["rsa", "ec", "ec384", "ec521"])
+def test_a_private_key_with_other_signs_at_its_end_is_the_same_one(kind: str, private_format: PrivateFormat) -> None:
+    # Given two private keys of a kind, of which one is a secret, as it is left where a sign ends a word, or with too many.
+    ours, theirs = (
+        b64encode(_MAKE_PRIVATE[kind]().private_bytes(Encoding.DER, private_format, NoEncryption())).decode()
+        for _ in range(2)
+    )
+    written = [ours.rstrip("=")[: len(ours) - less] for less in range(6)] + [ours + "=" * more for more in range(1, 5)]
+    secrets = [SpelledSecrets(of_guest=[key]) for key in written]
+    # When its copies are hidden in both.
+    clean = [[some.masked(key.encode()).decode() for key in (theirs, ours)] for some in secrets]
+    # Then the other one stays, and what is left of the first one is no key any more.
+    assert [some[0] for some in clean] == [theirs] * len(secrets)
+    assert not [some[1] for some in clean if some[1][-300:-10] == ours[-300:-10]]
+
+
+@pytest.mark.parametrize("private_format", [PrivateFormat.PKCS8, PrivateFormat.OpenSSH])
+@pytest.mark.parametrize("kind", _MAKE_PRIVATE)
+def test_a_private_key_that_ends_anywhere_leaves_those_of_others_as_they_are(
+    kind: str, private_format: PrivateFormat
+) -> None:
+    # Given two private keys of a kind, and as a secret only the start of the first one.
+    ours, theirs = (
+        "".join(
+            _MAKE_PRIVATE[kind]()
+            .private_bytes(Encoding.PEM, private_format, NoEncryption())
+            .decode()
+            .splitlines()[1:-1]
+        )
+        for _ in range(2)
+    )
+    # When the engine looks for copies of that in the second one, wherever the first one ends.
+    sizes = range(40, len(ours), 1 + len(ours) // 400)
+    clean = {SpelledSecrets(of_guest=[ours[:size]]).masked(theirs.encode()) for size in sizes}
+    # Then there is none.
+    assert clean == {theirs.encode()}
+
+
+def _letters_of(file: bytes, part: int) -> bytes:
+    """The letters in base64 that stand for nothing but a number in a ``file``."""
+    number = part.to_bytes((part.bit_length() + 7) // 8)
+    at = file.index(number)
+    return b64encode(file)[-(-4 * at // 3) : 4 * (at + len(number)) // 3]
+
+
+@pytest.mark.parametrize("private_format", [PrivateFormat.PKCS8, PrivateFormat.TraditionalOpenSSL])
+def test_each_secret_number_of_a_private_key_is_a_copy_by_itself(private_format: PrivateFormat) -> None:
+    # Given a private key with six numbers that its public half has not.
+    key = generate_private_key(65537, 2048)
+    ours, numbers = key.private_bytes(Encoding.DER, private_format, NoEncryption()), key.private_numbers()
+    secrets = SpelledSecrets(of_guest=[b64encode(ours).decode()])
+    # When the engine looks for copies where each of its numbers stands alone.
+    own = numbers.d, numbers.p, numbers.q, numbers.dmp1, numbers.dmq1, numbers.iqmp
+    found = [secrets.shown(_letters_of(ours, number)) for number in (*own, numbers.public_numbers.n)]
+    # Then each is one but for that of the public half.
+    assert found == [*[True] * len(own), False]
+
+
+@pytest.mark.parametrize(
+    "public",
+    [
+        lambda key: key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo),
+        lambda key: _der(
+            0x30, _der(0x30, _der(0xA0, _der(2, b"\2")), _der(4, _der(4, b"of all of a kind"))), _der(3, b"\0")
+        ),
+    ],
+    ids=["a public key", "a certificate"],
+)
+def test_what_has_no_private_half_is_no_secret(public: Callable[[RSAPrivateKey], bytes]) -> None:
+    # Given a public key or a certificate that a guest names as a secret, and one that starts in the same way.
+    ours, theirs = (b64encode(public(generate_private_key(65537, 2048))).decode() for _ in range(2))
+    secrets = SpelledSecrets(of_guest=[ours])
+    # When its copies are hidden in both.
+    clean = [secrets.masked(text.encode()).decode() for text in (ours, theirs)]
+    # Then there is none.
+    assert clean == [ours, theirs]
+
+
+def _with_a_password(key: _PrivateKey, file: str) -> str:
+    """The lines of a file with this key, as OpenSSL or OpenSSH writes one, or a browser that gives out a login."""
+    password = BestAvailableEncryption(b"a password")
+    if file == "p12":
+        return _pem(serialize_key_and_certificates(b"a login", key, None, None, password))
+    file_format = PrivateFormat.OpenSSH if file == "ssh" else PrivateFormat.PKCS8
+    return "\n".join(key.private_bytes(Encoding.PEM, file_format, password).decode().splitlines()[1:-1]) + "\n"
+
+
+@pytest.mark.parametrize("file", ["pem", "ssh", "p12"])
+def test_a_piece_of_what_is_encrypted_in_a_private_key_is_a_copy(file: str) -> None:
+    # Given a private key with a password, whose file is encrypted for the most part.
+    ours = _with_a_password(_MAKE_PRIVATE["rsa"](), file).replace("\n", "")
+    # When the engine looks for copies in a piece out of the middle.
+    middle = len(ours) // 2
+    found = SpelledSecrets(of_guest=[ours]).shown(ours[middle : middle + 40].encode())
+    # Then it is one.
+    assert found
+
+
+def _der(tag: int, *parts: bytes) -> bytes:
+    body = b"".join(parts)
+    size = [len(body)] if len(body) < 128 else [0x82, *len(body).to_bytes(2)]
+    return bytes([tag, *size]) + body
+
+
+def _on_a_curve_without_a_name(number: int, *, pkcs8: bool) -> bytes:
+    """A private key as the OpenSSL of a Mac writes it: with all the numbers of its curve, which others have as well."""
+    of_the_curve, own = random.Random("a curve"), random.Random(number)
+    prime, one, other, point, order = (of_the_curve.randbytes(66) for _ in range(5))
+    curve = _der(
+        0x30,
+        _der(2, b"\1"),
+        _der(0x30, _der(6, bytes.fromhex("2a8648ce3d0101")), _der(2, prime)),
+        _der(0x30, _der(4, one), _der(4, other)),
+        _der(4, b"\4", point),
+        _der(2, order),
+    )
+    key = _der(2, b"\1"), _der(4, own.randbytes(66))
+    public = _der(0xA1, _der(3, b"\0\4", own.randbytes(132)))
+    if not pkcs8:
+        return _der(0x30, *key, _der(0xA0, curve), public)
+    kind = _der(0x30, _der(6, bytes.fromhex("2a8648ce3d0201")), curve)
+    return _der(0x30, _der(2, b"\0"), kind, _der(4, _der(0x30, *key, public)))
+
+
+@pytest.mark.parametrize("pkcs8", [False, True])
+def test_the_numbers_of_a_curve_do_not_count_in_a_private_key(pkcs8: bool) -> None:
+    # Given a private key with the numbers of its curve in it, which the library does not read, and one of a user.
+    ours, theirs = (_pem(_on_a_curve_without_a_name(number, pkcs8=pkcs8)) for number in range(2))
+    secrets = SpelledSecrets(of_guest=[ours.replace("\n", "")])
+    # When the copies of the first one are hidden.
+    clean = [secrets.masked(text.encode()).decode() for text in (theirs, ours)]
+    # Then the other one stays, and what only the first one has is gone.
+    assert clean[0] == theirs
+    secret = random.Random(0).randbytes(66)
+    assert (secret in b64decode(ours), secret in b64decode(clean[1])) == (True, False)
+
+
+def _for_openssh(*values: bytes) -> bytes:
+    return b"".join(len(value).to_bytes(4) + value for value in values)
+
+
+def _of_openssh(public: bytes, *private: bytes) -> bytes:
+    """The file of a private key without a password, whose public half is in it as well."""
+    private_half = bytes(8) + _for_openssh(*private, b"bob@example.com") + bytes(range(1, 8))
+    head = b"openssh-key-v1\0" + _for_openssh(b"none", b"none", b"") + b"\0\0\0\1"
+    return head + _for_openssh(public, private_half)
+
+
+def _of_dsa(number: int, file: str) -> tuple[bytes, bytes, bytes]:
+    """The file of a private key, the one of its public half, and the number that only the first one has."""
+    of_all, own = random.Random("of all"), random.Random(number)
+    prime, order, base = (b"\0" + of_all.randbytes(size) for size in (128, 20, 127))
+    public, secret = own.randbytes(128), own.randbytes(20)
+    if file == "OpenSSH":
+        half = b"ssh-dss", prime, order, base, public
+        return _of_openssh(_for_openssh(*half), *half, secret), _for_openssh(*half), secret
+    kind = _der(
+        0x30, _der(6, bytes.fromhex("2a8648ce380401")), _der(0x30, _der(2, prime), _der(2, order), _der(2, base))
+    )
+    ours = (
+        _der(0x30, _der(2, b"\0"), kind, _der(4, _der(2, secret)))
+        if file == "PKCS 8"
+        else _der(0x30, *(_der(2, value) for value in (b"\0", prime, order, base, public, secret)))
+    )
+    return ours, _der(0x30, kind, _der(3, b"\0", _der(2, public))), secret
+
+
+@pytest.mark.parametrize("file", ["PKCS 8", "OpenSSL", "OpenSSH"])
+def test_only_one_number_counts_in_a_private_key_of_dsa(file: str) -> None:
+    # Given two private keys with numbers that they have in common, as nobody makes them any more.
+    (ours, public, secret), (theirs, _, _) = (_of_dsa(number, file) for number in range(2))
+    secrets = SpelledSecrets(of_guest=[b64encode(ours).decode()])
+    # When the copies of the first one are hidden in both and in its public half.
+    clean = [secrets.masked(_pem(some).encode()).decode() for some in (theirs, public, ours)]
+    # Then the first one has changed, and what only that has is gone.
+    assert clean[:2] == [_pem(theirs), _pem(public)]
+    assert (secret in ours, secret in b64decode(clean[2])) == (True, False)
+
+
+def test_a_private_key_of_a_kind_that_is_not_known_counts_without_its_name() -> None:
+    # Given two private keys of a kind with a long name, as a new one can have it.
+    kind = b"ssh-northwind-2026-with-a-long-name@keys.example.com"
+    halves = [[random.Random(f"{number} {half}").randbytes(64) for half in range(2)] for number in range(2)]
+    ours, theirs = (_of_openssh(_for_openssh(kind, public), kind, public, secret) for public, secret in halves)
+    secrets = SpelledSecrets(of_guest=[b64encode(ours).decode()])
+    # When the copies of the first one are hidden in both.
+    clean = [secrets.masked(_pem(key).encode()).decode() for key in (theirs, ours)]
+    # Then the other one stays, and what only the first one has is gone.
+    assert clean[0] == _pem(theirs)
+    assert (halves[0][1] in ours, halves[0][1] in b64decode(clean[1])) == (True, False)
+
+
+def test_what_every_private_key_of_a_kind_starts_with_does_not_count() -> None:
+    # Given a private key, whose first 22 letters say what kind of one it is.
+    der = Ed25519PrivateKey.from_private_bytes(bytes(range(65, 97)))
+    key = b64encode(der.private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())).decode()
+    # When the engine looks for copies in what is left of one.
+    found = [SpelledSecrets([key]).shown(key[: 22 + size].encode()) for size in (15, 16)]
+    # Then as much of the key itself has to be there as of any other one.
+    assert found == [False, True]
+
+
+def _named_as_another_kind() -> bytes:
+    der = Ed25519PrivateKey.generate().private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())
+    return der.replace(b"\x2b\x65\x70", b"\x2b\x65\x71")
+
+
+def _with_half_a_point() -> bytes:
+    key = ec.generate_private_key(ec.SECP256R1())
+    lines = key.private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()).splitlines()[1:-1]
+    return b64decode(b"".join(lines)).replace(b"\0\0\0\x41\x04", b"\0\0\0\x41\x02")
+
+
+@pytest.mark.parametrize("make", [_named_as_another_kind, _with_half_a_point])
+def test_a_private_key_with_something_wrong_in_it_is_hidden_as_any_other_one(make: Callable[[], bytes]) -> None:
+    # Given a key that no library would read, each for a reason of its own.
+    text = _pem(make())
+    ours = text.replace("\n", "")
+    # When its copies are hidden.
+    clean = SpelledSecrets(of_guest=[ours]).masked(text.encode())
+    # Then that works. A 0x in it can be taken for the start of a byte in hex, which is no letter of the key.
+    assert sum(map(ne, clean.decode().replace("\n", ""), hidden(ours), strict=True)) <= 2
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [  # A signature, which is made of two numbers.
+        b64encode(b"".join([b"\x30\x44", *(b"\2\x20" + sha256(b"%d" % n).digest() for n in range(2))])).decode(),
+        b64encode(b"openssh-key-v1\0" + b"\xff" * 40).decode(),
+    ],
+)
+def test_a_secret_that_only_looks_like_a_file_stops_nothing(secret: str) -> None:
+    # Given a text that a guest names as a secret.
+    # When its copies are hidden.
+    clean = SpelledSecrets(of_guest=[secret]).masked(f"API_KEY={secret}\n".encode())
+    # Then that works.
+    assert clean.decode() == f"API_KEY={hidden(secret)}\n"
+
+
 def test_the_key_for_the_browser_stays_when_the_one_for_the_server_is_a_secret() -> None:
     # Given the two keys of one account, which start with its name.
     account = make_key("mistral")[:16]
@@ -325,3 +637,26 @@ def test_a_secret_that_a_guest_made_up_holds_nobody_up(another_process: Isolated
     clean = another_process.call(10, _find, secret)
     # Then that ends, and the copy is found.
     assert clean.decode().splitlines()[1] == f"password: {hidden(secret)}"
+
+
+@pytest.mark.parametrize("kind", ["Diffie-Hellman", "DSA", "DSA with a long exponent"])
+def test_private_keys_that_a_guest_made_up_hold_nobody_up(another_process: IsolatedCalls, kind: str) -> None:
+    # Given keys with a prime number that is much too long, and an honest key. To check such a number takes seconds.
+    prime, two = ((n).to_bytes(n.bit_length() // 8 + 1) for n in (2**9_941 - 1, 2))
+    long = prime if kind.endswith("exponent") else b"\7" * 20
+    of_all = _der(0x30, _der(6, bytes.fromhex("2a864886f70d010301")), _der(0x30, _der(2, prime), _der(2, two)))
+    ours = [
+        b64encode(
+            _der(0x30, _der(2, b"\0"), of_all, _der(4, _der(2, bytes([number]))))
+            if kind == "Diffie-Hellman"
+            else _der(
+                0x30, *(_der(2, value) for value in (b"\0", prime, long, two, prime[:-1], long + bytes([number])))
+            )
+        ).decode()
+        for number in range(1, 40)
+    ]
+    key = make_key("mistral")
+    # When the copies of all are hidden.
+    clean = another_process.call(10, SpelledSecrets(of_guest=[*ours, key]).masked, key.encode())
+    # Then that ends, and the copy of the honest one is found.
+    assert clean == hidden(key).encode()

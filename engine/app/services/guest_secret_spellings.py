@@ -14,11 +14,11 @@ Much of what is looked for was named as a secret by a guest, and can be any word
 import re
 import sys
 from array import array
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
-from itertools import chain, compress, count, pairwise
+from itertools import chain, compress, count, islice, pairwise
 from string import ascii_letters, digits
 from typing import Final, final, override
 
@@ -55,6 +55,22 @@ _IS_OF_WORDS: Final = re.compile(rb"(?:[A-Z]?[a-z]{2,}+|[A-Z]{2,}+)*+[0-9]{0,4}+
 _STARTS_OF_STRIPE: Final = (b"sk_live_51", b"sk_test_51", b"rk_live_51", b"rk_test_51")
 _ACCOUNT_OF_STRIPE: Final = 25  # characters with that start
 _LONGEST_START: Final = 192
+_OPENSSH: Final = b"openssh-key-v1\0"
+# Which values of a private key its public half has not. The first one says what kind of a key it is.
+_OWN_OF_OPENSSH: Final = {
+    b"ssh-rsa": slice(3, 7),
+    b"ssh-ed25519": slice(2, 3),
+    b"ssh-dss": slice(5, 6),
+    b"ecdsa-sha2-nistp256": slice(3, 4),
+    b"ecdsa-sha2-nistp384": slice(3, 4),
+    b"ecdsa-sha2-nistp521": slice(3, 4),
+}
+# How the file of a key starts, also without its end: with the number of a version, or with the name of what follows, as
+# in a certificate, a public key, or a private one with a password.
+_SIZE: Final = rb"(?:[\x00-\x7f]|\x81[\s\S]|\x82[\s\S]{2}|\x83[\s\S]{3})"
+_IS_OF_A_KEY: Final = re.compile(
+    rb"openssh-key-v1\x00{4}[\s\S]|\x30%b(?:\x02\x01[\x00-\x03]|\x30%b(?:\x06|\xa0\x03\x02\x01))" % (_SIZE, _SIZE)
+).match
 
 
 def _without_escapes(text: bytes) -> bytes:
@@ -69,6 +85,96 @@ def _hidden(text: bytes) -> bytes:
     return _PARTS.sub(lambda part: (b"1" if part[0].isdigit() else b"x") * len(part[0]), text)
 
 
+def _values_of_openssh(data: bytes, at: int) -> Generator[tuple[int, int]]:
+    """Where each value from ``at`` on starts and ends. Its size stands before it."""
+    while at < len(data):
+        start = at + 4
+        at = start + int.from_bytes(data[at:start])
+        yield start, at
+
+
+def _own_of_openssh(data: bytes) -> Sequence[tuple[int, int]]:
+    """Where a private key in the format of OpenSSH has something that its public half has not."""
+    how = [*islice(_values_of_openssh(data, len(_OPENSSH)), 3)]  # it is encrypted; then comes the number of keys
+    halves = [*islice(_values_of_openssh(data, how[-1][1] + 4), 2)]
+    if len(halves) < 2:  # it was cut off before the private one
+        return ()
+    if data[slice(*how[0])] != b"none":
+        return halves[1:]
+    values = [*islice(_values_of_openssh(data, halves[1][0] + 8), 8)]  # behind a number that is there twice
+    kind = data[slice(*values[0])] if values else b""
+    own = values[_OWN_OF_OPENSSH.get(kind, slice(1, 8))]
+    return [(at, at + 32) for at, _ in own] if kind == b"ssh-ed25519" else own  # the public one is behind that again
+
+
+def _values_of_der(data: bytes, first: int, end: int) -> Sequence[tuple[int, int, int]]:
+    """The kind, the start and the end of each value from ``first`` to ``end``, where the last one can be cut off."""
+    found: list[tuple[int, int, int]] = []
+    at = first
+    while at + 2 <= end:
+        kind, size = data[at], data[at + 1]
+        at += 2
+        if size >= 0x80:  # so many bytes have the size
+            start = at
+            at += size - 0x80
+            size = int.from_bytes(data[start:at])
+        found.append((kind, at, min(at + size, end)))
+        at += size
+    return found
+
+
+def _own_of_der(data: bytes) -> Sequence[tuple[int, int]]:
+    """Where a private key in the format of most programs has something that its public half has not.
+
+    With a password that is what is encrypted. What is beside it says how to open it, or whose key it is.
+    """
+    waiting, own = [(0, len(data))], list[tuple[int, int]]()
+    while waiting:
+        values = _values_of_der(data, *waiting.pop())
+        places = [(at, end) for _, at, end in values]
+        match [kind for kind, _, _ in values]:
+            case [2, 2, 2, *_]:  # RSA, of which the third number is a short one, or DSA
+                first, end = places[2]
+                own += places[3 if end - first < SHORTEST_PIECE else 5 :]
+            case [2, 4, *_]:  # an elliptic curve, whose numbers others have as well
+                own += places[1:2]
+            case [2, 0x30, *_] if data[slice(*places[0])] != b"\3":  # what kind it is of, and then the key itself
+                waiting += places[2:3]
+            case [2]:
+                own += places
+            case [*_, 3]:  # a public key, or what somebody has signed
+                pass
+            case _:
+                for kind, at, end in values:
+                    if kind & 0x20 or _IS_OF_A_KEY(data, at):  # it is made of others
+                        waiting.append((at, end))
+                    elif kind == 4:  # what is encrypted is one
+                        own.append((at, end))
+    return own
+
+
+def _own_of_a_private_key(text: bytes) -> bytes | None:
+    """The same as `_own_characters` for the file of a key, where anybody may have what is in its public half as well.
+
+    It can have lost its end. A public key and a certificate have nothing of their own.
+    """
+    if not text.startswith((b"M", b"b3BlbnNz")):
+        return None
+    letters = text.rstrip(b"=")
+    letters = letters[:-1] if len(letters) % 4 == 1 else letters
+    try:
+        data = b64decode(letters + b"=" * (-len(letters) % 4), validate=True)
+    except ValueError:
+        return None
+    if _IS_OF_A_KEY(data) is None:
+        return None
+    own = bytearray(len(text))
+    for at, end in _own_of_openssh(data) if data.startswith(_OPENSSH) else _own_of_der(data):
+        for character in range(-(-4 * at // 3), min(4 * end // 3, len(text))):  # each stands for six bits
+            own[character] = 1
+    return bytes(own)
+
+
 def _own_letters(text: bytes) -> tuple[bytes | None, int]:
     """What `_own_characters` says of ``text``, and how many letters and digits those are."""
     own = _own_characters(text)
@@ -81,6 +187,9 @@ def _own_characters(text: bytes) -> bytes | None:
     A key changes between words, capitals and numbers more often than a name does. The words and the numbers at its
     start and its end say what it is for.
     """
+    known = _own_of_a_private_key(text)
+    if known is not None:
+        return known
     letters = text.translate(None, _NO_LETTERS)
     starts = [word.start() for word in _WORDS(letters)]
     changes = 4 if len(letters) >= SHORTEST_PIECE else 3
