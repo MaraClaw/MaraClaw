@@ -1,4 +1,5 @@
 import fcntl
+import os
 import threading
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
@@ -23,6 +24,7 @@ from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.llm import LLMModelRecord
 from app.runtime.tasks import LoopProgress
 from app.services import company_transfer_cleanup as service, openclaw_release_backoff as backoff, workspace_mirror
+from app.services.agent_runtime_loss import recovery_snapshot_id
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
 from app.services.docker_capacity import DockerBusyError
@@ -30,6 +32,7 @@ from app.services.guest_secret_copies import MARKER, SecretCopies
 from app.services.llm import get_model_api_key
 from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
+from app.services.openclaw_update_snapshot import snapshot_path
 from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError
 from app.services.storage_runtime.skill_journal import SkillReplacementBlockedError
 from im_token_cache_fakes import captured_app_log
@@ -301,6 +304,38 @@ async def test_transfer_cleanup_deletes_the_agents_snapshots_after_the_scrub(
     assert events == ["scrub", "delete snapshots", "detach", "complete"]
     assert not any(key.startswith(agent_prefix(item.agent_id)) for key in store.objects)
     assert len(store.objects) == 1
+
+
+async def test_no_copy_of_the_whole_folder_is_left_that_the_engine_would_put_back(
+    snapshot_transfer: SnapshotTransfer,
+) -> None:
+    # Given the folder as it was before the agent got a new container, with one in it that the guest has closed, and
+    # what a failed upgrade has left for a person.
+    item, events, _store, agent_dir = snapshot_transfer
+    recovery, upgrade = (snapshot_path(agent_dir, run_id) for run_id in (recovery_snapshot_id(item.agent_id), uuid4()))
+    for snapshot in (recovery, upgrade):
+        (snapshot / "workspace").mkdir(parents=True)
+        _ = (snapshot / "workspace/notes.md").write_text("a key")
+        (snapshot / "workspace").chmod(0o500)
+    # When the cleanup runs.
+    _ = await service.reconcile_transfer_cleanup()
+    # Then only the one that a later start could put back is gone.
+    assert (recovery.exists(), upgrade.exists()) == (False, True)
+    assert events[-1] == "complete"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root looks into any folder")
+async def test_a_copy_of_the_whole_folder_that_nobody_can_look_for_leaves_the_transfer_cleanup_pending(
+    snapshot_transfer: SnapshotTransfer,
+) -> None:
+    # Given a folder for these copies that the engine may not look into.
+    item, events, _store, agent_dir = snapshot_transfer
+    snapshots = snapshot_path(agent_dir, recovery_snapshot_id(item.agent_id)).parent
+    snapshots.mkdir(mode=0, parents=True)
+    # When the cleanup runs, Then it does not take that for a folder without one.
+    _ = await service.reconcile_transfer_cleanup()
+    snapshots.chmod(0o700)
+    assert events == ["scrub", ("retry", "PermissionError")]
 
 
 async def test_a_long_scrub_does_not_make_the_loop_look_stuck(

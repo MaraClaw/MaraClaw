@@ -2091,7 +2091,8 @@ image differs, the new guest may migrate state one way. Its task first commits
 a copy of the agent directory under `_upgrade_snapshots/<id>` (a fixed id per agent,
 distinct from upgrade run ids), clears the pin with a compare-and-set and starts on
 the configured image. A published start drops the snapshot (`guest_published`; the recovery adds
-no second cleanup). The recovery is forward-only: a recorded failure, a yield to shutdown or a
+no second cleanup), and so does the cleanup after a company transfer, because the old company's keys
+are in it. The recovery is forward-only: a recorded failure, a yield to shutdown or a
 cancellation leaves the guest, the pin and the snapshot as they are at that moment, and the operation
 retries from there. Only a Stop (or the agent ceasing to qualify) that the task sees after it cleared the
 pin rolls back: it removes the writer, restores the snapshot, re-pins the old image (committed) only if

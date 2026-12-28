@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from functools import partial
 from typing import Final, assert_never
 from uuid import UUID
 
@@ -18,6 +19,7 @@ from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.llm import LLMModelRecord
 from app.runtime.tasks import loop_progress
 from app.services.agent_manager import _guest_config_fingerprints, agent_manager
+from app.services.agent_runtime_loss import recovery_snapshot_id
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, delete_agent_snapshots
 from app.services.company_transfer_connectors import can_attest_connector_shutdown, stop_free_transfer_connectors
@@ -33,6 +35,7 @@ from app.services.openclaw_update_gate import (
     OpenClawUpdateInProgressError,
     assert_no_active_run,
 )
+from app.services.openclaw_update_snapshot import drop_snapshot
 
 PROGRESS_BUDGET_SECONDS: Final = 300.0
 # Busy or unavailable rather than broken: the intent waits a short fixed delay and spends no attempt.
@@ -111,7 +114,10 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
                 )
             case _:
                 assert_never(item.choice)
-        await delete_agent_snapshots(agent_manager._agent_dir(agent.id), agent.id)
+        agent_dir = agent_manager._agent_dir(agent.id)
+        # Nor may a later start put the files from before the scrub back.
+        await to_thread.run_sync(partial(drop_snapshot, agent_dir, recovery_snapshot_id(agent.id), strict=True))
+        await delete_agent_snapshots(agent_dir, agent.id)
         detached = await agent_dao.update(db_obj=agent, obj_in={"container_id": None, "container_port": None})
         await cleanup.complete(item.agent_id, item.transfer_request_id)
     release_backoff.forget_agent(detached.id)
