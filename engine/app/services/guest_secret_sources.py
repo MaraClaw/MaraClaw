@@ -10,7 +10,7 @@ Others have a part of it as well: the id of a cloud, the name of a host, or what
 
 import re
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from itertools import chain, pairwise
+from itertools import chain, islice, pairwise
 from string import punctuation, whitespace
 from typing import ClassVar, Final, final
 from urllib.parse import unquote
@@ -21,6 +21,7 @@ from app.services.guest_secret_spellings import SHORTEST_PIECE, SHORTEST_WORD, l
 _LONGEST_SECRET: Final = 8_192
 _LONGEST_VALUE: Final = 128 * 1024  # of a variable or an argument; Linux starts no program with a longer one
 _LONGEST_NAME: Final = 128  # of which the end says whether it names a secret
+_MOST_SETTINGS: Final = 200  # whose value is looked for in one text
 
 # How the name of a secret ends. The public half of a key is none, nor what .NET calls a token of that.
 _ENDS_OF_NAMES: Final = (
@@ -58,6 +59,7 @@ _IS_OF_A_THING: Final = re.compile(
     r"(?i:(?:board|cache|foreign|issue|object|parameter|partition|project|range|row|sort|space|tag|team)[-_. ]?key)\Z"
 ).search
 _IS_OF_NOTHING: Final = re.compile(r"\W*key\W*", re.IGNORECASE).fullmatch
+_NAMES_IN_A_TEXT: Final = re.compile(rf"(?<![\w.-])[\w.-]++(?:{_NAMED})", re.IGNORECASE).finditer
 # The names of a login, in which a secret has one of its own.
 _NAMES_OF_A_LOGIN: Final = frozenset(
     {
@@ -121,15 +123,52 @@ _ADDRESS: Final = re.compile(
     r"\s*(?:jdbc:)?[a-z][a-z0-9+.-]*://(?:([^/?#]*)@)?[^/?#]*([^?#]*)(?:\?([^#]*))?", re.IGNORECASE
 ).match
 _TOKEN_OF_A_BOT: Final = re.compile(r"/bot(\d+:[\w-]{30,})").search  # as Telegram has it in a path
+# The names and values behind it may be settings: a query, or what the driver of a database wants to know.
+_START_OF_AN_ADDRESS: Final = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*+://[^\s\"'`?;]*+", re.IGNORECASE)
 # A header, a command and JSON are one argument each. An address or a variable in them is one word.
 _WORDS: Final = re.compile(
     r"\$\{[^{}]*\}|(?:jdbc:)?[a-z][a-z0-9+.-]*://[^\s\"'`]+|[^\s\"'`{}\[\]()<>,;:=|&]+", re.IGNORECASE
 ).finditer
 
+# How a value starts behind the name of a setting: with a sign, in the next place of a list, or only behind a blank. In
+# XML and in a list of variables, the value has a name of its own.
+_BEHIND_A_NAME: Final = re.compile(
+    r"(?:[\s\"',\\]{1,16}value)?\\*+[\"'`]?+"
+    r"(?:[\])]?+[ \t]*+(?P<sign>=>|:=|[:=])[ \t]*+|(?P<place>\s*+(?:,\s*+|-[ \t]++))|[ \t]++)(?!(?<=[ \t])#)",
+    re.IGNORECASE,
+).match
+# There a `key` has the name of the next one, or of what is in the tag.
+_HAS_A_VALUE: Final = re.compile(
+    rf"\\*+[\"'`]?+[^\s\"'`<>,;\\]{{1,{_LONGEST_NAME}}}+(?:[\s\"'`,\\]{{1,16}}value\\*+[\"'`]?+\s*+[:=]|[\"']>)",
+    re.IGNORECASE,
+).match
+_TAGS: Final = re.compile(r"<([^<>]++)>\s*+([^\s<>]++)\s*+</").finditer
+# The host, the port, the database, the user and the password, as `.pgpass` has them in a line.
+_LOGINS_OF_POSTGRES: Final = re.compile(r"^[^\s:]++:(?:\d{4,5}|\*):[^\s:]++:[^\s:]++:(\S++)", re.MULTILINE).finditer
+_IN_A_CALL: Final = re.compile(r"\([ \t]?[\"'`]\Z").search
+# ``NAME= ./run`` leaves a variable empty: behind such a sign, only a word in quotes or the last one of a line is a value,
+# and that not when it is the next variable.
+_IS_EMPTY: Final = re.compile(
+    r"(?<![ \t])=[ \t]++(?![\"'`])(?:(?:[A-Z_][A-Z0-9_]*+|[a-z_][a-z0-9_-]*+)=(?![=\s]|\Z)|\S++[ \t]++(?![#;\s]|\Z))"
+).match
 # And ``-e NAME`` gives a program one that is known elsewhere.
 _IS_TAKEN_OVER: Final = re.compile(r"(?<!\S)--?[A-Za-z][A-Za-z-]*[ \t]+[A-Z][A-Z0-9_]*\Z").search
+_START_OF_A_QUOTE: Final = re.compile(r"(\\*+)[\"'`]").match
+# By how many backslashes stand before its quotes: none, or as many as in JSON that is a text of JSON, and so on. A quote
+# with more of them is one of its letters. So is one behind which nothing else can stand, since not all write it right.
+_QUOTED: Final = {
+    signs: re.compile(
+        rf"\\{{{signs}}}([\"'`])([^\r\n]{{0,{_LONGEST_SECRET}}}?(?<!\\)(?:\\{{{2 * signs + 2}}})*+)\\{{{signs}}}\1"
+        r"(?=[\s,;)\]}#\\]|\Z)"
+    ).match
+    for signs in (0, 1, 3)
+}
 _IS_A_NAME: Final = re.compile(r"[\w.-]++").fullmatch
+_UP_TO_A_BLANK: Final = re.compile(rf"\S{{1,{_LONGEST_SECRET}}}+").match
 _NEXT_SETTING: Final = re.compile(r"(?:[,;&]|(?<!\\)\\++[nrt])[\"'`\\]*+[\w.-]++[\"'`\\]*+[:=]").search
+_BEFORE_A_VALUE: Final = "\"'`([{<\\"
+_BEHIND_A_VALUE: Final = "\"'`)]}>,;.\\"
+_ESCAPE: Final = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|.)")
 
 
 class Whole(str):
@@ -207,10 +246,19 @@ def _strings(values: Iterable[object]) -> Generator[str]:
 
 
 def _value_secrets(name: str, value: str) -> Generator[str]:
-    """What may be a secret in a ``value`` with this ``name``."""
+    """What may be a secret in a ``value`` with this ``name``: a word, a file of settings, a program or a command."""
     is_named = _names_a_secret(name)
     if len(value.split(maxsplit=1)) == 1 and not _ADDRESS(value):
         yield from _word_secrets(name, value.strip(), is_named=is_named)
+    settings = _START_OF_AN_ADDRESS.sub("\n", value)
+    for setting, at in islice(_places_of_values(settings), _MOST_SETTINGS):
+        for some in _values_at(settings, at):
+            yield from _word_secrets(setting, some, is_named=_names_a_secret(setting))
+    for tag in islice(_TAGS(settings), _MOST_SETTINGS):
+        if _names_a_secret(tag[1]):
+            yield from _word_secrets(tag[1], tag[2], is_named=True)
+    for login in islice(_LOGINS_OF_POSTGRES(settings), _MOST_SETTINGS):
+        yield from _as_written_and_read(login[1], 1)
     for before, word in _words(name, value):
         if address := _ADDRESS(word):
             yield from _address_secrets(address)
@@ -221,9 +269,14 @@ def _value_secrets(name: str, value: str) -> Generator[str]:
 def _word_secrets(name: str, word: str, *, is_named: bool) -> Generator[str]:
     """What may be a secret in the value of a setting that is no address."""
     if is_named and (_DIGIT(word) or _IS_OF_NOTHING(name[-_LONGEST_NAME:]) is None):
-        yield word
+        yield _in_one(word)
     elif is_named or _DIGIT(word):
         yield from _long(name, word)
+
+
+def _in_one(value: str) -> str:
+    """A ``value`` that is named as a secret. One with settings in it has more to say than that, as for a database."""
+    return Whole(value) if _NEXT_SETTING(value) else value
 
 
 def _words(name: str, text: str) -> Generator[tuple[str, str]]:
@@ -233,6 +286,67 @@ def _words(name: str, text: str) -> Generator[tuple[str, str]]:
         if _LETTER_OR_DIGIT(word):  # and not what stands before each in a list
             yield name, word
             name = word
+
+
+def _places_of_values(text: str) -> Generator[tuple[str, int]]:
+    """Where a value starts behind the name of a secret: in a config, a program, a command or a list of arguments."""
+    for name in _NAMES_IN_A_TEXT(text):
+        behind = _BEHIND_A_NAME(text, name.end())
+        if behind is None or (name[0].lower() == "key" and _HAS_A_VALUE(text, behind.end())):
+            continue
+        # A list can have nothing but names. An option names the next place of one, and the first argument of a call can
+        # name the second.
+        is_a_name = name[0].startswith("-") or (
+            "," in (behind["place"] or ",") and _IN_A_CALL(text, max(0, name.start() - 3), name.start()) is not None
+        )
+        if behind["place"] and not is_a_name:
+            continue
+        if behind["sign"]:
+            has_a_value = _IS_EMPTY(text, behind.start("sign")) is None
+        else:
+            is_taken_over = _IS_TAKEN_OVER(text, max(0, name.start() - _LONGEST_NAME), name.end())
+            has_a_value = not (is_taken_over or text.startswith("-", behind.end()))  # which would be the next option
+        if has_a_value:
+            yield name[0], behind.end()
+
+
+def _values_at(text: str, at: int) -> Generator[str]:
+    """The value that starts ``at``: up to its quote or a blank, and up to where the next setting seems to start."""
+    run = _UP_TO_A_BLANK(text, at)
+    if run is None:
+        return
+    is_all = run.end() == len(text) or text[run.end()].isspace()
+    quote = _START_OF_A_QUOTE(text, at)
+    signs = len(quote[1]) if quote else 0
+    quoted = _QUOTED[signs](text, at) if quote and signs in _QUOTED else None
+    if quoted:
+        escapes = (signs + 1).bit_length()  # how many times it was written as JSON does it
+        yield from _as_written_and_read(quoted[2], escapes)
+        if is_all and run.end() > quoted.end() and run[0].endswith(quoted[1]):
+            yield from _as_written_and_read(Whole(run[0][signs + 1 : -signs - 1]), escapes)
+        return
+    end = _NEXT_SETTING(run[0])
+    value = _without_signs(run[0][: end.start()] if end else run[0])
+    if value and (end or is_all):
+        yield from _as_written_and_read(value, 1)
+        if end and is_all:  # it can all be one password
+            yield from _as_written_and_read(Whole(_without_signs(run[0])), 1)
+
+
+def _without_signs(value: str) -> str:
+    return value.lstrip(_BEFORE_A_VALUE).rstrip(_BEHIND_A_VALUE)
+
+
+def _as_written_and_read(value: str, escapes: int) -> Generator[str]:
+    """``value`` as it is, and as a program reads it that takes a backslash as the start of an escape."""
+    yield value
+    while escapes and "\\" in value:
+        value, escapes = type(value)(_ESCAPE.sub(_letter, value)), escapes - 1
+        yield value
+
+
+def _letter(escape: re.Match[str]) -> str:
+    return escape[0][-1] if escape[1] is None else chr(int(escape[1], 16))
 
 
 def _address_secrets(address: re.Match[str], *, of_models: bool = False) -> Generator[str]:
@@ -312,9 +426,6 @@ def _argument_secrets(arguments: Iterable[str], name: str = "") -> Generator[str
         if not value.strip("=") or _names_a_secret(before) or not (_IS_A_NAME(option) and _is_one_value(value)):
             option, value = before, argument
         yield from _value_secrets(option, value)
-        # In a header or in JSON, the word before a secret says that it is one.
-        words = [word for _, word in _words(option, value)]
-        yield from (word for named, word in pairwise(words) if _names_a_secret(named) and not _ADDRESS(word))
         of_a_secret, of_something_else = _last_words(argument)
         names_a_secret = _names_a_secret(argument) and not _IS_TAKEN_OVER(
             f"{before[-_LONGEST_NAME:]} {argument[-_LONGEST_NAME:]}"
