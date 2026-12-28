@@ -119,6 +119,21 @@ def _look(folder: int, name: str) -> PurePosixPath | bool:
     return False
 
 
+def regain_way(agent_dir: Path, path: PurePosixPath) -> None:
+    """Give the owner its rights on each folder on the way to ``path``, up to the first link or what is no folder.
+
+    `PermissionError` for the folder of another user. What is at ``path`` itself stays as it is.
+    """
+    folder = os.open(agent_dir, _DIRECTORY)
+    try:
+        for name in path.parts[:-1]:
+            if _look(folder, name) is not True:
+                return
+            folder = _instead(folder, os.open(name, _DIRECTORY, dir_fd=folder))
+    finally:
+        os.close(folder)
+
+
 def follow(agent_dir: Path, path: PurePosixPath, copied: Copied | None = None) -> Way:
     """Where ``path`` in the agent's folder leads, by all links on the way, as its guest sees them. Opens none of them.
 
