@@ -67,7 +67,9 @@ def in_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
 def scrub(mirror: Mirror, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Awaitable[None]]:
     """One attempt to clean all that there is of the agent, as a transfer makes it."""
     monkeypatch.setattr(cleanup.agent_manager, "_agent_dir", lambda _agent_id: mirror.agent_dir)
-    return partial(cleanup._scrub, mirror.agent_id, free=False, source_names=frozenset(), secrets=COPIES)
+    return partial(
+        cleanup._scrub, mirror.agent_id, free=False, source_names=frozenset(), secrets=COPIES, is_patient=True
+    )
 
 
 async def clean(mirror: Mirror, *, is_patient: bool = True) -> None:

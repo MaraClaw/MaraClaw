@@ -1,7 +1,7 @@
 import fcntl
 import os
 import threading
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +29,7 @@ from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
 from app.services.docker_capacity import DockerBusyError
 from app.services.guest_secret_copies import MARKER, SecretCopies
+from app.services.isolated_calls import IsolatedCalls
 from app.services.llm import get_model_api_key
 from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
@@ -356,6 +357,35 @@ async def test_a_prompt_has_no_text_from_before_the_scrub(
     # When the cleanup runs, Then the next prompt reads them again, as they are after the scrub.
     _ = await service.reconcile_transfer_cleanup()
     assert events[:2] == ["scrub", ("forget", item.agent_id)]
+
+
+@pytest.mark.parametrize(("attempts", "is_patient"), [(0, True), (7, True), (8, False), (100, False)])
+async def test_only_the_first_attempts_wait_for_what_may_pass(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch, attempts: int, is_patient: bool
+) -> None:
+    # Given a cleanup that has already failed some times.
+    item, _events, _store, _agent_dir = snapshot_transfer
+    _ = queued(monkeypatch, replace(item, attempts=attempts))
+    patience: list[bool] = []
+
+    def scrub(
+        _agent_dir: Path,
+        *,
+        source_secrets: SecretCopies,
+        elsewhere: Callable[[SecretCopies, IsolatedCalls], None],
+        **_options: object,
+    ) -> None:
+        elsewhere(source_secrets, IsolatedCalls())
+
+    def clean(*_arguments: object, is_patient: bool) -> None:
+        patience.append(is_patient)
+
+    monkeypatch.setattr(service, "scrub_credentials", scrub)
+    monkeypatch.setattr(service, "clean_elsewhere", clean)
+    # When the cleanup runs again.
+    _ = await service.reconcile_transfer_cleanup()
+    # Then it is no longer patient after eight failures, which is some 20 minutes.
+    assert patience == [is_patient]
 
 
 async def test_a_long_scrub_does_not_make_the_loop_look_stuck(

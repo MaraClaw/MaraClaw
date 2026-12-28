@@ -42,6 +42,8 @@ from app.services.workspace_mirror import primary_store
 from app.services.workspace_mirror_own_changes import record_own_changes
 
 PROGRESS_BUDGET_SECONDS: Final = 300.0
+# So long an attempt waits for the next one when a skill cannot be settled, and later ones do without: some 20 minutes.
+_PATIENT_ATTEMPTS: Final = 8
 # Busy or unavailable rather than broken: the intent waits a short fixed delay and spends no attempt.
 DEFERRED_ERRORS: Final = frozenset(
     {"workspace_busy", "docker_busy", "snapshot_busy", "docker_unavailable", IN_PROGRESS_CODE}
@@ -63,7 +65,9 @@ async def _company_secrets(tenant_id: UUID) -> SecretCopies:
     return await to_thread.run_sync(lambda: SecretCopies(map(_readable_key, models)))
 
 
-async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str], secrets: SecretCopies) -> None:
+async def _scrub(
+    agent_id: UUID, *, free: bool, source_names: frozenset[str], secrets: SecretCopies, is_patient: bool
+) -> None:
     agent_dir = agent_manager._agent_dir(agent_id)
     scrub = partial(
         scrub_credentials,
@@ -71,7 +75,7 @@ async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str], se
         free=free,
         source_tool_names=source_names,
         source_secrets=secrets,
-        elsewhere=partial(clean_elsewhere, agent_dir, agent_id, is_patient=True),
+        elsewhere=partial(clean_elsewhere, agent_dir, agent_id, is_patient=is_patient),
     )
     store = primary_store()
     # It has limits of its own, which grow with the guest's files and can end later than the budget of a pass.
@@ -113,6 +117,7 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
             agent.id,
             source_names=source_names,
             secrets=await _company_secrets(transfer.source_tenant_id),
+            is_patient=item.attempts < _PATIENT_ATTEMPTS,
         )
         match item.choice:
             case TransferChoice.FREE:
