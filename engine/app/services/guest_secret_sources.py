@@ -59,7 +59,12 @@ _IS_OF_A_THING: Final = re.compile(
     r"(?i:(?:board|cache|foreign|issue|object|parameter|partition|project|range|row|sort|space|tag|team)[-_. ]?key)\Z"
 ).search
 _IS_OF_NOTHING: Final = re.compile(r"\W*key\W*", re.IGNORECASE).fullmatch
-_NAMES_IN_A_TEXT: Final = re.compile(rf"(?<![\w.-])[\w.-]++(?:{_NAMED})", re.IGNORECASE).finditer
+# In front of a user and the password in one value, as `curl` takes them.
+_NAMED_BOTH: Final = "|".join(map("(?<={})".format, ("auth", "credential", "credentials", "login", "userpwd")))
+_NAMES_BOTH: Final = re.compile(rf"(?:\A--?u(?:ser)?|{_NAMED_BOTH})\Z", re.IGNORECASE).search
+_NAMES_IN_A_TEXT: Final = re.compile(
+    rf"(?<![\w.-])(?:--?u(?:ser)?(?![\w.-])|[\w.-]++(?:{_NAMED}|{_NAMED_BOTH}))", re.IGNORECASE
+).finditer
 # The names of a login, in which a secret has one of its own.
 _NAMES_OF_A_LOGIN: Final = frozenset(
     {
@@ -126,6 +131,8 @@ _ADDRESS: Final = re.compile(
     r"\s*(?:jdbc:)?[a-z][a-z0-9+.-]*://(?:([^/?#]*)@)?[^/?#]*([^?#]*)(?:\?([^#]*))?", re.IGNORECASE
 ).match
 _TOKEN_OF_A_BOT: Final = re.compile(r"/bot(\d+:[\w-]{30,})").search  # as Telegram has it in a path
+# As a program for MySQL has one, which starts with the user.
+_ADDRESS_OF_A_DATABASE: Final = re.compile(r"[^\s:/@]+:(\S+)@(?:tcp|unix)\(").match
 # The names and values behind it may be settings: a query, or what the driver of a database wants to know.
 _START_OF_AN_ADDRESS: Final = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*+://[^\s\"'`?;]*+", re.IGNORECASE)
 # A header, a command and JSON are one argument each. An address or a variable in them is one word.
@@ -232,7 +239,7 @@ def _is_secret(text: str) -> bool:
         and "-----" not in text  # as before and behind the lines of a key
         and _IS_NO_SECRET(text) is None
         # The name of one stands where it should be, as in ``"apiKey": "OPENAI_API_KEY"`` or after ``--header token``.
-        and not (_IS_A_VARIABLE(text) and _names_a_secret(text))
+        and not (_IS_A_VARIABLE(text) and (_names_a_secret(text) or _NAMES_BOTH(text)))
         and not (_IS_A_PLACE_OR_A_WAY(text) and not looks_like_a_key(text))
         and text not in _OF_EVERYBODY
     )
@@ -329,10 +336,17 @@ def _value_secrets(name: str, value: str) -> Generator[str]:
 
 def _word_secrets(name: str, word: str, *, is_named: bool) -> Generator[str]:
     """What may be a secret in the value of a setting that is no address."""
-    if is_named and (_DIGIT(word) or _IS_OF_NOTHING(name[-_LONGEST_NAME:]) is None):
-        yield _in_one(word)
+    name = name[-_LONGEST_NAME:]
+    names_both = _NAMES_BOTH(name) is not None
+    if is_named and (_DIGIT(word) or _IS_OF_NOTHING(name) is None):
+        # The password behind a user counts by itself. As a part of both, nobody sees where it starts like many others.
+        yield Whole(word) if names_both else _in_one(word)
     elif is_named or _DIGIT(word):
         yield from _long(name, word)
+    if address := _ADDRESS_OF_A_DATABASE(word):
+        yield word[address.start(1) : address.end(1)]
+    elif names_both:
+        yield from _login_secrets(word)
 
 
 def _in_one(value: str) -> str:
@@ -408,6 +422,16 @@ def _as_written_and_read(value: str, escapes: int) -> Generator[str]:
 
 def _letter(escape: re.Match[str]) -> str:
     return escape[0][-1] if escape[1] is None else chr(int(escape[1], 16))
+
+
+def _login_secrets(login: str) -> Generator[str]:
+    """The password behind a user, and a key in the place of the user, as many a service wants it."""
+    user, _, password = login.partition(":")
+    # Docker takes a user and a group in the same way, by their numbers or by a name that both have.
+    if not (user.isdecimal() and password.isdecimal()) and user != password:
+        yield password
+    if looks_like_a_key(user):
+        yield user
 
 
 def _address_secrets(address: re.Match[str], *, of_models: bool = False) -> Generator[str]:

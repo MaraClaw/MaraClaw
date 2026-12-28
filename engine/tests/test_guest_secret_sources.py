@@ -67,9 +67,13 @@ def _in_config(config: JsonObject) -> SecretCopies:
         _server(args=["--password", SHORT]),
         _server(args=[f"--password={SHORT}"]),
         _server(args=["login", "password", SHORT]),
+        _server(args=["-u", f"bob:{SHORT}"]),
+        _server(args=["--user", f"bob:{SHORT}"]),
         _server(args=["--set", "password", SHORT]),
         _server(args=["set", "DB_PASSWORD", SHORT]),
         _server(args=["-c", f"crm set DB_PASSWORD {SHORT}"]),
+        _server(args=["-c", f"curl -u bob:{SHORT} https://crm.example.com/v2"]),
+        _server(args=["-c", f"curl --user='bob:{SHORT}' https://crm.example.com/v2"]),
         _server(env={"CRM": f'http --auth \\"bob:{SHORT}\\" https://crm.example.com/v2'}),
         _server(args=["--header", f"Authorization: Bearer {SHORT}"]),
         _server(args=[f"postgresql://bob:{SHORT}@db.example.com/crm"]),
@@ -85,8 +89,10 @@ def _in_config(config: JsonObject) -> SecretCopies:
         _server(env={"CRM_JSON": json.dumps({"dbPassword": SHORT, "next": "nobody"}, separators=(",", ":"))}),
         _server(env={"CRM_JSON": json.dumps({"The password:": SHORT})}),
         _server(env={"CRM_SECRET": "\n" + json.dumps({"password": SHORT}, indent=2)}),
+        _server(env={"CRM_LOGIN": f"bob:{SHORT}"}),
         _server(args=["-c", f"crm --user-password {SHORT}"]),
         _server(args=["-c", f"crm --environment Name=DB_PASSWORD,Value={SHORT}"]),
+        _server(env={"CRM": f"run(['curl', '-u', 'bob:{SHORT}'])\n"}),
         _server(env={"CRM": f'<add key="PageSize" value="250" />\n<add key="DbPassword" value="{SHORT}" />\n'}),
         _server(env={"CRM": f'<connection user="bob" password="{SHORT}">\n'}),
         _server(env={"CRM": f'key = "{SHORT}"\nport = 1\n'}),
@@ -104,8 +110,10 @@ def _in_config(config: JsonObject) -> SecretCopies:
                 "CRM": json.dumps([{"name": "REGION", "value": "eu-1", "password": SHORT}, {"name": 1, "value": "2-b"}])
             }
         ),
+        _server(env={"CRM": f"DB_LOGIN=bob:{SHORT}\nPORT=1\n"}),
         _server(env={"NONCE_SALT": SHORT}),
         _server(args=["-c", f'connect(password="{SHORT}")']),
+        _server(env={"DSN": f"bob:{SHORT}@tcp(db.example.com:3306)/crm"}),
         {"env": {"CRM_JSON": json.dumps({"config": json.dumps({"client_secret": SHORT})})}},
     ],
 )
@@ -147,6 +155,7 @@ def test_a_short_value_is_a_secret_where_its_place_says_so(config: JsonObject) -
         _server(args=["-c", """aws ec2 create-tags --tags '[{"Key": "Stage-2", "Value": "crm-2"}]'"""]),
         _server(args=["-c", json.dumps(json.dumps({"Key": "Stage-2", "Value": "crm-2"})) + " | crm import"]),
         _server(env={"CRM": "tags:\n  - Key: Stage-2\n    Value: crm-2\n"}),
+        _server(args=["--secret", "crm-credentials", "--password=crm_login"]),
         _server(env={"SSH_KEY": "~/.ssh/id_ed25519", "PWD": "/app/crm-1", "TLS_KEY": "./crm-1", "CA_KEY": "../crm-1"}),
         _server(args=["--key", "crm-1.pem", "--ssl-key=C:\\certs\\crm-1", "--token", "run/crm-1.txt"]),
         _server(env={"CRM": "auth: oauth2\nkey: x-api-key\nsmtp-auth: CRAM-MD5\njwt-auth: HS256\n"}),
@@ -430,6 +439,23 @@ def test_the_password_in_a_file_for_postgres_is_a_secret(line: str, password: st
     clean = copies.without(f"password: {password}\ndb.example.com:5432:crm:bob:{written}\n")
     # Then it finds it, also in another file of this kind.
     assert clean == f"password: {hidden(password)}\ndb.example.com:5432:crm:bob:{hidden(written)}\n"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["CRM_AUTH", "CRM_CREDENTIAL", "CRM_CREDENTIALS", "CRM_LOGIN", "CRM_USERPWD", "-u", "--u", "-user", "--user"],
+)
+def test_the_password_behind_a_user_is_a_secret_with_every_name_for_both(name: str) -> None:
+    # Given a login with such a name: as a variable or an argument, and in a file of settings.
+    login = f"bob:{SHORT}"
+    configs = [
+        _server(args=[name, login]) if name.startswith("-") else _server(env={name: login}),
+        _server(env={"CRM": f"MODE=1\n{name}={login}\nPORT=1\n"}),
+    ]
+    # When the engine looks for the secrets in each config.
+    found = [{*_in_config(config)} - {login} for config in configs]
+    # Then the password is the only one.
+    assert found == [{SHORT}, {SHORT}]
 
 
 def test_a_key_that_has_a_value_beside_it_is_a_secret() -> None:
