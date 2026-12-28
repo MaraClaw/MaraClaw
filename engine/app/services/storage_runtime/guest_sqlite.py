@@ -48,7 +48,10 @@ _JOURNAL: Final = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"  # how one starts
 _PAGES, _PAGE_SIZE = slice(16, 20), slice(24, 28)  # where it says how many the database had, and how large these are
 _LARGEST_PAGE: Final = 64 * 1024
 _LONGEST: Final = 1024**4  # bytes of a database, a hundred times as many as a guest may have on its disk
-_HEADER_BYTES: Final = 28  # of a journal, up to the size of a page
+_LOG: Final = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")  # how a ``-wal`` starts
+_LOG_VERSION: Final = slice(4, 8)
+_ONLY_VERSION: Final = 3_007_000
+_HEADER_BYTES: Final = 32  # of a ``-wal``, and enough of a journal
 _ANSWER_SECONDS: Final = 30.0  # for all that is asked of one connection; an answer takes milliseconds
 # SQLite writes out the views and generated columns in a statement while it prepares it, before it looks at a time limit.
 # The guest's can each hold the one before twice, which took all memory there is and ended the engine. This limit is for
@@ -535,6 +538,14 @@ def _is_endless(journal: bytes) -> bool:
     return journal.startswith(_JOURNAL) and int.from_bytes(journal[_PAGES]) * page_size > _LONGEST
 
 
+def _is_of_another_version(log: bytes) -> bool:
+    """Whether a ``-wal`` that starts so is one that no SQLite reads, nor opens the database beside it.
+
+    A file that is shorter, or that starts otherwise, SQLite does not take for a ``-wal``.
+    """
+    return len(log) == _HEADER_BYTES and log.startswith(_LOG) and int.from_bytes(log[_LOG_VERSION]) != _ONLY_VERSION
+
+
 @dataclass(frozen=True, slots=True)
 class GuestDatabase:
     """A database in an open folder of a guest; valid only inside `open_guest_database`."""
@@ -652,7 +663,7 @@ class GuestDatabase:
 
     def _remove_what_stops_every_writer(self) -> None:
         """Remove a file beside the database with which each attempt to open it would fail, and that is of no use."""
-        for suffix, is_in_the_way in (("-journal", _is_endless),):
+        for suffix, is_in_the_way in (("-journal", _is_endless), ("-wal", _is_of_another_version)):
             name = f"{self.path.name}{suffix}"
             try:
                 file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.folder)
