@@ -564,6 +564,38 @@ def test_the_key_for_the_browser_stays_when_the_one_for_the_server_is_a_secret()
     assert clean.decode() == f"STRIPE_SECRET_KEY={hidden(ours)}\nSTRIPE_PUBLIC_KEY={theirs}\n"
 
 
+def _with_another_letter(key: str, place: int) -> str:
+    """``key`` with another letter at that ``place`` among its letters, one that is not like it in base64 either."""
+    at = [n for n, sign in enumerate(key) if sign.isalnum()][place]
+    other = "Z" if key[at].isdigit() else "01"[ord(key[at]) % 16 == 0]
+    return f"{key[:at]}{other}{key[at + 1 :]}"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("way", WRITTEN)
+def test_only_all_the_letters_of_a_whole_are_a_copy(kind: str, way: str) -> None:
+    # Given a secret of which others can have a part, and three of these, in which only one letter is another one.
+    key = make_key(kind)
+    others = [_with_another_letter(key, place) for place in (0, 20, -1)]
+    secrets = SpelledSecrets(whole=[key])
+    # When its copies are hidden.
+    texts = [f"Before it.\n{WRITTEN[way](text)}\nAnd behind it.".encode() for text in (key, *others)]
+    clean = [secrets.masked(text) for text in texts]
+    # Then the first one is, and the others are not.
+    assert clean[0].decode() == f"Before it.\n{WRITTEN[way](hidden(key))}\nAnd behind it."
+    assert all(one is other for one, other in zip(clean[1:], texts[1:], strict=True))
+
+
+def test_a_secret_counts_as_what_is_said_of_it_at_best() -> None:
+    # Given a key that is a secret in one place, and of which another place only says that all of it is one.
+    key = make_key("openrouter")
+    text = f"see {key[20:60]}".encode()
+    # When the engine looks for a part of it.
+    shown = [SpelledSecrets(whole=[key], **of).shown(text) for of in ({"of_company": [key]}, {"of_guest": [key]}, {})]
+    # Then that is a copy as soon as one of them says so.
+    assert shown == [True, True, False]
+
+
 def test_a_key_of_the_company_counts_as_one_when_a_guest_has_it_too() -> None:
     # Given a key of words, which would only be a password if a guest had named it.
     key = "northwind-schools-secret"
@@ -571,6 +603,20 @@ def test_a_key_of_the_company_counts_as_one_when_a_guest_has_it_too() -> None:
     shown = [SpelledSecrets(keys, of_guest=[key]).shown(f"It is {key}.".encode()) for keys in ([key], [])]
     # Then it is one of the company's all the same.
     assert shown == [True, False]
+
+
+def test_secrets_that_are_almost_the_same_are_found_each_as_a_whole() -> None:
+    # Given many signatures for one store, each with only its end of its own, and one more that is no secret.
+    signed = [
+        f"sv=2022-11-02&srt=sco&se=2027-01-31&spr=https&sig={make_key('mistral', number)}" for number in range(31)
+    ]
+    secrets = SpelledSecrets(whole=signed[:30])
+    # When their copies are hidden, also in base64.
+    clean = [secrets.masked(f"see {text}".encode()).decode() for text in signed]
+    in_base64 = [secrets.shown(b64encode(f"see {text}".encode())) for text in signed]
+    # Then each of them is, and nothing of the last one.
+    assert clean == [*(f"see {hidden(text)}" for text in signed[:30]), f"see {signed[30]}"]
+    assert in_base64 == [*[True] * 30, False]
 
 
 def test_what_only_looks_like_a_key_stays() -> None:
@@ -873,3 +919,31 @@ def test_a_very_long_word_is_not_looked_for(another_process: IsolatedCalls) -> N
     clean = another_process.call(10, _find, secret)
     # Then that ends at once.
     assert clean.decode() == f"password: {secret[1:]}\npassword: {secret}\n"
+
+
+_REPEATED: dict[str, tuple[Callable[[], list[str]], Callable[[], bytes]]] = {
+    "a few letters": (lambda: ["a1B2" * 1_000 + "z9"], lambda: b"a1B2" * 250_000),
+    "a long one, but for its end": (
+        lambda: [make_key("azure") * 40],
+        lambda: (make_key("azure") * 40)[:-3].encode() * 300,
+    ),
+    "the start of many": (
+        lambda: [f"{'a1B2c3D4' * 100}{make_key(number=number)}" for number in range(40)],
+        lambda: b"a1B2c3D4" * 125_000,
+    ),
+}
+
+
+def _hide_wholes(secrets: list[str], text: bytes) -> bool:
+    return SpelledSecrets(whole=secrets).masked(text) == text
+
+
+@pytest.mark.parametrize("case", _REPEATED)
+def test_a_whole_that_starts_again_and_again_holds_nobody_up(another_process: IsolatedCalls, case: str) -> None:
+    # Given a secret of a guest that repeats itself, and a long text in which it starts at each place, and never ends.
+    make_secrets, make_text = _REPEATED[case]
+    secrets, text = make_secrets(), make_text()
+    # When its copies are hidden, in another process.
+    is_the_same = another_process.call(20, _hide_wholes, secrets, text)
+    # Then that ends, and there was none.
+    assert is_the_same is True

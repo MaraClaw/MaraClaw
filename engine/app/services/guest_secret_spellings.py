@@ -10,6 +10,7 @@ an offset that is kept somewhere else stays right.
 
 Much of what is looked for was named as a secret by a guest, and can be any word. So only what looks like a key counts
 wherever it stands, and only a long one in pieces. A word counts behind the name of a secret, as in ``password: word``.
+And of what others can have a part of, only all of it is a copy.
 """
 
 import re
@@ -243,10 +244,11 @@ def _own_characters(text: bytes) -> bytes | None:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Key:
-    """A secret of which a piece is a copy as well."""
+    """A secret of which a piece is a copy as well, or only the ``whole`` of it."""
 
     text: bytes
     own: bytes  # see `_own_characters`
+    whole: bool = False
 
     def is_shown(self, characters: Iterable[int]) -> bool:
         # What is in the middle of a long one can be in others too, like the name of a cipher in a key with a password.
@@ -481,7 +483,7 @@ def _by_letters(words: Iterable[tuple[bytes, _Word | _WordInBase64]]) -> _Words:
     return found
 
 
-type _Kind = Literal["of the company", "of the guest"]
+type _Kind = Literal["of the company", "of the guest", "whole"]
 
 
 def _known(secrets: Mapping[str, _Kind]) -> _Known:
@@ -491,7 +493,7 @@ def _known(secrets: Mapping[str, _Kind]) -> _Known:
         text = secret.encode()
         own, letters = _own_letters(text)
         if own is not None and letters >= SHORTEST_PIECE:
-            keys.append(_Key(text, own))
+            keys.append(_Key(text, own, whole=kind == "whole"))
         elif (own is None or any(own)) and not _says_nothing(text):
             others.append((secret, own is None and not (kind == "of the company" and len(text) >= SHORTEST_PIECE)))
     others = others[:_MOST_WORDS]
@@ -508,12 +510,17 @@ class SpelledSecrets:
     """Secrets to look for in every way to write them. When there are too many, the first ones count.
 
     What a guest named as one can be any word. What the company has is one, but when it is short, it can be a word too.
+    Of one that is given as a ``whole``, a part says nothing.
     """
 
-    def __init__(self, of_company: Iterable[str] = (), *, of_guest: Iterable[str] = ()) -> None:
+    def __init__(
+        self, of_company: Iterable[str] = (), *, of_guest: Iterable[str] = (), whole: Iterable[str] = ()
+    ) -> None:
         self._secrets: dict[str, _Kind] = dict.fromkeys(of_company, "of the company")
         for secret in of_guest:
             _ = self._secrets.setdefault(secret, "of the guest")
+        for secret in whole:
+            _ = self._secrets.setdefault(secret, "whole")
 
     @override
     def __getstate__(self) -> dict[str, object]:
@@ -615,6 +622,9 @@ type _Piece = tuple[int, int, int]  # where it starts among the letters of a tex
 
 def _pieces(text: _Text, at: int, form: _Form, offset: int) -> list[_Piece]:
     """The pieces of the copy that has the run ``at``, in the order of the text."""
+    if form.key.whole:  # one piece, or none
+        first, size = at - offset, len(form.letters)
+        return [(first, 0, size)] if first >= 0 and text.letters.startswith(form.letters, first) else []
     begin, low = _start(text, at, form, offset)
     high = offset + _same(text, at, form, offset)
     before, behind = _before(text, begin, form, low), _behind(text, begin + high - low, form, high)
