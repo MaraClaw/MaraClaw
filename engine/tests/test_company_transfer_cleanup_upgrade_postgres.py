@@ -25,7 +25,9 @@ async def test_bootstrap_makes_legacy_pending_cleanup_due_without_resetting_prog
 
     assert await progress(scenario, pending) == ("pending", 1, "container_removal_failed")
     assert await progress(scenario, finished) == ("completed", 1, None)
-    assert await cleanup.due(connector=True) == [TransferCleanupRecord(pending, request_id, TransferChoice.PAID)]
+    assert await cleanup.due(connector=True) == [
+        TransferCleanupRecord(pending, request_id, TransferChoice.PAID, attempts=1)
+    ]
     assert await scenario.db.fetchval("SELECT to_regclass('ix_company_transfer_cleanup_due') IS NOT NULL") is True
 
     # A normal restart must not shorten a retry scheduled since the upgrade.
