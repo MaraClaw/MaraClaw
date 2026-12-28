@@ -107,6 +107,37 @@ def is_in_files(agent_dir: Path, relative: str, found: Callable[[bytes], bool]) 
     return False
 
 
+def _asked_of_rows(
+    db: sqlite3.Connection, table: str, shortest: int, held: Callable[..., bool | None]
+) -> tuple[tuple[str, ...], str]:
+    """The columns of a table, and SQL that asks ``held`` of the values in a row that have at least ``shortest`` bytes.
+
+    As bytes, since a text of the guest need not be one that Python can decode, and has to stay as it is.
+    """
+    db.create_function("maraclaw_held", -1, held)
+    columns = plain_columns(db, table)
+    if not columns:
+        raise sqlite3.DatabaseError("the schema has a table that SQLite does not know")
+    values = [
+        f"CASE WHEN typeof({name}) IN ('text', 'blob') AND octet_length({name}) >= {shortest}"
+        f" THEN CAST({name} AS BLOB) END"
+        for name in map(_quoted, columns)
+    ]
+    some = batched(values, _MOST_ARGUMENTS, strict=False)
+    return columns, " OR ".join(f"maraclaw_held({', '.join(arguments)})" for arguments in some)
+
+
+def has_copies(db: sqlite3.Connection, copies: SecretCopies) -> bool:
+    """Whether a secret is in a row of any table or in the schema, or in a compressed text that is too long to say so."""
+    tables, _, _ = split_schema(entry for _, entry in schema_entries(db))
+    for name in ("sqlite_schema", *(name for name, _ in tables)):
+        _, found = _asked_of_rows(db, name, copies.shortest, copies.held)
+        rows = quoted_sql(t"SELECT 1 FROM main.{name} NOT INDEXED")
+        if db.execute(f"{rows} WHERE ({found}) IS NOT 0 LIMIT 1").fetchone() is not None:
+            return True
+    return False
+
+
 def _replace_in_table(db: sqlite3.Connection, table: str, copies: SecretCopies) -> tuple[int, int]:
     """Put the marker in place of each secret in a table, and say how many rows it changed, and how many are gone.
 
@@ -122,17 +153,7 @@ def _replace_in_table(db: sqlite3.Connection, table: str, copies: SecretCopies) 
         unknown += held is None
         return held
 
-    db.create_function("maraclaw_held", -1, is_held)
-    columns = plain_columns(db, table)
-    if not columns:
-        raise sqlite3.DatabaseError("the schema has a table that SQLite does not know")
-    # As bytes, since a text of the guest need not be one that Python can decode, and has to stay as it is.
-    values = [
-        f"CASE WHEN typeof({name}) IN ('text', 'blob') AND octet_length({name}) >= {copies.shortest}"
-        f" THEN CAST({name} AS BLOB) END"
-        for name in map(_quoted, columns)
-    ]
-    found = " OR ".join(f"maraclaw_held({', '.join(some)})" for some in batched(values, _MOST_ARGUMENTS, strict=False))
+    columns, found = _asked_of_rows(db, table, copies.shortest, is_held)
     archive = next((column for column in columns if fold(column) == ARCHIVE), None)
     clean = ", ".join(_without_copies(column, archive) for column in columns)
     with writing_only(db, table):

@@ -7,7 +7,9 @@ import json
 import lzma
 import os
 import random
+import re
 import shutil
+import signal
 import sqlite3
 import stat
 import struct
@@ -19,9 +21,9 @@ import zlib
 from asyncio import create_subprocess_exec
 from asyncio.subprocess import PIPE
 from base64 import b64decode, b64encode
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from compression import zstd
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import count
 from pathlib import Path
 from typing import Final
@@ -30,18 +32,23 @@ from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_ZSTANDARD, ZipFile, Z
 import pytest
 from pydantic import TypeAdapter
 
-from app.services import guest_secret_files as files, guest_secret_spellings
+from app.services import guest_secret_copies, guest_secret_files as files, guest_secret_spellings
+from app.services.guest_database_rebuild import quoted_sql
 from app.services.guest_secret_copies import NO_SECRETS, SecretCopies
 from app.services.isolated_calls import IsolatedCalls, LostCallError
+from app.services.storage_runtime import guest_sqlite
+from app.services.storage_runtime.guest_sqlite import GuestDatabase
 from app.services.storage_runtime.local_contained import MAX_DEPTH
-from guest_config_fakes import CallsInThisProcess
+from guest_config_fakes import CallsInThisProcess, plant_journal, write_schema
 from host_disk_fakes import full_disk, private_ledger
 from im_token_cache_fakes import captured_app_log
 from secret_copy_fakes import WRITTEN, WRITTEN_WITH_OTHERS, hidden, make_key
+from test_guest_sqlite import wal_header
 
 KEY: Final = make_key()
 SHORT: Final = "hunter2"
 COPIES: Final = SecretCopies([KEY, SHORT])
+WORD: Final = max(re.findall("[0-9A-Za-z]+", KEY), key=len)  # one that a search index has
 TEXT: Final = f"PORT=1\nAPI_KEY={KEY}\nDB_PASSWORD={SHORT}\nNEXT=2\n"
 CLEAN: Final = f"PORT=1\nAPI_KEY={hidden(KEY)}\nDB_PASSWORD=xxxxxxx\nNEXT=2\n"
 NAME: Final = "báo cáo tháng 12.txt"
@@ -232,6 +239,24 @@ def test_a_copy_over_the_border_of_two_windows_is_replaced(
     assert path.read_text(encoding="utf-8") == text.replace(KEY, hidden(KEY))
 
 
+@pytest.mark.parametrize("mode", [0o000, 0o200, 0o440, 0o604])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_file_that_its_owner_may_not_open_is_clean_and_has_its_mode(
+    root: Path, calls: IsolatedCalls, kind: str, mode: int
+) -> None:
+    # Given a file with a key, whose owner took a right to it away.
+    path = root / "locked"
+    KINDS[kind](path)
+    path.chmod(mode)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is clean, and still has that mode.
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+    path.chmod(0o600)
+    assert is_clean(path, kind)
+    assert "WARNING" not in log
+
+
 def test_a_file_has_its_mode_and_its_bytes_when_it_cannot_be_cleaned(root: Path, calls: IsolatedCalls) -> None:
     # Given an archive that ends too early, and that nobody may read.
     path = root / "locked.gz"
@@ -349,6 +374,40 @@ def test_a_folder_on_a_disk_that_fails_is_for_the_caller(
     # When the folder is cleaned, then the caller hears of it.
     with pytest.raises(OSError, match="The disk fails"):
         _ = clean(root, calls)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_both_names_of_one_file_are_clean(root: Path, calls: IsolatedCalls, kind: str) -> None:
+    # Given a file with two names.
+    KINDS[kind](root / "first")
+    (root / "second").hardlink_to(root / "first")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then no copy is left under either.
+    assert is_clean(root / "first", kind)
+    assert is_clean(root / "second", kind)
+    assert "in 2 files" in log
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_second_name_does_not_change_a_file_that_stays(
+    root: Path, calls: IsolatedCalls, kind: str, mode: int
+) -> None:
+    # Given a file that somebody else cleans, under a second name.
+    kept, second = root / "openclaw.json", root / "notes/second"
+    second.parent.mkdir()
+    KINDS[kind](kept)
+    kept.chmod(mode)
+    second.hardlink_to(kept)
+    before = look(kept)
+    # When the folder is cleaned but for that one.
+    _ = clean(root, calls, "openclaw.json")
+    # Then the second name has a clean file of its own, and the first is as it was.
+    assert look(kept) == before
+    assert stat.S_IMODE(second.stat().st_mode) == mode
+    second.chmod(0o600)
+    assert is_clean(second, kind)
 
 
 def test_what_is_no_file_is_not_touched(root: Path, calls: IsolatedCalls, tmp_path: Path) -> None:
@@ -874,6 +933,57 @@ def test_a_key_that_a_name_cuts_does_not_reach_into_the_numbers(root: Path, call
         ]
 
 
+def _files_of_a_database(folder: Path, text: str, *, in_the_log: bool) -> dict[str, bytes]:
+    """A database with an index and a search index, as a guest left it, and the file beside it if there is one."""
+    folder.mkdir()
+    database = folder / "app.sqlite"
+    make_database(database, "first")
+    index = "CREATE VIRTUAL TABLE found USING fts5(body, content='notes', content_rowid='id')"
+    rows: list[Statement] = [("INSERT INTO notes(body) VALUES (?)", (f"{n} {text}",)) for n in range(60)]
+    statements = (index, *rows, "INSERT INTO found(found) VALUES ('rebuild')")
+    if in_the_log:
+        leave_in_the_log(database, *statements)
+        (folder / "app.sqlite-shm").unlink()
+    else:
+        run(database, *statements)
+    return {path.name: path.read_bytes() for path in sorted(folder.iterdir())}
+
+
+@pytest.mark.parametrize("in_the_log", [False, True])
+@pytest.mark.parametrize(
+    ("pack", "unpack"),
+    [
+        (lambda members: tar_of([*members.items()]), bytes),
+        (lambda members: gzip.compress(tar_of([*members.items()])), gzip.decompress),
+        (lambda members: zstd.compress(tar_of([*members.items()])), zstd.decompress),
+        (zip_of, bytes),
+    ],
+    ids=["tar", "tar.gz", "tar.zst", "zip"],
+)
+def test_a_database_in_an_archive_is_not_changed_behind_the_back_of_sqlite(
+    root: Path,
+    calls: IsolatedCalls,
+    pack: Callable[[Mapping[str, bytes]], bytes],
+    unpack: Callable[[bytes], bytes],
+    in_the_log: bool,
+) -> None:
+    # Given an archive with a database that has a key in it, and one with a database without.
+    dirty = _files_of_a_database(root.parent / "dirty", TEXT, in_the_log=in_the_log)
+    honest = _files_of_a_database(root.parent / "honest", "nothing", in_the_log=in_the_log)
+    _ = (root / "dirty").write_bytes(pack({"notes.txt": TEXT.encode(), **dirty}))
+    _ = (root / "honest").write_bytes(pack({"notes.txt": TEXT.encode(), **honest, "last.txt": TEXT.encode()}))
+    before = look(root / "dirty")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the first stays, and the log says why. A letter in it that is another one would cost the database its rows.
+    assert look(root / "dirty") == before
+    assert "'dirty' (there is a copy in the pages of a database)" in log
+    # And the second one is clean, with the same database.
+    expected = pack({"notes.txt": CLEAN.encode(), **honest, "last.txt": CLEAN.encode()})
+    assert unpack((root / "honest").read_bytes()) == unpack(expected)
+    assert "in 1 files" in log
+
+
 # How a file starts whose parts a program checks, as these wrote it.
 _STARTS_OF_A_DATABASE: Final = {
     "a log of SQLite": "377f0682",
@@ -1279,6 +1389,286 @@ def test_a_zstd_file_that_starts_with_a_skippable_frame_is_clean(
     assert "in 1 files" in log
 
 
+_IN_ROWS: Final = [("kept",), (TEXT,), (f"again: {TEXT}",)]
+
+
+def _filled(table: str, columns: str = "id, body") -> tuple[Statement, ...]:
+    insert = "INSERT INTO TABLE(COLUMNS) VALUES (?, ?)".replace("TABLE", table).replace("COLUMNS", columns)
+    return tuple((insert, (number, text)) for number, (text,) in enumerate(_IN_ROWS, 1))
+
+
+@pytest.mark.parametrize(
+    ("statements", "query"),
+    [
+        (
+            (
+                "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT UNIQUE)",
+                "CREATE INDEX by_body ON notes(body, id)",
+                *_filled("notes"),
+            ),
+            "SELECT body FROM notes ORDER BY id",
+        ),
+        (
+            ("CREATE TABLE notes(id TEXT, body TEXT, PRIMARY KEY (body, id)) WITHOUT ROWID", *_filled("notes")),
+            "SELECT body FROM notes ORDER BY id",
+        ),
+        (
+            (
+                'CREATE TABLE "My Notes"("Id" INTEGER PRIMARY KEY, "The Body" TEXT)',
+                *_filled('"My Notes"', "Id, 'The Body'"),
+            ),
+            'SELECT "The Body" FROM "My Notes" ORDER BY Id',
+        ),
+        (
+            (
+                "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+                *_filled("notes"),
+                "CREATE TRIGGER no BEFORE UPDATE ON notes BEGIN SELECT RAISE(ABORT, 'no'); END",
+            ),
+            "SELECT body FROM notes ORDER BY id",
+        ),
+    ],
+    ids=["unique", "without a rowid", "capitals", "trigger"],
+)
+def test_a_database_keeps_every_row(
+    root: Path, calls: IsolatedCalls, statements: Sequence[Statement], query: str
+) -> None:
+    # Given a database of the user with a key in some rows.
+    database = root / "Notes.db"
+    run(database, *statements)
+    before = database.stat().st_ino
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then only the letters of the key are others, also in the raw bytes.
+    assert ask(database, query) == [("kept",), (CLEAN,), (f"again: {CLEAN}",)]
+    assert ask(database, "PRAGMA integrity_check") == [("ok",)]
+    assert shown_in(root) == []
+    assert database.stat().st_ino == before
+    assert "in 1 files" in log
+    assert "WARNING" not in log
+
+
+def test_a_database_in_utf_16_is_clean(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database whose texts have two bytes for a letter.
+    database = root / "app.sqlite"
+    run(
+        database,
+        "PRAGMA encoding='UTF-16le'",
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT UNIQUE)",
+        ("INSERT INTO notes(body) VALUES ('kept'), (?)", (f"key={KEY}, and more",)),
+    )
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then only the letters of the key are others.
+    assert ask(database, "SELECT body FROM notes ORDER BY id") == [("kept",), (f"key={hidden(KEY)}, and more",)]
+    assert ask(database, "PRAGMA integrity_check") == [("ok",)]
+    assert shown_in(root) == []
+
+
+def test_a_blob_in_a_database_is_clean_also_when_it_is_compressed(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database with bytes that are no text, and with a text that was compressed.
+    database = root / "blobs.db"
+    data = b"\xff\0" + TEXT.encode() + b"\0\xfe"
+    run(
+        database,
+        "CREATE TABLE blobs(id INTEGER PRIMARY KEY, data BLOB)",
+        ("INSERT INTO blobs(data) VALUES (?), (?), (x'ff00ff')", (data, zstd.compress(TEXT.encode()))),
+    )
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then both are, and still blobs.
+    first, second, third = (row[0] for row in ask(database, "SELECT data FROM blobs ORDER BY id"))
+    assert first == b"\xff\0" + CLEAN.encode() + b"\0\xfe"
+    assert isinstance(second, bytes)
+    assert zstd.decompress(second) == CLEAN.encode()
+    assert third == b"\xff\0\xff"
+
+
+def test_a_search_index_forgets_the_words_of_a_key(root: Path, calls: IsolatedCalls) -> None:
+    # Given a search index of the texts in another table.
+    database = root / "search.db"
+    run(
+        database,
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+        *_filled("notes"),
+        "CREATE VIRTUAL TABLE found USING fts5(body, content='notes', content_rowid='id')",
+        "INSERT INTO found(found) VALUES ('rebuild')",
+    )
+    find = "SELECT rowid FROM found WHERE found MATCH '{}' ORDER BY rowid"
+    assert ask(database, find.format(WORD)) == [(2,), (3,)]
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then it finds the other words, and none of the key.
+    assert ask(database, find.format(WORD)) == []
+    assert ask(database, find.format("again")) == [(3,)]
+    assert ask(database, "SELECT body FROM notes ORDER BY id") == [("kept",), (CLEAN,), (f"again: {CLEAN}",)]
+    run(database, "INSERT INTO found(found) VALUES ('integrity-check')")
+    assert WORD.lower().encode() not in database.read_bytes().lower()
+
+
+@pytest.mark.parametrize("kind", ["fts3(body)", "fts4(body)", "fts4(body, content='notes')"])
+def test_an_older_search_index_forgets_the_words_of_a_key(root: Path, calls: IsolatedCalls, kind: str) -> None:
+    # Given a search index as older programs make one.
+    database = root / "search.db"
+    run(
+        database,
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+        *_filled("notes"),
+        f"CREATE VIRTUAL TABLE found USING {kind}",
+        "INSERT INTO found(rowid, body) SELECT id, body FROM notes",
+    )
+    find = "SELECT rowid FROM found WHERE found MATCH '{}' ORDER BY rowid"
+    assert ask(database, find.format(WORD)) == [(2,), (3,)]
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it finds the other words, and none of the key.
+    assert ask(database, find.format(WORD)) == []
+    assert ask(database, find.format("again")) == [(3,)]
+    assert ask(database, "PRAGMA integrity_check") == [("ok",)]
+    assert WORD.lower().encode() not in database.read_bytes().lower()
+    assert "WARNING" not in log
+
+
+def test_a_row_keeps_its_number(root: Path, calls: IsolatedCalls) -> None:
+    # Given tables whose rows have no number of their own, but those by which a search index finds their texts, and a
+    # deleted row with a key, whose bytes are still in the file.
+    database = root / "search.db"
+    texts = ("one", TEXT * 40, "three", "four")
+    run(
+        database,
+        "CREATE TABLE notes(body TEXT)",
+        "CREATE TABLE \"My Notes\"(body TEXT GENERATED ALWAYS AS ('made'), other TEXT)",
+        *(("INSERT INTO notes VALUES (?)", (text,)) for text in texts),
+        'INSERT INTO "My Notes"(other) SELECT body FROM notes',
+        'DELETE FROM "My Notes" WHERE rowid = 2',
+        "DELETE FROM notes WHERE rowid = 2",
+        "CREATE VIRTUAL TABLE found USING fts5(body, content='notes')",
+        "INSERT INTO found(found) VALUES ('rebuild')",
+    )
+    schema = ask(database, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")
+    assert shown_in(root) == ["search.db"]
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the bytes are gone, each row has the number it had, and the schema is the same.
+    assert shown_in(root) == []
+    assert ask(database, "SELECT rowid, body FROM notes") == [(1, "one"), (3, "three"), (4, "four")]
+    assert ask(database, 'SELECT rowid, other FROM "My Notes"') == [(1, "one"), (3, "three"), (4, "four")]
+    assert ask(database, "SELECT rowid, body FROM found WHERE found MATCH 'four'") == [(4, "four")]
+    assert ask(database, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name") == schema
+    assert "in 1 files" in log
+
+
+def make_rows_with_only_a_number(database: Path, table: str, texts: Sequence[str], *, gone: int) -> None:
+    """A table without a column for the numbers of its rows, one of which is deleted then."""
+    run(
+        database,
+        quoted_sql(t"CREATE TABLE {table}(body)"),
+        *((quoted_sql(t"INSERT INTO {table} VALUES (?)"), (text,)) for text in texts),
+        (quoted_sql(t"DELETE FROM {table} WHERE rowid = ?"), (gone,)),
+    )
+
+
+def rows_by_number(database: Path, table: str) -> list[tuple[object, ...]]:
+    return ask(database, quoted_sql(t"SELECT rowid, body FROM {table}"))
+
+
+@pytest.mark.parametrize("table", ["pragma_table_list(schema, name, type, wr)", "pragma_index_list(name)"])
+def test_a_row_keeps_its_number_beside_a_table_with_the_name_of_a_function(
+    root: Path, calls: IsolatedCalls, table: str
+) -> None:
+    # Given a table called like one of the functions by which SQLite tells what tables and indexes there are, and two
+    # whose rows are found by their numbers, one of which has a name with quotes in it.
+    database = root / "app.sqlite"
+    names = ("notes", 'it\'s "mine"')
+    run(database, f"CREATE TABLE {table}")
+    for name in names:
+        make_rows_with_only_a_number(database, name, ["one", TEXT * 40, "three", "four"], gone=2)
+    schema = ask(database, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")
+    assert shown_in(root) == ["app.sqlite"]
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the bytes of the deleted rows are gone, and the others have the numbers that they had.
+    assert shown_in(root) == []
+    for name in names:
+        assert rows_by_number(database, name) == [(1, "one"), (3, "three"), (4, "four")]
+    assert ask(database, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name") == schema
+    assert "in 1 files" in log
+    assert "WARNING" not in log
+
+
+def _clean_until(statement: str, number: int, root: Path) -> files.Cleaned:
+    """Clean the database, but have the process end when it comes to a statement that starts like this one."""
+    execute = guest_sqlite._Connection.execute
+    seen = count(1)
+
+    def end(self: guest_sqlite._Connection, sql: str, parameters: Sequence[object] = (), /) -> sqlite3.Cursor:
+        if sql.startswith(statement) and next(seen) == number:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return execute(self, sql, parameters)
+
+    pytest.MonkeyPatch().setattr(guest_sqlite._Connection, "execute", end)
+    return files.clean_files(root, ["app.sqlite"], COPIES)
+
+
+@pytest.mark.parametrize(
+    ("statement", "number", "left"),
+    [("CREATE INDEX", 2, 0), ("VACUUM", 1, 3), ("DROP INDEX", 1, 3), ("DROP INDEX", 2, 3)],
+)
+def test_a_row_keeps_its_number_when_a_process_was_lost(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str, number: int, left: int
+) -> None:
+    # Given a database with three tables whose rows have only the numbers that SQLite gave them, a search index that
+    # finds its texts by these, and a deleted row with a key. The process that cleans it is lost.
+    _of_its_own(monkeypatch, tmp_path)
+    database = root / "app.sqlite"
+    tables = ("first", "notes", "third")
+    texts = [TEXT * 40, "two", "three", "four", "five", "six"]
+    for table in tables:
+        make_rows_with_only_a_number(database, table, texts, gone=1)
+    run(
+        database,
+        "CREATE VIRTUAL TABLE found USING fts5(body, content='notes')",
+        "INSERT INTO found(found) VALUES ('rebuild')",
+    )
+    schema = ask(database, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")
+    with IsolatedCalls() as calls:
+        with pytest.raises(LostCallError):
+            _ = calls.call(60, _clean_until, statement, number, root)
+        _ = shutil.copytree(root, tmp_path / "lost")
+        # When the folder is cleaned once more.
+        log = clean(root, calls)
+    # Then every row has the number it had, the search finds it, and nothing of the engine is there any more, of which
+    # the lost process had left all indexes or none.
+    assert shown_in(root) == []
+    for table in tables:
+        assert rows_by_number(database, table) == [*enumerate(texts, start=1)][1:]
+    assert ask(database, "SELECT rowid, body FROM found WHERE found MATCH 'four'") == [(4, "four")]
+    assert ask(database, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name") == schema
+    assert ask(database, "PRAGMA integrity_check") == [("ok",)]
+    assert "WARNING" not in log
+    indexes = "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'maraclaw%'"
+    assert ask(tmp_path / "lost/app.sqlite", indexes) == [(left,)]
+
+
+@pytest.mark.parametrize("text", [TEXT * 40, "nothing"])
+def test_an_index_that_a_lost_process_left_is_gone_and_a_row_keeps_its_number(
+    root: Path, calls: IsolatedCalls, text: str
+) -> None:
+    # Given such an index on one table, another table that the guest has made since then, and a copy or none.
+    database = root / "app.sqlite"
+    for table in ("first", "second"):
+        make_rows_with_only_a_number(database, table, ["one", text, "three", "four"], gone=2)
+    run(database, "CREATE INDEX maraclaw_keeps_the_numbers_0 ON first((0)) WHERE 0")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then both have their numbers, and the index is gone.
+    assert shown_in(root) == []
+    for table in ("first", "second"):
+        assert rows_by_number(database, table) == [(1, "one"), (3, "three"), (4, "four")]
+    assert ask(database, "SELECT name FROM sqlite_schema ORDER BY name") == [("first",), ("second",)]
+    assert "WARNING" not in log
+
+
 def leave_in_the_log(database: Path, *statements: Statement) -> None:
     """Commit ``statements`` as a guest does that is killed then: they are only in the ``-wal``."""
     live = database.parent.parent / f"live-{database.name}"
@@ -1288,6 +1678,526 @@ def leave_in_the_log(database: Path, *statements: Statement) -> None:
         execute(db, ("PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0", *statements))
         for suffix in ("", "-wal", "-shm"):
             shutil.copyfile(f"{live}{suffix}", f"{database}{suffix}")
+
+
+def test_a_row_that_is_only_in_the_log_of_a_database_is_clean_and_not_lost(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database whose last commit is in the file beside it.
+    database = root / "app.sqlite"
+    make_database(database, "first")
+    leave_in_the_log(database, ("INSERT INTO notes(body) VALUES (?)", (TEXT,)))
+    assert shown_in(root) == ["app.sqlite-wal"]
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the row is there without the copies, and none is left in a file.
+    assert shown_in(root) == []
+    assert ask(database, "SELECT body FROM notes ORDER BY id") == [("kept",), ("first",), (CLEAN,)]
+    assert ask(database, "PRAGMA integrity_check") == [("ok",)]
+    assert "in 1 files" in log
+
+
+def test_the_second_name_of_a_log_beside_a_database_does_not_change(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database whose ``-wal`` has a second name that somebody else cleans.
+    leave_in_the_log(root / "app.sqlite", "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?)", (TEXT,)))
+    (root / "kept").hardlink_to(root / "app.sqlite-wal")
+    before = look(root / "kept")
+    # When the folder is cleaned but for that one.
+    _ = clean(root, calls, "kept")
+    # Then the database is clean, and that one is as it was.
+    assert ask(root / "app.sqlite", "SELECT body FROM notes") == [(CLEAN,)]
+    assert look(root / "kept") == before
+
+
+def test_a_deleted_row_leaves_nothing_in_the_file(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database with a key in a row that is deleted, whose bytes are still there.
+    database = root / "app.sqlite"
+    make_database(database, TEXT * 40)
+    run(database, "DELETE FROM notes WHERE id = 2")
+    assert shown_in(root) == ["app.sqlite"]
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then they are gone, and the other row is not.
+    assert shown_in(root) == []
+    assert ask(database, "SELECT body FROM notes") == [("kept",)]
+    assert "in 1 files" in log
+
+
+def test_a_journal_that_names_another_file_harms_neither(root: Path, calls: IsolatedCalls, tmp_path: Path) -> None:
+    # Given a database with a journal that has SQLite delete another file after a change.
+    make_database(root / "app.sqlite")
+    other = tmp_path / "other"
+    make_plain(other)
+    plant_journal(root / "app.sqlite", other)
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then the database is, at the first attempt, and the other file is there.
+    assert is_clean(root / "app.sqlite", "database")
+    assert other.read_text(encoding="utf-8") == TEXT
+
+
+def _two_keys_with_one_mask() -> tuple[str, str]:
+    seen: dict[str, str] = {}
+    for number in count():
+        key = make_key("deepseek", number)
+        if hidden(key) in seen:
+            return seen[hidden(key)], key
+        seen[hidden(key)] = key
+    raise AssertionError
+
+
+ALIKE: Final = _two_keys_with_one_mask()
+
+
+def _with_a_broken_schema(path: Path) -> None:
+    make_database(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        write_schema(db, "notes", "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT")
+
+
+def _with_a_broken_page(path: Path) -> None:
+    make_database(path, TEXT)
+    run(path, *(("INSERT INTO notes(body) VALUES (?)", (f"{n} {TEXT}",)) for n in range(200)))
+    data = bytearray(path.read_bytes())
+    data[4096 + 5 : 4096 + 40] = b"\xa5" * 35
+    _ = path.write_bytes(data)
+
+
+def _with_an_index_of_nothing(path: Path) -> None:
+    make_database(path)
+    run(
+        path,
+        "CREATE VIRTUAL TABLE found USING fts5(body, content='nowhere')",
+        ("INSERT INTO found(rowid, body) VALUES (1, ?)", (TEXT,)),
+    )
+
+
+def _with_an_older_index_of_nothing(path: Path) -> None:
+    make_database(path)
+    run(
+        path,
+        "CREATE VIRTUAL TABLE found USING fts4(body, content='')",
+        "INSERT INTO found(rowid, body) VALUES (1, 'words')",
+    )
+
+
+def _with_equal_rows(path: Path) -> None:
+    run(
+        path,
+        "CREATE TABLE keys(id INTEGER PRIMARY KEY, body TEXT UNIQUE)",
+        *(("INSERT INTO keys(body) VALUES (?)", (key,)) for key in ALIKE),
+    )
+
+
+def _with_a_row_that_is_hidden_already(path: Path) -> None:
+    run(
+        path,
+        "CREATE TABLE keys(id INTEGER PRIMARY KEY, body TEXT UNIQUE)",
+        *(("INSERT INTO keys(body) VALUES (?)", (key,)) for key in (hidden(ALIKE[0]), ALIKE[0])),
+    )
+
+
+def _with_a_long_archive(path: Path) -> None:
+    make_database(path)
+    run(path, ("INSERT INTO notes(body) VALUES (?)", (zstd.compress(b"and so on, " * 10_000),)))
+
+
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        (_with_a_broken_schema, "SQLite refuses it"),
+        (_with_a_broken_page, "SQLite refuses it"),
+        (_with_an_index_of_nothing, "a change would lose something"),
+        (_with_equal_rows, "a change would lose something"),
+        (_with_an_older_index_of_nothing, "SQLite refuses it"),
+        (_with_a_row_that_is_hidden_already, "a change would lose something"),
+        (_with_a_long_archive, "a change would lose something"),
+    ],
+)
+def test_a_database_that_would_lose_something_stays_as_it_is(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, make: Callable[[Path], None], reason: str
+) -> None:
+    # Given a database that is damaged, or in which a change costs a row or the words of an index.
+    monkeypatch.setattr(guest_secret_copies, "_LONGEST_TEXT", 50_000)
+    make(root / "app.sqlite")
+    make_plain(root / ".env")
+    data = (root / "app.sqlite").read_bytes()
+    # When the folder is cleaned.
+    log = clean(root, calls, copies=SecretCopies([KEY, SHORT, *ALIKE]))
+    # Then it has the same bytes, the log names it, and the other file is clean.
+    assert (root / "app.sqlite").read_bytes() == data
+    assert f"'app.sqlite' ({reason})" in log
+    assert is_clean(root / ".env", "plain")
+
+
+def test_a_key_in_the_schema_of_a_database_is_named(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database with a key as what a column has by itself, which only its schema says.
+    database = root / "app.sqlite"
+    run(database, f"CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT DEFAULT '{KEY}')")
+    run(database, "INSERT INTO notes(id) VALUES (1)")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the row is, and the log says that a copy is left.
+    assert ask(database, "SELECT id, body FROM notes") == [(1, hidden(KEY))]
+    assert "'app.sqlite' (a copy is left that SQLite does not find)" in log
+    assert "in 1 files" not in log
+
+
+@pytest.mark.parametrize("in_the_log", [True, False])
+def test_a_database_with_a_compressed_text_but_no_copy_stays_as_it_is(
+    root: Path, calls: IsolatedCalls, in_the_log: bool
+) -> None:
+    # Given a database with a text that only SQLite can tell to have no copy, in its file or in the one beside it.
+    database = root / "app.sqlite"
+    make = leave_in_the_log if in_the_log else run
+    make(database, "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?)", (zstd.compress(b"nothing " * 100),)))
+    before = {path: look(path) for path in root.iterdir()}
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then its files are the same.
+    assert {path: look(path) for path in root.iterdir()} == before
+    assert log == ""
+
+
+SHORT_ONE: Final = "Tr0ub4dor&3x"
+LONGER_ONE: Final = make_key("telegram", 3)[:24]
+_PAGE: Final = 512  # the smallest that SQLite has
+
+
+def _with_scattered_free_pages(path: Path, *statements: Statement) -> None:
+    """Run ``statements`` in a database in which the free pages are far from each other."""
+    rows: list[Statement] = [("INSERT INTO old VALUES (?, zeroblob(900))", (number,)) for number in range(60)]
+    run(
+        path,
+        f"PRAGMA page_size={_PAGE}",
+        "CREATE TABLE old(id INTEGER PRIMARY KEY, body)",
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+        *rows,
+        "DELETE FROM old WHERE id % 9 = 0",
+        *statements,
+    )
+
+
+@pytest.mark.parametrize("secret", [SHORT_ONE, LONGER_ONE], ids=["a password", "a key"])
+def test_a_key_that_the_border_of_a_page_cuts_is_found(root: Path, calls: IsolatedCalls, secret: str) -> None:
+    # Given a database for each place that a secret can have around the borders of the pages that a text is on.
+    copies = SecretCopies([secret])
+    texts = {f"{n}.db": f"{'.' * n} password: {secret}\n{'.' * (2 * _PAGE - n)}" for n in range(_PAGE)}
+    for name, text in texts.items():
+        _with_scattered_free_pages(root / name, ("INSERT INTO notes(body) VALUES (?)", (text,)))
+    hidden_from_a_look = [name for name in texts if not copies.spelled.shown((root / name).read_bytes())]
+    assert len(hidden_from_a_look) >= 5
+    # When the folder is cleaned.
+    log = clean(root, calls, copies=copies)
+    # Then it is gone in each, and nothing else is another.
+    assert f"in {len(texts)} files" in log
+    assert "WARNING" not in log
+    for name, text in texts.items():
+        ((found,),) = ask(root / name, "SELECT body FROM notes")
+        assert isinstance(found, str)
+        before, after = text.split(secret)
+        assert (found[: len(before)], found[-len(after) :], len(found)) == (before, after, len(text))
+        assert not copies.spelled.shown(found.encode())
+        assert ask(root / name, "PRAGMA integrity_check") == [("ok",)]
+
+
+def _where_a_border_cuts(folder: Path, make: Callable[[Path, str], None], copies: SecretCopies) -> Path:
+    """A database that ``make`` writes with a text in it, in which no look at the bytes finds the password."""
+    folder.mkdir()
+    for length in range(_PAGE):
+        path = folder / f"{length}.db"
+        make(path, f"{'.' * length} password: {SHORT_ONE}\n{'.' * (2 * _PAGE - length)}")
+        if not copies.spelled.shown(path.read_bytes()):
+            return path
+    raise AssertionError
+
+
+def test_a_copy_that_only_sqlite_shows_and_nobody_can_change_is_named(
+    root: Path, calls: IsolatedCalls, tmp_path: Path
+) -> None:
+    # Given a database with a password in what a search index says of itself, and one with it in the schema.
+    copies = SecretCopies([SHORT_ONE])
+
+    def in_an_index(path: Path, text: str) -> None:
+        index = "CREATE VIRTUAL TABLE found USING fts5(body)"
+        _with_scattered_free_pages(path, index, ("INSERT INTO found_config VALUES ('note', ?)", (text,)))
+
+    def in_the_schema(path: Path, text: str) -> None:
+        _with_scattered_free_pages(path, f"CREATE VIEW seen AS SELECT '{text}'")
+
+    for name, make in {"index.db": in_an_index, "schema.db": in_the_schema}.items():
+        _ = shutil.copyfile(_where_a_border_cuts(tmp_path / name, make, copies), root / name)
+    # When the folder is cleaned.
+    log = clean(root, calls, copies=copies)
+    # Then the log says that a copy is left.
+    assert "'index.db' (a copy is left that SQLite does not find)" in log
+    assert "'schema.db' (a copy is left that SQLite does not find)" in log
+
+
+def test_a_database_that_sqlite_refuses_is_named_also_when_it_shows_no_copy(root: Path, calls: IsolatedCalls) -> None:
+    # Given databases without a copy that anybody sees: one with a broken schema, and one with a broken page.
+    make_database(root / "schema.db", "nothing")
+    with closing(sqlite3.connect(root / "schema.db")) as db, db:
+        write_schema(db, "notes", "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT")
+    make_database(root / "page.db", "nothing " * 2_000)
+    data = bytearray((root / "page.db").read_bytes())
+    data[4096 : 4096 + 40] = b"\xa5" * 40
+    _ = (root / "page.db").write_bytes(data)
+    before = {path: look(path) for path in root.iterdir()}
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then they are the same, and the log names them, since a copy could be where nobody can look.
+    assert {path: look(path) for path in root.iterdir()} == before
+    assert "'schema.db' (SQLite refuses it)" in log
+    assert "'page.db' (SQLite refuses it)" in log
+
+
+@pytest.mark.parametrize("beside", [(), ("-wal", "-shm"), ("-wal",)], ids=["alone", "with a log", "without its index"])
+@pytest.mark.parametrize("mode", ["DELETE", "WAL"])
+def test_a_look_at_a_database_leaves_no_trace(
+    root: Path, calls: IsolatedCalls, mode: str, beside: Sequence[str]
+) -> None:
+    # Given a database without a copy, as a program closes it or as a guest leaves it that is killed, with two names.
+    database = root / "app.sqlite"
+    run(database, "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?)", ("nothing " * 1_000,)))
+    with closing(sqlite3.connect(database)) as db:
+        _ = db.execute(f"PRAGMA journal_mode={mode}").fetchall()
+    if beside:
+        leave_in_the_log(database, ("INSERT INTO notes VALUES (?)", ("nothing more",)))
+        for suffix in {"-wal", "-shm"} - {*beside}:
+            (root / f"app.sqlite{suffix}").unlink()
+    (root / "second").hardlink_to(database)
+    database.chmod(0o440)
+    before = {path: look(path) for path in root.iterdir()}
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then no file is another, and none came up beside it.
+    assert {path: look(path) for path in root.iterdir()} == before
+    assert log == ""
+
+
+def test_a_database_with_a_text_that_nobody_can_look_through_is_named(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a database in which nothing shows a copy, with a packed text that goes on for too long to say so.
+    monkeypatch.setattr(guest_secret_copies, "_LONGEST_TEXT", 50_000)
+    database = root / "app.sqlite"
+    run(database, "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?)", (zstd.compress(b"." * 60_000),)))
+    before = look(database)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it keeps the text, and the log names it.
+    assert look(database) == before
+    assert "'app.sqlite' (a change would lose something)" in log
+
+
+def test_a_database_that_sqlite_opens_at_the_second_attempt_is_clean(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a database with a journal that costs the first attempt, as one does that names another file.
+    make_database(root / "app.sqlite")
+    _ = (root / "app.sqlite-journal").write_bytes(b"x" * 600)
+    connect = GuestDatabase.connect
+    refused: list[str] = []
+
+    @contextmanager
+    def refuse_once(
+        self: GuestDatabase, *, writable: bool = False, timeout: float = 1, tables: Collection[str] | None = ()
+    ) -> Generator[sqlite3.Connection]:
+        with connect(self, writable=writable, timeout=timeout, tables=tables) as db:
+            if not refused:
+                refused.append(self.path.name)
+                _ = sqlite3.connect(self.path.parent / "no folder/no file")
+            yield db
+
+    monkeypatch.setattr(GuestDatabase, "connect", refuse_once)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the database is clean.
+    assert refused == ["app.sqlite"]
+    assert is_clean(root / "app.sqlite", "database")
+    assert "WARNING" not in log
+
+
+@pytest.mark.parametrize("magic", [0x377F0682, 0x377F0683])
+@pytest.mark.parametrize("mode", ["DELETE", "WAL"])
+@pytest.mark.parametrize("text", [TEXT, "nothing"])
+def test_a_database_beside_the_log_of_another_version_is_clean(
+    root: Path, calls: IsolatedCalls, text: str, mode: str, magic: int
+) -> None:
+    # Given a database with a file beside it that no SQLite can read, and that keeps every one from the database.
+    database = root / "app.sqlite"
+    make_database(database, text)
+    with closing(sqlite3.connect(database)) as db:
+        _ = db.execute(f"PRAGMA journal_mode={mode}").fetchall()
+    before = database.read_bytes()
+    _ = (root / "app.sqlite-wal").write_bytes(wal_header(magic, 3_007_001) + bytes(4_120))
+    _ = shutil.copytree(root, root.parent / "same")
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        _ = ask(root.parent / "same/app.sqlite", "SELECT * FROM notes")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then that file is gone, and the database is clean like any other.
+    assert [path.name for path in root.iterdir()] == ["app.sqlite"]
+    assert is_clean(database, "database") if text == TEXT else database.read_bytes() == before
+    assert "WARNING" not in log
+
+
+# SQLite asks the other table for its columns when the index names none.
+def _with_an_index_of_itself(path: Path) -> None:
+    run(path, "CREATE VIRTUAL TABLE f USING fts4(body)")
+    with closing(sqlite3.connect(path)) as db, db:
+        write_schema(db, "f", 'CREATE VIRTUAL TABLE f USING fts4(content="f")')
+
+
+def _with_two_indexes_of_each_other(path: Path) -> None:
+    run(path, "CREATE VIRTUAL TABLE f USING fts4(body)", "CREATE VIRTUAL TABLE g USING fts4(body)")
+    with closing(sqlite3.connect(path)) as db, db:
+        write_schema(db, "f", 'CREATE VIRTUAL TABLE f USING fts4(content="g")')
+        write_schema(db, "g", 'CREATE VIRTUAL TABLE g USING fts4(content="f")')
+
+
+@pytest.mark.parametrize("text", [TEXT, "nothing"])
+@pytest.mark.parametrize("make", [_with_an_index_of_itself, _with_two_indexes_of_each_other])
+def test_a_search_index_that_leads_back_to_itself_stops_nothing(
+    root: Path, calls: IsolatedCalls, make: Callable[[Path], None], text: str
+) -> None:
+    # Given a database in which SQLite calls a table locked at every attempt, since it needs that one to open it.
+    make(root.parent / "one.db")
+    with pytest.raises(sqlite3.OperationalError) as refused:
+        _ = ask(root.parent / "one.db", "SELECT * FROM f")
+    assert refused.value.sqlite_errorcode == sqlite3.SQLITE_LOCKED
+    make_database(root / "a.db", text)
+    make(root / "a.db")
+    make_database(root / "z.db")
+    before = look(root / "a.db")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it stays, the log names it when there is a copy in it, and the next one is clean.
+    assert look(root / "a.db") == before
+    assert ("'a.db' (SQLite refuses it)" in log) == (text == TEXT)
+    assert is_clean(root / "z.db", "database")
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "with a journal"])
+def test_a_database_that_sqlite_never_opens_is_named(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, beside: bool
+) -> None:
+    # Given a database that costs every attempt, whatever the guest has done to it.
+    make_database(root / "a.db")
+    make_database(root / "z.db")
+    if beside:
+        _ = (root / "a.db-journal").write_bytes(b"x" * 600)
+    connect = GuestDatabase.connect
+
+    @contextmanager
+    def refuse(
+        self: GuestDatabase, *, writable: bool = False, timeout: float = 1, tables: Collection[str] | None = ()
+    ) -> Generator[sqlite3.Connection]:
+        with connect(self, writable=writable, timeout=timeout, tables=tables) as db:
+            if self.path.name == "a.db":
+                _ = sqlite3.connect(self.path.parent / "no folder/no file")
+            yield db
+
+    monkeypatch.setattr(GuestDatabase, "connect", refuse)
+    before = (root / "a.db").read_bytes()
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it stays, the log names it, and the next one is clean.
+    assert (root / "a.db").read_bytes() == before
+    assert "'a.db' (SQLite refuses it)" in log
+    assert is_clean(root / "z.db", "database")
+
+
+def test_a_closed_database_in_wal_mode_gets_no_file_beside_it(root: Path, calls: IsolatedCalls) -> None:
+    # Given two databases as a program closes them, with a copy in each, and in one a search index of nothing.
+    for name in ("clean.db", "stays.db"):
+        make_database(root / name)
+    run(root / "stays.db", "CREATE VIRTUAL TABLE found USING fts5(body, content='nowhere')")
+    for name in ("clean.db", "stays.db"):
+        with closing(sqlite3.connect(root / name)) as db:
+            _ = db.execute("PRAGMA journal_mode=WAL").fetchall()
+    for path in {*root.iterdir()} - {root / "clean.db", root / "stays.db"}:
+        path.unlink()
+    before = look(root / "stays.db")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the second one has not changed, and there are the same files as before.
+    assert {path.name for path in root.iterdir()} == {"clean.db", "stays.db"}
+    assert is_clean(root / "clean.db", "database")
+    assert look(root / "stays.db") == before
+    assert "'stays.db' (a change would lose something)" in log
+
+
+@pytest.mark.parametrize("text", [TEXT, "nothing " * 20])
+def test_what_a_killed_guest_left_half_done_is_undone_and_then_looked_at(
+    root: Path, calls: IsolatedCalls, text: str
+) -> None:
+    # Given a database in the middle of a change, a part of which is in its file already.
+    database, live = root / "app.sqlite", root.parent / "live.sqlite"
+    rows: list[Statement] = [("INSERT INTO notes(body) VALUES (?)", (f"{n} {text}",)) for n in range(3_000)]
+    run(live, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)", *rows)
+    with closing(sqlite3.connect(live, isolation_level=None)) as db:
+        for statement in ("synchronous=OFF", "cache_size=2", "cache_spill=1"):
+            _ = db.execute(f"PRAGMA {statement}").fetchall()
+        _ = db.execute("BEGIN")
+        _ = db.execute("UPDATE notes SET body = 'half done'")
+        for suffix in ("", "-journal"):
+            _ = shutil.copyfile(f"{live}{suffix}", f"{database}{suffix}")
+    assert b"half done" in database.read_bytes()
+    (root / "openclaw.json").hardlink_to(database)
+    before = look(root / "openclaw.json")
+    # When the folder is cleaned.
+    log = clean(root, calls, "openclaw.json")
+    # Then each row is as it was before the change, without the copies, and only under this name.
+    assert look(root / "openclaw.json") == before
+    assert ask(database, "SELECT body FROM notes ORDER BY id") == [
+        (f"{n} {CLEAN if text == TEXT else text}",) for n in range(3_000)
+    ]
+    assert ask(database, "PRAGMA integrity_check") == [("ok",)]
+    assert "WARNING" not in log
+
+
+@pytest.mark.parametrize("kind", ["fts5(body, content='notes', content_rowid='id')", "fts4(body, content='notes')"])
+def test_a_search_index_with_words_of_its_own_keeps_them(root: Path, calls: IsolatedCalls, kind: str) -> None:
+    # Given a search index into which a program puts the words of a text in another spelling than the text has.
+    database = root / "search.db"
+    run(
+        database,
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+        ("INSERT INTO notes(body) VALUES (?), (?)", (TEXT, "tiếngViệt")),
+        f"CREATE VIRTUAL TABLE found USING {kind}",
+        "INSERT INTO found(rowid, body) VALUES (2, 'tiếng việt')",
+    )
+    before = look(database)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is the same: an index that SQLite makes of the text would not have these words.
+    assert look(database) == before
+    assert ask(database, "SELECT rowid FROM found WHERE found MATCH 'việt'") == [(2,)]
+    assert "'search.db' (" in log
+
+
+def test_a_name_that_only_looks_like_one_beside_a_database_is_a_file(root: Path, calls: IsolatedCalls) -> None:
+    # Given files that end like those of SQLite, beside a file and a folder that are no database, and beside nothing.
+    make_plain(root / "notes")
+    (root / "folder").mkdir()
+    names = ["notes-wal", "folder-journal", "gone-shm", "-wal"]
+    for name in names:
+        make_plain(root / name)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then they are clean like any other.
+    assert all(is_clean(root / name, "plain") for name in names)
+    assert "in 5 files" in log
+
+
+def test_a_file_beside_a_database_that_stays_stays_too(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database that somebody else cleans, with a commit in the file beside it.
+    leave_in_the_log(root / "app.sqlite", "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?)", (TEXT,)))
+    before = {path: look(path) for path in root.iterdir()}
+    # When the folder is cleaned but for that one.
+    _ = clean(root, calls, "app.sqlite")
+    # Then neither has changed.
+    assert {path: look(path) for path in root.iterdir()} == before
 
 
 @pytest.mark.parametrize("costly", [0, 3, 7])
@@ -1334,6 +2244,21 @@ def _of_its_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
 
+def test_a_folder_is_cleaned_in_another_process(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a file of each kind, and one that is damaged.
+    _of_its_own(monkeypatch, tmp_path)
+    for kind, make in KINDS.items():
+        make(root / kind)
+    _cut(make_zip)(root / "damaged.zip")
+    # When the folder is cleaned by a real one.
+    with IsolatedCalls() as calls:
+        log = clean(root, calls)
+    # Then its answer has come back.
+    assert all(is_clean(root / kind, kind) for kind in KINDS)
+    assert "in 5 files" in log
+    assert "'damaged.zip' (it is damaged)" in log
+
+
 def test_the_next_process_goes_on_after_one_that_was_lost(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1377,7 +2302,7 @@ def test_an_error_of_the_process_itself_is_for_the_caller(root: Path, monkeypatc
         _ = clean(root, IsolatedCalls())
 
 
-@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip"])
+@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip", "database"])
 def test_a_full_disk_is_for_the_caller(
     root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -1410,6 +2335,46 @@ def test_a_disk_that_refuses_a_change_is_for_the_caller(
     with pytest.raises(OSError, match="The disk refuses"):
         _ = clean(root, calls)
     assert stat.S_IMODE((root / ".env").stat().st_mode) == 0o400
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_PERM])
+def test_what_may_pass_in_a_database_is_for_the_caller(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    # Given a database that somebody else has locked, or a disk that does not give it.
+    make_database(root / "app.sqlite")
+    before = look(root / "app.sqlite")
+
+    def refuse(*_arguments: object, **_options: object) -> None:
+        error = sqlite3.OperationalError("not now")
+        error.sqlite_errorcode = code
+        raise error
+
+    monkeypatch.setattr(GuestDatabase, "connect", refuse)
+    # When the folder is cleaned, then the caller hears of it, and the file is as it was.
+    with pytest.raises(sqlite3.OperationalError, match="not now"):
+        _ = clean(root, calls)
+    assert look(root / "app.sqlite") == before
+
+
+def test_a_change_is_on_the_disk_before_the_answer(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a file of each kind.
+    for kind, make in KINDS.items():
+        make(root / kind)
+    flushed: set[int] = set()
+    flush = os.fsync
+
+    def fsync(fd: int) -> None:
+        flushed.add(os.fstat(fd).st_ino)
+        flush(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    # When the folder is cleaned.
+    _ = clean(root, calls)
+    # Then each was flushed: the next step removes the logins from which a second attempt would learn the secrets.
+    assert {path.name for path in root.iterdir() if path.stat().st_ino not in flushed} == set()
 
 
 @pytest.mark.parametrize("names", [1, 2])
@@ -1465,6 +2430,20 @@ def test_a_folder_without_a_copy_stays_as_it_is(root: Path, calls: IsolatedCalls
     # When the folder is cleaned.
     log = clean(root, calls)
     # Then every file is the same, and the log says nothing.
+    assert {path: look(path) for path in root.iterdir()} == before
+    assert log == ""
+
+
+def test_a_second_run_changes_nothing(root: Path, calls: IsolatedCalls) -> None:
+    # Given a folder that was cleaned.
+    for kind, make in KINDS.items():
+        make(root / kind)
+    make_document(root / "report.docx", TEXT)
+    assert "in 6 files" in clean(root, calls)
+    before = {path: look(path) for path in root.iterdir()}
+    # When it is cleaned once more, as after an attempt that failed later.
+    log = clean(root, calls)
+    # Then every file is the same.
     assert {path: look(path) for path in root.iterdir()} == before
     assert log == ""
 
@@ -1587,6 +2566,24 @@ def test_a_file_that_has_to_stay_under_one_name_is_clean_under_the_others(
     assert all(is_clean(name, "plain") for name in names)
 
 
+def test_a_name_that_goes_while_the_others_are_looked_for_changes_nothing(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a file for somebody else that is also what stands beside a database, and has a third name further below.
+    monkeypatch.setattr(files, "_MOST_FILES", 1)
+    leave_in_the_log(root / "app.sqlite", "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?)", (TEXT,)))
+    (root / "openclaw.json").hardlink_to(root / "app.sqlite-wal")
+    (root / "work/below").mkdir(parents=True)
+    (root / "work/below/third").hardlink_to(root / "app.sqlite-wal")
+    make_plain(root / "work/.env")
+    before = look(root / "openclaw.json")
+    # When the database is cleaned, and with it the file beside it, before the third name is found.
+    _ = clean(root, calls, "openclaw.json")
+    # Then the one for somebody else has not changed.
+    assert ask(root / "app.sqlite", "SELECT body FROM notes") == [(CLEAN,)]
+    assert look(root / "openclaw.json") == before
+
+
 def _larger_when_it_is_packed_anew(path: Path) -> None:
     """A text that repeats itself at a distance over which only a program that is told to finds it."""
     block = random.Random("window").randbytes(3 * 1024 * 1024)
@@ -1618,6 +2615,91 @@ def test_a_small_archive_does_not_fill_the_disk(
     assert is_clean(root / "z.env", "plain")
     assert is_clean(root / "z.gz", "gzip")
     assert [*root.glob(".mirror-*")] == []
+
+
+@pytest.mark.parametrize("says_no", [False, True])
+def test_a_database_does_not_grow_beyond_the_room_that_there_is(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, says_no: bool
+) -> None:
+    # Given a database with a packed text that is three times as long when it is packed anew, and one to clean behind it.
+    # It can have tables called like the functions that tell its size, which say that it has none.
+    monkeypatch.setattr(files, "_MOST_ADDED", 1024 * 1024)
+    _larger_when_it_is_packed_anew(packed := root.parent / "packed.zst")
+    database = root / "a.db"
+    run(database, "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?), (?)", (packed.read_bytes(), TEXT)))
+    if says_no:
+        run(database, "CREATE TABLE pragma_page_size(page_size)", "INSERT INTO pragma_page_size VALUES (1)")
+        run(database, "CREATE TABLE pragma_page_count(page_count)", "INSERT INTO pragma_page_count VALUES (0)")
+    make_database(root / "z.db")
+    before = database.read_bytes()
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then the first one is the same, the log names it, and the other is clean.
+    is_the_same = database.read_bytes() == before
+    assert is_the_same
+    assert "1 files of guest 7 may have a copy of a secret left: 'a.db' (SQLite refuses it)" in log
+    assert is_clean(root / "z.db", "database")
+
+
+def test_a_table_with_the_name_of_a_function_does_not_stop_the_cleaning(root: Path, calls: IsolatedCalls) -> None:
+    # Given a database with a table called like the function that tells how large its pages are, and none in it.
+    database = root / "app.sqlite"
+    make_database(database)
+    run(database, "CREATE TABLE pragma_page_size(page_size)", "INSERT INTO pragma_page_size VALUES (0)")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it is clean like any other.
+    assert is_clean(database, "database")
+    assert ask(database, "SELECT page_size FROM pragma_page_size") == [(0,)]
+    assert "WARNING" not in log
+
+
+def test_databases_of_one_call_share_the_room(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two such databases, and room for what one of them gets longer.
+    _larger_when_it_is_packed_anew(packed := root.parent / "packed.zst")
+    monkeypatch.setattr(files, "_MOST_ADDED", 3 * packed.stat().st_size)
+    for name in ("a.db", "b.db"):
+        rows = ("INSERT INTO notes VALUES (?), (?)", (packed.read_bytes(), TEXT))
+        run(root / name, "CREATE TABLE notes(body)", rows)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then one is clean, and the other is named.
+    assert "in 1 files of guest 7" in log
+    assert "1 files of guest 7 may have a copy" in log
+
+
+@pytest.mark.parametrize("says_no", [False, True])
+def test_a_database_whose_pages_are_not_on_the_disk_does_not_fill_it(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, says_no: bool
+) -> None:
+    # Given a database with a long list of free pages, of which none is on the disk. It can have a table called like the
+    # function that counts them, which says that there is none.
+    monkeypatch.setattr(files, "_MOST_ADDED", 1024 * 1024)
+    whole, database = root.parent / "whole.db", root / "a.db"
+    run(whole, "PRAGMA page_size=65536", "CREATE TABLE notes(body)", ("INSERT INTO notes VALUES (?)", (TEXT,)))
+    if says_no:
+        run(whole, "CREATE TABLE pragma_page_count(page_count)", "INSERT INTO pragma_page_count VALUES (0)")
+    run(whole, "INSERT INTO notes VALUES (zeroblob(40000000))", "DELETE FROM notes WHERE typeof(body) = 'blob'")
+    with whole.open("rb") as old, database.open("wb") as new:
+        first = old.read(65536)
+        (trunk,) = struct.unpack_from(">I", first, 32)
+        _ = old.seek((trunk - 1) * 65536)
+        (_, count_of_free, *free) = struct.unpack(">16384I", old.read(65536))
+        for number in {*range(1, whole.stat().st_size // 65536 + 1)}.difference(free[:count_of_free]):
+            _ = old.seek((number - 1) * 65536), new.seek((number - 1) * 65536)
+            _ = new.write(old.read(65536))
+        _ = new.truncate(whole.stat().st_size)
+    assert ask(database, "PRAGMA integrity_check") == [("ok",)]
+    assert database.stat().st_blocks * 512 < 20_000_000
+    before = look(database)
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then it stays, and the log says why.
+    is_the_same = look(database) == before
+    assert is_the_same
+    assert "'a.db' (a clean one would take too much of the disk)" in log
 
 
 def test_names_that_wait_for_others_do_not_take_all_memory(
@@ -1679,7 +2761,7 @@ def _taken(root: Path) -> int:
 
 
 @pytest.mark.filterwarnings("error")
-@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip", "plain"])
+@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip", "database", "plain"])
 def test_the_names_of_a_file_do_not_fill_the_disk(
     root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -1742,6 +2824,21 @@ def test_what_a_lost_process_has_added_counts(root: Path, monkeypatch: pytest.Mo
     assert "in 1 files of guest 7" in log
     assert log.count("(it cost a process)") == 1
     assert log.count("(a clean one would take too much of the disk)") == 2
+
+
+def test_a_change_that_adds_nothing_needs_no_room(
+    root: Path, calls: IsolatedCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a file of each kind, and no room for a new one.
+    monkeypatch.setattr(files, "_MOST_ADDED", 0)
+    for kind, make in KINDS.items():
+        make(root / kind)
+    (root / "second").hardlink_to(root / "plain")
+    # When the folder is cleaned.
+    log = clean(root, calls)
+    # Then all are clean.
+    assert all(is_clean(root / kind, kind) for kind in KINDS)
+    assert "WARNING" not in log
 
 
 def test_an_archive_with_a_hole_of_terabytes_needs_the_room_that_it_takes(root: Path, calls: IsolatedCalls) -> None:
@@ -1846,7 +2943,7 @@ def test_a_file_that_is_gone_is_no_failure(root: Path, monkeypatch: pytest.Monke
     assert cleaned == files.Cleaned((".env",), ())
 
 
-@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip", "docx"])
+@pytest.mark.parametrize("kind", ["gzip", "zstd", "zip", "docx", "database", "database and log"])
 def test_no_damage_stops_the_others(root: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     # Given many files, each with other bytes at random places or with its end cut off.
     _ = private_ledger(monkeypatch)

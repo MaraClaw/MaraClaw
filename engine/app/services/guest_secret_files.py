@@ -15,6 +15,7 @@ import errno
 import gzip
 import os
 import re
+import sqlite3
 import stat
 import struct
 import tarfile
@@ -34,9 +35,30 @@ from time import monotonic
 from typing import BinaryIO, Final, Literal, Protocol, final, override
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_STORED, ZIP_ZSTANDARD, BadZipFile, ZipFile, ZipInfo, is_zipfile
 
+from pydantic import TypeAdapter
+
 from app.core.logging import logger
+from app.services.guest_database_copies import (
+    give_time,
+    has_copies,
+    has_damaged_pages,
+    is_in_files,
+    replace_copies,
+    take_over,
+)
 from app.services.guest_database_rebuild import (
+    UNREADABLE,
+    Entries,
+    FullTextIndex,
+    _code,
+    _raise_what_is_not_damage,
+    fold,
+    quoted_sql,
+    raise_what_may_pass,
+    schema_entries,
     seconds_for,
+    split_schema,
+    stored_bytes,
 )
 from app.services.guest_secret_copies import SecretCopies
 from app.services.guest_secret_spellings import SpelledSecrets
@@ -49,6 +71,7 @@ from app.services.storage_runtime.channel_files import (
     open_guest_file,
     open_guest_stage,
 )
+from app.services.storage_runtime.guest_sqlite import SIDECARS, GuestDatabase, open_guest_database
 from app.services.storage_runtime.local_contained import MAX_DEPTH
 
 _SECONDS: Final = 600.0  # for one call, beside what its bytes take: a few of them can unpack to a GiB
@@ -124,10 +147,17 @@ _NAMES_IN_A_HEADER: Final = (slice(0, 100), slice(157, 257), slice(265, 297), sl
 _NAME_IS_UTF_8: Final = 0x800  # a flag of a member in a zip archive
 # Not LZMA: an archive can have it take four GiB of memory, and nobody packs a document with it.
 _ZIP_METHODS: Final = frozenset({ZIP_STORED, ZIP_DEFLATED, ZIP_BZIP2, ZIP_ZSTANDARD})
+_KEEPER: Final = "maraclaw_keeps_the_numbers_"  # how the name of an index starts that `_write_all_over` makes
+_tables: Final = TypeAdapter(list[tuple[object, str, str, object, object, object]])
+_numbers: Final = TypeAdapter(list[tuple[int]])
+# A guest can bring these about at every attempt: with a search index that is one of itself, and with a file beside the
+# database that SQLite does not open.
+_OF_THE_GUEST: Final = frozenset({sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CANTOPEN})
 _OF_THE_DISK: Final = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO})
 _UNKNOWN_METHOD: Final = "it is packed in a way that the engine does not know"
 _NO_RIGHT: Final = "the engine has no right to it"
 _DAMAGED: Final = "it is damaged"
+_A_LOSS: Final = "a change would lose something"
 _NO_ROOM: Final = "a clean one would take too much of the disk"
 
 type _FileId = tuple[int, int]  # its device and its number there
@@ -143,6 +173,7 @@ _FAILURES: Final = (
     MemoryError,
     OSError,
     RuntimeError,
+    sqlite3.Error,
     BadZipFile,
     EOFError,
     OverflowError,
@@ -159,6 +190,7 @@ _REASONS: Final = (
     (MemoryError, "there is no memory for it"),
     (NotImplementedError, _UNKNOWN_METHOD),
     (RuntimeError, "it has a password"),
+    (sqlite3.Error, "SQLite refuses it"),
 )
 
 
@@ -200,7 +232,7 @@ def clean_files(
     # A warning has the name of a member in it, which the guest chose.
     with warnings.catch_warnings(action="ignore"):
         for name in names:
-            outcome = _outcome(partial(_clean, call, name))
+            outcome = _outcome(root, partial(_clean, call, name))
             if isinstance(outcome, str):
                 left.append((name, outcome))
             elif outcome:
@@ -208,18 +240,20 @@ def clean_files(
     return Cleaned(tuple(replaced), tuple(left))
 
 
-def _outcome(work: Callable[[], _Outcome]) -> _Outcome:
+def _outcome(root: Path, work: Callable[[], _Outcome]) -> _Outcome:
     try:
         return work()
     except FileNotFoundError:
-        return False
+        return False  # as the ``-wal`` of a database is, once that is clean
     except _LeftError as error:
         return str(error)
     except _FAILURES as error:
-        return _reason(error)
+        return _reason(root, error)
 
 
-def _reason(error: Exception) -> str:
+def _reason(root: Path, error: Exception) -> str:
+    if isinstance(error, UNREADABLE) and _code(error) not in _OF_THE_GUEST:
+        _raise_what_is_not_damage(root, error)
     _raise_for_the_disk(error)
     return next((reason for kind, reason in _REASONS if isinstance(error, kind)), _DAMAGED)
 
@@ -234,8 +268,15 @@ def _clean(call: _Call, name: str) -> _Outcome:
     path = _relative(name)
     with ExitStack() as stack:
         folder = _enter_parent(stack, call.root, path, create=False)
+        if any(_is_database(folder, path.name.removesuffix(end)) for end in SIDECARS if path.name.endswith(end)):
+            return False  # it is cleaned with that one
         file = stack.enter_context(_with_rights(folder, path.name))
         start = os.pread(file, len(_SQLITE), 0)
+        if start == _SQLITE:
+            for suffix in SIDECARS:
+                with suppress(FileNotFoundError):
+                    _ = stack.enter_context(_with_rights(folder, f"{path.name}{suffix}"))
+            return _clean_database(call, name, folder)
         identity = _identity(os.fstat(file))
         outcome = call.outcomes.get(identity)
         if outcome is None:
@@ -245,7 +286,7 @@ def _clean(call: _Call, name: str) -> _Outcome:
                 if pack is None
                 else partial(_clean_archive, call, name, pack)
             )
-            outcome = _outcome(work)
+            outcome = _outcome(call.root, work)
             if _identity(os.stat(path.name, dir_fd=folder, follow_symlinks=False)) == identity:
                 call.outcomes[identity] = outcome
         return outcome
@@ -266,6 +307,17 @@ def _packer(file: int, start: bytes) -> _Pack | None:
 
 def _identity(info: os.stat_result) -> _FileId:
     return info.st_dev, info.st_ino
+
+
+def _is_database(folder: int, name: str) -> bool:
+    try:
+        info = os.stat(name or ".", dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    with _with_rights(folder, name) as file:
+        return os.pread(file, len(_SQLITE), 0) == _SQLITE
 
 
 @contextmanager
@@ -648,6 +700,237 @@ def _fields_but_sizes(extra: bytes) -> Generator[bytes]:
         start = end
 
 
+def _clean_database(call: _Call, name: str, folder: int) -> bool:
+    """Replace the copies in a database of the user, which must not lose a row, and is never written by hand."""
+    root, hidden = call.root, call.hidden
+    if _is_half_done(root, name):
+        _separate_files(call, name)
+        try:
+            _ = _in_database(root, name, _read_schema)
+        except sqlite3.OperationalError as error:
+            if _code(error) != sqlite3.SQLITE_CANTOPEN:
+                raise
+            # A journal that names another file costs the first attempt, and is gone then (see `guest_sqlite`).
+            _ = _in_database(root, name, _read_schema)
+    if not _has_copy(root, name, hidden):
+        return False
+    _separate_files(call, name)
+    before = _size_of_database(root, name)
+    try:
+        changed = _in_database(root, name, partial(_replace_in_rows, hidden=hidden, room=call.room))
+        if _has_copy(root, name, hidden):
+            # In a row that was deleted, or in an old version of one.
+            changed = _in_database(root, name, _write_all_over)
+            if _has_copy(root, name, hidden):
+                raise _LeftError("a copy is left that SQLite does not find")
+    finally:
+        call.room -= _size_of_database(root, name) - before
+    if changed:
+        with open_guest_file(root, name) as (file, _):
+            os.fsync(file)
+        os.fsync(folder)  # which has lost the files beside it
+    return changed
+
+
+def _size_of_database(root: Path, name: str) -> int:
+    with open_guest_database(root, name) as database:
+        return stored_bytes(database)
+
+
+def _separate_files(call: _Call, name: str) -> None:
+    for suffix in ("", *SIDECARS):
+        with suppress(FileNotFoundError):
+            _separate(call, f"{name}{suffix}")
+
+
+def _is_half_done(root: Path, name: str) -> bool:
+    """Whether SQLite has a change to take back before anybody reads the database, as after a guest was killed."""
+    with suppress(FileNotFoundError), open_guest_file(root, f"{name}-journal") as (file, _):
+        return os.pread(file, 1, 0) not in {b"", b"\0"}
+    return False
+
+
+def _read_schema(db: sqlite3.Connection, _database: GuestDatabase) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is not None
+
+
+def _has_copy(root: Path, name: str, hidden: SecretCopies) -> bool:
+    """Whether something has to go from a database.
+
+    Its bytes show a copy in a deleted row, and SQLite one that goes on in another page.
+    """
+    return is_in_files(root, name, hidden.spelled.shown) or _is_in_rows(root, name, hidden)
+
+
+def _is_in_rows(root: Path, name: str, hidden: SecretCopies) -> bool:
+    """Look at every row, and leave no trace of it. An index of the engine that a lost process left has to go as well.
+
+    A connection that may not write cannot open a database in WAL mode that has no ``-wal``, and writes to its ``-shm``
+    otherwise. One that may needs neither.
+    """
+    with _connected(root, name) as (db, database):
+        _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        _ = db.execute("PRAGMA query_only=ON").fetchall()
+        end = monotonic() + seconds_for(2 * stored_bytes(database))
+        db.set_progress_handler(lambda: monotonic() >= end, 1000)
+        return has_copies(db, hidden) or bool(_keepers(db))
+
+
+@contextmanager
+def _connected(root: Path, name: str) -> Generator[tuple[sqlite3.Connection, GuestDatabase]]:
+    """A connection that takes the empty ``-wal`` away which SQLite can leave beside a database that had none."""
+    with open_guest_database(root, name) as database:
+        had_one = _has_an_empty_log(database)
+        try:
+            with database.connect(writable=True, timeout=5, tables=None) as db:
+                yield db, database
+        finally:
+            if not had_one and _has_an_empty_log(database):
+                os.unlink(f"{database.path.name}-wal", dir_fd=database.folder)
+
+
+def _has_an_empty_log(database: GuestDatabase) -> bool:
+    log = database.stat("-wal")
+    return log is not None and not log.st_size
+
+
+def _in_database(root: Path, name: str, work: Callable[[sqlite3.Connection, GuestDatabase], bool]) -> bool:
+    with (
+        _connected(root, name) as (db, database),
+        # For its journal, and for all of it once more in a `VACUUM`. `give_time` stops both when the disk runs short,
+        # which is no fault of the database.
+        reserve_headroom(root, stored_bytes(database)),
+    ):
+        take_over(db)
+        _ = db.execute("PRAGMA secure_delete=ON").fetchall()
+        give_time(db, database)
+        return work(db, database)
+
+
+def _replace_in_rows(db: sqlite3.Connection, database: GuestDatabase, hidden: SecretCopies, room: int) -> bool:
+    # A database in which nothing is replaced keeps the ``-wal`` beside it, which SQLite would write into it at the end.
+    _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    if has_damaged_pages(db):
+        raise sqlite3.DatabaseError("the pages are damaged")
+    _limit_size(db, stored_bytes(database) + room)
+    give_time(db, database)
+    with db:
+        _require_words_of_texts(db)
+        before, done = _counts(db), db.total_changes
+        # Two rows that are the same without their secrets become one where the table allows only one.
+        if any(replace_copies(db, hidden)) or _counts(db) != before:
+            raise _LeftError(_A_LOSS)
+        changed = db.total_changes > done
+        if changed:
+            _renew_old_indexes(db)
+    _ = db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, not changed)
+    return changed
+
+
+def _limit_size(db: sqlite3.Connection, most: int) -> None:
+    """Have a change fail that makes the database longer than ``most``, as a packed text in a row can when it is packed anew.
+
+    Raises when it is longer already, as with pages that are not on the disk, since a change can write to those.
+    """
+    size = _number(db, "PRAGMA main.page_size")
+    if _number(db, "PRAGMA main.page_count") * size > most:
+        raise _LeftError(_NO_ROOM)
+    _ = db.execute(f"PRAGMA main.max_page_count={most // size}").fetchall()
+
+
+def _number(db: sqlite3.Connection, statement: str) -> int:
+    """What SQLite says itself. Of the functions with these names, a table of the guest can take the place."""
+    ((number,),) = _numbers.validate_python(db.execute(statement).fetchall())
+    return number
+
+
+def _counts(db: sqlite3.Connection) -> list[object]:
+    """How many rows each table has, but for those in which SQLite keeps the words of a search index."""
+    tables, virtual, _ = split_schema(entry for _, entry in schema_entries(db))
+    words = {fold(part) for index in FullTextIndex.among(virtual) for part in index.parts}
+    return [
+        db.execute(quoted_sql(t"SELECT count(*) FROM main.{name} NOT INDEXED")).fetchone()
+        for name, _ in tables
+        if fold(name) not in words
+    ]
+
+
+def _require_words_of_texts(db: sqlite3.Connection) -> None:
+    """Raise when an index of words does not fit the texts that it is of.
+
+    A program can put words of its own into one, such as those that it finds in a text without blanks. SQLite makes it
+    anew from the texts after a change, and it would find nothing by them any more.
+    """
+    tables, virtual, _ = split_schema(entry for _, entry in schema_entries(db))
+    for index in FullTextIndex.among(virtual):
+        check = quoted_sql(t"INSERT INTO main.{index.name}({index.name}, rank) VALUES ('integrity-check', 1)")
+        try:
+            _ = db.execute(check)
+        except UNREADABLE as error:
+            raise_what_may_pass(error)
+            raise _LeftError(_A_LOSS) from error
+    for name in _old_indexes(tables, virtual):
+        _ = db.execute(quoted_sql(t"INSERT INTO main.{name}({name}) VALUES ('integrity-check')"))
+
+
+def _old_indexes(tables: Entries, virtual: Entries) -> list[str]:
+    """The indexes of words that are older than FTS5."""
+    names = {fold(name) for name, _ in tables}
+    return [name for name, _ in virtual if fold(f"{name}_segdir") in names]  # where FTS3 and FTS4 keep the words
+
+
+def _renew_old_indexes(db: sqlite3.Connection) -> None:
+    """Make every index of words anew that is older than FTS5, which `replace_copies` does not do.
+
+    Raises when one cannot be, as without the texts that it was made from.
+    """
+    tables, virtual, _ = split_schema(entry for _, entry in schema_entries(db))
+    for name in _old_indexes(tables, virtual):
+        _ = db.execute(quoted_sql(t"INSERT INTO main.{name}({name}) VALUES ('rebuild')"))
+
+
+def _tables_without_an_index(db: sqlite3.Connection) -> Generator[str]:
+    """Those that keep their rows by number, which SQLite is free to change. A virtual table has a column for it."""
+    for _, name, kind, *_ in _tables.validate_python(db.execute("PRAGMA main.table_list").fetchall()):
+        if kind != "table" or fold(name).startswith("sqlite_"):
+            continue
+        if not db.execute(quoted_sql(t"PRAGMA main.index_list({name})")).fetchall():
+            yield name
+
+
+def _keepers(db: sqlite3.Connection) -> list[str]:
+    """The indexes that `_write_all_over` makes. One is there before it only when a process was lost in it."""
+    return [name for _, (kind, name, *_) in schema_entries(db) if kind == "index" and fold(name).startswith(_KEEPER)]
+
+
+def _drop_keepers(db: sqlite3.Connection) -> None:
+    """Drop them in a transaction that goes on, so that a process that is lost in it leaves what was there before."""
+    _ = db.execute("BEGIN")
+    for keeper in _keepers(db):
+        _ = db.execute(quoted_sql(t"DROP INDEX main.{keeper}"))
+
+
+def _write_all_over(db: sqlite3.Connection, _database: GuestDatabase) -> bool:
+    """Take away what is left of old rows.
+
+    SQLite gives new numbers to the rows of a table without an index when it has none for them in a column, and a
+    search index, or the program of the guest, finds a text by its number. An index without a row is enough for it to
+    keep them.
+    """
+    with db:
+        _drop_keepers(db)
+        for number, table in enumerate(_tables_without_an_index(db)):
+            keeper = f"{_KEEPER}{number}"
+            _ = db.execute(quoted_sql(t"CREATE INDEX main.{keeper} ON {table}((0)) WHERE 0"))
+    try:
+        _ = db.execute("VACUUM")
+    finally:
+        db.set_progress_handler(None, 0)  # also when the time is up
+        with db:
+            _drop_keepers(db)
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class GuestFile:
     name: str
@@ -775,10 +1058,10 @@ def _tidy(root: Path, files: Iterable[GuestFile]) -> None:
 
 
 def _on_the_disk(root: Path, files: Iterable[GuestFile]) -> dict[_FileId, tuple[int, int]]:
-    """What each file behind these names takes on the disk, and how many other names it has."""
+    """What each file behind these names takes on the disk, with those of a database, and how many other names it has."""
     found: dict[_FileId, tuple[int, int]] = {}
     for _, folder, some in _by_folder(root, files):
-        for name in {PurePosixPath(file.name).name for file in some}:
+        for name in {f"{PurePosixPath(file.name).name}{suffix}" for file in some for suffix in ("", *SIDECARS)}:
             try:
                 info = os.stat(name, dir_fd=folder, follow_symlinks=False)
             except OSError as error:  # there is none, or the name is too long for one
