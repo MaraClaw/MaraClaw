@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar, final
 from uuid import UUID
 
-from app.core.json_types import int_from_row
+from app.core.json_types import int_from_row, uuid_from_row
 from app.dao.base import BaseDAO
 from app.records.workspace import WorkspaceEditLockRecord, WorkspaceFileRevisionRecord
 
@@ -39,6 +40,16 @@ _LOCK_COLUMNS = (
     "created_at",
     "updated_at",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionTexts:
+    """Other texts for a revision, and the hash of its text after the change; a text that is None stays as it is."""
+
+    revision_id: UUID
+    before_content: str | None
+    after_content: str | None
+    content_hash: str
 
 
 @final
@@ -98,6 +109,43 @@ class WorkspaceFileRevisionDAO(BaseDAO[WorkspaceFileRevisionRecord]):
                 },
             )
             return WorkspaceFileRevisionRecord.from_row(row) if row is not None else None
+
+    async def text_sizes(self, agent_id: UUID) -> list[tuple[UUID, int]]:
+        """The agent's revisions that have a text, each with the bytes of its texts.
+
+        PostgreSQL knows the length of a long text without reading it, so this costs little however long they are.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT id, COALESCE(octet_length(before_content), 0) + COALESCE(octet_length(after_content), 0) "
+                "AS text_bytes FROM workspace_file_revisions "
+                "WHERE agent_id = %(agent_id)s AND (before_content IS NOT NULL OR after_content IS NOT NULL)",
+                {"agent_id": agent_id},
+            )
+            return [(uuid_from_row(row["id"]), int_from_row(row["text_bytes"])) for row in rows]
+
+    async def replace_texts(self, texts: Sequence[RevisionTexts]) -> int:
+        """Write other texts into revisions, and return how many of these were still there.
+
+        ``updated_at`` stays, unlike with ``update``: ``find_mergeable_autosave`` reads it as the time of the user's save.
+        """
+        if not texts:
+            return 0
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "UPDATE workspace_file_revisions AS r SET "
+                "before_content = COALESCE(t.before_content, r.before_content), "
+                "after_content = COALESCE(t.after_content, r.after_content), content_hash = t.content_hash "
+                "FROM unnest(%(ids)s::uuid[], %(before)s::text[], %(after)s::text[], %(hashes)s::text[]) "
+                "AS t(id, before_content, after_content, content_hash) WHERE r.id = t.id RETURNING r.id",
+                {
+                    "ids": [text.revision_id for text in texts],
+                    "before": [text.before_content for text in texts],
+                    "after": [text.after_content for text in texts],
+                    "hashes": [text.content_hash for text in texts],
+                },
+            )
+            return len(rows)
 
     async def purge_superseded_before(self, *, created_before: datetime, limit: int) -> int:
         """Delete up to ``limit`` revisions created before ``created_before`` that a newer revision replaced.
