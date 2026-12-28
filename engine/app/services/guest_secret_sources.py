@@ -9,6 +9,7 @@ Others have a part of it as well: the id of a cloud, the name of a host, or what
 """
 
 import re
+from base64 import b64decode
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from itertools import chain, islice, pairwise
 from string import punctuation, whitespace
@@ -62,6 +63,7 @@ _IS_OF_NOTHING: Final = re.compile(r"\W*key\W*", re.IGNORECASE).fullmatch
 # In front of a user and the password in one value, as `curl` takes them.
 _NAMED_BOTH: Final = "|".join(map("(?<={})".format, ("auth", "credential", "credentials", "login", "userpwd")))
 _NAMES_BOTH: Final = re.compile(rf"(?:\A--?u(?:ser)?|{_NAMED_BOTH})\Z", re.IGNORECASE).search
+_NAME_FOR_BOTH: Final = "secret auth"  # and for a secret by itself
 _NAMES_IN_A_TEXT: Final = re.compile(
     rf"(?<![\w.-])(?:--?u(?:ser)?(?![\w.-])|[\w.-]++(?:{_NAMED}|{_NAMED_BOTH}))", re.IGNORECASE
 ).finditer
@@ -200,6 +202,9 @@ _PUBLIC: Final = re.compile(
     r"|(?<![\w@.-])(?:ssh|ecdsa|sk)-[\w@.-]++[ \t]++AAAA[A-Za-z0-9+/]++=*+"
     r"|\|1(?:\|[A-Za-z0-9+/]{27}=){2}"
 ).sub
+_FOR_AN_ADDRESS: Final = str.maketrans("-_", "+/")  # in base64 for one there are other signs
+# The user and the password in a line with nothing else, as a server for the web keeps them.
+_HAS_A_LINE_OF_A_LOGIN: Final = re.compile(r"^[^\s:=]++:(?!//)\S++[ \t]*+$", re.MULTILINE).search
 
 
 class Whole(str):
@@ -224,7 +229,7 @@ def secrets_in(texts: Iterable[str]) -> Generator[str]:
     One that something names as a secret only after it came up as less than that comes once more.
     """
     kinds: dict[str, int] = {}
-    for text in filter(_is_secret, chain.from_iterable(_taken_apart(text, set()) for text in texts)):
+    for text in filter(_is_secret, chain.from_iterable(_taken_apart(text, {}) for text in texts)):
         kind = isinstance(text, Whole) + isinstance(text, OfAnything)
         if kind < kinds.get(text, 3):
             kinds[text] = kind
@@ -245,23 +250,39 @@ def _is_secret(text: str) -> bool:
     )
 
 
-def _taken_apart(text: str, seen: set[tuple[type[str], str]]) -> Generator[str]:
-    """``text``, or in place of a document or a private key what is a secret in it.
+def _taken_apart(
+    text: str, seen: dict[tuple[type[str], bool, str], bool], *, in_base64: bool = False
+) -> Generator[str, None, bool]:
+    """``text``, or in place of a document, a private key or a file in base64 what is a secret in it; whether there is one.
 
-    ``seen`` has the texts that were taken apart before. A guest can have the same one in a document many times, and in
-    that one as often the next one.
+    Of a file ``in_base64``, a word that nothing names as a secret has to look like a key. ``seen`` has what was said of
+    each text before. A guest can have the same one in a file many times, and in that file as often the next one.
     """
     kind = type(text)
-    if (kind, text) in seen:
-        return
-    seen.add((kind, text))
+    if (kind, in_base64, text) in seen:
+        return seen[kind, in_base64, text]
+    found = False
     if text.lstrip().startswith(("{", "[")) and (document := _document(text)) is not None:
         for secret in _document_secrets(document):
-            yield from _taken_apart(secret, seen)
+            found |= yield from _taken_apart(secret, seen, in_base64=in_base64)
     elif keys := [*_private_keys(text)]:
         yield from keys
+        found = True
+    elif (inside := _text_in_base64(text)) is not None:
+        named = not isinstance(text, OfAnything)
+        # A program writes that into a file or into a header, where nothing is left of the letters of base64.
+        for secret in _value_secrets(_NAME_FOR_BOTH if named else "", inside):
+            found |= yield from _taken_apart(secret, seen, in_base64=True)
+        found = found or _may_be_a_login(inside)
+        if (named or found) and _PUBLIC("", inside).strip():
+            yield (Whole if named else OfAnything)("".join(text.split()))
     else:
-        yield kind(text.strip())
+        word = kind(text.strip())
+        if not (in_base64 and isinstance(word, OfAnything)) or looks_like_a_key(word):
+            found = _is_secret(word)
+            yield word
+    seen[kind, in_base64, text] = found
+    return found
 
 
 def _private_keys(text: str) -> Generator[str]:
@@ -270,6 +291,26 @@ def _private_keys(text: str) -> Generator[str]:
         lines = _IS_BETWEEN_LINES("", key["lines"] or key["of_putty"])
         # OpenPGP has the public half in it as well, and says what kind of a key it is in the same way as everybody.
         yield Whole(_CHECKSUM("", lines)) if "PGP" in (key["kind"] or "") else lines
+
+
+def _text_in_base64(text: str) -> str | None:
+    """The text that ``text`` has in base64, maybe in lines; None for anything else, like most keys."""
+    letters = "".join(text.split()).translate(_FOR_AN_ADDRESS).rstrip("=")
+    try:
+        return b64decode(letters + "=" * (-len(letters) % 4), validate=True).decode()
+    except ValueError:  # it is no base64, or none of a text
+        return None
+
+
+def _is_a_file_in_base64(text: str) -> bool:
+    """Whether ``text`` can be one, whatever its name says. Many a short word can be read in that way as well."""
+    inside = _text_in_base64(text)
+    return inside is not None and len(inside) >= SHORTEST_PIECE
+
+
+def _may_be_a_login(inside: str) -> bool:
+    """Whether a file with this ``inside`` can have a secret that nothing in it names as one."""
+    return len(inside.split(maxsplit=1)) == 1 or _HAS_A_LINE_OF_A_LOGIN(inside) is not None
 
 
 def _names_a_secret(name: str) -> bool:
@@ -307,7 +348,8 @@ def _strings(values: Iterable[object]) -> Generator[str]:
 def _value_secrets(name: str, value: str) -> Generator[str]:
     """What may be a secret in a ``value`` with this ``name``: a key, a file of settings, a program or a command."""
     is_named = _names_a_secret(name)
-    if value.lstrip().startswith(("{", "[")) and _document(value) is not None:
+    is_document = value.lstrip().startswith(("{", "[")) and _document(value) is not None
+    if is_document or _is_a_file_in_base64(value):
         yield value if is_named else OfAnything(value)  # which is taken apart
         return
     if _PRIVATE_KEY.search(value):
@@ -328,6 +370,8 @@ def _value_secrets(name: str, value: str) -> Generator[str]:
     for before, word in _words(name, text):
         if address := _ADDRESS(word):
             yield from _address_secrets(address)
+        elif _is_a_file_in_base64(word):
+            yield OfAnything(word)
         elif is_of_a_key and before in _OF_THE_PRIVATE_HALF:
             yield word
         elif not (is_of_a_key and before in _OF_THE_PUBLIC_HALF):

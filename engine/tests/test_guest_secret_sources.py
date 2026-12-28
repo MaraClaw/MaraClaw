@@ -3,12 +3,15 @@
 import json
 import random
 import tracemalloc
-from base64 import b32encode, b64encode, encodebytes, urlsafe_b64encode
+from base64 import b32encode, b64decode, b64encode, encodebytes, urlsafe_b64encode
 from collections.abc import Callable
 from hashlib import sha256
+from itertools import batched
+from string import ascii_letters, digits, punctuation
 from urllib.parse import quote
 
 import pytest
+import yaml
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -61,6 +64,8 @@ def _in_config(config: JsonObject) -> SecretCopies:
         _server(env={"CRM_TOKEN": SHORT}),
         _server(headers={"Authorization": f"Bearer {SHORT}"}),
         _server(headers={"Authorization": SHORT}),
+        _server(headers={"Authorization": f"Basic {b64encode(f'bob:{SHORT}'.encode()).decode()}"}),
+        _server(headers={"Authorization": f"Basic {b64encode(f'admin@example.com:{SHORT}'.encode()).decode()}"}),
         _server(headers={"X-Auth-Token": SHORT}),
         _server(url=f"https://bob:{SHORT}@crm.example.com/mcp"),
         _server(url=f"https://crm.example.com/mcp?version=2&api_key={SHORT}"),
@@ -76,6 +81,8 @@ def _in_config(config: JsonObject) -> SecretCopies:
         _server(args=["-c", f"curl --user='bob:{SHORT}' https://crm.example.com/v2"]),
         _server(env={"CRM": f'http --auth \\"bob:{SHORT}\\" https://crm.example.com/v2'}),
         _server(args=["--header", f"Authorization: Bearer {SHORT}"]),
+        _server(args=["--header", f"Authorization: Basic {b64encode(f'bobby:{SHORT}'.encode()).decode()}"]),
+        _server(args=["-H", f"Authorization: Basic {b64encode(f'admin@example.com:{SHORT}'.encode()).decode()}"]),
         _server(args=[f"postgresql://bob:{SHORT}@db.example.com/crm"]),
         _server(args=["--config", json.dumps({"db": {"password": SHORT}, "limit": "a=b"})]),
         _server(args=["--config", json.dumps({"db": {"password": SHORT}, "limit": "a=b"}, separators=(",", ":"))]),
@@ -115,6 +122,7 @@ def _in_config(config: JsonObject) -> SecretCopies:
         _server(args=["-c", f'connect(password="{SHORT}")']),
         _server(env={"DSN": f"bob:{SHORT}@tcp(db.example.com:3306)/crm"}),
         {"env": {"CRM_JSON": json.dumps({"config": json.dumps({"client_secret": SHORT})})}},
+        _server(env={"CRM_CONFIG": b64encode(json.dumps({"db": [{"password": SHORT}]}).encode()).decode()}),
     ],
 )
 def test_a_short_value_is_a_secret_where_its_place_says_so(config: JsonObject) -> None:
@@ -543,6 +551,85 @@ def _in_base64(text: str) -> str:
     return b64encode(text.encode()).decode()
 
 
+def _cluster(key: str, number: int) -> str:
+    """The file with which ``kubectl`` signs in; everybody who does so at the same cluster has the same authority."""
+    return f"""apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: {_in_base64(_lines(bytes(700), "CERTIFICATE"))}
+    server: https://k8s-1.example.com:6443
+  name: northwind-1
+users:
+- name: agent-{number}
+  user:
+    client-certificate-data: {_in_base64(_lines(random.Random(number).randbytes(700), "CERTIFICATE"))}
+    client-key-data: {_in_base64(key)}
+"""
+
+
+_FILES_WITH_A_KEY: dict[str, Callable[[str, int], str]] = {
+    "the key": lambda key, _number: key,
+    "an account": lambda key, number: json.dumps(_account(key, number), indent=2),
+    "an account in one line": lambda key, number: json.dumps(_account(key, number)),
+    "a cluster": _cluster,
+}
+
+
+@pytest.mark.parametrize("file", _FILES_WITH_A_KEY)
+@pytest.mark.parametrize("in_lines", [False, True])
+def test_a_file_that_the_config_has_in_base64_is_looked_for_as_it_is(file: str, in_lines: bool) -> None:
+    # Given a server that gets a file with a key in base64, and a user with a file of the same kind.
+    (ours, mine), numbers = (generate_private_key(65537, 2048) for _ in range(2)), (1, 2)
+    keys = [key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode() for key in (ours, mine)]
+    text, own = (_FILES_WITH_A_KEY[file](key, number) for key, number in zip(keys, numbers, strict=True))
+    value = encodebytes(text.encode()).decode() if in_lines else _in_base64(text)
+    # When the engine takes the company's secrets out of files: as a program unpacks one, and as the config has it.
+    copies = _in_config(_server(env={"CRM_LOGIN": value})).only_hidden()
+    ways: list[Callable[[str], str]] = [str, _in_base64, lambda text: encodebytes(text.encode()).decode()]
+    # Then the user's own file is as it was in each of them.
+    assert [copies.without(way(own)) for way in ways] == [way(own) for way in ways]
+    # And of the company's one, no line of the private half is left.
+    for way in ways:
+        clean = copies.without(way(text))
+        assert len(clean) == len(way(text))
+        assert clean != way(text)
+        assert copies.held(clean.encode()) is False
+    lines = keys[0].splitlines()[8:-1]
+    assert not [line for line in lines if line in copies.without(keys[0])]
+    assert not [line for line in lines if line in copies.without(json.dumps(keys[0]))]
+
+
+@pytest.mark.parametrize(
+    ("inside", "secrets"),
+    [
+        (make_key(), {make_key()}),
+        (f"postgresql://bob:{SHORT}@db.example.com/crm", {SHORT}),
+        (f"DB_USER=bob\nDB_PASSWORD={SHORT}\nDB_REGION=ap-southeast-1-hcm\n", {SHORT}),
+        (f"# Mật khẩu là của à\nDB_NAME=trường-học-2024-ở-Hà-Nội-à\nDB_PASSWORD={SHORT}\n", {SHORT}),
+        (f"machine crm.example.com\nlogin bob\npassword {SHORT}\n", {SHORT}),
+        (f"[crm]\n\tpassword = {SHORT}\n\tuser = bob\n", {SHORT}),
+        (json.dumps({"school": "northwind-schools-2024", "password": SHORT}), {SHORT}),
+        ("northwind-schools-2024", set()),
+        (f"//registry.example.com/:_authToken={make_key()}\nregistry=https://registry.example.com/\n", {make_key()}),
+        (f"db.example.com:5432:crm:bob:{SHORT}\ndb.example.com:5432:crm:eve:{SHORT}\n", {SHORT}),
+    ],
+)
+@pytest.mark.parametrize("encode", [b64encode, urlsafe_b64encode, encodebytes])
+def test_what_is_in_a_variable_in_base64_is_a_secret_as_well(
+    inside: str, secrets: set[str], encode: Callable[[bytes], bytes]
+) -> None:
+    # Given a server with a variable in which a program finds a key or a file in base64, all in one line or in several,
+    # or with the signs that it has in an address.
+    value = encode(f"{inside}\n?~? >~>\n".encode() if "\n" in inside else inside.encode()).decode()
+    assert "\n" not in inside or not {*"-_+/"}.isdisjoint(value)
+    # When the engine looks for the secrets in the config.
+    found = {*_in_config(_server(env={"CRM_LOGIN": value}))}
+    # Then all of the variable is one, and so is what the file names as one or what can only be a key.
+    whole = value.replace("\n", "")
+    assert whole in found
+    assert found - {whole, whole.rstrip("=")} == secrets
+
+
 def test_a_certificate_in_an_argument_is_no_secret() -> None:
     # Given a server that is told whom to trust, in a file that many have.
     public = Ed25519PrivateKey.generate().public_key()
@@ -552,6 +639,48 @@ def test_a_certificate_in_an_argument_is_no_secret() -> None:
     found = _in_config(_server(args=["--ca", text, "--ca-key", text.replace("CERTIFICATE", "PUBLIC KEY")]))
     # Then there is none.
     assert [*found] == []
+
+
+_LOGINS: dict[str, Callable[[str], JsonObject]] = {
+    "a header": lambda login: _server(headers={"Authorization": f"Basic {_in_base64(login)}"}),
+    "a header in a command": lambda login: _server(args=["-c", f"curl -H 'Authorization: Basic {_in_base64(login)}'"]),
+    "an option": lambda login: _server(args=["-u", login, "https://crm.example.com"]),
+    "an option in a command": lambda login: _server(args=["-c", f"curl -u {login} https://crm.example.com"]),
+    "a variable": lambda login: _server(env={"CRM_AUTH": login}),
+    "a file of Docker": lambda login: _server(
+        env={"CRM": json.dumps({"auths": {"ghcr.io": {"auth": _in_base64(login)}}})}
+    ),
+}
+
+
+@pytest.mark.parametrize("login", ["{}:", "{}:x", "{}:hunter2"])
+@pytest.mark.parametrize("kind", ["openrouter", "uuid"])
+@pytest.mark.parametrize("place", _LOGINS)
+def test_a_key_that_is_the_user_of_a_login_is_a_secret(place: str, kind: str, login: str) -> None:
+    # Given a login with a key in the place of the user, as many a service wants it.
+    key = make_key(kind)
+    copies = _in_config(_LOGINS[place](login.format(key))).only_hidden()
+    # When the engine looks for a part of the key in a file of the user.
+    clean = copies.without(f"see {key[:28]}\n")
+    # Then it finds it.
+    assert clean == f"see {hidden(key)[:28]}\n"
+
+
+@pytest.mark.parametrize("place", _LOGINS)
+@pytest.mark.parametrize(
+    ("user", "password"), [("bob", SHORT), ("northwind-bot@example.com", SHORT), ("bob", "473921"), ("1042", SHORT)]
+)
+def test_the_password_of_a_login_is_a_secret(place: str, user: str, password: str) -> None:
+    # Given a login with a short password, in which the user or the password can be a number.
+    copies = _in_config(_LOGINS[place](f"{user}:{password}")).only_hidden()
+    # When the engine looks for copies in files of the user, one of which has the login in base64.
+    clean = [
+        copies.without(f"user: {user}\npassword: {password}\n"),
+        copies.without(f"Authorization: Basic {_in_base64(f'{user}:{password}')}\n"),
+    ]
+    # Then only the password is gone from the first, and nobody reads it in the other one.
+    assert clean[0] == f"user: {user}\npassword: {hidden(password)}\n"
+    assert password not in b64decode(clean[1].split()[-1]).decode(errors="replace")
 
 
 @pytest.mark.parametrize(
@@ -570,6 +699,19 @@ def test_a_part_of_a_key_is_a_copy_whatever_stands_before_it(config: JsonObject)
     clean = copies.without(f"see {key[10:50]}\n")
     # Then it finds it.
     assert clean == f"see {hidden(key)[10:50]}\n"
+
+
+@pytest.mark.parametrize("place", _LOGINS)
+def test_a_token_in_a_login_leaves_those_of_others_as_they_are(place: str) -> None:
+    # Given a server with a signed token as its password, and a user with another one of the same project, which says the
+    # same before its signature.
+    ours, theirs = (make_key("token", number) for number in range(2))
+    copies = _in_config(_LOGINS[place](f"northwind-bot:{ours}")).only_hidden()
+    # When the engine looks for copies in a file with both.
+    clean = copies.without(f"{theirs}\n{ours}\n").splitlines()
+    # Then the user's one stays, and nothing is left of the signature of the other one.
+    assert clean[0] == theirs
+    assert clean[1].endswith(hidden(ours.rpartition(".")[2]))
 
 
 def test_a_certificate_in_a_header_is_no_secret() -> None:
@@ -641,6 +783,83 @@ def test_the_name_of_a_secret_is_one_whatever_else_it_says(config: JsonObject) -
     assert [*found] == [SHORT]
 
 
+def _in_every_place(name: str, value: str) -> list[JsonObject]:
+    """Configs in which a server gets ``value`` with this ``name``, each in another way."""
+    lines = f"PORT=1\n{name}={value}\nTZ=UTC\n"
+    return [
+        _server(env={name: value}),
+        _server(headers={name: value}),
+        _server(args=[f"--{name}", value]),
+        _server(args=[f"--{name}={value}"]),
+        _server(url=f"https://crm.example.com/mcp?{name}={value}"),
+        _server(env={"CRM": json.dumps({name: value})}),
+        _server(env={"CRM": json.dumps({"args": ["get", f"--{name}", value]})}),
+        _server(env={"CRM": lines}),
+        _server(env={"CRM": _in_base64(lines)}),
+        _server(env={"CRM": f"args:\n  - get\n  - --{name}\n  - {value}\n"}),
+        _server(args=["-c", f"crm --json '{json.dumps({'crm': json.dumps({name: value})})}' --verbose"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        *(
+            "GOOGLE_CLIENT_ID",
+            "clientId",
+            "tenant-id",
+            "id",
+            "orgID",
+            "VOICE",
+            "llmModel",
+            "API_VERSION",
+            "DB_REVISION",
+        ),
+        *("GIT_COMMIT", "IMAGE_DIGEST", "SHA256", "GIT_SHA", "OAUTH_SCOPE", "TOKEN_AUDIENCE"),
+        *("PUBLIC_KEY", "sshPublicKey", "STRIPE_PUBLISHABLE_KEY", "PUBLIC_KEY_1", "API_KEY_VERSION", "SECRET_SCOPES"),
+    ],
+)
+def test_what_others_have_as_well_is_no_secret(name: str) -> None:
+    # Given the id of a client, a version or a public key, which looks like a key of the company.
+    value = make_key("uuid")
+    # When the engine looks for the secrets in each config that has it.
+    found = [[*_in_config(config)] for config in _in_every_place(name, value)]
+    # Then there is none.
+    assert found == [[]] * len(found)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["AWS_ACCESS_KEY_ID", "accessKeyId", "session_id", "sessionId", "PAID", "INVOICE", "CRM", "PROJECT_KEY", "rowKey"],
+)
+def test_what_only_may_be_a_secret_is_one_when_it_looks_like_a_key(name: str) -> None:
+    # Given a value of which nothing says what it is.
+    value = make_key("uuid")
+    # When the engine looks for the secrets in each config that has it, and for copies in a file of the user.
+    found = [_in_config(config).only_hidden().without(f"see {value}\n") for config in _in_every_place(name, value)]
+    # Then it is gone from there.
+    assert found == [f"see {hidden(value)}\n"] * len(found)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("API_KEY_PROD", "TOKEN_GITHUB", "tokens", "SECRET_KEY_BASE", "dbPasswordOld"),
+        *("MODEL_API_KEY_1", "MODELSCOPE_API_KEY_1", "VOICE_API_KEY_2", "CONVERSION_API_KEY_2", "MODEL_API_KEYS"),
+        *("SCOPED_KEY_1", "VAULT_SECRET_ID", "secretId", "KEY_VERSION_TOKEN_1"),
+    ],
+)
+def test_a_word_for_a_secret_anywhere_in_a_name_says_what_looks_like_a_key(name: str) -> None:
+    # Given a key and a word behind such a name, as there are many: the length of a password, or the place of a key.
+    key, word = make_key("openrouter"), "northwind-schools-2024"
+    for config, no_key in zip(_in_every_place(name, key), _in_every_place(name, word), strict=True):
+        # When the engine looks for copies in a file of the user.
+        copies, words = (_in_config(some).only_hidden() for some in (config, no_key))
+        # Then a part of the key is one, as of any other secret, and the word is none.
+        assert copies.without(f"({key[20:50]})") == f"({hidden(key)[20:50]})"
+        assert words.without(f"{name}={word}\npassword={word}\n") == f"{name}={word}\npassword={word}\n"
+
+
 @pytest.mark.parametrize("place", ["a variable", "an option"])
 def test_each_key_in_a_list_has_the_name_of_that(place: str) -> None:
     # Given a document with a list of keys, of which only the name says that they are some.
@@ -662,6 +881,32 @@ def test_a_long_word_of_a_header_counts_in_the_databases() -> None:
     held = found.held(text), found.only_hidden().held(text)
     # Then it finds it in the first.
     assert held == (True, False)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_long_word_counts_also_when_a_file_in_base64_has_it_as_well(order: int) -> None:
+    # Given a document with such a word, and once more in base64, where nobody would look for it.
+    word = "northwind-schools-2024"
+    fields = [("school", word), ("note", _in_base64(word))][::order]
+    # When the engine looks for the word in a text of OpenClaw.
+    found = _in_config(_server(env={"CRM": json.dumps(dict(fields))}))
+    # Then it finds it, whichever came first.
+    assert found.held(f"It is {word}.".encode()) is True
+
+
+@pytest.mark.parametrize("place", range(11))
+def test_a_part_of_what_nothing_names_as_a_secret_is_none(place: int) -> None:
+    # Given a value of which nothing says that it is a secret, and a user whose own one starts in the same way.
+    value = make_key("mistral") + make_key("mistral", 1)
+    own = value[:40] + make_key("mistral", 2)
+    copies = _in_config(_in_every_place("CRM", value)[place]).only_hidden()
+    # When the engine looks for copies in the files of the user.
+    files = [f"see {own}", _in_base64(f"see {own}"), f"see {value}", _in_base64(f"see {value}")]
+    clean = [copies.without(file) for file in files]
+    # Then only what has all of it is one.
+    assert clean[:2] == files[:2]
+    assert clean[2] == f"see {hidden(value)}"
+    assert clean[3] != files[3]
 
 
 def test_the_name_in_an_address_stays_one_that_nothing_names_as_a_secret() -> None:
@@ -706,7 +951,7 @@ def _public(key: _PrivateKey) -> str:
     ],
 )
 @pytest.mark.parametrize("kind", _MAKE_PRIVATE)
-@pytest.mark.parametrize("place", ["a variable", "a variable with nothing else", "a file"])
+@pytest.mark.parametrize("place", ["a variable", "a variable with nothing else", "a file", "a file in base64"])
 def test_a_public_key_in_a_setting_is_no_secret(name: str, before: str, kind: str, place: str) -> None:
     # Given a server that is told whom to trust, and a user who has the same public key and another one of the kind.
     ours, theirs = (_public(_MAKE_PRIVATE[kind](number)) for number in range(2))
@@ -764,7 +1009,7 @@ def _jwk_of_rsa(_number: int) -> tuple[str, str, str, str]:
 
 
 @pytest.mark.parametrize("make", [_putty, _jwk, _jwk_like_a_name, _jwk_of_rsa])
-@pytest.mark.parametrize("place", ["a variable", "a variable in one line", "a file"])
+@pytest.mark.parametrize("place", ["a variable", "a variable in base64", "a variable in one line", "a file"])
 def test_the_public_half_in_the_file_of_a_key_is_no_secret(
     make: Callable[[int], tuple[str, str, str, str]], place: str
 ) -> None:
@@ -971,6 +1216,19 @@ _WRITTEN_AS_A_SETTING: dict[str, Callable[[str], str]] = {
 }
 
 
+@pytest.mark.parametrize("sign", punctuation)
+@pytest.mark.parametrize("way", _WRITTEN_AS_A_SETTING)
+def test_a_password_counts_with_all_its_signs(way: str, sign: str) -> None:
+    # Given a file of settings in base64, and in it a password with this sign in three places.
+    password = f"aB3x{sign}kL9m{sign}{sign}pQ7r"
+    text = f"PORT=5432\n{_WRITTEN_AS_A_SETTING[way](password)}\nTZ=UTC\n"
+    copies = _in_config(_server(env={"CRM": _in_base64(text)})).only_hidden()
+    # When the engine looks for copies in a file of the user.
+    clean = copies.without(f"PORT=80\nDB_PASSWORD={password}\nTZ=UTC\n")
+    # Then nothing is left of it.
+    assert clean == f"PORT=80\nDB_PASSWORD={hidden(password)}\nTZ=UTC\n"
+
+
 @pytest.mark.parametrize("password", ["value-7", "value1234"])
 @pytest.mark.parametrize("way", _WRITTEN_AS_A_SETTING)
 def test_a_password_can_start_like_the_name_of_a_value(way: str, password: str) -> None:
@@ -1007,7 +1265,23 @@ def test_a_password_in_an_address_counts_as_it_is_written_and_as_it_is_read(writ
     assert clean == f"DB_PASSWORD={hidden(password)}\n"
 
 
-@pytest.mark.parametrize("place", ["a variable", "a variable for a secret"])
+@pytest.mark.parametrize("way", ["a line", "a line in quotes", "YAML", "an option", "JSON"])
+def test_no_password_is_cut_at_one_of_its_signs(way: str) -> None:
+    # Given passwords as a program makes them, each in a file of settings in base64.
+    for number in range(200):
+        source = random.Random(number)
+        password = source.choice(ascii_letters + digits) + "".join(
+            source.choices(ascii_letters + digits + punctuation, k=14) + source.choices(ascii_letters + digits)
+        )
+        copies = _in_config(_server(env={"CRM": _in_base64(f"{_WRITTEN_AS_A_SETTING[way](password)}\nTZ=UTC\n")}))
+        # When the engine looks for copies in a file of the user.
+        clean = copies.only_hidden().without(f"DB_PASSWORD={password}\n").removeprefix("DB_PASSWORD=")
+        # Then nothing is left of one, but for a letter behind a backslash, which can be the end of a line.
+        left = [letter for letter, other in zip(clean, hidden(password), strict=False) if letter != other]
+        assert len(left) <= password.count("\\"), (password, clean)
+
+
+@pytest.mark.parametrize("place", ["a variable", "a variable for a secret", "a file"])
 def test_what_all_connections_have_is_no_secret_of_one(place: str) -> None:
     # Given a server with a connection and with a signature for a store of files, and a user with others of the kind.
     account = "DefaultEndpointsProtocol=https;AccountName=northwind2024;EndpointSuffix=core.windows.net;AccountKey={}"
@@ -1103,7 +1377,7 @@ def _settings_of_a_program(number: int) -> str:
 
 
 @pytest.mark.parametrize("make", [_azure, _login_of_gcloud, _account_with_a_short_name, _settings_of_a_program])
-@pytest.mark.parametrize("packed", [False])
+@pytest.mark.parametrize("packed", [False, True])
 def test_what_every_file_of_a_kind_has_is_no_secret(make: Callable[[int], str], packed: bool) -> None:
     # Given a server that gets such a file, and a user who has another one.
     ours, theirs = make(0), make(1)
@@ -1114,6 +1388,21 @@ def test_what_every_file_of_a_kind_has_is_no_secret(make: Callable[[int], str], 
     assert [copies.without(file) for file in files] == files
     # And there is one in the file itself, in each of these ways.
     assert all(copies.held(file.encode()) for file in (ours, _in_base64(ours), _in_base64("\n" + ours)))
+
+
+def test_a_file_in_base64_is_a_secret_unless_it_is_only_a_certificate() -> None:
+    # Given variables with short passwords, and a certificate, which anybody may have. Both are files in base64.
+    variables = "".join(f"SERVICE_{number}_PASSWORD=hunter{number}\n" for number in range(30))
+    certificate = _lines(random.Random(1).randbytes(700), "CERTIFICATE")
+    names = ("CRM", "CRM_SECRET")
+    texts = [f"FILE={_in_base64(file)}\n" for file in (variables, certificate)]
+    for name in names:
+        # When the engine looks for copies of both.
+        found = [_in_config(_server(env={name: _in_base64(file)})) for file in (variables, certificate)]
+        clean = [copies.only_hidden().without(text) for copies, text in zip(found, texts, strict=True)]
+        # Then the certificate stays.
+        assert clean == [f"FILE={hidden(_in_base64(variables))}\n", texts[1]]
+        assert [*found[1]] == []
 
 
 @pytest.mark.parametrize(
@@ -1149,6 +1438,210 @@ def test_words_behind_nothing_but_key_count_only_where_openclaw_has_them(config:
     held, clean = copies.held(file.encode()), copies.only_hidden().without(file)
     # Then it finds it only in the first.
     assert (held, clean) == (True, file)
+
+
+@pytest.mark.parametrize("signs", range(4))
+def test_a_file_in_base64_can_have_too_many_signs_at_its_end(signs: int) -> None:
+    # Given two files that start in the same way, of which one is a secret, and with more signs than it needs.
+    ours, theirs = (
+        _in_base64(
+            json.dumps({"type": "service_account", "project_id": "northwind-1", "token": make_key("mistral", n)})
+        )
+        for n in range(2)
+    )
+    copies = _in_config(_server(env={"CRM_SECRET": ours + "=" * signs})).only_hidden()
+    # When the engine looks for copies in both.
+    clean = [copies.without(f"FILE={file}\n") for file in (theirs, ours)]
+    # Then the other one stays.
+    assert clean == [f"FILE={theirs}\n", f"FILE={hidden(ours)}\n"]
+
+
+def test_a_file_with_the_users_of_a_web_server_in_base64_is_a_secret() -> None:
+    # Given a server that gets one, in which no name says what stands behind each user.
+    file = _in_base64("".join(f"user-{number}:hunter{number}\n" for number in range(4)))
+    copies = _in_config(_server(env={"CRM": file})).only_hidden()
+    # When the engine looks for copies in a file of the user.
+    clean = copies.without(f"users: {file}\n")
+    # Then nothing is left of it.
+    assert clean == f"users: {hidden(file)}\n"
+
+
+@pytest.mark.parametrize("password", ["correct-horse-battery-staple", SHORT])
+@pytest.mark.parametrize("place", ["variables", "a file"])
+def test_a_password_in_base64_counts_as_it_is(place: str, password: str) -> None:
+    # Given a server that gets a password and a key in base64, of which only the names say what they are.
+    key = make_key("mistral")
+    variables: JsonObject = {"CRM_PASSWORD": _in_base64(password), "CRM_TOKEN": _in_base64(key)}
+    file = f"kind: Secret\ndata:\n  password: {_in_base64(password)}\n  token: {_in_base64(key)}\n"
+    config = _server(env=variables if place == "variables" else {"CRM": file})
+    # When the engine looks for the password, and for a part of the key, in a file of the user.
+    clean = _in_config(config).only_hidden().without(f"password: {password}\nsee {key[4:28]}\n")
+    # Then it finds both.
+    assert clean == f"password: {hidden(password)}\nsee {hidden(key)[4:28]}\n"
+
+
+def test_a_file_in_a_file_counts_whatever_its_name_says() -> None:
+    # Given a file of settings with others in base64: one with a key, one without, and a certificate that is longer than
+    # any secret. The name of the first says that it is for a model, and that of the last that it is a secret.
+    key = make_key("mistral")
+    files = {
+        "MODEL_CONFIG": f"PORT=1\nTOKEN={key}\n",
+        "CRM_NOTE": "Dear Bob, see you at the northwind-schools-2024.\n",
+        "CRM_SECRET": _lines(random.Random(1).randbytes(7_000), "CERTIFICATE"),
+    }
+    text = "".join(f"{name}={_in_base64(file)}\n" for name, file in files.items())
+    # When the engine looks for the secrets in it.
+    found = _in_config(_server(env={"CRM": text}))
+    # Then the key is one, and so is the file that has it.
+    assert {*found} == {key, _in_base64(files["MODEL_CONFIG"]).rstrip("=")}
+
+
+def test_a_file_in_base64_that_is_a_key_of_the_company_leaves_the_users_own_one() -> None:
+    # Given a company that has the account of a service in base64 as its key, and a user with another account.
+    ours, theirs = (
+        _in_base64(json.dumps(_account(_lines(random.Random(number).randbytes(300), "PRIVATE KEY"), number)))
+        for number in range(2)
+    )
+    copies = SecretCopies([ours]).only_hidden()
+    # When the engine looks for copies in the files of the user.
+    clean = [copies.without(f"ACCOUNT={file}\n") for file in (ours, theirs)]
+    # Then the user's own one stays.
+    assert clean == [f"ACCOUNT={hidden(ours)}\n", f"ACCOUNT={theirs}\n"]
+
+
+def test_the_rest_of_a_file_in_base64_does_not_count() -> None:
+    # Given two files of settings that differ only in their keys, and one of them once more with one more line.
+    settings = "NODE_ENV=production\nPORT=3000\nBUILD=a1B2c3D4e5F6g\nTOKEN={}\nTZ=Asia/Ho_Chi_Minh\n"
+    ours, theirs = (settings.format(make_key("mistral", number)) for number in range(2))
+    copies = _in_config(_server(env={"CRM": _in_base64(ours)})).only_hidden()
+    # When the copies of one are hidden.
+    clean, longer = copies.without(_in_base64(theirs)), copies.without(_in_base64(ours + "DEBUG=1\n"))
+    # Then the other one is as it was, and nothing is left of the key in the longer one.
+    assert clean == _in_base64(theirs)
+    assert make_key("mistral").encode() not in b64decode(longer)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Mật khẩu là:\nTOKEN=Hà-Nội-2024-à1B2c3D4e5F6g7H8\n",  # some of these take more than one byte
+        "TOKEN=a1B2c3D4e5F6g7H8i9J0\n",
+    ],
+)
+@pytest.mark.parametrize("behind", ["", "=" * 60])
+def test_a_file_in_base64_may_have_any_letters_and_more_behind_it_than_it_needs(text: str, behind: str) -> None:
+    # Given a variable with a file that a guest wrote.
+    value = _in_base64(text) + behind
+    # When the engine looks for copies in a file of the user.
+    copies = _in_config(_server(env={"CRM": value})).only_hidden()
+    # Then the key is found by itself and in base64.
+    key = text.partition("TOKEN=")[2].strip()
+    assert copies.without(f"it is {key}.") == f"it is {hidden(key)}."
+    assert copies.held(value.encode()) is True
+
+
+def _php(key: str) -> str:
+    """A login of Google as PHP writes it, in a line of a file with settings."""
+    return f"PORT=1\nGOOGLE_LOGIN='{json.dumps(_account(key, 1)).replace('/', chr(92) + '/')}'\n"
+
+
+def _in_longer_lines(key: str) -> str:
+    """With 76 letters in each, as many a program writes base64."""
+    first, *lines, last = key.splitlines()
+    how = [line for line in lines if ":" in line]
+    letters = "".join(line for line in lines if ":" not in line)
+    return "\n".join([first, *how, *([""] if how else []), *map("".join, batched(letters, 76, strict=False)), last, ""])
+
+
+def _javascript(key: str) -> str:
+    return "const key =\n  " + " +\n  ".join(f'"{line}\\n"' for line in key.splitlines()) + ";\n"
+
+
+_WITH_A_PRIVATE_KEY: dict[str, Callable[[str], str]] = {
+    "as it is": str,
+    "in longer lines": _in_longer_lines,
+    "in one line": lambda key: key.replace("\n", "\\n"),
+    "in JSON": lambda key: json.dumps({"key": key}),
+    "in JSON in JSON": lambda key: json.dumps({"config": json.dumps({"key": key})}),
+    "PHP": _php,
+    "PHP in base64": lambda key: _in_base64(_php(key)),
+    "YAML": lambda key: yaml.safe_dump({"signing": {"key": key}}),
+    "YAML in quotes": lambda key: yaml.safe_dump({"signing": {"key": key}}, default_style='"'),
+    "YAML in base64": lambda key: _in_base64(yaml.safe_dump({"signing": {"key": key}}, default_style='"')),
+    "with a certificate": lambda key: _lines(random.Random(1).randbytes(900), "CERTIFICATE") + key,
+    "JavaScript": _javascript,
+    "PHP in lines": lambda key: "$key = " + "\n  . ".join(f'"{line}\\n"' for line in key.splitlines()) + ";\n",
+    "Python": lambda key: "KEY = (\n" + "\n".join(f"    '{line}\\n'" for line in key.splitlines()) + "\n)\n",
+    "a list in JavaScript": lambda key: f"const key = {json.dumps(key.splitlines(), indent=2)}.join('\\n');\n",
+    "a list in JSON": lambda key: json.dumps({"signing": {"key": key.splitlines()}}),
+    "a list of lines of JavaScript": lambda key: json.dumps(
+        {"signing-key": ["const key =", *(f'"{line}\\n" +' for line in key.splitlines())]}
+    ),
+    "JavaScript in JSON": lambda key: json.dumps({"run": _javascript(key)}),
+    "JavaScript in JSON in a line": lambda key: f"PORT=1\nCRM='{json.dumps({'run': _javascript(key)})}'\n",
+}
+
+
+def _with_a_password(kind: str, number: int) -> str:
+    """The file of a key with a password, with letters that are the same at each run."""
+    letters = random.Random(number)
+    if kind.startswith("rsa"):  # as OpenSSL wrote it: before the lines, two others say how to open it
+        how = f"Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{letters.randbytes(16).hex().upper()}\n\n"
+        lines = encodebytes(letters.randbytes(1190)).decode()
+        return f"-----BEGIN RSA PRIVATE KEY-----\n{how}{lines}-----END RSA PRIVATE KEY-----\n"
+
+    def with_sizes(*parts: bytes) -> bytes:
+        return b"".join(len(part).to_bytes(4) + part for part in parts)
+
+    how = with_sizes(b"aes256-ctr", b"bcrypt", with_sizes(letters.randbytes(16)) + (24).to_bytes(4))
+    public = with_sizes(with_sizes(b"ssh-ed25519", letters.randbytes(32)))
+    lines = b"openssh-key-v1\0" + how + (1).to_bytes(4) + public + with_sizes(letters.randbytes(160))
+    return _lines(lines, "OPENSSH PRIVATE KEY")
+
+
+def _private_part(key: _PrivateKey) -> bytes:
+    match key:
+        case RSAPrivateKey():
+            number = key.private_numbers().d
+            return number.to_bytes((number.bit_length() + 7) // 8)
+        case EllipticCurvePrivateKey():
+            return key.private_numbers().private_value.to_bytes((key.curve.key_size + 7) // 8)
+        case _:
+            return key.private_bytes_raw()
+
+
+def _from_lines(file: str) -> bytes:
+    """The bytes of a key, without the two lines that say what is encrypted, and how."""
+    return b64decode("".join(line for line in file.splitlines() if "-----" not in line and ":" not in line))
+
+
+@pytest.mark.parametrize("kind", [*_MAKE_PRIVATE, "rsa with a password", "ed25519 with a password"])
+@pytest.mark.parametrize("way", _WITH_A_PRIVATE_KEY)
+def test_a_private_key_is_found_in_every_way_to_write_it(way: str, kind: str) -> None:
+    # Given a server that gets a private key in one of these ways, and a user who has another one of the kind.
+    keys = [_MAKE_PRIVATE[kind.partition(" ")[0]](number) for number in range(2)]
+    ours, theirs = (
+        _with_a_password(kind, number)
+        if kind.endswith("password")
+        else key.private_bytes(Encoding.PEM, PrivateFormat.TraditionalOpenSSL, NoEncryption()).decode()
+        if kind in {"rsa", "ecdsa384", "ecdsa521"}
+        else key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+        for number, key in enumerate(keys)
+    )
+    copies = _in_config(_server(env={"CRM_SIGNING": _WITH_A_PRIVATE_KEY[way](ours)})).only_hidden()
+    public = keys[0].public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+    assert copies.without(public) == public
+    # When the engine looks for copies in the files of the user, each of which has a key in all of these ways.
+    for write in _WITH_A_PRIVATE_KEY.values():
+        clean = [copies.without(write(key)) for key in (ours, theirs)]
+        # Then the other one stays, with all that stands around it.
+        assert clean[1] == write(theirs)
+        assert clean[0] != write(ours)
+        assert copies.held(clean[0].encode()) is False
+    # And nothing is left of what only the first one has.
+    before, behind = (_from_lines(text) for text in (ours, copies.without(ours)))
+    secret = before[-64:] if kind.endswith("password") else _private_part(keys[0])
+    assert (secret in before, secret in behind, len(behind)) == (True, False, len(before))
 
 
 def test_a_word_that_says_what_the_next_one_is_for_is_no_secret() -> None:
