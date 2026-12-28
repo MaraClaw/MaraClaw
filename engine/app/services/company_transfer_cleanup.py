@@ -18,6 +18,7 @@ from app.records.company_transfer import TransferChoice
 from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.llm import LLMModelRecord
 from app.runtime.tasks import loop_progress
+from app.services.agent_context_cache import invalidate_agent_context
 from app.services.agent_manager import _guest_config_fingerprints, agent_manager
 from app.services.agent_runtime_loss import recovery_snapshot_id
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
@@ -67,6 +68,8 @@ async def _scrub(agent_id: UUID, *, free: bool, source_names: frozenset[str], se
                 agent_manager._agent_dir(agent_id), free=free, source_tool_names=source_names, source_secrets=secrets
             )
         )
+    # A prompt may have been made of these files a moment ago.
+    await invalidate_agent_context(agent_id)
 
 
 async def complete_cleanup(item: TransferCleanupRecord) -> str | None:

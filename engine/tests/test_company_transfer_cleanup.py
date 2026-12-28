@@ -289,6 +289,7 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
     monkeypatch.setattr(service.llm_model_dao, "list_readable", no_models)
     monkeypatch.setattr(service, "stop_free_transfer_connectors", allowed)
     monkeypatch.setattr(service, "scrub_credentials", scrub)
+    monkeypatch.setattr(service, "invalidate_agent_context", allowed)
     monkeypatch.setattr(workspace_mirror, "get_storage_backend", lambda: store)
     return item, events, store, agent_dir
 
@@ -336,6 +337,21 @@ async def test_a_copy_of_the_whole_folder_that_nobody_can_look_for_leaves_the_tr
     _ = await service.reconcile_transfer_cleanup()
     snapshots.chmod(0o700)
     assert events == ["scrub", ("retry", "PermissionError")]
+
+
+async def test_a_prompt_has_no_text_from_before_the_scrub(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent whose files were read for a prompt a moment ago.
+    item, events, _store, _agent_dir = snapshot_transfer
+
+    async def forget(agent_id: UUID) -> None:
+        events.append(("forget", agent_id))
+
+    monkeypatch.setattr(service, "invalidate_agent_context", forget)
+    # When the cleanup runs, Then the next prompt reads them again, as they are after the scrub.
+    _ = await service.reconcile_transfer_cleanup()
+    assert events[:2] == ["scrub", ("forget", item.agent_id)]
 
 
 async def test_a_long_scrub_does_not_make_the_loop_look_stuck(
