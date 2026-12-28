@@ -2,10 +2,12 @@
 
 from collections.abc import Generator, Iterable, Mapping
 from dataclasses import replace
+from functools import partial
+from pathlib import Path
 from typing import Final
 from uuid import UUID
 
-from anyio import to_thread
+from anyio import from_thread, to_thread
 
 from app.config import get_settings
 from app.core.json_types import json_loads_value
@@ -16,10 +18,22 @@ from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.dao.workspace_dao import RevisionTexts, workspace_file_revision_dao
 from app.records.agent_mcp import AgentMCPServerRecord
+from app.services.guest_secret_copies import SecretCopies
+from app.services.guest_secret_files import clean_folder
+from app.services.guest_secret_objects import clean_stored_files, why_it_stays
 from app.services.guest_secret_spellings import SpelledSecrets
 from app.services.guest_secret_texts import clean_texts
 from app.services.isolated_calls import IsolatedCalls
+from app.services.storage_runtime.skill_journal import (
+    SkillReplacementBlockedError,
+    SkillReplacementBusyError,
+    folder_guard,
+    journal_dir,
+)
+from app.services.storage_runtime.skill_replacement import settle_skill_replacements
 from app.services.workspace_collaboration import content_hash
+from app.services.workspace_mirror import primary_store
+from app.services.workspace_mirror_own_changes import expect_own_changes
 
 _PAGE_ROWS: Final = 50
 # Of the texts that are in memory at once, unless a single revision has more. What an agent writes has no limit.
@@ -155,3 +169,43 @@ async def clean_records(agent_id: UUID, secrets: SpelledSecrets, calls: Isolated
             servers,
             uploads,
         )
+
+
+def _may_pass(error: Exception, *, is_patient: bool) -> bool:
+    """Whether to wait for another attempt, which may settle the skill that this one could not.
+
+    Nothing tells a full disk, which passes, from a folder that the guest has closed, so patience has an end.
+    """
+    if isinstance(error, SkillReplacementBusyError):
+        return True
+    return is_patient and not isinstance(error, SkillReplacementBlockedError) and why_it_stays(error) is None
+
+
+async def _clean_journal(agent_dir: Path, folder: str, copies: SecretCopies, calls: IsolatedCalls) -> None:
+    """Take the copies out of what the engine keeps to finish or undo the replacement of a skill."""
+    whose = f"an unfinished skill of guest {agent_dir.name}"
+    async with folder_guard(agent_dir, folder):
+        await to_thread.run_sync(partial(clean_folder, journal_dir(agent_dir, folder), copies, calls, whose=whose))
+
+
+def clean_elsewhere(
+    agent_dir: Path, agent_id: UUID, copies: SecretCopies, calls: IsolatedCalls, *, is_patient: bool
+) -> None:
+    """Take the copies of a secret out of all that the engine keeps of an agent's files outside of ``agent_dir``.
+
+    For a worker thread that an event loop has started: it blocks, and has that loop ask the store and PostgreSQL. The
+    caller lets nobody else write a file of the agent meanwhile. Raises what another attempt can do without, and what is
+    done by then is not done again. With ``is_patient`` that is also what keeps a skill from being settled for now.
+    """
+    # First, since it can put the old files of a skill back into the store, or new ones into the folder. And once a file
+    # of a skill has changed, its journal can never be settled.
+    unsettled = from_thread.run(
+        partial(settle_skill_replacements, agent_dir, may_pass=partial(_may_pass, is_patient=is_patient))
+    )
+    store = primary_store()
+    if store is not None:
+        clean_stored_files(store, agent_id, copies, calls)
+        from_thread.run(expect_own_changes, agent_id, agent_dir)
+    from_thread.run(clean_records, agent_id, copies.spelled, calls)
+    for folder in unsettled:  # last, so that it is kept as long as another attempt could still settle it
+        from_thread.run(_clean_journal, agent_dir, folder, copies, calls)
