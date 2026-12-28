@@ -170,6 +170,27 @@ _BEFORE_A_VALUE: Final = "\"'`([{<\\"
 _BEHIND_A_VALUE: Final = "\"'`)]}>,;.\\"
 _ESCAPE: Final = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|.)")
 
+# How the end of a line is written in a key: as it is, or as JSON, a program and YAML do it. In a program and in a list,
+# each line can have its own quotes, with a sign between them.
+_LINE_END: Final = r"(?:\s|\\++[nr]?+|[\"'`](?:[\s+,.]|\\++[nr]?+)*+[\"'`])"
+_LINES_OF_PUTTY: Final = rf"(?:{_LINE_END}++[A-Za-z0-9+/=]{{1,64}}(?![\w-]))++"
+# Before the lines can stand how to open it, or which program made it.
+_PRIVATE_KEY: Final = re.compile(
+    r"-----BEGIN (?P<kind>[A-Z0-9 ]*)PRIVATE KEY(?: BLOCK)?-----"
+    rf"(?:{_LINE_END}*+(?:Proc-Type: 4,ENCRYPTED|DEK-Info: [A-Z0-9-]++,[0-9A-F]++|(?:Version|Comment): [^\\\r\n]*+))*+"
+    rf"(?P<lines>(?:[A-Za-z0-9+/=]++|{_LINE_END}++)++)-----END"
+    rf"|Private-Lines: \d++(?P<of_putty>{_LINES_OF_PUTTY})"
+)
+_IS_BETWEEN_LINES: Final = re.compile(_LINE_END).sub
+_CHECKSUM: Final = re.compile(r"=[A-Za-z0-9+/]{4}\Z").sub  # of OpenPGP, which some programs leave out
+# A certificate or the public half of a key, also as OpenSSH and PuTTY have it, and the name of a server in its hash.
+_PUBLIC: Final = re.compile(
+    r"-{4,5} ?BEGIN (?![A-Z0-9 ]*PRIVATE)[A-Z0-9 ]++-{4,5}(?:[^-]++|-(?!---))*+-{4,5} ?END [A-Z0-9 ]++-{4,5}"
+    rf"|Public-Lines: \d++{_LINES_OF_PUTTY}"
+    r"|(?<![\w@.-])(?:ssh|ecdsa|sk)-[\w@.-]++[ \t]++AAAA[A-Za-z0-9+/]++=*+"
+    r"|\|1(?:\|[A-Za-z0-9+/]{27}=){2}"
+).sub
+
 
 class Whole(str):
     """A secret of which only all its letters are a copy, since a part of it may be no secret."""
@@ -193,7 +214,7 @@ def secrets_in(texts: Iterable[str]) -> Generator[str]:
     One that something names as a secret only after it came up as less than that comes once more.
     """
     kinds: dict[str, int] = {}
-    for text in filter(_is_secret, (type(text)(text.strip()) for text in texts)):
+    for text in filter(_is_secret, chain.from_iterable(map(_taken_apart, texts))):
         kind = isinstance(text, Whole) + isinstance(text, OfAnything)
         if kind < kinds.get(text, 3):
             kinds[text] = kind
@@ -205,12 +226,26 @@ def _is_secret(text: str) -> bool:
         SHORTEST_WORD <= len(text) <= _LONGEST_SECRET
         and text.isprintable()  # which also says that it has a form in UTF-8
         and " " not in text
+        and "-----" not in text  # as before and behind the lines of a key
         and _IS_NO_SECRET(text) is None
         # The name of one stands where it should be, as in ``"apiKey": "OPENAI_API_KEY"`` or after ``--header token``.
         and not (_IS_A_VARIABLE(text) and _names_a_secret(text))
         and not (_IS_A_PLACE_OR_A_WAY(text) and not looks_like_a_key(text))
         and text not in _OF_EVERYBODY
     )
+
+
+def _taken_apart(text: str) -> Iterable[str]:
+    """``text``, or in place of one with private keys each of these."""
+    return [*_private_keys(text)] or [type(text)(text.strip())]
+
+
+def _private_keys(text: str) -> Generator[str]:
+    """Each private key without its first line and its last one, which all have, and without the ends of the others."""
+    for key in _PRIVATE_KEY.finditer(text):
+        lines = _IS_BETWEEN_LINES("", key["lines"] or key["of_putty"])
+        # OpenPGP has the public half in it as well, and says what kind of a key it is in the same way as everybody.
+        yield Whole(_CHECKSUM("", lines)) if "PGP" in (key["kind"] or "") else lines
 
 
 def _names_a_secret(name: str) -> bool:
@@ -246,11 +281,14 @@ def _strings(values: Iterable[object]) -> Generator[str]:
 
 
 def _value_secrets(name: str, value: str) -> Generator[str]:
-    """What may be a secret in a ``value`` with this ``name``: a word, a file of settings, a program or a command."""
+    """What may be a secret in a ``value`` with this ``name``: a key, a file of settings, a program or a command."""
     is_named = _names_a_secret(name)
+    if _PRIVATE_KEY.search(value):
+        yield value  # and here only the keys count
+    text = _PUBLIC("\n", _PRIVATE_KEY.sub("\n", value))
     if len(value.split(maxsplit=1)) == 1 and not _ADDRESS(value):
         yield from _word_secrets(name, value.strip(), is_named=is_named)
-    settings = _START_OF_AN_ADDRESS.sub("\n", value)
+    settings = _START_OF_AN_ADDRESS.sub("\n", text)
     for setting, at in islice(_places_of_values(settings), _MOST_SETTINGS):
         for some in _values_at(settings, at):
             yield from _word_secrets(setting, some, is_named=_names_a_secret(setting))
@@ -259,7 +297,7 @@ def _value_secrets(name: str, value: str) -> Generator[str]:
             yield from _word_secrets(tag[1], tag[2], is_named=True)
     for login in islice(_LOGINS_OF_POSTGRES(settings), _MOST_SETTINGS):
         yield from _as_written_and_read(login[1], 1)
-    for before, word in _words(name, value):
+    for before, word in _words(name, text):
         if address := _ADDRESS(word):
             yield from _address_secrets(address)
         else:
@@ -402,11 +440,23 @@ def _header_secrets(headers: object) -> Generator[str]:
     """What the headers say, each word by itself: the word before a key says what it is for."""
     for name, given in mapping_from_row(headers).items():
         for value in _strings([given]) if name.lower() not in _PLAIN_HEADERS else ():
-            words = value.split()
+            words = _PUBLIC(" ", value).split()  # a proxy can send a certificate along
             if len(words) == 2 and _names_a_secret(name):
                 yield words[1]
             yield from _value_secrets(name, value)
             yield from chain.from_iterable(_long(name, word) for word in words)
+
+
+def _with_each_key_in_one(arguments: Iterable[str]) -> Generator[str]:
+    """``arguments``, or in place of some that have a line of a key each, all of these lines, also without the last."""
+    lines: list[str] = []
+    for argument in arguments:
+        lines.append(argument)
+        if "-----BEGIN" not in lines[0] or "-----END" in argument:
+            yield from _strings(["\n".join(lines)])
+            lines = []
+    if lines:
+        yield from _strings(["\n".join(lines)])
 
 
 def _is_one_value(value: str) -> bool:
@@ -417,7 +467,7 @@ def _is_one_value(value: str) -> bool:
 def _argument_secrets(arguments: Iterable[str], name: str = "") -> Generator[str]:
     """What may be a secret in the arguments of a program, or in a list with this ``name``."""
     before = name
-    for argument in arguments:
+    for argument in _with_each_key_in_one(arguments):
         if argument.startswith("--"):  # the one before it has no value, like `--no-auth`
             before = name
         option, _, value = argument.partition("=")
