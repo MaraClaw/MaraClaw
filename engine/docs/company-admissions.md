@@ -184,8 +184,9 @@ content. It moves operational agent/public-page tenant attribution, removes
 foreign-tenant model and source-only tool bindings and old organization grants,
 and stops runtime/automation. Historical chats, tasks, audit/activity, usage and
 Clawbook attribution are not rewritten. Runtime configuration is regenerated using
-only destination models; source pool credentials, and exact copies of them in the
-agent's databases, are scrubbed before member access resumes.
+only destination models; source pool credentials, and
+[copies of them](#copies-of-the-companys-keys) in the agent's files, are scrubbed
+before member access resumes.
 
 Free approval does **not** call generic agent deletion. It leaves source-tenant
 agent rows as private, expired, stopped FK anchors with no engine key, model
@@ -223,6 +224,99 @@ The three transfer tables are additive greenfield baseline DDL only. No existing
 installation upgrade patch is supplied. Opt-in PostgreSQL tests require an
 explicitly isolated `BOOTSTRAP_TEST_DATABASE_URL`; ordinary local QA uses fakes
 and does not connect to a database, Docker daemon or real email service.
+
+## Copies of the company's keys
+
+An agent may have written down a key that it was given: in a chat, a script, a log or
+a backup. So the runtime cleanup after either kind of transfer looks for copies of the
+source company's secrets. These are:
+
+- its model keys, and the secrets in the agent's logins;
+- in the agent's configuration, a value with the name of a secret, such as the one of
+  `DB_PASSWORD` or `Authorization`, or behind `--token`, and the password of a login
+  such as `curl -u bob:...`; the path of a file is no secret, nor is a key that only
+  says which project or row it is, as in `JIRA_PROJECT_KEY`;
+- in the environment variables and in the settings of a model provider or a removed
+  MCP server, also a value with any other name that looks like a key. That takes at
+  least 16 random characters, and a name that does not say what else it is, as
+  `MODEL` and `PROJECT_ID` do. The last word of a name decides, so `MODEL_API_KEY`
+  names a secret.
+
+When a setting holds a whole file or a command, the secrets in it count, also when it
+is in base64, as the key file of a Google account can be. Of a private key only the
+secret numbers count, or the encrypted part when it has a password, so its public key
+stays.
+
+The cleanup looks through:
+
+- every file in the agent's directory, also inside tar, gzip, zstd and zip files and
+  in the rows of SQLite databases;
+- the agent's files in S3, GCS or R2;
+- in PostgreSQL, the history of the agent's files, the texts of scans that are not
+  published yet, and the saved MCP servers.
+
+It also deletes what could bring the old files back, which is the agent's state
+snapshots and the copy of its directory that a
+[recovery](guest-containers.md#lost-guest-recovery) keeps, and the texts that were
+read out of chat uploads. An upload that is sent again has to be attached anew.
+
+A random key of at least 16 characters is found as it is, and also when it is escaped,
+split, or written in base64, in hex or as numbers. Sixteen characters of it are
+enough, or 32 when it has more than 128. A value that nothing names as a secret has to
+be there in full, since others can have a part of it too, such as the name of a host.
+A shorter key, and one that is made of words, is found as it is and in base64. A
+secret that could be any word only counts behind the name of one, as in
+`DB_PASSWORD=...`. A password that is one plain word, such as `postgres`, or reads like
+the name of a secret, such as `dev-password`, is not looked for.
+
+In OpenClaw's own databases, `[removed]` takes the place of a secret of at least 16
+characters that stands there as it is. Every other copy gets as many other letters, so
+a file keeps its length and JSON stays JSON. A file without a copy is not written. A
+script or an MCP server of the user with the same key as the company's stops working
+until the user enters another one. The engine cleans a file only when nothing else in it
+is lost, and leaves it as it is otherwise.
+
+Some copies can stay, so **replace every key that an agent may have passed on**:
+
+- The log says how many files the engine left as they were (`may have a copy of a
+  secret left`) and names the first 20, each with the reason:
+  - an archive or a database that is damaged, has a password or has more than 1 GiB of
+    text, and an archive with something else in front of it or behind it;
+  - a copy that shows in a database or an archive inside another archive;
+  - a database in which a change would lose something;
+  - a file that its program would refuse after a change, since a sum of the content is
+    in it: the index of a Git repository, the storage of a browser, and the databases of
+    PostgreSQL, MySQL, MariaDB, MongoDB, DuckDB, RocksDB, Redis and Valkey;
+  - a folder that the engine may not enter, and a stored file that the plan has no room
+    for or whose last write is unresolved.
+
+  New files take at most 1 GiB more of the disk than the old ones, and what needs more
+  is left too. The log also says when the time was up, which is an hour and one second
+  more for every 2 MB.
+- A saved MCP server keeps a copy when nobody could read its settings without it, since
+  the agent does not start with such settings. The log names the server.
+- As a rule the log says nothing of a copy in a picture, a PDF, the history of a Git
+  repository, the name of a file, an old version of a stored object, a packed archive
+  inside an archive, or an archive of another kind, such as 7z, rar, xz and bzip2.
+- The search does not recognize every copy, and then the log says nothing either:
+  - a key that is encoded twice or cut into pieces of fewer than 11 characters (16 when
+    they are far apart);
+  - a short key or one made of words that is split, in hex or inside a longer text in
+    base64, unless that text is a login such as `bob:...`;
+  - a value that nothing names as a secret, when it is split or looks more like words
+    than like a random key, as most licence keys do;
+  - a short password in a text that has no form of a setting, such as the row of a
+    table, and one that starts like the path of a file;
+  - a key that is written in other capitals;
+  - a secret with a space in it or with more than 8,192 characters.
+- An `openclaw.json` that the engine cannot read is removed as a whole. A secret that
+  only this file named can stay elsewhere.
+- The list of programs above has the common ones. Another program that checks its own
+  files can refuse one in which the engine replaced a copy.
+- The cleanup does not look through the agent's chats, tasks, schedules, triggers and
+  focus items in PostgreSQL, or through what a failed
+  [upgrade rollback](openclaw-updates.md) has left for an operator. Text recognition
+  that runs during the cleanup can save the text of a scan afterwards.
 
 ## Invitation-driven automatic admission
 
