@@ -86,6 +86,10 @@ def _is_fallback_notice(kind: object) -> bool:
     return kind == "model-fallback"
 
 
+def _is_false(value: object) -> bool:
+    return value is False
+
+
 class DeliveryMirror(BaseModel):
     """The mark OpenClaw puts on an assistant row that it wrote itself."""
 
@@ -101,6 +105,7 @@ class _Message(BaseModel):
     stop_reason: str | None = Field(default=None, alias="stopReason")
     run: _Run = Field(alias="__openclaw")
     mirror: DeliveryMirror = Field(default_factory=DeliveryMirror, alias="openclawDeliveryMirror")
+    hidden: Annotated[bool, BeforeValidator(_is_false)] = Field(default=False, alias="display")
 
 
 class _Envelope(BaseModel):
@@ -407,12 +412,16 @@ def _reply(payload: str | bytes) -> TranscriptReply | None:
         return None
     content = message.content
     text = content if isinstance(content, str) else "\n".join(part.text for part in content if part.type == "text")
+    run_id = message.run.run_id
+    # When a helper of the agent finishes, OpenClaw wakes the agent in an ``announce:`` run, and it hides the reply when
+    # the result was for the agent alone. It hides the result of an automation too, but that one is for the user.
+    private = message.hidden and run_id.startswith("announce:")
     return TranscriptReply(
         event.id,
-        engine_run_id(message.run.run_id),
+        engine_run_id(run_id),
         text,
         run_terminal=message.run.run_terminal,
-        silent=text.strip().upper() == _SILENT_REPLY,
+        silent=private or text.strip().upper() == _SILENT_REPLY,
     )
 
 

@@ -168,6 +168,7 @@ SETTLE_WAKE = "announce:requester-settle:main:49045763-1b96-40c2-a7e5-11173bf7eb
         pytest.param(PRIVATE_WAKE, "NO_REPLY", None, False, id="silent"),
         pytest.param(PRIVATE_WAKE, "\n no_reply \n", None, False, id="silent-in-any-case"),
         pytest.param(ANOTHER, "NO_REPLY", False, False, id="silent-automation"),
+        pytest.param(PRIVATE_WAKE, "Reviewed the helper's result", False, False, id="private-note"),
         pytest.param(PRIVATE_WAKE, "The report is ready", None, True, id="answer-after-a-helper"),
         pytest.param(SETTLE_WAKE, "The report is ready", None, True, id="answer-after-a-yield"),
         pytest.param(ANOTHER, "Today's report", False, True, id="automation-result"),
