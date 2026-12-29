@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Annotated, ClassVar, override
+from typing import Annotated, ClassVar, Literal, override
 
 from pydantic import (
     AfterValidator,
@@ -72,9 +72,27 @@ _cells = TypeAdapter(list[tuple[str | None]])
 _DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 
 
+class _AnswerSignature(BaseModel):
+    """What OpenAI's models sign a block with that is their answer, and not a comment on the way to it."""
+
+    v: Literal[1]
+    phase: Literal["final_answer"]
+
+
+def _signs_answer(signature: object) -> bool:
+    if not isinstance(signature, str):
+        return False
+    try:
+        _ = _AnswerSignature.model_validate_json(signature)
+    except ValidationError:
+        return False
+    return True
+
+
 class _TextBlock(BaseModel):
     type: str
     text: str = ""
+    is_answer: Annotated[bool, BeforeValidator(_signs_answer)] = Field(default=False, alias="textSignature")
 
 
 class _Run(BaseModel):
@@ -411,17 +429,20 @@ def _reply(payload: str | bytes) -> TranscriptReply | None:
     ):
         return None
     content = message.content
-    text = content if isinstance(content, str) else "\n".join(part.text for part in content if part.type == "text")
+    blocks = [] if isinstance(content, str) else [part for part in content if part.type == "text"]
+    text = content if isinstance(content, str) else "\n".join(part.text for part in blocks)
     run_id = message.run.run_id
     # When a helper of the agent finishes, OpenClaw wakes the agent in an ``announce:`` run, and it hides the reply when
     # the result was for the agent alone. It hides the result of an automation too, but that one is for the user.
     private = message.hidden and run_id.startswith("announce:")
+    # A comment on the way does not count: OpenClaw hides it together with a silent answer.
+    answer = "".join(part.text for part in blocks if part.is_answer) or text
     return TranscriptReply(
         event.id,
         engine_run_id(run_id),
         text,
         run_terminal=message.run.run_terminal,
-        silent=private or text.strip().upper() == _SILENT_REPLY,
+        silent=private or answer.strip().upper() == _SILENT_REPLY,
     )
 
 

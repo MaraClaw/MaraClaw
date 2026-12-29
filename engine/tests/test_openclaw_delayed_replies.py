@@ -40,6 +40,7 @@ def append(
     run_terminal: bool = False,
     mirror: dict[str, str] | None = None,
     display: object = None,
+    content: list[dict[str, object]] | None = None,
 ) -> None:
     event = {
         "type": "message",
@@ -48,7 +49,7 @@ def append(
         "message": {
             "role": "assistant",
             "stopReason": "stop",
-            "content": [{"type": "text", "text": text}],
+            "content": content or [{"type": "text", "text": text}],
             "__openclaw": {"runId": run, **({"runTerminal": True} if run_terminal else {})},
             **({"openclawDeliveryMirror": mirror} if mirror is not None else {}),
             **({"display": display} if display is not None else {}),
@@ -189,6 +190,39 @@ def test_a_page_leaves_out_what_openclaw_shows_to_nobody(
     # The row is there either way, so the cursor moves past it.
     assert row.seq == 1
     assert (row.event.text if row.event is not None else None) == (text if posted else None)
+
+
+def signed(text: str, signature: object) -> dict[str, object]:
+    return {"type": "text", "text": text, "textSignature": signature}
+
+
+COMMENTARY = signed("Running it now.", '{"v":1,"id":"msg_1","phase":"commentary"}')
+
+
+@pytest.mark.parametrize(
+    ("answer", "posted"),
+    [
+        pytest.param(signed("NO_REPLY", '{"v":1,"id":"msg_2","phase":"final_answer"}'), None, id="silent-answer"),
+        pytest.param(
+            signed("It is ready", '{"v":1,"id":"msg_2","phase":"final_answer"}'),
+            "Running it now.\nIt is ready",
+            id="answer",
+        ),
+        pytest.param(signed("NO_REPLY", "msg_2"), "Running it now.\nNO_REPLY", id="no-answer-is-named"),
+        pytest.param(signed("NO_REPLY", {"phase": "final_answer"}), "Running it now.\nNO_REPLY", id="odd-signature"),
+    ],
+)
+def test_a_comment_does_not_give_a_silent_answer_a_voice(
+    tmp_path: Path, answer: dict[str, object], posted: str | None
+) -> None:
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=ANOTHER, content=[COMMENTARY, answer])
+
+        with open_transcript(tmp_path) as source:
+            ((row,),) = source.read([TranscriptQuery("key", {})])
+
+    assert (row.event.text if row.event is not None else None) == posted
 
 
 def test_terminal_lookup_knows_the_final_reply_of_a_silent_turn(tmp_path: Path) -> None:
