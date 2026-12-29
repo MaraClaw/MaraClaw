@@ -46,6 +46,8 @@ class TranscriptReply:
     """The engine message id when the reply belongs to an attempt of a native turn, else the guest's own run id."""
     text: str
     run_terminal: bool = False
+    silent: bool = False
+    """OpenClaw shows this reply to nobody."""
 
 
 @dataclass(frozen=True, slots=True)

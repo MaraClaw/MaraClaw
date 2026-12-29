@@ -204,6 +204,24 @@ async def test_a_reply_that_is_no_attempt_of_the_agents_own_turn_is_still_publis
     assert await published_texts(case) == ["Finished", "Foreign answer"]
 
 
+async def test_a_silent_reply_of_the_agents_own_run_never_reaches_the_chat(recovery_case: RecoveryCase) -> None:
+    case, db = recovery_case, recovery_case.db
+    append(case.sqlite, "physical", 3, run="announce:v1:agent:main:subagent:helper:run", text="NO_REPLY")
+
+    # Given an earlier reply on the same page, the page is recorded and not skipped.
+    assert await DelayedReplyRecovery().scan_once() == 1
+
+    async with transaction(db.first):
+        messages = await chat_message_dao.list_recent(
+            agent_id=db.agent.id, conversation_id=str(db.session_id), limit=10
+        )
+        receipts = await db.first.fetchval("SELECT count(*) FROM openclaw_reply_receipts")
+        cursor = await db.first.fetchval("SELECT cursor FROM openclaw_reply_bindings")
+    assert [row.content for row in messages] == ["Finished"]
+    assert receipts == len(case.events) == 1
+    assert cursor == {"physical": 3}
+
+
 async def test_missing_media_enriches_same_message_after_cursor_advanced(recovery_case: RecoveryCase) -> None:
     case = recovery_case
     (case.root / "media/result.jpg").unlink()
