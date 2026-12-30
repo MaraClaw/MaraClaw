@@ -872,6 +872,25 @@ async def test_preview_and_knowledge_base_reads_ask_once_whether_the_file_is_the
     assert asked == [("is_file", own), ("is_file", shared)]
 
 
+async def test_the_editor_read_asks_no_existence_question_for_a_stored_or_a_missing_file(
+    monkeypatch, workspace_storage
+):
+    user, agent, storage = workspace_storage.user, workspace_storage.agent, workspace_storage.storage
+    await storage.write_bytes(f"{agent.id}/workspace/dir/notes.txt", b"notes")
+    asked = record_existence_questions(monkeypatch, storage)
+
+    stored = await files_api.read_file(agent.id, "workspace/dir/notes.txt", current_user=user)
+    refusals = []
+    for path in ("workspace/gone.txt", "workspace/dir", "workspace/dir/notes.txt/below"):
+        with pytest.raises(HTTPException) as refusal:
+            await files_api.read_file(agent.id, path, current_user=user)
+        refusals.append((refusal.value.status_code, refusal.value.detail))
+
+    assert stored.content == "notes"
+    assert refusals == [(404, "File not found")] * 3
+    assert asked == []
+
+
 @pytest.mark.parametrize(
     ("path", "lenient", "outcome", "asked"),
     [

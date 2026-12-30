@@ -586,25 +586,29 @@ async def read_file(
         )
     storage = get_storage_backend()
     key, _ = _visible_storage_key(agent_id, path, current_user.tenant_id)
-    if not await storage.is_file(key):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
     try:
-        version = await storage.get_version_bounded(key, settings.WORKSPACE_FILE_CONTENT_MAX_BYTES)
+        snapshot = await storage.read_snapshot_bounded(key, settings.WORKSPACE_FILE_CONTENT_MAX_BYTES)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found") from exc
     except StorageReadLimitExceededError as exc:
         raise _file_too_large(exc.max_bytes) from exc
+    except StorageReadChangedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="File changed while it was being read"
+        ) from exc
 
-    data = await _read_bytes_within_limit(storage, key)
+    data, version_token = snapshot.data, snapshot.version.token
     try:
         content = data.decode("utf-8")
     except UnicodeDecodeError:
         return FileContent(
             path=path,
             content=f"[Binary file: {Path(path).name}, {len(data)} bytes]",
-            version_token=version.token,
+            version_token=version_token,
             size=len(data),
             binary=True,
         )
-    return FileContent(path=path, content=content, version_token=version.token, size=len(data))
+    return FileContent(path=path, content=content, version_token=version_token, size=len(data))
 
 
 def _entry_version_token(entry: StorageEntry) -> str | None:

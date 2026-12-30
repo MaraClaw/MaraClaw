@@ -234,3 +234,17 @@ async def test_content_read_at_the_limit_keeps_the_storage_version_token(content
     # Then the body is whole and the token is the one the conditional save sends back
     assert result.content == "x" * CONTENT_LIMIT
     assert result.version_token == (await ctx.storage.get_version(key)).token
+
+
+async def test_content_and_its_version_token_come_from_one_read_of_the_file(content_context, monkeypatch):
+    # Given
+    ctx = content_context
+    key = f"{ctx.agent_id}/workspace/notes.md"
+    await ctx.storage.write_bytes(key, b"# notes\n")
+    token = (await ctx.storage.get_version(key)).token
+    limits = snapshot_reads(monkeypatch, ctx.storage)
+    # When
+    result = await files_api.read_file(agent_id=ctx.agent_id, path="workspace/notes.md", current_user=ctx.user)
+    # Then
+    assert (result.content, result.size, result.version_token) == ("# notes\n", len(b"# notes\n"), token)
+    assert limits == [CONTENT_LIMIT]

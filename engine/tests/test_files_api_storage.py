@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import override
+from unittest.mock import Mock
 
 import anyio
 import httpx
@@ -730,7 +731,7 @@ CONTENT_LIMIT = 16
 async def test_s3_content_read_never_pulls_more_than_one_byte_past_the_limit(
     monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, size: int, too_large: bool, reported: int | None
 ):
-    # Given an object whose HEAD size is the truth or a stale small number
+    # Given an object whose stated size is the truth or a stale small number
     monkeypatch.setattr(files.settings, "WORKSPACE_FILE_CONTENT_MAX_BYTES", CONTENT_LIMIT)
     source = preview_over_s3(monkeypatch, agent_id, "log.txt", b"x" * size)
     source.reported_size = reported
@@ -775,6 +776,36 @@ async def test_s3_content_read_marks_bytes_that_are_not_utf8_as_binary_with_thei
     assert result.content == (f"[Binary file: blob.dat, {len(data)} bytes]" if binary else data.decode("utf-8"))
     assert result.version_token == (await files.get_storage_backend().get_version(source.key)).token
     assert result.version_token is not None
+
+
+async def test_s3_content_read_is_one_get_without_a_head_or_a_listing(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID
+):
+    # Given
+    source = preview_over_s3(monkeypatch, agent_id, "notes.md", b"# notes\n")
+    token = (await files.get_storage_backend().get_version(source.key)).token
+    refused = Mock(side_effect=AssertionError("The GET states the version of its own bytes"))
+    monkeypatch.setattr(source, "head_object", refused)
+    monkeypatch.setattr(source, "list_objects_v2", refused)
+    # When
+    result = await files.read_file(agent_id, path="workspace/notes.md", current_user=make_user())
+    # Then
+    assert (result.content, result.size, result.version_token) == ("# notes\n", len(source.data), token)
+    assert (source.get_calls, source.closed.is_set()) == (1, True)
+
+
+async def test_s3_content_read_conflicts_when_the_body_ends_before_its_stated_length(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID
+):
+    # Given
+    source = preview_over_s3(monkeypatch, agent_id, "notes.md", b"# not")
+    source.reported_size = 8
+    # When
+    with pytest.raises(HTTPException) as exc:
+        await files.read_file(agent_id, path="workspace/notes.md", current_user=make_user())
+    # Then
+    assert (exc.value.status_code, exc.value.detail) == (409, "File changed while it was being read")
+    assert source.closed.is_set()
 
 
 @pytest.mark.parametrize("name", ["log.txt", "rows.csv", "notes.md"])
@@ -991,11 +1022,11 @@ async def test_a_skills_file_is_refused_as_the_listing_refuses_it(
     assert response.status_code == 400
 
 
-async def test_read_file_through_the_fallback_sends_two_heads_one_get_and_no_listing(
+async def test_read_file_through_the_fallback_sends_one_get_and_nothing_else(
     monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, tmp_path: Path
 ):
-    # Given: the primary, on S3, holds the file
-    key = f"{agent_id}/workspace/notes.md"
+    # Given: the primary, on S3, holds one of two files and the legacy side neither
+    key, missing = f"{agent_id}/workspace/notes.md", f"{agent_id}/workspace/gone.md"
     server = S3Server()
     server.start()
     try:
@@ -1006,9 +1037,12 @@ async def test_read_file_through_the_fallback_sends_two_heads_one_get_and_no_lis
         use_storage(monkeypatch, FallbackStorageBackend(primary, LocalStorageBackend(str(tmp_path)), promote=False))
         # When
         answer = await files.read_file(agent_id, "workspace/notes.md", current_user=make_user())
-        # Then: one HEAD says it is a file and one reads its version
+        with pytest.raises(HTTPException) as exc:
+            _ = await files.read_file(agent_id, "workspace/gone.md", current_user=make_user())
+        # Then: the GET itself tells whether the file is there and which version it holds
         assert answer.content == "# notes\n"
-        assert server.state.calls == [("HEAD", key), ("HEAD", key), ("GET", key)]
+        assert (exc.value.status_code, exc.value.detail) == (404, "File not found")
+        assert server.state.calls == [("GET", key), ("GET", missing)]
     finally:
         server.stop()
 
