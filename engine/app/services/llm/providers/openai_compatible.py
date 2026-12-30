@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import ClassVar, override
+from typing import ClassVar, Final, override
 
 import httpx
 
@@ -44,6 +44,9 @@ from app.services.llm.retry_policy import (
 from app.services.llm.stream_deadline import deadline_lines
 from app.services.llm.types import LLMMessage, LLMResponse, LLMStreamChunk, LLMToolCall, LLMUsage
 
+_CACHE_READ_KEYS: Final = ("cached_tokens", "cache_read_tokens", "cache_read_input_tokens")
+_CACHE_WRITE_KEYS: Final = ("cache_creation_tokens", "cache_creation_input_tokens")
+
 
 def _usage_from_json(value: object) -> LLMUsage | None:
     usage_obj = json_object_from(value)
@@ -53,6 +56,11 @@ def _usage_from_json(value: object) -> LLMUsage | None:
     for key, raw in usage_obj.items():
         if isinstance(raw, int) and not isinstance(raw, bool):
             usage[key] = raw
+    details = json_object_from(usage_obj.get("prompt_tokens_details"))
+    if usage.keys().isdisjoint(_CACHE_READ_KEYS) and (read := json_as_int(details.get("cached_tokens"))):
+        usage["cached_tokens"] = read
+    if usage.keys().isdisjoint(_CACHE_WRITE_KEYS) and (written := json_as_int(details.get("cache_write_tokens"))):
+        usage["cache_creation_tokens"] = written
     return usage or None
 
 
