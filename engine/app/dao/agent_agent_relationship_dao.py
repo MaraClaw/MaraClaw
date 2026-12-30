@@ -138,18 +138,24 @@ class AgentAgentRelationshipDAO(BaseDAO[AgentAgentRelationshipRecord]):
             )
             return [AgentAgentRelationshipRecord.from_row(row) for row in rows]
 
-    async def list_for_agent_with_targets(self, agent_id: UUID) -> list[AgentAgentRelationshipRecord]:
-        """Relationships for an agent with attached target agent records, oldest first."""
+    async def list_for_agent_with_targets(
+        self, agent_id: UUID, *, name_part: str | None = None
+    ) -> list[AgentAgentRelationshipRecord]:
+        """Relationships for an agent with attached target agent records, oldest first.
+
+        ``name_part`` keeps the targets whose name holds it, whatever the letter case.
+        """
         from app.dao.agent_dao import agent_dao
 
+        matching = " AND strpos(lower(a.name), lower(%(name_part)s::text)) > 0" if name_part is not None else ""
         agent_cols = ", ".join(f"a.{col} AS a_{col}" for col in agent_dao.columns)
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list('r')}, {agent_cols} "
                 "FROM agent_agent_relationships r "
                 "LEFT JOIN agents a ON a.id = r.target_agent_id "
-                "WHERE r.agent_id = %(agent_id)s ORDER BY r.created_at, r.id",
-                {"agent_id": agent_id},
+                f"WHERE r.agent_id = %(agent_id)s{matching} ORDER BY r.created_at, r.id",
+                {"agent_id": agent_id, "name_part": name_part},
             )
             return [_relationship_with_target(row, agent_dao.columns) for row in rows]
 
