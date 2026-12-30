@@ -12,6 +12,8 @@ from app.config import get_settings
 from app.core.domain.channels import ChannelType
 from app.core.json_types import is_str_dict
 from app.core.logging import logger
+from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
+from app.records.agent_relationship import AgentRelationshipRecord
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.text_head import read_text_capped, read_text_head
 
@@ -155,61 +157,61 @@ async def _load_skills_index(agent_id: uuid.UUID) -> str:
     return "\n".join(lines)
 
 
-async def _load_relationships_from_db(agent_id: uuid.UUID) -> str:
-    """Query relationships directly from the database and format as a markdown list."""
+def display_provider_name(pn: str | None, pt: str | None) -> str | None:
+    if pn in (None, "") and pt in (None, ""):
+        return None
+    if (pt or "").lower() in ("web", "platform") or (pn or "").lower() == "web":
+        return "Platform"
+    return pn
+
+
+async def load_active_relationships(
+    agent_id: uuid.UUID,
+) -> tuple[list[AgentRelationshipRecord], list[AgentAgentRelationshipRecord]]:
+    """People and digital employees the agent may reach now."""
     from app.core.permissions import evaluate_agent_relationship_statuses, evaluate_human_relationship_statuses
     from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
     from app.dao.agent_relationship_dao import agent_relationship_dao
 
-    def _display_provider_name(pn: str | None, pt: str | None) -> str | None:
-        if pn in (None, "") and pt in (None, ""):
-            return None
-        if (pt or "").lower() in ("web", "platform") or (pn or "").lower() == "web":
-            return "Platform"
-        return pn
-
-    from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
-    from app.records.agent_relationship import AgentRelationshipRecord
-
     human_candidates = await agent_relationship_dao.list_for_agent_with_members_and_providers(agent_id)
     human_statuses = await evaluate_human_relationship_statuses(human_candidates)
-    human_rows: list[tuple[AgentRelationshipRecord, str | None]] = [
-        (rel, _display_provider_name(rel.provider_name, rel.provider_type))
-        for rel, status_info in zip(human_candidates, human_statuses, strict=True)
-        if status_info["access_status"] == "active"
-    ]
-
     agent_candidates = await agent_agent_relationship_dao.list_for_agent_with_targets(agent_id)
     agent_statuses = await evaluate_agent_relationship_statuses(agent_candidates)
-    agent_rels: list[AgentAgentRelationshipRecord] = [
-        rel
-        for rel, status_info in zip(agent_candidates, agent_statuses, strict=True)
-        if status_info["access_status"] == "active"
-    ]
+    return (
+        [
+            rel
+            for rel, status_info in zip(human_candidates, human_statuses, strict=True)
+            if status_info["access_status"] == "active"
+        ],
+        [
+            rel
+            for rel, status_info in zip(agent_candidates, agent_statuses, strict=True)
+            if status_info["access_status"] == "active"
+        ],
+    )
 
-    if not human_rows and not agent_rels:
-        return ""
+
+async def _load_relationships_from_db(agent_id: uuid.UUID) -> str:
+    """Format the active relationships as a markdown list."""
+    human_rels, agent_rels = await load_active_relationships(agent_id)
+    people = [(rel, rel.member) for rel in human_rels if rel.member is not None]
+    employees = [(rel, rel.target_agent) for rel in agent_rels if rel.target_agent is not None]
 
     lines: list[str] = []
 
-    if human_rows:
+    if people:
         lines.append("## Human Colleagues\n")
-        for r, provider_name in human_rows:
-            m = r.member
-            if not m:
-                continue
+        for r, m in people:
+            provider_name = display_provider_name(r.provider_name, r.provider_type)
             source = f" (synced through {provider_name})" if provider_name not in (None, "") else ""
             lines.append(f"### {m.name} - {m.title or 'Position not set'}{source}")
             if r.description:
                 lines.append(f"- {r.description}")
             lines.append("")
 
-    if agent_rels:
+    if employees:
         lines.append("## 🤖 Digital Employee Colleagues\n")
-        for r in agent_rels:
-            a = r.target_agent
-            if not a:
-                continue
+        for r, a in employees:
             lines.append(f"### {a.name} - {a.role_description or 'Digital employee'}")
             if r.description:
                 lines.append(f"- {r.description}")
