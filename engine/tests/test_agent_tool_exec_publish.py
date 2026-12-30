@@ -27,6 +27,8 @@ from app.schemas.content_response_catalog import PublishedPageCursorPage
 from app.services import platform_service as platform_module
 from app.services.agent_tool_exec import publish
 from app.services.agent_tool_exec.registry import ToolArguments
+from app.services.storage_runtime import local_contained
+from app.services.storage_runtime.base import StorageBackend, StorageVersion
 from app.services.storage_runtime.local import LocalStorageBackend
 from test_chat_submission_postgres import ReceiptDatabase
 
@@ -47,7 +49,7 @@ def inserted() -> AsyncMock:
 
 def patch_publish(
     monkeypatch: pytest.MonkeyPatch,
-    storage: RecordingStorage,
+    storage: StorageBackend,
     *,
     public_base: str = "https://pages.test",
     agent: object | None = None,
@@ -317,6 +319,44 @@ async def test_publish_refuses_a_file_over_the_limit_before_reading_it_or_creati
     assert result.startswith(publish.PAGE_TOO_LARGE_PREFIX)
     assert "workspace/huge.html" in result
     assert str(PAGE_LIMIT) in result
+    create.assert_not_awaited()
+    assert storage.reads == []
+
+
+@pytest.mark.asyncio
+async def test_publish_refuses_an_oversized_local_page_without_reading_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(get_settings(), "PUBLISHED_PAGE_MAX_BYTES", PAGE_LIMIT)
+    agent_id = uuid.uuid4()
+    source = tmp_path / str(agent_id) / "workspace" / "huge.html"
+    source.parent.mkdir(parents=True)
+    with source.open("wb") as stream:
+        _ = stream.truncate(100_000_000)
+    create = patch_publish(monkeypatch, LocalStorageBackend(str(tmp_path)))
+    monkeypatch.setattr(local_contained, "FileIO", lambda *_args, **_kwargs: pytest.fail("the page was read"))
+
+    result = await publish._publish_page(agent_id, uuid.uuid4(), Path("unused"), {"path": "workspace/huge.html"})
+
+    assert result == f"{publish.PAGE_TOO_LARGE_PREFIX}: workspace/huge.html (limit {PAGE_LIMIT} bytes)"
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("folder", [False, True])
+async def test_publish_answers_not_found_for_a_page_that_is_gone_or_a_folder_by_the_size_check(
+    monkeypatch: pytest.MonkeyPatch, folder: bool
+) -> None:
+    agent_id = uuid.uuid4()
+    key = f"{agent_id}/workspace/index.html"
+    storage = RecordingStorage({key: b"<title>T</title>"})
+    create = patch_publish(monkeypatch, storage)
+    version = StorageVersion(key=key, exists=folder, is_dir=folder)
+    monkeypatch.setattr(storage, "get_version_bounded", AsyncMock(return_value=version))
+
+    result = await publish.publish_workspace_page(agent_id, uuid.uuid4(), "workspace/index.html")
+
+    assert result == "File not found: workspace/index.html"
     create.assert_not_awaited()
     assert storage.reads == []
 
