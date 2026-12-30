@@ -1,4 +1,5 @@
 import asyncio
+import re
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -124,6 +125,60 @@ async def test_load_relationships_is_empty_when_no_row_is_active(monkeypatch: py
     )
 
     assert await _load_relationships_from_db(agent_id) == ""
+
+
+def _linked(
+    monkeypatch: pytest.MonkeyPatch,
+    humans: list[AgentRelationshipRecord],
+    peers: list[AgentAgentRelationshipRecord],
+    restricted: set[uuid.UUID],
+) -> None:
+    async def evaluate(batch: list[Any]) -> list[dict[str, Any]]:
+        return _statuses(batch, restricted)
+
+    monkeypatch.setattr(
+        agent_relationship_dao, "list_for_agent_with_members_and_providers", AsyncMock(return_value=humans)
+    )
+    monkeypatch.setattr(agent_agent_relationship_dao, "list_for_agent_with_targets", AsyncMock(return_value=peers))
+    monkeypatch.setattr(permissions, "evaluate_human_relationship_statuses", evaluate)
+    monkeypatch.setattr(permissions, "evaluate_agent_relationship_statuses", evaluate)
+
+
+async def test_load_relationships_lists_fifty_of_each_kind_and_counts_the_other_active_rows(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    agent_id = uuid.uuid4()
+    humans = [_human(agent_id, f"Person {index}") for index in range(1010)]
+    peers = [_peer(agent_id, f"Employee {index}") for index in range(60)]
+    _linked(monkeypatch, humans, peers, restricted={rel.id for rel in humans[:10]})
+
+    text = await _load_relationships_from_db(agent_id)
+
+    people, employees = text.split("## \U0001f916 Digital Employee Colleagues")
+    assert re.findall(r"^### (.+) - Lead$", people, re.MULTILINE) == [f"Person {index}" for index in range(10, 60)]
+    assert re.findall(r"^### (.+) - Analyst$", employees, re.MULTILINE) == [f"Employee {index}" for index in range(50)]
+    hidden = {section.strip().splitlines()[-1] for section in (people, employees)}
+    assert hidden == {
+        f"More {kind} not listed here: {count}. Call `find_colleagues` with part of a name to get the exact name."
+        for kind, count in (("people", 950), ("digital employees", 10))
+    }
+    # build_agent_context drops a relationships block that holds one of these.
+    assert not [marker for marker in ("None yet", "\u6682\u65e0") if marker in text]
+    assert await _load_relationships_from_db(agent_id) == text
+
+
+async def test_load_relationships_neither_lists_nor_counts_a_row_it_cannot_print(monkeypatch: pytest.MonkeyPatch):
+    agent_id = uuid.uuid4()
+    humans = [_human(agent_id, f"Person {index}") for index in range(51)]
+    peers = [_peer(agent_id, f"Employee {index}") for index in range(51)]
+    humans[0].member = None
+    peers[0].target_agent = None
+    _linked(monkeypatch, humans, peers, restricted=set())
+
+    text = await _load_relationships_from_db(agent_id)
+
+    assert (text.count("### Person "), text.count("### Employee ")) == (50, 50)
+    assert "not listed here" not in text
 
 
 class _Storage:

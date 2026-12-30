@@ -830,6 +830,37 @@ async def test_relationship_reads_cost_the_same_statements_for_three_and_thirty_
     assert per_row_agent[0] < per_row_agent[1]
 
 
+async def test_relationship_text_lists_fifty_of_a_thousand_people_for_the_same_statements(
+    relationship_database: RelationshipDatabase, access_cache_unavailable: None, statements: list[str]
+) -> None:
+    data = relationship_database
+
+    async def link_everyone_and_build() -> tuple[str, int]:
+        await agent_relationship_dao.insert_eligible_members(
+            agent_id=data.agent.id, tenant_id=data.tenant_id, relation="collaborator", description=""
+        )
+        statements.clear()
+        text = await _load_relationships_from_db(data.agent.id)
+        return text, len(statements)
+
+    few, few_statements = await link_everyone_and_build()
+    assert few.count("### Contact ") == 5
+    assert "not listed here" not in few
+
+    assert await agent_relationship_dao.delete_for_agent(data.agent.id) == 5
+    async with connection_ctx():
+        for index in range(5, 1000):
+            _ = await add_member(data.tenant_id, f"Contact {index}")
+    many, many_statements = await link_everyone_and_build()
+
+    links = sorted(await agent_relationship_dao.list_for_agent_with_members(data.agent.id), key=lambda link: link.id)
+    assert len(links) == 1000
+    assert re.findall(r"^### (.+) - ", many, re.MULTILINE) == [link.member.name for link in links[:50] if link.member]
+    assert "More people not listed here: 950." in many
+    assert many_statements == few_statements
+    assert await _load_relationships_from_db(data.agent.id) == many
+
+
 async def test_linked_agents_are_read_oldest_first_then_by_id(relationship_database: RelationshipDatabase) -> None:
     data = relationship_database
     first_day = datetime(2026, 1, 1, tzinfo=UTC)

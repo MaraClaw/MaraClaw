@@ -23,6 +23,9 @@ SKILL_HEAD_BYTES: Final = 64 * 1024
 """Bytes of a skill file read for its index row. Frontmatter whose closing `---` lies beyond them is parsed like a file
 without a closing `---`: the name stays the file's own and the description is its first plain line."""
 
+RELATIONSHIPS_SHOWN: Final = 50
+"""People, and digital employees, that one system prompt lists. The `find_colleagues` tool finds the others."""
+
 
 async def _read_file_safe(key: str, max_chars: int = 3000) -> str:
     """Read the start of a storage-backed text file, cut to max_chars; empty string if missing."""
@@ -193,8 +196,15 @@ async def load_active_relationships(
     )
 
 
+def _not_listed_line(kind: str, count: int) -> str:
+    return f"More {kind} not listed here: {count}. Call `find_colleagues` with part of a name to get the exact name."
+
+
 async def _load_relationships_from_db(agent_id: uuid.UUID) -> str:
-    """Format the active relationships as a markdown list."""
+    """Format the active relationships as a markdown list of at most ``RELATIONSHIPS_SHOWN`` rows of each kind.
+
+    The limit cuts after the access check, so restricted rows take no place and are not counted.
+    """
     human_rels, agent_rels = await load_active_relationships(agent_id)
     people = [(rel, rel.member) for rel in human_rels if rel.member is not None]
     employees = [(rel, rel.target_agent) for rel in agent_rels if rel.target_agent is not None]
@@ -203,21 +213,25 @@ async def _load_relationships_from_db(agent_id: uuid.UUID) -> str:
 
     if people:
         lines.append("## Human Colleagues\n")
-        for r, m in people:
+        for r, m in people[:RELATIONSHIPS_SHOWN]:
             provider_name = display_provider_name(r.provider_name, r.provider_type)
             source = f" (synced through {provider_name})" if provider_name not in (None, "") else ""
             lines.append(f"### {m.name} - {m.title or 'Position not set'}{source}")
             if r.description:
                 lines.append(f"- {r.description}")
             lines.append("")
+        if len(people) > RELATIONSHIPS_SHOWN:
+            lines.append(_not_listed_line("people", len(people) - RELATIONSHIPS_SHOWN) + "\n")
 
     if employees:
         lines.append("## 🤖 Digital Employee Colleagues\n")
-        for r, a in employees:
+        for r, a in employees[:RELATIONSHIPS_SHOWN]:
             lines.append(f"### {a.name} - {a.role_description or 'Digital employee'}")
             if r.description:
                 lines.append(f"- {r.description}")
             lines.append("")
+        if len(employees) > RELATIONSHIPS_SHOWN:
+            lines.append(_not_listed_line("digital employees", len(employees) - RELATIONSHIPS_SHOWN))
 
     return "\n".join(lines).strip()
 
