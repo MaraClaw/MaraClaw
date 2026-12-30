@@ -12,7 +12,7 @@ from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.participant_dao import participant_dao
 from app.services.audit_logger import write_audit_log
 from app.services.openclaw_update_exclusion import guest_write_section
-from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.base import StorageReadChangedError, StorageReadLimitExceededError
 from app.services.storage_runtime.facade import get_storage_backend
 from app.services.storage_runtime.utils import normalize_storage_key
 
@@ -38,17 +38,17 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
     storage = get_storage_backend()
     if not await storage.is_file(source_key):
         return f"❌ Source file not found: {rel_path}"
-    source_entry = await storage.stat(source_key)
 
     max_file_size = 50 * 1024 * 1024
-    file_size = source_entry.size
-    if file_size > max_file_size:
-        size_mb = file_size / (1024 * 1024)
-        return f"❌ File too large ({size_mb:.1f} MB). Maximum allowed is 50 MB."
     try:
-        source_bytes = await storage.read_bytes_bounded(source_key, max_file_size)
-    except StorageReadLimitExceededError:
-        return "❌ File too large. Maximum allowed is 50 MB."
+        source = await storage.read_snapshot_bounded(source_key, max_file_size)
+    except StorageReadLimitExceededError as error:
+        size_mb = error.size_bytes / (1024 * 1024)
+        return f"❌ File too large ({size_mb:.1f} MB). Maximum allowed is 50 MB."
+    except StorageReadChangedError:
+        return f"❌ Source file changed while it was read: {rel_path}. Please try again."
+    except FileNotFoundError:
+        return f"❌ Source file not found: {rel_path}"
     source_name = Path(rel_path).name
 
     try:
@@ -105,7 +105,7 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
                 delivered_name = source_name if attempt == 0 else f"{stamp}_{attempt}_{source_name}"
                 target_rel_path = f"workspace/inbox/files/{delivered_name}"
                 target_key = normalize_storage_key(f"{target_id}/{target_rel_path}")
-                result = await storage.create_bytes_if_absent(target_key, source_bytes)
+                result = await storage.create_bytes_if_absent(target_key, source.data)
                 if result.ok:
                     break
                 if not result.conflict:

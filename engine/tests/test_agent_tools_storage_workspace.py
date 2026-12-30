@@ -32,6 +32,7 @@ from app.services.agent_tool_exec.registry import (
     use_execution_context,
 )
 from app.services.focus_service import SerializedFocusItem
+from app.services.llm.tool_result import clip_tool_result
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     CopyRequest,
@@ -965,10 +966,10 @@ async def test_delete_workspace_directory_uses_prefix_existence(monkeypatch, tmp
     )
     monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: storage)
 
-    async def _noop_revision(*args, **kwargs):
+    async def _noop_revisions(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(workspace_collaboration, "record_revision", _noop_revision)
+    monkeypatch.setattr(workspace_collaboration.workspace_file_revision_dao, "create_for_files", _noop_revisions)
 
     result = await workspace_collaboration.delete_workspace_file(
         agent_id=agent_id,
@@ -2031,10 +2032,10 @@ class EditingStorage(MemoryStorageBackend):
 def revisions(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     written: list[tuple[str, str]] = []
 
-    async def record(*, path: str, operation: str, **_rest: object) -> None:
-        written.append((path, operation))
+    async def record(*, entries: Sequence[tuple[uuid.UUID, str, str]], **_rest: object) -> None:
+        written.extend((path, operation) for _, path, operation in entries)
 
-    monkeypatch.setattr(workspace_collaboration, "record_revision", record)
+    monkeypatch.setattr(workspace_collaboration.workspace_file_revision_dao, "create_for_files", record)
     return written
 
 
@@ -2328,7 +2329,7 @@ SMALL_ROWS = "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n     5\tfiv
         (
             SMALL,
             {"offset": 1, "limit": 2},
-            f"📄 {NOTES} (lines 2-3 of 5)\n     2\ttwo\n     3\tthree\n\n... [2 more lines not shown, lines 4-5]",
+            f"📄 {NOTES} (lines 2-3 of 5)\n     2\ttwo\n     3\tthree\n\n... [2 more lines not shown, lines 4-5; continue with offset=3]",
         ),
         (SMALL, {"offset": 4, "limit": 10}, f"📄 {NOTES} (lines 5-5 of 5)\n     5\tfive"),
         (SMALL, {"offset": 5}, "Offset 5 exceeds file length (5 lines total)"),
@@ -2336,7 +2337,7 @@ SMALL_ROWS = "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n     5\tfiv
         (
             SMALL,
             {"offset": -3, "limit": 1},
-            f"📄 {NOTES} (lines 1-1 of 5)\n     1\tone\n\n... [4 more lines not shown, lines 2-5]",
+            f"📄 {NOTES} (lines 1-1 of 5)\n     1\tone\n\n... [4 more lines not shown, lines 2-5; continue with offset=1]",
         ),
         (b"", {}, f"📄 {NOTES} (lines 0-0 of 0)\n"),
         (b"", {"offset": 7}, f"📄 {NOTES} (lines 0-0 of 0)\n"),
@@ -2511,9 +2512,34 @@ async def test_registered_read_file_closes_the_window_at_the_output_budget(
         expected = f"📄 {NOTES} (lines 1-{kept}; more lines follow)\n{rows}\n\n... [more lines not shown; continue with offset={kept}]"
     else:
         expected = (
-            f"📄 {NOTES} (lines 1-{kept} of 10)\n{rows}\n\n... [{10 - kept} more lines not shown, lines {kept + 1}-10]"
+            f"📄 {NOTES} (lines 1-{kept} of 10)\n{rows}"
+            f"\n\n... [{10 - kept} more lines not shown, lines {kept + 1}-10; continue with offset={kept}]"
         )
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("count", "width", "whole_file_read"),
+    [(1_000, 100, True), (3_000, 100, False), (40, 20_000, False)],
+    ids=["ends_inside_the_first_read", "goes_past_the_first_read", "lines_over_the_line_cap"],
+)
+async def test_registered_read_file_page_fits_the_model_limit(search_backend, count, width, whole_file_read):
+    lines = [f"line {number} ".ljust(width, "x") for number in range(1, count + 1)]
+    agent_id = await _stored_notes(search_backend, "".join(f"{line}\n" for line in lines).encode())
+
+    page = await _registered_read(agent_id)
+
+    # The model gets the page unclipped, and it holds more than one line however long the lines are.
+    assert clip_tool_result("read_file", page) == page
+    shown = len(_row_texts(page))
+    assert shown > 1
+    assert (f" of {count})" in page.split("\n", 1)[0]) is whole_file_read
+    # The last line names the offset of the first line that was left out.
+    continuation = re.search(r"continue with offset=(\d+)\]$", page)
+    assert continuation is not None
+    assert int(continuation.group(1)) == shown
+    following = await _registered_read(agent_id, offset=shown)
+    assert following.split("\n")[1].startswith(f"{shown + 1:6}\tline {shown + 1} ")
 
 
 async def test_registered_read_file_issues_only_chunk_sized_ranged_reads_on_a_large_single_line(monkeypatch):

@@ -361,7 +361,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.21`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.23`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -1331,7 +1331,13 @@ Two OpenClaw 2026.12.18 defaults were decided separately. `agents.defaults.embed
 to `off` (default `auto`): 2026.12.18 retries a request that the model refused for safety on the configured fallback
 model and then prefers that model for the rest of the session, while with the pin the member sees the refusal of the
 model they chose. 2026.12.17 knows the key, so a rollback image accepts the config, and a guest entry of the same name
-loses. The pin does not touch the fallback for an unavailable model or a provider's own routing.
+loses. The pin does not touch the fallback for an unavailable model or a provider's own routing. Nor
+does it hold back a safety refusal sent as HTTP 403, which is how xAI refuses according to public reports: OpenClaw
+counts that as a rejected key, so the fallback model answers the turn (lab, 2026-12-30, a scripted xAI endpoint with
+the fallback on another provider, on 2026.12.22 and 2026.12.23). Since 2026.12.23 the fallback also covers the summary
+OpenClaw requests when a chat nears the context window during a turn: a summary request that fails on a rate limit, an
+overload, a rejected key or a 403 goes to the fallback model with the chat history, one refused with `cyber_policy` or
+a plain 400 does not (same day's lab).
 
 `agents.defaults.compaction.idle` keeps OpenClaw's default (on). On 2026.12.18 a chat whose last request held at least
 150,000 prompt tokens and whose prompt cache has expired sends the model a shortened view of its history (at most

@@ -37,6 +37,7 @@ from app.services.llm.base import LLMClient, LLMError
 from app.services.llm.finish import FINISH_PROTOCOL_REMINDER, FINISH_TOOL_NAME, find_finish_call, parse_tool_arguments
 from app.services.llm.provider_health import ProviderUnavailableError, ensure_available, guarded
 from app.services.llm.router import load_agent_model_bundle, select_turn_model
+from app.services.llm.tool_result import clip_tool_result
 from app.services.llm.types import LLMMessage, LLMResponse, LLMToolCall, LLMToolFunction, ToolPayload
 from app.services.oneshot_contract import OneshotOutcome, OneshotStatus, OneshotTask, ToolVerdict
 from app.services.quota_guard import QuotaExceeded, consume_agent_llm_call
@@ -538,7 +539,7 @@ async def _run_heartbeat(agent_id: uuid.UUID) -> None:
                         LLMMessage(
                             role="tool",
                             tool_call_id=tool_call_id,
-                            content=str(tool_result),
+                            content=clip_tool_result(tool_name, str(tool_result)),
                         )
                     )
             else:
@@ -893,7 +894,8 @@ async def _act(state: _OneshotState, response: LLMResponse) -> OneshotOutcome | 
             case OneshotOutcome() as ended:
                 return ended
             case str() as result:
-                state.messages.append(LLMMessage(role="tool", tool_call_id=call_id, content=result))
+                content = clip_tool_result(name, result)
+                state.messages.append(LLMMessage(role="tool", tool_call_id=call_id, content=content))
     return None
 
 

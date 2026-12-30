@@ -57,6 +57,24 @@ async def test_upsert_inserts_a_row_that_list_for_agent_returns_keyed_by_path(de
     assert replace(stored[entry.path], synced_at=None) == entry
 
 
+async def test_get_for_path_returns_the_row_of_one_agent_and_path(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    agent_id, other_id = await scenario.agent("owner"), await scenario.agent("owner")
+    entry = _entry(agent_id)
+    others = replace(_entry(other_id), local_size=6)
+    for row in (entry, replace(_entry(agent_id, "workspace/b.md"), local_size=7), others):
+        await workspace_mirror_entry_dao.upsert(row)
+
+    stored = await workspace_mirror_entry_dao.get_for_path(agent_id, entry.path)
+    assert stored is not None
+    assert replace(stored, synced_at=None) == entry
+    stored = await workspace_mirror_entry_dao.get_for_path(other_id, entry.path)
+    assert stored is not None
+    assert replace(stored, synced_at=None) == others
+    assert await workspace_mirror_entry_dao.get_for_path(agent_id, "workspace/missing.md") is None
+    assert await workspace_mirror_entry_dao.get_for_path(UNKNOWN_AGENT, entry.path) is None
+
+
 async def test_get_paths_returns_the_rows_of_these_paths_of_one_agent(deletion_scenario: DeletionScenario):
     scenario = deletion_scenario
     agent_id, other_id = await scenario.agent("owner"), await scenario.agent("owner")

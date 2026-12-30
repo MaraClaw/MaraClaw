@@ -51,10 +51,14 @@ class GatedObject:
         self.blocked.set()
         assert self.release.wait(10)
 
+    def stated(self) -> dict[str, object]:
+        """The size and version that HEAD and GET both state."""
+        return {"ContentLength": len(self.data) if self.reported_size is None else self.reported_size, "ETag": '"e"'}
+
     def head_object(self, **request: str) -> dict[str, object]:
         if request["Key"] != self.key:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
-        return {"ContentLength": len(self.data) if self.reported_size is None else self.reported_size, "ETag": '"e"'}
+        return self.stated()
 
     def list_objects_v2(self, **request: str) -> dict[str, object]:
         return {"Contents": [{"Key": self.key}] if self.key.startswith(request["Prefix"]) else []}
@@ -68,7 +72,7 @@ class GatedObject:
         self.owners.append(get_ident())
         if self.pause == "get":
             self.wait_here()
-        return {"Body": ObjectBody(self)}
+        return {"Body": ObjectBody(self), **self.stated()}
 
     def backend(self, monkeypatch: pytest.MonkeyPatch) -> S3StorageBackend:
         storage = S3StorageBackend(bucket="bucket")

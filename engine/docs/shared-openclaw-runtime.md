@@ -974,6 +974,16 @@ appended to an older physical session.
 
 Only independent assistant `stop`/`end_turn` messages are recovered. Any run UUID
 already present in that agent's gateway queue is excluded in every queue status.
+
+Two kinds of reply are read past, and never posted: OpenClaw shows them to nobody.
+
+- A bare `NO_REPLY` (trimmed, in any case), the answer OpenClaw asks of an agent that has nothing to
+  tell the user. If the model marked one part of its message as the answer and the rest as a comment,
+  as OpenAI's models can, only the answer counts, and a silent one takes the comment with it.
+- The reply in an `announce:` run whose row says `display: false`: a helper of the agent finished,
+  and its result was for the agent alone. `display: false` by itself is not enough. OpenClaw also
+  puts it on the result of an automation in the chat's session, and that one is posted.
+
 Native completion remains first-report-wins. Recovered messages use a deterministic
 UUID derived from binding and transcript event identity. Receipt, chat write and
 cursor commit atomically. Current and historical configured model references pass

@@ -4,9 +4,9 @@ from datetime import timedelta
 import pytest
 from fastapi import HTTPException
 
-from app.api import files as files_api
+from app.api import file_previews, files as files_api
 from app.core import security
-from file_preview_fixtures import CONTENT_LIMIT, content_context, preview_context
+from file_preview_fixtures import CONTENT_LIMIT, content_context, preview_context, snapshot_reads
 
 __all__ = ["content_context", "preview_context"]
 
@@ -54,6 +54,22 @@ async def test_bytes_return_same_origin_content_when_version_matches(preview_con
     assert response.headers["content-disposition"].startswith("attachment;")
     assert "location" not in response.headers
     ctx.access.assert_awaited_once_with(ctx.user, ctx.agent_id, fresh=True)
+
+
+async def test_bytes_come_from_one_read_of_the_file(preview_context, monkeypatch):
+    # Given
+    ctx = preview_context
+    version = await ctx.storage.get_version(f"{ctx.agent_id}/workspace/report.pdf")
+    limits = snapshot_reads(monkeypatch, ctx.storage)
+    # When
+    response = await ctx.client.get(
+        f"{ctx.url}/preview-bytes",
+        params={"path": "workspace/report.pdf", "version_token": version.token},
+        headers=ctx.headers,
+    )
+    # Then
+    assert (response.status_code, response.content) == (200, b"%PDF-preview")
+    assert limits == [file_previews.MAX_PREVIEW_BYTES]
 
 
 @pytest.mark.parametrize("endpoint", ["preview-metadata", "preview-bytes"])
@@ -218,3 +234,17 @@ async def test_content_read_at_the_limit_keeps_the_storage_version_token(content
     # Then the body is whole and the token is the one the conditional save sends back
     assert result.content == "x" * CONTENT_LIMIT
     assert result.version_token == (await ctx.storage.get_version(key)).token
+
+
+async def test_content_and_its_version_token_come_from_one_read_of_the_file(content_context, monkeypatch):
+    # Given
+    ctx = content_context
+    key = f"{ctx.agent_id}/workspace/notes.md"
+    await ctx.storage.write_bytes(key, b"# notes\n")
+    token = (await ctx.storage.get_version(key)).token
+    limits = snapshot_reads(monkeypatch, ctx.storage)
+    # When
+    result = await files_api.read_file(agent_id=ctx.agent_id, path="workspace/notes.md", current_user=ctx.user)
+    # Then
+    assert (result.content, result.size, result.version_token) == ("# notes\n", len(b"# notes\n"), token)
+    assert limits == [CONTENT_LIMIT]

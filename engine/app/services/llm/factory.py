@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, TypedDict, assert_never
 
+from app.services.llm.attribution import is_openrouter_endpoint
 from app.services.llm.base import ChunkCallback, LLMClient, LLMError, ThinkingCallback, ToolDefinition
 from app.services.llm.client_cache import cache_get, cache_put, fingerprint_secret
 from app.services.llm.providers import AnthropicClient, GeminiClient, OpenAICompatibleClient, OpenAIResponsesClient
@@ -13,7 +14,7 @@ from app.services.llm.registry import (
     get_provider_spec,
     normalize_provider,
 )
-from app.services.llm.types import LLMMessage, LLMToolCall, LLMUsage, OpenAIMessage
+from app.services.llm.types import LLMMessage, LLMToolCall, LLMUsage, OpenAIMessage, OpenRouterCache
 
 
 class UnknownProviderError(LLMError):
@@ -45,6 +46,18 @@ class ChatCompletion(TypedDict):
     choices: list[ChatChoice]
     model: str
     usage: LLMUsage
+
+
+def _openrouter_cache(base_url: str | None, model: str) -> OpenRouterCache | None:
+    """How a request with tools asks OpenRouter to cache its prompt."""
+    if not is_openrouter_endpoint(base_url):
+        return None
+    model_id = model.strip().lower()
+    if model_id.startswith(("anthropic/", "~anthropic/")):
+        return "automatic"
+    if model_id.startswith("qwen/"):
+        return "markers"
+    return None
 
 
 def create_llm_client(
@@ -116,6 +129,7 @@ def create_llm_client(
                 timeout=timeout,
                 supports_tool_choice=spec.supports_tool_choice,
                 supports_cache_control=normalized_provider == "qwen",
+                openrouter_cache=_openrouter_cache(final_base_url, model),
                 stream_only=stream_only,
             )
         case _:

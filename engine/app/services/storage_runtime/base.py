@@ -399,7 +399,8 @@ class StorageBackend:
     async def read_snapshot_bounded(self, key: str, max_bytes: int) -> StorageSnapshot:
         """Read bounded bytes, their storage identity and actual SHA-256 together.
 
-        Reject detected local changes. A remote identity must come from the GET
+        Reject detected local changes and a remote body that ends before its stated
+        length with StorageReadChangedError. A remote identity must come from the GET
         supplying the bytes, never a separate probe. Keep existing token semantics
         and worker ownership through cancellation; unsupported backends fail closed.
         """

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import ClassVar, override
+from typing import ClassVar, Final, override
 
 import httpx
 
@@ -42,7 +42,19 @@ from app.services.llm.retry_policy import (
     stream_http_error,
 )
 from app.services.llm.stream_deadline import deadline_lines
-from app.services.llm.types import LLMMessage, LLMResponse, LLMStreamChunk, LLMToolCall, LLMUsage
+from app.services.llm.types import (
+    LLMMessage,
+    LLMResponse,
+    LLMStreamChunk,
+    LLMToolCall,
+    LLMUsage,
+    OpenRouterCache,
+)
+
+# The system prompt has its own marker, so that its dynamic part never gets one.
+_UNMARKED_ROLES: Final = frozenset({"system"})
+_CACHE_READ_KEYS: Final = ("cached_tokens", "cache_read_tokens", "cache_read_input_tokens")
+_CACHE_WRITE_KEYS: Final = ("cache_creation_tokens", "cache_creation_input_tokens")
 
 
 def _usage_from_json(value: object) -> LLMUsage | None:
@@ -53,6 +65,11 @@ def _usage_from_json(value: object) -> LLMUsage | None:
     for key, raw in usage_obj.items():
         if isinstance(raw, int) and not isinstance(raw, bool):
             usage[key] = raw
+    details = json_object_from(usage_obj.get("prompt_tokens_details"))
+    if usage.keys().isdisjoint(_CACHE_READ_KEYS) and (read := json_as_int(details.get("cached_tokens"))):
+        usage["cached_tokens"] = read
+    if usage.keys().isdisjoint(_CACHE_WRITE_KEYS) and (written := json_as_int(details.get("cache_write_tokens"))):
+        usage["cache_creation_tokens"] = written
     return usage or None
 
 
@@ -77,11 +94,13 @@ class OpenAICompatibleClient(LLMClient):
         supports_tool_choice: bool = True,
         supports_cache_control: bool = False,
         stream_only: bool = False,
+        openrouter_cache: OpenRouterCache | None = None,
     ):
         super().__init__(api_key, base_url or self.DEFAULT_BASE_URL, model, timeout)
         self.supports_tool_choice: bool = supports_tool_choice
         self.supports_cache_control: bool = supports_cache_control
         self.stream_only: bool = stream_only
+        self.openrouter_cache: OpenRouterCache | None = openrouter_cache
         self._client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -115,7 +134,8 @@ class OpenAICompatibleClient(LLMClient):
         **kwargs: object,
     ) -> dict[str, object]:
         """Build request payload."""
-        messages_payload = self._messages_to_openai_payload(messages)
+        mark_cache = self.supports_cache_control or (bool(tools) and self.openrouter_cache == "markers")
+        messages_payload = self._messages_to_openai_payload(messages, mark_cache=mark_cache)
         logger.debug(
             f"[LLM-Debug] OpenAICompatibleClient payload messages for model {self.model}: {json.dumps(messages_payload, indent=2, ensure_ascii=False)}"
         )
@@ -139,6 +159,8 @@ class OpenAICompatibleClient(LLMClient):
             if self.supports_tool_choice:
                 payload["tool_choice"] = "auto"
                 payload["parallel_tool_calls"] = True
+            if self.openrouter_cache == "automatic":
+                payload["cache_control"] = {"type": "ephemeral"}
 
         from app.services.llm.reasoning import apply_reasoning_effort
 
@@ -151,13 +173,13 @@ class OpenAICompatibleClient(LLMClient):
 
         return payload
 
-    def _messages_to_openai_payload(self, messages: list[LLMMessage]) -> list[dict[str, object]]:
+    def _messages_to_openai_payload(self, messages: list[LLMMessage], *, mark_cache: bool) -> list[dict[str, object]]:
         """Convert messages, optionally adding DashScope/OpenAI-compatible cache hints."""
-        if not self.supports_cache_control:
+        if not mark_cache:
             return [dict(message.to_openai_format()) for message in messages]
 
         payload: list[dict[str, object]] = []
-        last_user_index = -1
+        system_marked = False
 
         for msg in messages:
             if msg.role == "system":
@@ -165,16 +187,11 @@ class OpenAICompatibleClient(LLMClient):
                 content_blocks: list[JsonObject] = []
 
                 if isinstance(msg.content, str) and msg.content:
-                    content_blocks.append(
-                        {
-                            "type": "text",
-                            "text": msg.content,
-                            "cache_control": {"type": "ephemeral"},
-                        }
-                    )
+                    content_blocks.append({"type": "text", "text": msg.content})
                 elif isinstance(msg.content, list):
-                    content_blocks = [json_object_from(part) for part in msg.content if is_str_dict(part)]
-                    _ = self._mark_last_text_block_cacheable(content_blocks)
+                    content_blocks = [dict(json_object_from(part)) for part in msg.content if is_str_dict(part)]
+                if not system_marked:
+                    system_marked = self._mark_last_text_block_cacheable(content_blocks)
 
                 if msg.dynamic_content not in (None, ""):
                     content_blocks.append(
@@ -192,13 +209,23 @@ class OpenAICompatibleClient(LLMClient):
                 continue
 
             payload.append(dict(msg.to_openai_format()))
-            if msg.role == "user":
-                last_user_index = len(payload) - 1
 
-        if last_user_index >= 0:
-            payload[last_user_index] = self._with_cache_control_on_message(payload[last_user_index])
-
+        # The previous request ended right before the last answer. It keeps a marker, because the provider looks back
+        # only 20 content blocks from each one and a round of parallel results can be longer.
+        previous_end = max((i for i, m in enumerate(payload) if m.get("role") == "assistant"), default=0)
+        self._mark_newest_text(payload, previous_end)
+        self._mark_newest_text(payload, len(payload))
         return payload
+
+    def _mark_newest_text(self, payload: list[dict[str, object]], end: int) -> None:
+        """Mark the last message before ``end`` that has text."""
+        for index in range(end - 1, -1, -1):
+            if payload[index].get("role") in _UNMARKED_ROLES:
+                continue
+            marked = self._with_cache_control_on_message(payload[index])
+            if marked is not payload[index]:
+                payload[index] = marked
+                return
 
     def _with_cache_control_on_message(self, message: dict[str, object]) -> dict[str, object]:
         content = message.get("content")
@@ -213,7 +240,7 @@ class OpenAICompatibleClient(LLMClient):
             ]
             return message
         if is_any_list(content):
-            blocks: list[JsonObject] = [json_object_from(part) for part in content if is_str_dict(part)]
+            blocks: list[JsonObject] = [dict(json_object_from(part)) for part in content if is_str_dict(part)]
             if self._mark_last_text_block_cacheable(blocks):
                 message = dict(message)
                 message["content"] = blocks

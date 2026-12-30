@@ -1,6 +1,7 @@
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import BinaryIO
 from unittest.mock import AsyncMock
 
 import httpx
@@ -12,6 +13,7 @@ from app.api import file_previews, files as files_api
 from app.core import security
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
+from app.services.storage_runtime import local_snapshot
 from app.services.storage_runtime.local import LocalStorageBackend
 
 
@@ -60,6 +62,23 @@ async def preview_context(tmp_path, monkeypatch):
     app.include_router(file_previews.router, prefix="/api")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         yield PreviewContext(client, user, agent_id, tmp_path, storage, token, access, generation)
+
+
+def snapshot_reads(monkeypatch: pytest.MonkeyPatch, storage: LocalStorageBackend) -> list[int]:
+    """The limit of each snapshot read of a local file from now on; every other question or read fails the test."""
+    limits: list[int] = []
+    original = local_snapshot.read_bounded
+
+    def counted_read(stream: BinaryIO, max_bytes: int) -> bytes:
+        limits.append(max_bytes)
+        return original(stream, max_bytes)
+
+    monkeypatch.setattr(local_snapshot, "read_bounded", counted_read)
+    refused = AsyncMock(side_effect=AssertionError("The snapshot is the only storage call"))
+    questions = ("exists", "is_file", "is_dir", "stat", "get_version", "get_version_bounded")
+    for name in (*questions, "read_bytes", "read_bytes_bounded"):
+        monkeypatch.setattr(storage, name, refused)
+    return limits
 
 
 CONTENT_LIMIT = 16

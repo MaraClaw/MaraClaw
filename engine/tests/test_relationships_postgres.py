@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -49,10 +50,11 @@ from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
 from app.records.agent_relationship import AgentRelationshipRecord
+from app.records.org import OrgMemberRecord
 from app.records.user import UserRecord
 from app.schemas.schemas import GatewaySendMessageRequest
 from app.scripts import bootstrap_db
-from app.services import access_relationships, okr_agent_hook
+from app.services import access_relationships, agent_tools, okr_agent_hook
 from app.services.agent_context import _load_relationships_from_db
 
 __all__ = ["access_cache_unavailable", "relationship_database", "statements"]
@@ -826,6 +828,142 @@ async def test_relationship_reads_cost_the_same_statements_for_three_and_thirty_
         assert small == large, f"{name}: {small} statements for 3 rows, {large} for 30"
     assert per_row_human[0] < per_row_human[1]
     assert per_row_agent[0] < per_row_agent[1]
+
+
+async def test_relationship_text_lists_fifty_of_a_thousand_people_for_the_same_statements(
+    relationship_database: RelationshipDatabase, access_cache_unavailable: None, statements: list[str]
+) -> None:
+    data = relationship_database
+
+    async def link_everyone_and_build() -> tuple[str, int]:
+        await agent_relationship_dao.insert_eligible_members(
+            agent_id=data.agent.id, tenant_id=data.tenant_id, relation="collaborator", description=""
+        )
+        statements.clear()
+        text = await _load_relationships_from_db(data.agent.id)
+        return text, len(statements)
+
+    few, few_statements = await link_everyone_and_build()
+    assert few.count("### Contact ") == 5
+    assert "not listed here" not in few
+
+    assert await agent_relationship_dao.delete_for_agent(data.agent.id) == 5
+    async with connection_ctx():
+        for index in range(5, 1000):
+            _ = await add_member(data.tenant_id, f"Contact {index}")
+    many, many_statements = await link_everyone_and_build()
+
+    links = sorted(await agent_relationship_dao.list_for_agent_with_members(data.agent.id), key=lambda link: link.id)
+    assert len(links) == 1000
+    assert re.findall(r"^### (.+) - ", many, re.MULTILINE) == [link.member.name for link in links[:50] if link.member]
+    assert "More people not listed here: 950." in many
+    assert many_statements == few_statements
+    assert await _load_relationships_from_db(data.agent.id) == many
+
+
+async def test_linked_agents_are_read_oldest_first_then_by_id(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+    first_day = datetime(2026, 1, 1, tzinfo=UTC)
+    # Name, days after the first and relationship id, in an insertion order that is neither.
+    links = [("Newest", 3, 1), ("Tied, higher id", 0, 9), ("Tied, lower id", 0, 2), ("Middle", 1, 5)]
+    for name, days, key in links:
+        target = await add_agent(data.tenant_id, data.actor.id, name)
+        _ = await agent_agent_relationship_dao.create(
+            obj_in={
+                "id": UUID(int=key),
+                "agent_id": data.agent.id,
+                "target_agent_id": target.id,
+                "created_at": first_day + timedelta(days=days),
+            }
+        )
+
+    rels = await agent_agent_relationship_dao.list_for_agent_with_targets(data.agent.id)
+
+    assert [rel.target_agent.name for rel in rels if rel.target_agent] == [
+        "Tied, lower id",
+        "Tied, higher id",
+        "Middle",
+        "Newest",
+    ]
+
+
+async def find_colleagues(data: RelationshipDatabase, name: str) -> dict[str, Any]:
+    """What the agent gets back for a search; nothing found is an answer without entries."""
+    answer = await agent_tools.execute_tool("find_colleagues", {"name": name}, data.agent.id, data.actor.id)
+    return json.loads(answer) if answer.startswith("{") else {"people": [], "digital_employees": []}
+
+
+async def test_people_are_found_by_a_literal_piece_of_their_name(
+    relationship_database: RelationshipDatabase, access_cache_unavailable: None
+) -> None:
+    data = relationship_database
+    other_agent = await add_agent(data.tenant_id, data.actor.id, "Other agent")
+
+    async def link(agent: AgentRecord, member: OrgMemberRecord, **fields: object) -> None:
+        _ = await agent_relationship_dao.create(obj_in={"agent_id": agent.id, "member_id": member.id, **fields})
+
+    for name in ("Binh Tran", "100% Real", "snake_case", *(f"Li Wei {index}" for index in range(23))):
+        await link(data.agent, await add_member(data.tenant_id, name))
+    # The highest relationship id: only the rule for a full name can bring this person to the front.
+    await link(data.agent, await add_member(data.tenant_id, "Li"), id=UUID(int=2**128 - 1))
+    transliterated = {"name_translit_full": "zhangsan", "name_translit_initial": "zs"}
+    zhang = await org_member_dao.create(
+        obj_in={"name": "\u5f20\u4e09", "tenant_id": data.tenant_id, "status": "active", **transliterated}
+    )
+    await link(data.agent, zhang)
+    await link(other_agent, zhang)
+    await link(data.agent, await add_member(data.tenant_id, "Binh Inactive", status="inactive"))
+    await link(data.agent, await add_member(await add_tenant("Elsewhere"), "Binh Elsewhere"))
+    await link(other_agent, await add_member(data.tenant_id, "Binh Unlinked"))
+
+    async def people(name: str) -> list[str]:
+        found = await find_colleagues(data, name)
+        assert found["digital_employees"] == []
+        return [person["name"] for person in found["people"]]
+
+    assert await people("nh tR") == ["Binh Tran"]
+    assert await people("%") == ["100% Real"]
+    assert await people("_") == ["snake_case"]
+    assert await people("ZhangS") == await people("ZS") == ["\u5f20\u4e09"]
+    # The inactive contact, the one of another company and the one of another agent are neither shown nor counted.
+    assert await find_colleagues(data, "binh") == {
+        "people": [{"name": "Binh Tran", "title": "", "source": "", "description": ""}],
+        "more_people": 0,
+        "digital_employees": [],
+        "more_digital_employees": 0,
+    }
+    crowd = await find_colleagues(data, "li")
+    assert crowd["people"][0]["name"] == "Li"
+    assert (len(crowd["people"]), crowd["more_people"]) == (20, 4)
+
+
+async def test_digital_employees_are_found_by_a_literal_piece_of_their_name(
+    relationship_database: RelationshipDatabase, access_cache_unavailable: None
+) -> None:
+    data = relationship_database
+
+    async def link(target: AgentRecord, **fields: object) -> None:
+        _ = await agent_agent_relationship_dao.create(
+            obj_in={"agent_id": data.agent.id, "target_agent_id": target.id, **fields}
+        )
+
+    for index in range(22):
+        await link(await add_agent(data.tenant_id, data.actor.id, f"Report Writer {index}"))
+    late = datetime.now(UTC) + timedelta(days=1)
+    await link(await add_agent(data.tenant_id, data.actor.id, "Report Writer"), created_at=late)
+    await link(await add_agent(data.tenant_id, data.actor.id, "Report Stopped", fields={"status": "stopped"}))
+    await link(await add_agent(await add_tenant("Elsewhere"), data.actor.id, "Report Elsewhere"))
+
+    found = await find_colleagues(data, "report writer")
+    assert found["people"] == []
+    assert found["digital_employees"][0]["name"] == "Report Writer"
+    assert (len(found["digital_employees"]), found["more_digital_employees"]) == (20, 3)
+    assert (await find_colleagues(data, "REPORT"))["more_digital_employees"] == 3
+    assert (await find_colleagues(data, "r 21"))["digital_employees"] == [
+        {"name": "Report Writer 21", "role": "", "description": ""}
+    ]
+    for wildcard in ("%", "_"):
+        assert (await find_colleagues(data, wildcard))["digital_employees"] == []
 
 
 async def test_member_candidates_cost_the_same_statements_for_three_and_thirty_people(

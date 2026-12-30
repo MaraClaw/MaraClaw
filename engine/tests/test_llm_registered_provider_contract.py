@@ -71,6 +71,33 @@ def test_registered_provider_preserves_protocol_and_endpoint(provider: str, endp
         assert client.supports_cache_control is (provider == "qwen")
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "endpoint", "expected"),
+    [
+        ("openrouter", "anthropic/claude-test", None, "automatic"),
+        ("openrouter", " ~Anthropic/claude-test ", None, "automatic"),
+        ("openrouter", "qwen/qwen-test", None, "markers"),
+        ("custom", "anthropic/claude-test", "https://eu.openrouter.ai/api/v1", "automatic"),
+        ("custom", "qwen/qwen-test", "https://openrouter.ai/api/v1/chat/completions", "markers"),
+        ("openrouter", "openrouter/auto", None, None),
+        ("openrouter", "openai/gpt-test", None, None),
+        ("openrouter", "anthropic/claude-test", "https://proxy.example.invalid/v1", None),
+        ("custom", "anthropic/claude-test", "https://notopenrouter.ai/v1", None),
+        ("custom", "qwen/qwen-test", "https://notopenrouter.ai/v1", None),
+        ("qwen", "qwen-test", None, None),
+    ],
+)
+def test_openrouter_cache_follows_host_and_model(
+    provider: str, model: str, endpoint: str | None, expected: str | None
+) -> None:
+    # Given a registered row, with or without its own endpoint.
+    # When the factory constructs its client.
+    client = factory.create_llm_client(provider, "test-key", model, endpoint)
+    # Then the endpoint's host and the model decide how it asks for caching, never the provider name.
+    assert isinstance(client, OpenAICompatibleClient)
+    assert client.openrouter_cache == expected
+
+
 @pytest.mark.parametrize("provider", tuple(PROVIDER_REGISTRY))
 def test_registered_provider_reuses_identical_wrapper(provider: str) -> None:
     # Given a previously constructed registered wrapper.

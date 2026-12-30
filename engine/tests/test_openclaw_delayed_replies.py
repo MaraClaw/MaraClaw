@@ -39,6 +39,8 @@ def append(
     event_id: str | None = None,
     run_terminal: bool = False,
     mirror: dict[str, str] | None = None,
+    display: object = None,
+    content: list[dict[str, object]] | None = None,
 ) -> None:
     event = {
         "type": "message",
@@ -47,9 +49,10 @@ def append(
         "message": {
             "role": "assistant",
             "stopReason": "stop",
-            "content": [{"type": "text", "text": text}],
+            "content": content or [{"type": "text", "text": text}],
             "__openclaw": {"runId": run, **({"runTerminal": True} if run_terminal else {})},
             **({"openclawDeliveryMirror": mirror} if mirror is not None else {}),
+            **({"display": display} if display is not None else {}),
         },
     }
     db.execute(
@@ -154,6 +157,89 @@ def test_a_model_fallback_notice_is_not_a_reply_of_its_run(tmp_path: Path) -> No
     assert reply.text == "The answer"
     assert answer.event == reply
     assert (skipped.seq, skipped.event) == (2, None)
+
+
+PRIVATE_WAKE = "announce:v1:agent:main:subagent:03ccf9f6-06de-4b99-b1a3-e09b65274c76:6f0f4f0e"
+SETTLE_WAKE = "announce:requester-settle:main:49045763-1b96-40c2-a7e5-11173bf7eb5d"
+
+
+@pytest.mark.parametrize(
+    ("run", "text", "display", "posted"),
+    [
+        pytest.param(PRIVATE_WAKE, "NO_REPLY", None, False, id="silent"),
+        pytest.param(PRIVATE_WAKE, "\n no_reply \n", None, False, id="silent-in-any-case"),
+        pytest.param(ANOTHER, "NO_REPLY", False, False, id="silent-automation"),
+        pytest.param(PRIVATE_WAKE, "Reviewed the helper's result", False, False, id="private-note"),
+        pytest.param(PRIVATE_WAKE, "The report is ready", None, True, id="answer-after-a-helper"),
+        pytest.param(SETTLE_WAKE, "The report is ready", None, True, id="answer-after-a-yield"),
+        pytest.param(ANOTHER, "Today's report", False, True, id="automation-result"),
+        pytest.param(ANOTHER, "A reply of NO_REPLY stays silent", None, True, id="text-about-the-token"),
+        pytest.param(ANOTHER, "The report is ready", "yes", True, id="unknown-display"),
+    ],
+)
+def test_a_page_leaves_out_what_openclaw_shows_to_nobody(
+    tmp_path: Path, run: str, text: str, display: object, posted: bool
+) -> None:
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=run, text=text, display=display)
+
+        with open_transcript(tmp_path) as source:
+            ((row,),) = source.read([TranscriptQuery("key", {})])
+
+    # The row is there either way, so the cursor moves past it.
+    assert row.seq == 1
+    assert (row.event.text if row.event is not None else None) == (text if posted else None)
+
+
+def signed(text: str, signature: object) -> dict[str, object]:
+    return {"type": "text", "text": text, "textSignature": signature}
+
+
+COMMENTARY = signed("Running it now.", '{"v":1,"id":"msg_1","phase":"commentary"}')
+
+
+@pytest.mark.parametrize(
+    ("answer", "posted"),
+    [
+        pytest.param(signed("NO_REPLY", '{"v":1,"id":"msg_2","phase":"final_answer"}'), None, id="silent-answer"),
+        pytest.param(
+            signed("It is ready", '{"v":1,"id":"msg_2","phase":"final_answer"}'),
+            "Running it now.\nIt is ready",
+            id="answer",
+        ),
+        pytest.param(signed("NO_REPLY", "msg_2"), "Running it now.\nNO_REPLY", id="no-answer-is-named"),
+        pytest.param(signed("NO_REPLY", {"phase": "final_answer"}), "Running it now.\nNO_REPLY", id="odd-signature"),
+    ],
+)
+def test_a_comment_does_not_give_a_silent_answer_a_voice(
+    tmp_path: Path, answer: dict[str, object], posted: str | None
+) -> None:
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=ANOTHER, content=[COMMENTARY, answer])
+
+        with open_transcript(tmp_path) as source:
+            ((row,),) = source.read([TranscriptQuery("key", {})])
+
+    assert (row.event.text if row.event is not None else None) == posted
+
+
+def test_terminal_lookup_knows_the_final_reply_of_a_silent_turn(tmp_path: Path) -> None:
+    # Given two interim replies of a turn before its marked, silent end.
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=NATIVE, text="Looking")
+        append(db, "s", 2, run=NATIVE, text="Still looking")
+        append(db, "s", 3, run=NATIVE, text="NO_REPLY", run_terminal=True)
+
+        # When the engine looks for the reply that names the turn's files.
+        with open_transcript(tmp_path) as source:
+            reply = source.terminal("key", NATIVE)
+
+    # Then it is the marked one, not an ambiguity between the two others.
+    assert reply is not None
+    assert reply.text == "NO_REPLY"
 
 
 def test_delayed_reply_reader_sees_live_wal_and_pages_all_physical_sessions(tmp_path: Path) -> None:

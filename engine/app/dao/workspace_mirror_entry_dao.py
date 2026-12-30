@@ -40,6 +40,15 @@ class WorkspaceMirrorEntryDAO(BaseDAO[WorkspaceMirrorEntryRecord]):
             records = [self._from_row(row) for row in rows]
             return {record.path: record for record in records}
 
+    async def get_for_path(self, agent_id: UUID, path: str) -> WorkspaceMirrorEntryRecord | None:
+        """The manifest row of one path, of any generation, or None."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM {self.table} WHERE agent_id = %(agent_id)s AND path = %(path)s",
+                {"agent_id": agent_id, "path": path},
+            )
+            return self._from_row(row) if row is not None else None
+
     async def get_paths(self, agent_id: UUID, paths: Sequence[str]) -> dict[str, WorkspaceMirrorEntryRecord]:
         """The manifest rows of ``paths`` for one agent, keyed by path."""
         if not paths:

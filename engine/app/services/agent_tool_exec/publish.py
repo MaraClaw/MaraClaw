@@ -12,7 +12,7 @@ from app.dao.published_page_dao import published_page_dao
 from app.records.published_page import PublishedPageRecord
 from app.services.agent_tool_exec.registry import ToolArguments
 from app.services.platform_service import PublicBaseUrlNotConfiguredError, platform_service
-from app.services.storage_runtime import get_storage_backend, normalize_storage_key
+from app.services.storage_runtime import StorageReadLimitExceededError, get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.text_head import read_text_head
 
 TITLE_HEAD_BYTES: Final = 64 * 1024
@@ -53,8 +53,12 @@ async def publish_workspace_page(agent_id: uuid.UUID, user_id: uuid.UUID, path: 
         return f"File not found: {path}"
 
     max_bytes = get_settings().PUBLISHED_PAGE_MAX_BYTES
-    if (await storage.stat(storage_key)).size > max_bytes:
+    try:
+        version = await storage.get_version_bounded(storage_key, max_bytes)
+    except StorageReadLimitExceededError:
         return f"{PAGE_TOO_LARGE_PREFIX}: {path} (limit {max_bytes} bytes)"
+    if not version.exists or version.is_dir:
+        return f"File not found: {path}"
 
     try:
         head = await read_text_head(storage, storage_key, TITLE_HEAD_BYTES)

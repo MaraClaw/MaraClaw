@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from itertools import pairwise
@@ -45,6 +46,7 @@ EXPECTED_DISPATCH_NAMES: Final = (
     "send_channel_message",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "send_channel_file",
     "read_webpage",
     "search_x",
@@ -134,6 +136,7 @@ EXPECTED_CATALOG_NAMES: Final = (
     "send_platform_message",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "read_webpage",
     "search_x",
     "read_document",
@@ -201,6 +204,7 @@ MIGRATED_DISPATCH_NAMES: Final = (
     "list_triggers",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "read_webpage",
     "search_x",
     "send_feishu_message",
@@ -358,7 +362,7 @@ def test_execute_tool_dispatch_names_match_pinned_ast_contract():
 
     assert actual_names == EXPECTED_DISPATCH_NAMES
     assert "finish" not in actual_names
-    assert len(actual_names) == 91
+    assert len(actual_names) == 92
 
 
 async def test_execute_tool_autonomy_denial_preserves_l2_message(monkeypatch):
@@ -701,6 +705,71 @@ async def test_execute_tool_persists_messaging_error_to_current_session(monkeypa
     assert saved_message["conversation_id"] == "session-message"
     assert "send_channel_message" in saved_message["content"]
     assert "❌ channel rejected" in saved_message["content"]
+
+
+async def test_a_person_beyond_the_prompt_list_is_found_and_written_to(monkeypatch):
+    from app.core import permissions
+    from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
+    from app.dao.agent_relationship_dao import agent_relationship_dao
+    from app.records.agent_relationship import AgentRelationshipRecord
+    from app.records.org import OrgMemberRecord
+    from app.services.agent_context import RELATIONSHIPS_SHOWN, _load_relationships_from_db
+    from app.services.agent_tool_exec import channel_messaging
+
+    # Given an agent linked to more people than its prompt lists, the wanted one last.
+    agent_id, user_id = uuid.uuid4(), uuid.uuid4()
+    wanted = OrgMemberRecord(uuid.uuid4(), "Mai Pham", status="active")
+    members = [
+        *(OrgMemberRecord(uuid.uuid4(), f"Person {index}", status="active") for index in range(RELATIONSHIPS_SHOWN)),
+        wanted,
+    ]
+    people = [
+        AgentRelationshipRecord(
+            uuid.uuid4(), agent_id, member.id, member=member, provider_name="Slack", provider_type="slack"
+        )
+        for member in members
+    ]
+    sent = []
+    active = {"access_allowed": True, "access_status": "active", "access_status_reason": None}
+
+    async def tenant_lookup(_agent_id: uuid.UUID) -> str:
+        return "tenant-colleagues"
+
+    async def list_people(_agent_id, *, name_part=None, member_name=None):
+        return [
+            rel
+            for rel, member in zip(people, members, strict=True)
+            if (name_part is None or name_part.lower() in member.name.lower())
+            and (member_name is None or member.name == member_name)
+        ]
+
+    async def all_active(batch):
+        return [active for _ in batch]
+
+    async def fake_sender(sender_agent_id, member_name, message, member) -> str:
+        sent.append((sender_agent_id, member_name, message, member))
+        return "\u2705 sent"
+
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", tenant_lookup)
+    monkeypatch.setattr(activity_logger, "log_activity", _noop_log_activity)
+    monkeypatch.setattr(agent_relationship_dao, "list_for_agent_with_members_and_providers", list_people)
+    monkeypatch.setattr(agent_agent_relationship_dao, "list_for_agent_with_targets", AsyncMock(return_value=[]))
+    monkeypatch.setattr(permissions, "evaluate_human_relationship_statuses", all_active)
+    monkeypatch.setattr(permissions, "evaluate_agent_relationship_statuses", all_active)
+    monkeypatch.setattr(channel_messaging, "evaluate_human_relationship_status", AsyncMock(return_value=active))
+    monkeypatch.setattr(channel_messaging, "_outbound_senders", lambda: {"slack": fake_sender})
+    assert wanted.name not in await _load_relationships_from_db(agent_id)
+
+    # When the agent looks the person up and writes to the name it got back.
+    answer = await agent_tools.execute_tool("find_colleagues", {"name": "mai"}, agent_id, user_id)
+    (person,) = json.loads(answer)["people"]
+    result = await agent_tools.execute_tool(
+        "send_channel_message", {"member_name": person["name"], "message": "Goals?"}, agent_id, user_id
+    )
+
+    # Then exactly that person gets the message.
+    assert result == "\u2705 sent"
+    assert sent == [(agent_id, wanted.name, "Goals?", wanted)]
 
 
 async def test_execute_tool_direct_bypasses_autonomy_and_preserves_unsupported_message(

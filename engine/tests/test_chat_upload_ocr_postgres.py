@@ -1,4 +1,5 @@
 import asyncio
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -263,11 +264,14 @@ async def test_repeat_uploads_at_capacity_keep_every_original_and_queue_nothing_
     assert all(".md" not in notice and str(OWNER_OUTSTANDING_LIMIT) in notice for notice in notices[1:])
     assert await outstanding(broadcast_db) == OWNER_OUTSTANDING_LIMIT
     # And every original was kept.
-    assert sorted(f.name for f in chat.directory.iterdir()) == ["scan.pdf", "scan_1.pdf", "scan_2.pdf"]
+    kept = {f.name for f in chat.directory.iterdir()}
+    assert len(kept) == 3
+    [third] = kept - {"scan.pdf", "scan_1.pdf"}
+    assert re.fullmatch(r"scan_[0-9a-f]{8}\.pdf", third)
     # And once a slot frees up, the next upload is queued again.
     await free_a_slot(broadcast_db)
     later = (await chat.send("scan.pdf", fresh=True)).json()["extracted_text"]
-    assert "workspace/uploads/scan_3.md" in later
+    assert re.search(r"workspace/uploads/scan_[0-9a-f]{8}\.md", later)
     assert await outstanding(broadcast_db) == OWNER_OUTSTANDING_LIMIT
 
 
@@ -346,3 +350,68 @@ async def test_unversioned_managed_replacement_with_matching_etag_cannot_replay(
         assert (await client.post("/api/chat/upload", data=data, files=files)).status_code == 409
     assert await world.usage(agent_id) == 4
     assert world.s3.state.count("PUT", world.key(agent_id)) == 2
+
+
+@pytest.mark.parametrize("taken", [5, 150])
+async def test_a_repeated_name_costs_three_checks_and_one_create_however_many_files_share_it(
+    chat: Chat, broadcast_db: PersistenceDB, monkeypatch: pytest.MonkeyPatch, taken: int
+) -> None:
+    # Given attachments that all came in as note.txt and were numbered.
+    chat.directory.mkdir(parents=True)
+    earlier = {name: name.encode() for name in ("note.txt", *(f"note_{number}.txt" for number in range(1, taken)))}
+    for name, content in earlier.items():
+        _ = (chat.directory / name).write_bytes(content)
+    exists = AsyncMock(wraps=chat.storage.exists)
+    write = chat.storage.write_source_if_match
+    created: list[str] = []
+
+    async def create(
+        key: str, source: UploadSource, *, condition: WriteCondition, content_type: str | None
+    ) -> ConditionalWriteResult:
+        # The name is already durable, so a repeated request would look for this file and no other.
+        name = Path(key).name
+        reserved = await broadcast_db.admin.fetchval("SELECT candidate FROM chat_uploads WHERE version_token IS NULL")
+        assert reserved == name
+        created.append(name)
+        return await write(key, source, condition=condition, content_type=content_type)
+
+    monkeypatch.setattr(chat.storage, "exists", exists)
+    monkeypatch.setattr(chat.storage, "write_source_if_match", create)
+    # When one more is uploaded under that name.
+    first = await chat.send(fresh=True)
+    # Then it is stored under a random ending after three checks and one create.
+    assert first.status_code == 200
+    assert (exists.await_count, created) == (3, [first.json()["filename"]])
+    assert re.fullmatch(r"note_[0-9a-f]{8}\.txt", created[0])
+    # And a request that is sent twice returns the file stored the first time.
+    second = await chat.send(data=b"other")
+    assert second.status_code == 200
+    assert (await chat.send(data=b"other")).json() == second.json()
+    assert created[1:] == [second.json()["filename"]]
+    stored = {f.name: f.read_bytes() for f in chat.directory.iterdir()}
+    assert stored == earlier | {created[0]: b"hello", created[1]: b"other"}
+
+
+@pytest.mark.parametrize(
+    ("conflict", "status", "tries", "candidate"), [(True, 409, 8, None), (False, 503, 1, "note.txt")]
+)
+async def test_only_a_conflict_leads_to_another_name_and_eight_are_the_limit(
+    chat: Chat,
+    broadcast_db: PersistenceDB,
+    monkeypatch: pytest.MonkeyPatch,
+    conflict: bool,
+    status: int,
+    tries: int,
+    candidate: str | None,
+) -> None:
+    # Given a storage that refuses every create.
+    create = AsyncMock(return_value=ConditionalWriteResult(ok=False, conflict=conflict))
+    monkeypatch.setattr(chat.storage, "write_source_if_match", create)
+    # When a file is uploaded.
+    response = await chat.send()
+    # Then a conflict tries eight names and does not blame the file's own, and anything else ends the upload at once.
+    assert response.status_code == status
+    assert "rename" not in response.json()["detail"]
+    assert create.await_count == len({call.args[0] for call in create.await_args_list}) == tries
+    # And only a create that may have stored the file keeps its name reserved.
+    assert await broadcast_db.admin.fetchval("SELECT candidate FROM chat_uploads") == candidate

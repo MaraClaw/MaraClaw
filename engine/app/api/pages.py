@@ -3,7 +3,8 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import anyio
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -24,7 +25,10 @@ from app.schemas.content_response_catalog import (
 )
 from app.services.file_storage_paths import require_member_visible_path
 from app.services.storage import get_storage_backend, normalize_storage_key
-from app.services.storage_runtime import StorageReadLimitExceededError
+from app.services.storage_runtime import LocalStorageBackend, StorageBackend, StorageReadLimitExceededError
+from app.services.storage_runtime.base import StorageReadChangedError
+from app.services.storage_runtime.bounded import read_bounded
+from app.services.storage_runtime.file_stream import etag_matches, file_etag
 
 # Public router - no /api prefix, no auth
 public_router = APIRouter(tags=["pages"])
@@ -37,8 +41,34 @@ publish_router = APIRouter(prefix="/pages", tags=["pages"])
 # ── Public render (NO auth) ────────────────────────────
 
 
+async def _page_source(storage: StorageBackend, key: str, if_none_match: str) -> tuple[str, bytes | None]:
+    """The page's weak tag and its bytes, or None for the bytes while the browser already holds this version."""
+    limit = get_settings().PUBLISHED_PAGE_MAX_BYTES
+    if isinstance(storage, LocalStorageBackend):
+        # A local version hashes the whole file, so the tag comes from the open file's time and size.
+        if (opened := await storage.open_local_file(key)) is None:
+            raise FileNotFoundError(key)
+        stream, info = opened
+        with stream:
+            if info.st_size > limit:
+                raise StorageReadLimitExceededError(limit, info.st_size)
+            etag = f"W/{file_etag(info)}"
+            if etag_matches(if_none_match, etag):
+                return etag, None
+            return etag, await anyio.to_thread.run_sync(read_bounded, stream, limit)
+    if if_none_match:
+        version = await storage.get_version_bounded(key, limit)
+        if not version.exists or version.is_dir:
+            raise FileNotFoundError(key)
+        etag = f'W/"{version.token}"'
+        if etag_matches(if_none_match, etag):
+            return etag, None
+    snapshot = await storage.read_snapshot_bounded(key, limit)
+    return f'W/"{snapshot.version.token}"', snapshot.data
+
+
 @public_router.get("/p/{short_id}")
-async def render_page(short_id: str) -> HTMLResponse:
+async def render_page(short_id: str, request: Request) -> Response:
     """Serve a published HTML page. No authentication required."""
     page = await published_page_dao.get_by_short_id(short_id)
     if not page:
@@ -46,25 +76,28 @@ async def render_page(short_id: str) -> HTMLResponse:
 
     storage = get_storage_backend()
     storage_key = normalize_storage_key(f"{page.agent_id}/{page.source_path}")
-    if not await storage.is_file(storage_key):
-        raise HTTPException(status_code=404, detail="Source file no longer exists")
-
     try:
-        raw = await storage.read_bytes_bounded(storage_key, get_settings().PUBLISHED_PAGE_MAX_BYTES)
+        etag, raw = await _page_source(storage, storage_key, request.headers.get("if-none-match", ""))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Source file no longer exists") from exc
     except StorageReadLimitExceededError as exc:
         raise HTTPException(status_code=413, detail="Page is too large to display") from exc
-    html_content = raw.decode("utf-8", errors="replace")
+    except StorageReadChangedError as exc:
+        raise HTTPException(status_code=409, detail="Page changed while it was being read") from exc
 
     await published_page_dao.increment_view_count(page.id)
 
-    return HTMLResponse(
-        content=html_content,
-        headers={
-            # CSP sandbox: isolates origin, prevents access to parent localStorage/cookies
-            "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-modals",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    headers = {
+        "ETag": etag,
+        # The browser asks each time, so an edited or unpublished page shows on the next view
+        "Cache-Control": "no-cache",
+        # CSP sandbox: isolates origin, prevents access to parent localStorage/cookies
+        "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-modals",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if raw is None:
+        return Response(status_code=304, headers=headers)
+    return HTMLResponse(content=raw.decode("utf-8", errors="replace"), headers=headers)
 
 
 # ── Authenticated endpoints ────────────────────────────

@@ -1,17 +1,28 @@
 """A storage stand-in that serves only bounded reads, for code that must never load a whole file.
 
 `RecordingStorage` keeps files as bytes and answers `read_bytes_bounded` like the real backends: with `offset` it returns
-a range, without it a file over `max_bytes` raises `StorageReadLimitExceededError`. A whole-file `read_bytes` (and so
-`read_text`) is recorded in `whole_reads` and fails, so a test sees the read whether or not the code under test swallows
-the error. `record_existence_questions` lists the existence calls any storage backend is asked.
+a range, without it a file over `max_bytes` raises `StorageReadLimitExceededError`. A snapshot read is recorded in
+`reads` as the bounded read it makes; `get_version_bounded` refuses by size and records nothing. A whole-file
+`read_bytes` (and so `read_text`) is recorded in `whole_reads` and fails, so a test sees the read whether or not the
+code under test swallows the error. `record_existence_questions` lists the existence calls any storage backend is asked,
+and `record_local_reads` the reads local storage makes.
 """
 
 from collections.abc import Awaitable, Callable
+from io import FileIO
 from typing import override
 
 import pytest
 
-from app.services.storage_runtime.base import StorageBackend, StorageEntry, StorageReadLimitExceededError
+from app.services.storage_runtime import local_contained
+from app.services.storage_runtime.base import (
+    StorageBackend,
+    StorageEntry,
+    StorageReadLimitExceededError,
+    StorageSnapshot,
+    StorageVersion,
+    content_hash_bytes,
+)
 
 
 def record_existence_questions(monkeypatch: pytest.MonkeyPatch, storage: StorageBackend) -> list[tuple[str, str]]:
@@ -28,6 +39,29 @@ def record_existence_questions(monkeypatch: pytest.MonkeyPatch, storage: Storage
     for name in ("exists", "is_file", "is_dir"):
         monkeypatch.setattr(storage, name, recording(name, getattr(storage, name)))
     return asked
+
+
+def record_local_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The size of each read `local_contained` makes from a file, in order."""
+    sizes: list[int] = []
+
+    class RecordedFile(FileIO):
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            chunk = super().read(size)
+            assert isinstance(chunk, bytes)
+            sizes.append(len(chunk))
+            return chunk
+
+        @override
+        def readall(self) -> bytes:
+            data = super().readall()
+            assert isinstance(data, bytes)
+            sizes.append(len(data))
+            return data
+
+    monkeypatch.setattr(local_contained, "FileIO", RecordedFile)
+    return sizes
 
 
 class RecordingStorage(StorageBackend):
@@ -82,3 +116,22 @@ class RecordingStorage(StorageBackend):
         if len(data) > max_bytes:
             raise StorageReadLimitExceededError(max_bytes, max_bytes + 1)
         return data
+
+    @override
+    async def read_snapshot_bounded(self, key: str, max_bytes: int) -> StorageSnapshot:
+        data = await self.read_bytes_bounded(key, max_bytes)
+        version = _stored_version(key, data)
+        return StorageSnapshot(data, version, version.etag)
+
+    @override
+    async def get_version_bounded(self, key: str, max_bytes: int) -> StorageVersion:
+        if key not in self.files:
+            return StorageVersion(key=key, exists=False, is_dir=False)
+        data = self.files[key]
+        if len(data) > max_bytes:
+            raise StorageReadLimitExceededError(max_bytes, len(data))
+        return _stored_version(key, data)
+
+
+def _stored_version(key: str, data: bytes) -> StorageVersion:
+    return StorageVersion(key=key, exists=True, is_dir=False, size=len(data), etag=content_hash_bytes(data))

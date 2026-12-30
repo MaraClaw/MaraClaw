@@ -1,27 +1,35 @@
 import os
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
 
 from app.api import file_previews, files as files_api
-from app.services.storage_runtime import local
+from app.services.storage_runtime import local_snapshot
 from app.services.storage_runtime.base import StorageReadLimitExceededError
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
-from file_preview_fixtures import CONTENT_LIMIT, content_context, preview_context
+from file_preview_fixtures import CONTENT_LIMIT, content_context, preview_context, snapshot_reads
 
 __all__ = ["content_context", "preview_context"]
+
+
+def change_during_read(monkeypatch, change):
+    """Run `change` when the bytes of a local snapshot are read, before it checks that the file stayed the same."""
+    original = local_snapshot.read_bounded
+
+    def raced_read(stream, maximum):
+        data = original(stream, maximum)
+        change()
+        return data
+
+    monkeypatch.setattr(local_snapshot, "read_bounded", raced_read)
 
 
 async def test_bytes_conflict_when_requested_version_is_stale(preview_context, monkeypatch):
     # Given
     ctx = preview_context
-    reader = AsyncMock(side_effect=AssertionError("Stale requests must not read payload bytes"))
-    original = ctx.storage.get_version_bounded
-    version = await original(f"{ctx.agent_id}/workspace/report.pdf", file_previews.MAX_PREVIEW_BYTES)
-    monkeypatch.setattr(ctx.storage, "get_version_bounded", AsyncMock(return_value=version))
-    monkeypatch.setattr(ctx.storage, "read_bytes_bounded", reader)
+    limits = snapshot_reads(monkeypatch, ctx.storage)
     # When
     response = await ctx.client.get(
         f"{ctx.url}/preview-bytes",
@@ -30,7 +38,8 @@ async def test_bytes_conflict_when_requested_version_is_stale(preview_context, m
     )
     # Then
     assert response.status_code == 409
-    reader.assert_not_awaited()
+    assert response.json() == {"detail": "File version changed"}
+    assert limits == [file_previews.MAX_PREVIEW_BYTES]
 
 
 @pytest.mark.parametrize("mutation", ["replace", "delete", "directory"])
@@ -40,27 +49,20 @@ async def test_bytes_conflict_when_file_changes_during_read(preview_context, mon
     key = f"{ctx.agent_id}/workspace/report.pdf"
     path = ctx.root / key
     version = await ctx.storage.get_version(key)
-    original = ctx.storage.read_bytes_bounded
-    reads = 0
 
-    async def raced_read(key, maximum):
-        nonlocal reads
-        data = await original(key, maximum)
-        reads += 1
-        if reads == 1:
-            match mutation:
-                case "replace":
-                    path.write_bytes(b"%PDF-mutated")
-                case "delete":
-                    path.unlink()
-                case "directory":
-                    path.unlink()
-                    path.mkdir()
-                case _:
-                    raise AssertionError(mutation)
-        return data
+    def change():
+        match mutation:
+            case "replace":
+                path.write_bytes(b"%PDF-mutated and longer")
+            case "delete":
+                path.unlink()
+            case "directory":
+                path.unlink()
+                path.mkdir()
+            case _:
+                raise AssertionError(mutation)
 
-    monkeypatch.setattr(ctx.storage, "read_bytes_bounded", raced_read)
+    change_during_read(monkeypatch, change)
     # When
     response = await ctx.client.get(
         f"{ctx.url}/preview-bytes",
@@ -69,7 +71,70 @@ async def test_bytes_conflict_when_file_changes_during_read(preview_context, mon
     )
     # Then
     assert response.status_code == 409
+    assert response.json() == {"detail": "File version changed"}
     assert response.headers["cache-control"] == "no-store"
+
+
+async def test_content_conflicts_when_file_is_replaced_during_read(content_context, monkeypatch):
+    # Given
+    ctx = content_context
+    key = f"{ctx.agent_id}/workspace/log.txt"
+    await ctx.storage.write_bytes(key, b"before")
+    change_during_read(monkeypatch, lambda: (ctx.root / key).write_bytes(b"after it"))
+    # When
+    with pytest.raises(HTTPException) as exc:
+        await files_api.read_file(agent_id=ctx.agent_id, path="workspace/log.txt", current_user=ctx.user)
+    # Then
+    assert (exc.value.status_code, exc.value.detail) == (409, "File changed while it was being read")
+
+
+async def test_bytes_are_the_requested_version_when_a_write_lands_after_the_read(preview_context, monkeypatch):
+    # Given
+    ctx = preview_context
+    key = f"{ctx.agent_id}/workspace/report.pdf"
+    version = await ctx.storage.get_version(key)
+    original = ctx.storage.read_snapshot_bounded
+
+    async def read_then_replace(key, maximum):
+        snapshot = await original(key, maximum)
+        await ctx.storage.write_bytes(key, b"%PDF-mutated")
+        return snapshot
+
+    monkeypatch.setattr(ctx.storage, "read_snapshot_bounded", read_then_replace)
+    # When
+    response = await ctx.client.get(
+        f"{ctx.url}/preview-bytes",
+        params={"path": "workspace/report.pdf", "version_token": version.token},
+        headers=ctx.headers,
+    )
+    # Then
+    assert (response.status_code, response.content) == (200, b"%PDF-preview")
+    assert await ctx.storage.read_bytes(key) == b"%PDF-mutated"
+
+
+async def test_the_content_token_belongs_to_the_returned_text_when_a_write_lands_right_after(
+    content_context, monkeypatch
+):
+    # Given an agent that replaces the file as soon as storage has named its version
+    ctx = content_context
+    key = f"{ctx.agent_id}/workspace/log.txt"
+    await ctx.storage.write_bytes(key, b"before")
+    token = (await ctx.storage.get_version(key)).token
+
+    def replacing_after(read):
+        async def read_then_replace(key, maximum):
+            answer = await read(key, maximum)
+            await ctx.storage.write_bytes(key, b"after")
+            return answer
+
+        return read_then_replace
+
+    for name in ("get_version_bounded", "read_snapshot_bounded"):
+        monkeypatch.setattr(ctx.storage, name, replacing_after(getattr(ctx.storage, name)))
+    # When
+    result = await files_api.read_file(agent_id=ctx.agent_id, path="workspace/log.txt", current_user=ctx.user)
+    # Then
+    assert (result.content, result.version_token) == ("before", token)
 
 
 @pytest.mark.parametrize("endpoint", ["preview-metadata", "preview-bytes"])
@@ -82,14 +147,18 @@ async def test_preview_rejects_over_20_mib_before_hashing_or_reading(preview_con
     reader = AsyncMock(side_effect=AssertionError("Oversized local files must not be hashed or read"))
     monkeypatch.setattr(ctx.storage, "read_bytes_bounded", reader)
     monkeypatch.setattr(ctx.storage, "read_bytes", reader)
+    snapshot_reader = Mock(side_effect=AssertionError("Oversized local files must not be hashed or read"))
+    monkeypatch.setattr(local_snapshot, "read_bounded", snapshot_reader)
     # When
     response = await ctx.client.get(
         f"{ctx.url}/{endpoint}", params={"path": "workspace/report.pdf", "version_token": "stale"}, headers=ctx.headers
     )
     # Then
     assert response.status_code == 413
+    assert response.json() == {"detail": "Preview exceeds 20 MiB"}
     assert response.headers["cache-control"] == "no-store"
     reader.assert_not_awaited()
+    snapshot_reader.assert_not_called()
 
 
 async def test_bytes_reject_growth_during_read_at_actual_byte_limit(preview_context, monkeypatch):
@@ -100,20 +169,16 @@ async def test_bytes_reject_growth_during_read_at_actual_byte_limit(preview_cont
     path.write_bytes(b"12345678")
     version = await ctx.storage.get_version(key)
     monkeypatch.setattr(file_previews, "MAX_PREVIEW_BYTES", 8)
-    original = local.read_bounded
-    calls = 0
+    original = local_snapshot.read_bounded
     observed = []
 
     def growing_read(stream, maximum):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            with path.open("ab") as writer:
-                writer.write(b"overflow")
+        with path.open("ab") as writer:
+            writer.write(b"overflow")
         observed.append(stream)
         return original(stream, maximum)
 
-    monkeypatch.setattr(local, "read_bounded", growing_read)
+    monkeypatch.setattr(local_snapshot, "read_bounded", growing_read)
     # When
     response = await ctx.client.get(
         f"{ctx.url}/preview-bytes",
@@ -122,7 +187,7 @@ async def test_bytes_reject_growth_during_read_at_actual_byte_limit(preview_cont
     )
     # Then
     assert response.status_code == 413
-    assert all(stream.closed for stream in observed)
+    assert [stream.closed for stream in observed] == [True]
 
 
 async def test_bytes_allow_exact_limit_when_file_is_unchanged(preview_context, monkeypatch):
@@ -248,7 +313,7 @@ async def test_fallback_version_uses_primary_winner_when_upload_races_promotion(
 async def test_a_file_one_byte_over_the_content_limit_answers_413_after_a_read_bounded_by_the_limit(
     content_context, monkeypatch, route
 ):
-    # Given a file one byte over the limit and a spy on the bounded read
+    # Given a file one byte over the limit and a spy on both bounded reads
     ctx = content_context
     name = "rows.csv" if route == "csv-preview" else "log.txt"
     await ctx.storage.write_bytes(f"{ctx.agent_id}/workspace/{name}", b"x" * (CONTENT_LIMIT + 1))
@@ -260,6 +325,14 @@ async def test_a_file_one_byte_over_the_content_limit_answers_413_after_a_read_b
         return await original(key, maximum, **kwargs)
 
     monkeypatch.setattr(ctx.storage, "read_bytes_bounded", spy)
+    read_snapshot = ctx.storage.read_snapshot_bounded
+    snapshot_limits: list[int] = []
+
+    async def snapshot_spy(key, max_bytes):
+        snapshot_limits.append(max_bytes)
+        return await read_snapshot(key, max_bytes)
+
+    monkeypatch.setattr(ctx.storage, "read_snapshot_bounded", snapshot_spy)
     # When
     path = f"workspace/{name}"
     request = (
@@ -277,3 +350,4 @@ async def test_a_file_one_byte_over_the_content_limit_answers_413_after_a_read_b
         "max_bytes": CONTENT_LIMIT,
     }
     assert set(limits) <= {CONTENT_LIMIT}
+    assert snapshot_limits == ([CONTENT_LIMIT] if route == "content" else [])

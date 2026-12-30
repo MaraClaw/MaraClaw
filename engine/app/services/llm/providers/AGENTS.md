@@ -27,6 +27,8 @@ Provider-specific LLM clients live here. They translate external protocols into 
 ## Provider-Specific Gotchas
 
 - Anthropic prompt cache-control applies to selected system, last-user, and tool blocks. Keep cache annotations sparse and intentional.
+- Qwen explicit caching (the direct provider, and `qwen/` models on OpenRouter when the request has tools) marks at most three places in `_messages_to_openai_payload`: the fixed part of the first system message with text, the end of the previous request (the last message with text before the last assistant message) and the newest message with text, tool results included. The provider honors the last four markers and looks back 20 content blocks from each, so keep the marker at the previous end: a round of parallel results can be longer. Work out the positions from the message list, never from state on the client (agents share it). Never mark `dynamic_content` or tool definitions, and never change a stored message: markers go on copies.
+- `_usage_from_json` of the OpenAI-compatible client keeps whole numbers and lifts the nested `cached_tokens` and `cache_write_tokens` to top-level names, unless the provider already reports that counter there: `extract_token_usage` adds all the names up.
 - Anthropic thinking streams can include signatures; do not discard them unless the parent contract changes.
 - Gemini native tool/function calls and usage chunks need normalization before they reach `caller.py`.
 - OpenAI-compatible streaming parsers must tolerate partial JSON deltas, empty chunks, and vendor-specific reasoning fields.

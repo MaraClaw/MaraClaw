@@ -37,17 +37,23 @@ class PreviewS3:
         self.reported_size: int | None = None
         self.mutate: Callable[[], None] | None = None
         self.exists = True
+        self.heads = 0
         self.bodies: list[TrackedBody] = []
 
-    def head_object(self, **kwargs):
-        assert kwargs == {"Bucket": "attachments", "Key": self.key}
-        if not self.exists:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "HeadObject")
+    def stated(self):
+        """The size and version that HEAD and GET both state."""
         return {
             "ContentLength": len(self.data) if self.reported_size is None else self.reported_size,
             "VersionId": self.version_id,
             "ETag": f'"{self.etag}"',
         }
+
+    def head_object(self, **kwargs):
+        assert kwargs == {"Bucket": "attachments", "Key": self.key}
+        self.heads += 1
+        if not self.exists:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "HeadObject")
+        return self.stated()
 
     def get_object(self, **kwargs):
         assert kwargs == {"Bucket": "attachments", "Key": self.key}
@@ -55,7 +61,7 @@ class PreviewS3:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         body = TrackedBody(self.data, self.mutate)
         self.bodies.append(body)
-        return {"Body": body, "ContentLength": self.reported_size or len(self.data)}
+        return {"Body": body, **self.stated()}
 
     def list_objects_v2(self, **kwargs):
         raise AssertionError("Previews must not list S3")
@@ -114,12 +120,30 @@ async def test_s3_bytes_return_binary_and_close_body_without_redirecting(preview
     assert "location" not in response.headers
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-content-type-options"] == "nosniff"
-    assert len(client.bodies) == 1
+    assert (client.heads, len(client.bodies)) == (0, 1)
+    assert client.bodies[0].closed
+
+
+async def test_s3_bytes_conflict_after_one_get_when_the_requested_version_is_stale(preview_context, preview_s3):
+    # Given
+    ctx, client = preview_context, preview_s3
+    # When
+    response = await ctx.client.get(
+        f"{ctx.url}/preview-bytes",
+        headers=ctx.headers,
+        params={"path": "workspace/report.docx", "version_token": "s3-version-zero"},
+    )
+    # Then
+    assert response.status_code == 409
+    assert response.json() == {"detail": "File version changed"}
+    assert (client.heads, len(client.bodies)) == (0, 1)
     assert client.bodies[0].closed
 
 
 @pytest.mark.parametrize("versioned", [True, False])
-async def test_s3_bytes_conflict_when_identity_changes_during_get(preview_context, preview_s3, versioned):
+async def test_s3_bytes_are_the_requested_version_when_identity_changes_during_get(
+    preview_context, preview_s3, versioned
+):
     # Given
     ctx, client = preview_context, preview_s3
     client.version_id = "s3-version-one" if versioned else ""
@@ -137,11 +161,13 @@ async def test_s3_bytes_conflict_when_identity_changes_during_get(preview_contex
         params={"path": "workspace/report.docx", "version_token": token},
     )
     # Then
-    assert response.status_code == 409
+    assert client.etag == "etag-two"
+    assert (response.status_code, response.content) == (200, b"office-binary")
+    assert (client.heads, len(client.bodies)) == (0, 1)
     assert client.bodies[0].closed
 
 
-async def test_s3_bytes_conflict_when_file_is_deleted_during_get(preview_context, preview_s3):
+async def test_s3_bytes_are_the_requested_version_when_file_is_deleted_during_get(preview_context, preview_s3):
     # Given
     ctx, client = preview_context, preview_s3
     client.mutate = lambda: setattr(client, "exists", False)
@@ -152,24 +178,40 @@ async def test_s3_bytes_conflict_when_file_is_deleted_during_get(preview_context
         params={"path": "workspace/report.docx", "version_token": "s3-version-one"},
     )
     # Then
-    assert response.status_code == 409
+    assert not client.exists
+    assert (response.status_code, response.content) == (200, b"office-binary")
+    assert (client.heads, len(client.bodies)) == (0, 1)
     assert client.bodies[0].closed
 
 
-@pytest.mark.parametrize("endpoint", ["preview-metadata", "preview-bytes"])
-async def test_s3_preview_rejects_oversize_head_before_get(preview_context, preview_s3, endpoint):
+async def test_s3_metadata_rejects_oversize_head_before_get(preview_context, preview_s3):
     # Given
     ctx, client = preview_context, preview_s3
     client.reported_size = 20 * 1024 * 1024 + 1
     # When
     response = await ctx.client.get(
-        f"{ctx.url}/{endpoint}",
+        f"{ctx.url}/preview-metadata", headers=ctx.headers, params={"path": "workspace/report.docx"}
+    )
+    # Then
+    assert response.status_code == 413
+    assert response.json() == {"detail": "Preview exceeds 20 MiB"}
+    assert not client.bodies
+
+
+async def test_s3_bytes_reject_oversize_get_without_reading_its_body(preview_context, preview_s3):
+    # Given
+    ctx, client = preview_context, preview_s3
+    client.reported_size = 20 * 1024 * 1024 + 1
+    # When
+    response = await ctx.client.get(
+        f"{ctx.url}/preview-bytes",
         headers=ctx.headers,
         params={"path": "workspace/report.docx", "version_token": "s3-version-one"},
     )
     # Then
     assert response.status_code == 413
-    assert not client.bodies
+    assert response.json() == {"detail": "Preview exceeds 20 MiB"}
+    assert (client.heads, [(body.consumed, body.closed) for body in client.bodies]) == (0, [(0, True)])
 
 
 async def test_s3_bytes_measure_actual_size_when_head_underreports(preview_context, preview_s3, monkeypatch):
@@ -204,14 +246,18 @@ async def test_s3_bytes_conflict_when_get_length_disagrees_with_head(preview_con
     assert client.bodies[0].closed
 
 
-async def test_s3_metadata_returns_not_found_when_head_has_no_object(preview_context, preview_s3):
+@pytest.mark.parametrize(("endpoint", "heads"), [("preview-metadata", 1), ("preview-bytes", 0)])
+async def test_s3_preview_returns_not_found_when_there_is_no_object(preview_context, preview_s3, endpoint, heads):
     # Given
     ctx, client = preview_context, preview_s3
     client.exists = False
     # When
     response = await ctx.client.get(
-        f"{ctx.url}/preview-metadata", params={"path": "workspace/report.docx"}, headers=ctx.headers
+        f"{ctx.url}/{endpoint}",
+        params={"path": "workspace/report.docx", "version_token": "s3-version-one"},
+        headers=ctx.headers,
     )
     # Then
     assert response.status_code == 404
-    assert not client.bodies
+    assert response.json() == {"detail": "File not found"}
+    assert (client.heads, client.bodies) == (heads, [])

@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from unittest.mock import AsyncMock
@@ -32,6 +33,7 @@ from app.services.llm.background_guard import BackgroundCallOutcome, ScheduleLea
 from app.services.llm.base import LLMClient, ToolDefinition
 from app.services.llm.provider_health import ProviderHealth
 from app.services.llm.retry_policy import LLMHTTPError
+from app.services.llm.tool_result import TOOL_RESULT_MAX_CHARS, clip_tool_result
 from app.services.llm.turn import TurnContext
 from app.services.llm.types import LLMMessage, LLMResponse
 from test_finish_protocol import (
@@ -246,6 +248,48 @@ async def run_background(state: BackgroundCase) -> BackgroundCallOutcome:
 def primary_of(state: BackgroundCase):
     assert state.turn.primary_model is not None
     return state.turn.primary_model
+
+
+@pytest.mark.asyncio
+async def test_background_clips_a_large_tool_result_in_the_next_request(monkeypatch):
+    # Given a tool that returns 1,000,000 characters and a final answer of 100,000.
+    result = "".join(f"{number:09}\n" for number in range(100_000))
+    answer = "a" * 100_000
+    state = background_case(monkeypatch, [tool_response(), _finish_response(answer)])
+    monkeypatch.setattr(caller, "execute_tool", AsyncMock(return_value=result))
+    # When the background loop runs.
+    outcome = await run_background(state)
+    # Then the next request holds the result's two ends and the count of what is missing between them.
+    message = state.client.messages_seen[1][-1]
+    assert (message.role, message.tool_call_id) == ("tool", "call-0")
+    assert isinstance(message.content, str)
+    assert len(message.content) <= TOOL_RESULT_MAX_CHARS
+    head, omitted, tail = re.split(r"\n\n\[\.\.\. (\d+) [^\]]*\]\n\n", message.content)
+    assert (result.startswith(head), result.endswith(tail)) == (True, True)
+    assert len(head) + int(omitted) + len(tail) == len(result)
+    # And the final answer is never clipped.
+    assert outcome == BackgroundCallOutcome("success", answer)
+
+
+@pytest.mark.asyncio
+async def test_background_keeps_the_cursor_line_of_a_large_search_in_the_next_request(monkeypatch):
+    # Given a search whose last line, the one with the cursor, is longer than the limit.
+    result = "row\n" * 250_000 + "c" * 100_000
+    search = LLMResponse(
+        content="", tool_calls=[{"id": "call-0", "function": {"name": "search_files", "arguments": "{}"}}]
+    )
+    state = background_case(monkeypatch, [search, _finish_response("done")])
+    tools = [{"type": "function", "function": {"name": "search_files", "parameters": {}}}]
+    monkeypatch.setattr(caller, "get_agent_tools_for_llm", AsyncMock(return_value=tools))
+    monkeypatch.setattr(caller, "execute_tool", AsyncMock(return_value=result))
+    # When the background loop runs.
+    outcome = await run_background(state)
+    # Then the next request holds the search as clipped for that tool.
+    assert outcome == BackgroundCallOutcome("success", "done")
+    content = state.client.messages_seen[1][-1].content
+    assert isinstance(content, str)
+    assert len(content) < len(result)
+    assert content == clip_tool_result("search_files", result)
 
 
 @pytest.mark.asyncio

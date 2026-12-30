@@ -464,15 +464,18 @@ async def _sync_one(agent_id: UUID, agent_dir: Path, store: StorageBackend, rel:
     key = agent_storage_key(agent_id, rel)
     version = await store.get_version(key)
     remote = Remote(version.etag, version.size, version.modified_at) if version.exists and not version.is_dir else None
-    manifest = await workspace_mirror_entry_dao.list_for_agent(agent_id)
-    entry = manifest.get(rel)
+    if remote is None:
+        # Only the empty-storage check needs every row.
+        manifest = await workspace_mirror_entry_dao.list_for_agent(agent_id)
+        recorded = recorded_count(manifest, generation, rows_out_of_scope(manifest, {rel}))
+        if recorded > 0 and await stores_nothing(store, agent_id):
+            raise MirrorBusyError(
+                f"Storage lists nothing for agent {agent_id} although the mirror recorded files there"
+            )
+        entry = manifest.get(rel)
+    else:
+        entry = await workspace_mirror_entry_dao.get_for_path(agent_id, rel)
     base = entry if entry is not None and entry.generation == generation else None
-    if (
-        remote is None
-        and recorded_count(manifest, generation, rows_out_of_scope(manifest, {rel})) > 0
-        and await stores_nothing(store, agent_id)
-    ):
-        raise MirrorBusyError(f"Storage lists nothing for agent {agent_id} although the mirror recorded files there")
     now_ns = _wall_clock_ns()
     reason = freeze_reason(local, remote, base, now_ns=now_ns, settle_local=False)
     if reason is not None:

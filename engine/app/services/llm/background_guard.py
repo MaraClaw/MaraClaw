@@ -16,6 +16,7 @@ from app.services.token_tracker import TokenUsage
 from .base import ToolDefinition
 from .finish import FINISH_PROTOCOL_REMINDER, find_finish_call, parse_tool_arguments
 from .provider_health import ProviderUnavailableError, ensure_available, guarded
+from .tool_result import clip_tool_result
 from .types import LLMMessage
 
 
@@ -193,7 +194,11 @@ class BackgroundToolLoop:
                             return await failure(error)
                         await self.confirm()
                     api_messages.append(
-                        LLMMessage(role="tool", tool_call_id=tool_call.get("id") or "", content=str(result))
+                        LLMMessage(
+                            role="tool",
+                            tool_call_id=tool_call.get("id") or "",
+                            content=clip_tool_result(tool_name, str(result)),
+                        )
                     )
 
             await flush_usage()

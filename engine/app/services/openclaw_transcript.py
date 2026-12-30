@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Annotated, ClassVar, override
+from typing import Annotated, ClassVar, Literal, override
 
 from pydantic import (
     AfterValidator,
@@ -37,6 +37,7 @@ PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 MAX_READ_BYTES = 64 * 1024 * 1024  # of the events in one answer, where a page of the largest would take 200 MB
 _MAX_NOTE_CHARS = 32 * 1024  # which leave the 500 for a chat, once it has replaced the names of models in them
+_SILENT_REPLY = "NO_REPLY"  # the whole reply, in any case, of an agent that has nothing to tell the user
 _MEDIA = re.compile(r"(?m)(?:^|(?<=\s))MEDIA:\s*([^\r\n]+)")
 # A line that is only one directive in emphasis or a code span is the directive too (OpenClaw 2026.12.18). The first
 # branch takes a whole fenced block, so an example inside one stays text.
@@ -71,9 +72,27 @@ _cells = TypeAdapter(list[tuple[str | None]])
 _DATABASE = "agents/main/agent/openclaw-agent.sqlite"
 
 
+class _AnswerSignature(BaseModel):
+    """What OpenAI's models sign a block with that is their answer, and not a comment on the way to it."""
+
+    v: Literal[1]
+    phase: Literal["final_answer"]
+
+
+def _signs_answer(signature: object) -> bool:
+    if not isinstance(signature, str):
+        return False
+    try:
+        _ = _AnswerSignature.model_validate_json(signature)
+    except ValidationError:
+        return False
+    return True
+
+
 class _TextBlock(BaseModel):
     type: str
     text: str = ""
+    is_answer: Annotated[bool, BeforeValidator(_signs_answer)] = Field(default=False, alias="textSignature")
 
 
 class _Run(BaseModel):
@@ -83,6 +102,10 @@ class _Run(BaseModel):
 
 def _is_fallback_notice(kind: object) -> bool:
     return kind == "model-fallback"
+
+
+def _is_false(value: object) -> bool:
+    return value is False
 
 
 class DeliveryMirror(BaseModel):
@@ -100,6 +123,7 @@ class _Message(BaseModel):
     stop_reason: str | None = Field(default=None, alias="stopReason")
     run: _Run = Field(alias="__openclaw")
     mirror: DeliveryMirror = Field(default_factory=DeliveryMirror, alias="openclawDeliveryMirror")
+    hidden: Annotated[bool, BeforeValidator(_is_false)] = Field(default=False, alias="display")
 
 
 class _Envelope(BaseModel):
@@ -272,6 +296,8 @@ class TranscriptSource:
     ) -> tuple[tuple[TranscriptRow, ...], ...]:
         """One page for each query over one short-lived read-only connection, each with its own progress deadline.
 
+        A row whose reply is silent is on its page without the reply.
+
         Once the events took `MAX_READ_BYTES` the page ends early, and the queries after it get none. So only an empty
         page says that a transcript has nothing after the cursor.
         """
@@ -283,7 +309,13 @@ class TranscriptSource:
                     break
                 db.set_progress_handler(_deadline_handler(2), 1000)
                 keys = db.execute(_EVENTS_AFTER, (query.session_key, json.dumps(query.after), limit)).fetchall()
-                pages.append(tuple(TranscriptRow(guest, seq, _reply(event)) for guest, seq, event in events.read(keys)))
+                rows = [(guest, seq, _reply(event)) for guest, seq, event in events.read(keys)]
+                pages.append(
+                    tuple(
+                        TranscriptRow(guest, seq, None if reply is None or reply.silent else reply)
+                        for guest, seq, reply in rows
+                    )
+                )
         return tuple(pages)
 
     def terminal(self, session_key: str, run_id: str) -> TranscriptReply | None:
@@ -397,8 +429,21 @@ def _reply(payload: str | bytes) -> TranscriptReply | None:
     ):
         return None
     content = message.content
-    text = content if isinstance(content, str) else "\n".join(part.text for part in content if part.type == "text")
-    return TranscriptReply(event.id, engine_run_id(message.run.run_id), text, run_terminal=message.run.run_terminal)
+    blocks = [] if isinstance(content, str) else [part for part in content if part.type == "text"]
+    text = content if isinstance(content, str) else "\n".join(part.text for part in blocks)
+    run_id = message.run.run_id
+    # When a helper of the agent finishes, OpenClaw wakes the agent in an ``announce:`` run, and it hides the reply when
+    # the result was for the agent alone. It hides the result of an automation too, but that one is for the user.
+    private = message.hidden and run_id.startswith("announce:")
+    # A comment on the way does not count: OpenClaw hides it together with a silent answer.
+    answer = "".join(part.text for part in blocks if part.is_answer) or text
+    return TranscriptReply(
+        event.id,
+        engine_run_id(run_id),
+        text,
+        run_terminal=message.run.run_terminal,
+        silent=private or answer.strip().upper() == _SILENT_REPLY,
+    )
 
 
 def recover_media(root: Path, text: str, strict: bool = False) -> ReplyMedia:

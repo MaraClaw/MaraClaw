@@ -12,6 +12,8 @@ from app.config import get_settings
 from app.core.domain.channels import ChannelType
 from app.core.json_types import is_str_dict
 from app.core.logging import logger
+from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
+from app.records.agent_relationship import AgentRelationshipRecord
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.text_head import read_text_capped, read_text_head
 
@@ -20,6 +22,9 @@ settings = get_settings()
 SKILL_HEAD_BYTES: Final = 64 * 1024
 """Bytes of a skill file read for its index row. Frontmatter whose closing `---` lies beyond them is parsed like a file
 without a closing `---`: the name stays the file's own and the description is its first plain line."""
+
+RELATIONSHIPS_SHOWN: Final = 50
+"""People, and digital employees, that one system prompt lists. The `find_colleagues` tool finds the others."""
 
 
 async def _read_file_safe(key: str, max_chars: int = 3000) -> str:
@@ -155,65 +160,78 @@ async def _load_skills_index(agent_id: uuid.UUID) -> str:
     return "\n".join(lines)
 
 
-async def _load_relationships_from_db(agent_id: uuid.UUID) -> str:
-    """Query relationships directly from the database and format as a markdown list."""
+def display_provider_name(pn: str | None, pt: str | None) -> str | None:
+    if pn in (None, "") and pt in (None, ""):
+        return None
+    if (pt or "").lower() in ("web", "platform") or (pn or "").lower() == "web":
+        return "Platform"
+    return pn
+
+
+async def load_active_relationships(
+    agent_id: uuid.UUID, *, name_part: str | None = None
+) -> tuple[list[AgentRelationshipRecord], list[AgentAgentRelationshipRecord]]:
+    """People and digital employees the agent may reach now, optionally only those with ``name_part`` in their name."""
     from app.core.permissions import evaluate_agent_relationship_statuses, evaluate_human_relationship_statuses
     from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
     from app.dao.agent_relationship_dao import agent_relationship_dao
 
-    def _display_provider_name(pn: str | None, pt: str | None) -> str | None:
-        if pn in (None, "") and pt in (None, ""):
-            return None
-        if (pt or "").lower() in ("web", "platform") or (pn or "").lower() == "web":
-            return "Platform"
-        return pn
-
-    from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
-    from app.records.agent_relationship import AgentRelationshipRecord
-
-    human_candidates = await agent_relationship_dao.list_for_agent_with_members_and_providers(agent_id)
+    human_candidates = await agent_relationship_dao.list_for_agent_with_members_and_providers(
+        agent_id, name_part=name_part
+    )
     human_statuses = await evaluate_human_relationship_statuses(human_candidates)
-    human_rows: list[tuple[AgentRelationshipRecord, str | None]] = [
-        (rel, _display_provider_name(rel.provider_name, rel.provider_type))
-        for rel, status_info in zip(human_candidates, human_statuses, strict=True)
-        if status_info["access_status"] == "active"
-    ]
-
-    agent_candidates = await agent_agent_relationship_dao.list_for_agent_with_targets(agent_id)
+    agent_candidates = await agent_agent_relationship_dao.list_for_agent_with_targets(agent_id, name_part=name_part)
     agent_statuses = await evaluate_agent_relationship_statuses(agent_candidates)
-    agent_rels: list[AgentAgentRelationshipRecord] = [
-        rel
-        for rel, status_info in zip(agent_candidates, agent_statuses, strict=True)
-        if status_info["access_status"] == "active"
-    ]
+    return (
+        [
+            rel
+            for rel, status_info in zip(human_candidates, human_statuses, strict=True)
+            if status_info["access_status"] == "active"
+        ],
+        [
+            rel
+            for rel, status_info in zip(agent_candidates, agent_statuses, strict=True)
+            if status_info["access_status"] == "active"
+        ],
+    )
 
-    if not human_rows and not agent_rels:
-        return ""
+
+def _not_listed_line(kind: str, count: int) -> str:
+    return f"More {kind} not listed here: {count}. Call `find_colleagues` with part of a name to get the exact name."
+
+
+async def _load_relationships_from_db(agent_id: uuid.UUID) -> str:
+    """Format the active relationships as a markdown list of at most ``RELATIONSHIPS_SHOWN`` rows of each kind.
+
+    The limit cuts after the access check, so restricted rows take no place and are not counted.
+    """
+    human_rels, agent_rels = await load_active_relationships(agent_id)
+    people = [(rel, rel.member) for rel in human_rels if rel.member is not None]
+    employees = [(rel, rel.target_agent) for rel in agent_rels if rel.target_agent is not None]
 
     lines: list[str] = []
 
-    if human_rows:
+    if people:
         lines.append("## Human Colleagues\n")
-        for r, provider_name in human_rows:
-            m = r.member
-            if not m:
-                continue
+        for r, m in people[:RELATIONSHIPS_SHOWN]:
+            provider_name = display_provider_name(r.provider_name, r.provider_type)
             source = f" (synced through {provider_name})" if provider_name not in (None, "") else ""
             lines.append(f"### {m.name} - {m.title or 'Position not set'}{source}")
             if r.description:
                 lines.append(f"- {r.description}")
             lines.append("")
+        if len(people) > RELATIONSHIPS_SHOWN:
+            lines.append(_not_listed_line("people", len(people) - RELATIONSHIPS_SHOWN) + "\n")
 
-    if agent_rels:
+    if employees:
         lines.append("## 🤖 Digital Employee Colleagues\n")
-        for r in agent_rels:
-            a = r.target_agent
-            if not a:
-                continue
+        for r, a in employees[:RELATIONSHIPS_SHOWN]:
             lines.append(f"### {a.name} - {a.role_description or 'Digital employee'}")
             if r.description:
                 lines.append(f"- {r.description}")
             lines.append("")
+        if len(employees) > RELATIONSHIPS_SHOWN:
+            lines.append(_not_listed_line("digital employees", len(employees) - RELATIONSHIPS_SHOWN))
 
     return "\n".join(lines).strip()
 

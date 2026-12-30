@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Callable, Iterable
 from functools import partial
 from types import TracebackType
@@ -11,6 +12,7 @@ from tests.llm_retry_fakes import (
     CASE_PARAMS,
     FAILURES,
     GEMINI,
+    OPENAI_COMPATIBLE,
     STREAM_READ_PARAMS,
     STREAM_READS,
     STREAMING_CASE_PARAMS,
@@ -70,6 +72,7 @@ from app.services.llm.providers import (
 )
 from app.services.llm.stream_deadline import STREAM_DEADLINE_SECONDS, StreamDeadlineError
 from app.services.llm.types import LLMMessage, LLMResponse
+from app.services.token_tracker import extract_token_usage
 from loop_clock_fixtures import freeze_loop_clock
 
 
@@ -448,6 +451,41 @@ async def test_openai_compatible_stream_only_complete_sends_a_streaming_request(
     # Then
     assert response.content == "ok"
     assert http_client.requests[0]["kwargs"]["json"]["stream"] is True
+
+
+@pytest.mark.parametrize("mode", ["complete", "stream"])
+@pytest.mark.parametrize(
+    "totals",
+    [
+        {"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010},
+        {"input_tokens": 1000, "output_tokens": 10},
+    ],
+    ids=["with-total", "without-total"],
+)
+@pytest.mark.parametrize(
+    "top_level",
+    [{}, {"cache_read_input_tokens": 900}, {"cache_creation_input_tokens": 50}],
+    ids=["nested-only", "reads-twice", "writes-twice"],
+)
+async def test_openai_compatible_usage_keeps_cached_prompt_tokens(
+    monkeypatch: pytest.MonkeyPatch, mode: Mode, totals: dict[str, int], top_level: dict[str, int]
+) -> None:
+    # Given a provider that nests its cache counters, and may report one of them at the top level too.
+    usage = {**totals, **top_level, "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 50}}
+    answer = ScriptedResponse(
+        json_body={**OPENAI_COMPATIBLE.complete_json, "usage": usage},
+        lines=(
+            *OPENAI_COMPATIBLE.stream_lines[:-1],
+            f"data: {json.dumps({'choices': [], 'usage': usage})}",
+            OPENAI_COMPATIBLE.stream_lines[-1],
+        ),
+    )
+    # When it is called.
+    response = await call_provider(monkeypatch, OPENAI_COMPATIBLE, mode, ScriptedHttpClient(answer))
+    # Then both counters reach the token accounting, each counted once.
+    counted = extract_token_usage(response.usage)
+    assert counted is not None
+    assert (counted.cache_read_tokens, counted.cache_creation_tokens) == (900, 50)
 
 
 @pytest.fixture
