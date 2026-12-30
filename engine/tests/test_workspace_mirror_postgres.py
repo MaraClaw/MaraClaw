@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -43,6 +43,7 @@ from app.services.workspace_mirror_plan import conflict_path
 from app.services.workspace_mirror_sides import RemoteListings
 from managed_storage_fixtures import quota_world
 from materialize_fixtures import temp_files, temp_root
+from personal_tick_fixtures import queries, record_statements
 from s3_wire_server import Gate, PutFault, Throttle
 from workspace_mirror_fixtures import (
     AGED_NS,
@@ -62,6 +63,8 @@ if TYPE_CHECKING:
     from app.services.storage_runtime.base import DownloadedObject
 
 __all__ = ["deletion_scenario", "member_redis", "member_storage", "mirror", "quota_world", "temp_root"]
+
+MANIFEST_READ = "FROM agent_workspace_mirror_entries"
 
 
 async def test_a_new_guest_file_is_uploaded(mirror: Mirror):
@@ -475,6 +478,68 @@ async def test_sync_path_neither_deletes_nor_uploads_a_file_whose_stored_copy_va
         _ = await sync_path(await mirror.agent(), rel)
 
     assert (mirror.read(rel), mirror.stored(rel)) == (b"alpha", None)
+
+
+async def test_sync_path_of_a_stored_file_reads_only_its_manifest_row(mirror: Mirror, monkeypatch: pytest.MonkeyPatch):
+    rel = "workspace/a.txt"
+    _ = mirror.write(rel, b"alpha")
+    _ = mirror.write("workspace/b.txt", b"beta")
+    _ = await mirror.run()
+    agent = await mirror.agent()
+    statements = record_statements(monkeypatch)
+
+    synced = await sync_path(agent, rel)
+
+    (read,) = queries(statements, MANIFEST_READ)
+    assert "path = %(path)s" in read
+    assert "ORDER BY path" not in read
+    assert synced == SyncedFile(rel, mirror.key(rel), 5)
+
+
+async def test_sync_path_of_a_file_storage_lacks_reads_the_manifest_once(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch
+):
+    rel = "workspace/b.txt"
+    _ = mirror.write("workspace/a.txt", b"alpha")
+    _ = await mirror.run()
+    _ = mirror.write(rel, b"beta")
+    agent = await mirror.agent()
+    statements = record_statements(monkeypatch)
+
+    _ = await sync_path(agent, rel)
+
+    (read,) = queries(statements, MANIFEST_READ)
+    assert "ORDER BY path" in read
+    assert mirror.stored(rel) == b"beta"
+
+
+async def test_sync_path_never_decides_on_a_row_of_another_generation(mirror: Mirror):
+    rel = "workspace/a.txt"
+    _ = mirror.write(rel, b"v1")
+    _ = await mirror.run()
+    entry = (await mirror.entries())[rel]
+    await workspace_mirror_entry_dao.upsert(replace(entry, generation=uuid4()))
+    _ = mirror.write(rel, b"guest v2", age_ns=AGED_NS // 2)
+
+    with pytest.raises(MirrorConflictError) as caught:
+        _ = await sync_path(await mirror.agent(), rel)
+
+    assert (mirror.stored(rel), mirror.read(caught.value.conflict_path)) == (b"v1", b"guest v2")
+
+
+async def test_a_row_outside_the_scope_does_not_make_an_empty_bucket_look_wiped(mirror: Mirror):
+    old, rel = "workspace/a.txt", "workspace/b.txt"
+    _ = mirror.write(old, b"alpha")
+    _ = await mirror.run()
+    entry = (await mirror.entries())[old]
+    await workspace_mirror_entry_dao.upsert(replace(entry, path="workspace/.git/config"))
+    _ = await workspace_mirror_entry_dao.delete_paths(mirror.agent_id, [old])
+    await mirror.world.backend.delete(mirror.key(old))
+    _ = mirror.write(rel, b"beta")
+
+    synced = await sync_path(await mirror.agent(), rel)
+
+    assert (synced.size_bytes, mirror.stored(rel)) == (4, b"beta")
 
 
 async def test_an_object_storage_refuses_to_serve_is_skipped_while_every_later_path_syncs(mirror: Mirror):
