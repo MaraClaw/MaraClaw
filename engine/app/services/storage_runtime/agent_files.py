@@ -7,17 +7,21 @@ channel handlers and background services do not manually assemble
 
 from __future__ import annotations
 
+import secrets
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, override
+from typing import Final, Literal, override
 from unicodedata import category
 
 from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
 from app.services.storage_runtime.facade import get_storage_backend, guess_content_type
 from app.services.storage_runtime.upload_source import UploadSource
 from app.services.storage_runtime.utils import normalize_storage_key
+
+MAX_FILENAME_BYTES: Final = 255  # the usual limit of a file system for one name
+RANDOM_UPLOAD_NAMES: Final = 6
 
 
 @dataclass(slots=True)
@@ -38,6 +42,20 @@ def sanitize_filename(filename: str, fallback: str = "file.bin") -> str:
         suffix = ""
     stem = name.removesuffix(suffix)
     return stem.encode("utf-8")[: 240 - len(suffix.encode("utf-8"))].decode("utf-8", errors="ignore") + suffix
+
+
+def upload_names(filename: str) -> Iterator[str]:
+    """The names to try for an upload: its own, ``_1``, then random endings."""
+    yield filename
+    suffix = Path(filename.lstrip(".")).suffix
+    if len(suffix.encode("utf-8")) > 32:  # not an extension, as in sanitize_filename
+        suffix = ""
+    stem = filename.removesuffix(suffix)
+    for number in range(RANDOM_UPLOAD_NAMES + 1):
+        ending = "_1" if number == 0 else f"_{secrets.token_hex(4)}"
+        tail = f"{ending}{suffix}"
+        room = MAX_FILENAME_BYTES - len(tail.encode("utf-8"))
+        yield stem.encode("utf-8")[:room].decode("utf-8", errors="ignore") + tail
 
 
 def agent_storage_key(agent_id: uuid.UUID | str, rel_path: str = "") -> str:
@@ -125,11 +143,7 @@ async def _publish_upload(
     content_type: str | None,
     create: Callable[[str, str], Awaitable[ConditionalWriteResult]],
 ) -> tuple[str, str, None]:
-    safe_name = sanitize_filename(filename)
-    suffix = Path(safe_name.lstrip(".")).suffix
-    stem = safe_name.removesuffix(suffix)
-    for counter in range(100):
-        candidate = safe_name if counter == 0 else f"{stem}_{counter}{suffix}"
+    for candidate in upload_names(sanitize_filename(filename)):
         key = agent_workspace_key(agent_id, f"uploads/{candidate}")
         result = await create(key, content_type or guess_content_type(candidate))
         if result.ok:
