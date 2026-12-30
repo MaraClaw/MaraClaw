@@ -166,16 +166,18 @@ def display_provider_name(pn: str | None, pt: str | None) -> str | None:
 
 
 async def load_active_relationships(
-    agent_id: uuid.UUID,
+    agent_id: uuid.UUID, *, name_part: str | None = None
 ) -> tuple[list[AgentRelationshipRecord], list[AgentAgentRelationshipRecord]]:
-    """People and digital employees the agent may reach now."""
+    """People and digital employees the agent may reach now, optionally only those with ``name_part`` in their name."""
     from app.core.permissions import evaluate_agent_relationship_statuses, evaluate_human_relationship_statuses
     from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
     from app.dao.agent_relationship_dao import agent_relationship_dao
 
-    human_candidates = await agent_relationship_dao.list_for_agent_with_members_and_providers(agent_id)
+    human_candidates = await agent_relationship_dao.list_for_agent_with_members_and_providers(
+        agent_id, name_part=name_part
+    )
     human_statuses = await evaluate_human_relationship_statuses(human_candidates)
-    agent_candidates = await agent_agent_relationship_dao.list_for_agent_with_targets(agent_id)
+    agent_candidates = await agent_agent_relationship_dao.list_for_agent_with_targets(agent_id, name_part=name_part)
     agent_statuses = await evaluate_agent_relationship_statuses(agent_candidates)
     return (
         [
