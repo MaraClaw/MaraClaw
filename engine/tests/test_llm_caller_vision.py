@@ -3,6 +3,8 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.services.llm import caller
+from app.services.llm.base import ToolCallbackData
+from app.services.llm.tool_result import clip_tool_result
 from app.services.llm.types import LLMMessage, LLMToolCall, ToolPayload
 
 
@@ -41,6 +43,56 @@ async def test_process_tool_call_keeps_plain_result(monkeypatch: pytest.MonkeyPa
 
     assert error == ""
     assert messages == [LLMMessage(role="tool", tool_call_id="call-read", content="notes.txt")]
+
+
+@pytest.mark.parametrize("tool_name", ["list_files", "search_files"])
+async def test_process_tool_call_clips_the_history_but_not_the_callback(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str
+) -> None:
+    # Given a tool whose result is far over the limit, its last line included.
+    result = "row\n" * 250_000 + "c" * 100_000
+    call: LLMToolCall = {"id": "call-list", "type": "function", "function": {"name": tool_name, "arguments": "{}"}}
+
+    async def execute(
+        tool_name: str,
+        arguments: ToolPayload,
+        *,
+        agent_id: UUID,
+        user_id: UUID,
+        session_id: str,
+        on_output: None,
+    ) -> str:
+        return result
+
+    reported: list[ToolCallbackData] = []
+
+    async def on_tool_call(data: ToolCallbackData) -> None:
+        reported.append(data)
+
+    monkeypatch.setattr(caller, "execute_tool", execute)
+    messages: list[LLMMessage] = []
+
+    # When the call is processed.
+    error = await caller._process_tool_call(
+        tc=call,
+        api_messages=messages,
+        agent_id=uuid4(),
+        user_id=None,
+        session_id="session-1",
+        on_tool_call=on_tool_call,
+        full_reasoning_content="",
+        allowed_tool_names=set(),
+    )
+
+    # Then the history holds the text as clipped for this tool, and the callback the whole of it.
+    assert error == ""
+    (message,) = messages
+    assert isinstance(message.content, str)
+    assert len(message.content) < len(result)
+    assert message.content == clip_tool_result(tool_name, result)
+    assert message.tool_call_id == "call-list"
+    assert [data.get("status") for data in reported] == ["running", "done"]
+    assert reported[1].get("result") == result
 
 
 @pytest.mark.parametrize("supports_vision", [True, False])

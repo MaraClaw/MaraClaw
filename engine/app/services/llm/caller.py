@@ -37,6 +37,7 @@ from .failover import FailoverErrorType, classify_error
 from .finish import FINISH_PROTOCOL_REMINDER, FINISH_TOOL_DEFINITION, find_finish_call
 from .provider_health import ProviderUnavailableError, ensure_available, guarded
 from .retry_policy import StreamDelivery
+from .tool_result import clip_tool_result
 from .turn import ModelBundle, TurnContext
 from .types import LLMContentPart, LLMResponse, LLMToolCall, OpenAIMessage, ToolPayload
 from .utils import LLMMessage, create_fresh_llm_client_from_model, get_max_tokens
@@ -446,7 +447,7 @@ async def _process_tool_call(
         LLMMessage(
             role="tool",
             tool_call_id=tc.get("id") or "",
-            content=result,
+            content=clip_tool_result(tool_name, result),
         )
     )
     return ""
