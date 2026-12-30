@@ -107,7 +107,7 @@ async def _storage_read_file(
             return f"Offset {offset} exceeds file length ({total_lines} lines total)"
         end = min(total_lines, end)
         if total_lines > end:
-            output += f"\n\n... [{total_lines - end} more lines not shown, lines {end + 1}-{total_lines}]"
+            output += f"\n\n... [{total_lines - end} more lines not shown, lines {end + 1}-{total_lines}; continue with offset={end}]"
         header = f"📄 {rel_path} (lines {start + 1 if total_lines else 0}-{end} of {total_lines})\n"
         return header + output
     except Exception as error:

@@ -2328,7 +2328,7 @@ SMALL_ROWS = "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n     5\tfiv
         (
             SMALL,
             {"offset": 1, "limit": 2},
-            f"📄 {NOTES} (lines 2-3 of 5)\n     2\ttwo\n     3\tthree\n\n... [2 more lines not shown, lines 4-5]",
+            f"📄 {NOTES} (lines 2-3 of 5)\n     2\ttwo\n     3\tthree\n\n... [2 more lines not shown, lines 4-5; continue with offset=3]",
         ),
         (SMALL, {"offset": 4, "limit": 10}, f"📄 {NOTES} (lines 5-5 of 5)\n     5\tfive"),
         (SMALL, {"offset": 5}, "Offset 5 exceeds file length (5 lines total)"),
@@ -2336,7 +2336,7 @@ SMALL_ROWS = "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n     5\tfiv
         (
             SMALL,
             {"offset": -3, "limit": 1},
-            f"📄 {NOTES} (lines 1-1 of 5)\n     1\tone\n\n... [4 more lines not shown, lines 2-5]",
+            f"📄 {NOTES} (lines 1-1 of 5)\n     1\tone\n\n... [4 more lines not shown, lines 2-5; continue with offset=1]",
         ),
         (b"", {}, f"📄 {NOTES} (lines 0-0 of 0)\n"),
         (b"", {"offset": 7}, f"📄 {NOTES} (lines 0-0 of 0)\n"),
@@ -2511,7 +2511,8 @@ async def test_registered_read_file_closes_the_window_at_the_output_budget(
         expected = f"📄 {NOTES} (lines 1-{kept}; more lines follow)\n{rows}\n\n... [more lines not shown; continue with offset={kept}]"
     else:
         expected = (
-            f"📄 {NOTES} (lines 1-{kept} of 10)\n{rows}\n\n... [{10 - kept} more lines not shown, lines {kept + 1}-10]"
+            f"📄 {NOTES} (lines 1-{kept} of 10)\n{rows}"
+            f"\n\n... [{10 - kept} more lines not shown, lines {kept + 1}-10; continue with offset={kept}]"
         )
     assert result == expected
 
