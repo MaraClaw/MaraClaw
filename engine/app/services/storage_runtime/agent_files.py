@@ -20,7 +20,7 @@ from app.services.storage_runtime.upload_source import UploadSource
 from app.services.storage_runtime.utils import normalize_storage_key
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class UploadStorageError(RuntimeError):
     code: Literal["create_not_confirmed", "filename_collision"]
 
