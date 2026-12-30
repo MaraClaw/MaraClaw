@@ -21,7 +21,7 @@ from app.core.security import load_user_from_access_token, security
 from app.records.user import UserRecord
 from app.services.file_storage_paths import visible_storage_key
 from app.services.storage import get_storage_backend, guess_content_type
-from app.services.storage_runtime.base import StorageReadLimitExceededError, StorageVersion
+from app.services.storage_runtime.base import StorageReadChangedError, StorageReadLimitExceededError, StorageVersion
 
 MAX_PREVIEW_BYTES = 20 * 1024 * 1024
 PREVIEW_HEADERS = {
@@ -124,21 +124,19 @@ async def preview_bytes(
     version_token: str = Query(min_length=1, max_length=4096),
     target: PreviewTarget = Depends(_authorized_target),
 ) -> Response:
-    version = await _preview_version(target)
-    if version.token != version_token:
-        raise HTTPException(409, "File version changed")
     try:
-        data = await get_storage_backend().read_bytes_bounded(target.key, MAX_PREVIEW_BYTES)
-        current = await get_storage_backend().get_version_bounded(target.key, MAX_PREVIEW_BYTES)
+        snapshot = await get_storage_backend().read_snapshot_bounded(target.key, MAX_PREVIEW_BYTES)
     except (FileNotFoundError, IsADirectoryError) as exc:
-        raise HTTPException(409, "File version changed") from exc
+        raise HTTPException(404, "File not found") from exc
     except StorageReadLimitExceededError as exc:
         raise HTTPException(413, "Preview exceeds 20 MiB") from exc
-    if not current.exists or current.is_dir or current.token != version_token or len(data) != current.size:
+    except StorageReadChangedError as exc:
+        raise HTTPException(409, "File version changed") from exc
+    if snapshot.version.token != version_token:
         raise HTTPException(409, "File version changed")
     filename = quote(PurePosixPath(target.path).name, safe="")
     return Response(
-        data,
+        snapshot.data,
         media_type=guess_content_type(target.path),
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
