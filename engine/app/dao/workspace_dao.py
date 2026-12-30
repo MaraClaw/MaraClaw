@@ -110,6 +110,44 @@ class WorkspaceFileRevisionDAO(BaseDAO[WorkspaceFileRevisionRecord]):
             )
             return WorkspaceFileRevisionRecord.from_row(row) if row is not None else None
 
+    async def create_for_files(
+        self,
+        *,
+        agent_id: UUID,
+        entries: Sequence[tuple[UUID, str, str]],
+        actor_type: str,
+        actor_id: UUID | None,
+        session_id: str | None,
+        content_hash: str,
+    ) -> WorkspaceFileRevisionRecord:
+        """Record files whose text was not read, one revision per (id, path, operation), and return the last entry's.
+
+        One statement writes them all, so a refused one leaves none of them.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                "WITH created AS (INSERT INTO workspace_file_revisions "
+                "(id, agent_id, path, operation, actor_type, actor_id, session_id, content_hash, content_omitted) "
+                "SELECT v.id, %(agent_id)s::uuid, v.path, v.operation, %(actor_type)s::text, %(actor_id)s::uuid, "
+                "%(session_id)s::text, %(content_hash)s::text, true "
+                "FROM unnest(%(ids)s::uuid[], %(paths)s::text[], %(operations)s::text[]) AS v(id, path, operation) "
+                f"RETURNING *) SELECT {self._select_list()} FROM created WHERE id = %(last_id)s",
+                {
+                    "agent_id": agent_id,
+                    "actor_type": actor_type,
+                    "actor_id": actor_id,
+                    "session_id": session_id,
+                    "content_hash": content_hash,
+                    "ids": [revision_id for revision_id, _, _ in entries],
+                    "paths": [path for _, path, _ in entries],
+                    "operations": [operation for _, _, operation in entries],
+                    "last_id": entries[-1][0],
+                },
+            )
+            if row is None:
+                raise RuntimeError("INSERT into workspace_file_revisions returned no row")
+            return WorkspaceFileRevisionRecord.from_row(row)
+
     async def text_sizes(self, agent_id: UUID) -> list[tuple[UUID, int]]:
         """The agent's revisions that have a text, each with the bytes of its texts.
 
