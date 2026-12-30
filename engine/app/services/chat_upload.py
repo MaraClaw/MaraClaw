@@ -4,7 +4,6 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -13,6 +12,7 @@ from app.dao import chat_upload_dao as uploads
 from app.services.document_parser import OwnedDocumentInput
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.storage import guess_content_type, normalize_storage_key
+from app.services.storage_runtime.agent_files import upload_names
 from app.services.storage_runtime.base import (
     StorageBackend,
     StorageReadChangedError,
@@ -90,13 +90,10 @@ class StoredAttachment:
 
 
 async def _create(storage: StorageBackend, file: Attachment, token: UUID | None) -> StoredAttachment:
-    suffix = Path(file.filename.lstrip(".")).suffix
-    stem = file.filename.removesuffix(suffix)
     primary = _publication_store(storage)
     with await file.source.upload_source() as original:
-        for counter in range(100):
+        for name in upload_names(file.filename):
             source = original
-            name = file.filename if counter == 0 else f"{stem}_{counter}{suffix}"
             key = file.key(name)
             if token is not None:
                 # Never reserve a pre-existing file (even one with identical
@@ -135,7 +132,7 @@ async def _create(storage: StorageBackend, file: Attachment, token: UUID | None)
                 raise HTTPException(status_code=503, detail="Storage did not accept the upload")
             if token is not None:
                 await uploads.reserve(token, None)
-    raise uploads.UploadConflictError("Too many attachments share this filename; rename the file")
+    raise uploads.UploadConflictError("Could not find a free name for this attachment; retry it")
 
 
 @asynccontextmanager
