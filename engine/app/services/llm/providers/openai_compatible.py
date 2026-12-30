@@ -44,6 +44,8 @@ from app.services.llm.retry_policy import (
 from app.services.llm.stream_deadline import deadline_lines
 from app.services.llm.types import LLMMessage, LLMResponse, LLMStreamChunk, LLMToolCall, LLMUsage
 
+# The system prompt has its own marker, so that its dynamic part never gets one.
+_UNMARKED_ROLES: Final = frozenset({"system"})
 _CACHE_READ_KEYS: Final = ("cached_tokens", "cache_read_tokens", "cache_read_input_tokens")
 _CACHE_WRITE_KEYS: Final = ("cache_creation_tokens", "cache_creation_input_tokens")
 
@@ -165,7 +167,7 @@ class OpenAICompatibleClient(LLMClient):
             return [dict(message.to_openai_format()) for message in messages]
 
         payload: list[dict[str, object]] = []
-        last_user_index = -1
+        system_marked = False
 
         for msg in messages:
             if msg.role == "system":
@@ -173,16 +175,11 @@ class OpenAICompatibleClient(LLMClient):
                 content_blocks: list[JsonObject] = []
 
                 if isinstance(msg.content, str) and msg.content:
-                    content_blocks.append(
-                        {
-                            "type": "text",
-                            "text": msg.content,
-                            "cache_control": {"type": "ephemeral"},
-                        }
-                    )
+                    content_blocks.append({"type": "text", "text": msg.content})
                 elif isinstance(msg.content, list):
-                    content_blocks = [json_object_from(part) for part in msg.content if is_str_dict(part)]
-                    _ = self._mark_last_text_block_cacheable(content_blocks)
+                    content_blocks = [dict(json_object_from(part)) for part in msg.content if is_str_dict(part)]
+                if not system_marked:
+                    system_marked = self._mark_last_text_block_cacheable(content_blocks)
 
                 if msg.dynamic_content not in (None, ""):
                     content_blocks.append(
@@ -200,13 +197,23 @@ class OpenAICompatibleClient(LLMClient):
                 continue
 
             payload.append(dict(msg.to_openai_format()))
-            if msg.role == "user":
-                last_user_index = len(payload) - 1
 
-        if last_user_index >= 0:
-            payload[last_user_index] = self._with_cache_control_on_message(payload[last_user_index])
-
+        # The previous request ended right before the last answer. It keeps a marker, because the provider looks back
+        # only 20 content blocks from each one and a round of parallel results can be longer.
+        previous_end = max((i for i, m in enumerate(payload) if m.get("role") == "assistant"), default=0)
+        self._mark_newest_text(payload, previous_end)
+        self._mark_newest_text(payload, len(payload))
         return payload
+
+    def _mark_newest_text(self, payload: list[dict[str, object]], end: int) -> None:
+        """Mark the last message before ``end`` that has text."""
+        for index in range(end - 1, -1, -1):
+            if payload[index].get("role") in _UNMARKED_ROLES:
+                continue
+            marked = self._with_cache_control_on_message(payload[index])
+            if marked is not payload[index]:
+                payload[index] = marked
+                return
 
     def _with_cache_control_on_message(self, message: dict[str, object]) -> dict[str, object]:
         content = message.get("content")
@@ -221,7 +228,7 @@ class OpenAICompatibleClient(LLMClient):
             ]
             return message
         if is_any_list(content):
-            blocks: list[JsonObject] = [json_object_from(part) for part in content if is_str_dict(part)]
+            blocks: list[JsonObject] = [dict(json_object_from(part)) for part in content if is_str_dict(part)]
             if self._mark_last_text_block_cacheable(blocks):
                 message = dict(message)
                 message["content"] = blocks

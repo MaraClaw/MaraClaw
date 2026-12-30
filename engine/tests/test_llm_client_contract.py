@@ -1,4 +1,6 @@
 import asyncio
+import copy
+import json
 from collections.abc import Iterator
 from dataclasses import fields, is_dataclass
 from importlib import import_module
@@ -346,6 +348,188 @@ def test_registered_custom_provider_uses_explicit_endpoint() -> None:
     assert custom.base_url == "https://gateway.example/v42"
     assert custom.supports_tool_choice is True
     assert custom.supports_cache_control is False
+
+
+CACHED: Final = {"type": "ephemeral"}
+
+
+def _request(
+    client: base.LLMClient, messages: list[types.LLMMessage], tools: list[base.ToolDefinition] | None = None
+) -> dict[str, Any]:
+    assert isinstance(client, providers.OpenAICompatibleClient)
+    return client._build_payload(messages, tools, None, None)
+
+
+def _qwen_messages(messages: list[types.LLMMessage]) -> list[dict[str, Any]]:
+    client = providers.OpenAICompatibleClient("secret", model="qwen3.7-max", supports_cache_control=True)
+    return _request(client, messages)["messages"]
+
+
+def _marked(payload: list[dict[str, Any]]) -> list[tuple[int, str]]:
+    """Every marked block as the index of its message and its text."""
+    return [
+        (index, block["text"])
+        for index, message in enumerate(payload)
+        if isinstance(message.get("content"), list)
+        for block in message["content"]
+        if block.get("cache_control") == CACHED
+    ]
+
+
+def _call(*call_ids: str) -> types.LLMMessage:
+    return types.LLMMessage(
+        role="assistant",
+        tool_calls=[
+            {"id": call_id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+            for call_id in call_ids
+        ],
+    )
+
+
+def _result(call_id: str, content: str) -> types.LLMMessage:
+    return types.LLMMessage(role="tool", content=content, tool_call_id=call_id)
+
+
+def test_qwen_cache_markers_follow_the_tool_loop() -> None:
+    # Given one shared client and a turn that grows by a tool call and its result.
+    client = providers.OpenAICompatibleClient("secret", model="qwen3.7-max", supports_cache_control=True)
+    messages = [
+        types.LLMMessage(role="system", content="rules", dynamic_content="today"),
+        types.LLMMessage(role="user", content="question"),
+    ]
+    first = _request(client, messages)["messages"]
+    messages += [_call("call_1"), _result("call_1", "first result")]
+    second = _request(client, messages)["messages"]
+    messages += [_call("call_2"), _result("call_2", "second result")]
+    # When each of the three requests is built.
+    third = _request(client, messages)["messages"]
+    # Then the fixed prompt, the end of the previous request and the newest result are marked, and nothing older.
+    assert _marked(first) == [(0, "rules"), (1, "question")]
+    assert _marked(second) == [(0, "rules"), (1, "question"), (3, "first result")]
+    assert _marked(third) == [(0, "rules"), (3, "first result"), (5, "second result")]
+    assert third[1] == {"role": "user", "content": "question"}
+    assert [payload[0]["content"][1] for payload in (first, second, third)] == [
+        {"type": "text", "text": "\n\ntoday"}
+    ] * 3
+    # And the client remembers nothing: the first request is built the same way again.
+    assert _request(client, messages[:2])["messages"] == first
+
+
+def test_qwen_cache_markers_span_many_parallel_results() -> None:
+    # Given a round whose results alone are longer than the 20 blocks the provider looks back.
+    call_ids = [f"call_{index}" for index in range(1, 26)]
+    messages = [
+        types.LLMMessage(role="system", content="rules"),
+        types.LLMMessage(role="user", content="question"),
+        _call("call_0"),
+        _result("call_0", "earlier result"),
+        _call(*call_ids),
+        *(_result(call_id, f"result of {call_id}") for call_id in call_ids),
+    ]
+    # When the next request is built.
+    payload = _qwen_messages(messages)
+    # Then the end of the previous request is still marked, and every result keeps its place and its call id.
+    assert _marked(payload) == [(0, "rules"), (3, "earlier result"), (29, "result of call_25")]
+    assert [message["tool_call_id"] for message in payload if message["role"] == "tool"] == ["call_0", *call_ids]
+
+
+@pytest.mark.parametrize(
+    ("messages", "marked"),
+    [
+        pytest.param(
+            [types.LLMMessage(role="user", content="question"), types.LLMMessage(role="user", content="reminder")],
+            [(0, "rules"), (2, "reminder")],
+            id="reminder-without-an-answer",
+        ),
+        pytest.param(
+            [
+                types.LLMMessage(role="user", content="question"),
+                _call("call_1"),
+                _result("call_1", "result"),
+                types.LLMMessage(role="user", content="reminder"),
+            ],
+            [(0, "rules"), (1, "question"), (4, "reminder")],
+            id="reminder-after-a-result",
+        ),
+        pytest.param(
+            [types.LLMMessage(role="user", content="question"), _call("call_1"), _result("call_1", "")],
+            [(0, "rules"), (1, "question")],
+            id="empty-result",
+        ),
+        pytest.param(
+            [
+                types.LLMMessage(role="user", content="question"),
+                _call("call_1", "call_2"),
+                _result("call_1", "result"),
+                _result("call_2", ""),
+            ],
+            [(0, "rules"), (1, "question"), (3, "result")],
+            id="empty-result-after-another",
+        ),
+    ],
+)
+def test_qwen_cache_markers_skip_messages_without_text(
+    messages: list[types.LLMMessage], marked: list[tuple[int, str]]
+) -> None:
+    assert _marked(_qwen_messages([types.LLMMessage(role="system", content="rules"), *messages])) == marked
+
+
+def test_qwen_cache_markers_leave_stored_messages_alone() -> None:
+    # Given a history with several system messages, two of them last, and content stored as block lists.
+    image: types.LLMContentPart = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    messages = [
+        types.LLMMessage(role="system", dynamic_content="clock"),
+        types.LLMMessage(role="system", content=[{"type": "text", "text": "rules"}]),
+        types.LLMMessage(role="system", content="more rules", dynamic_content="today"),
+        types.LLMMessage(role="user", content=[image, {"type": "text", "text": "look"}]),
+        _call("call_1"),
+        _result("call_1", "result"),
+        types.LLMMessage(role="system", content="late rules"),
+        types.LLMMessage(role="system", content=[{"type": "text", "text": "last rules"}]),
+    ]
+    stored = copy.deepcopy(messages)
+    # When a client with cache markers builds its request.
+    payload = _qwen_messages(messages)
+    # Then only the first system message with text is marked, and the stored messages are what they were.
+    assert _marked(payload) == [(1, "rules"), (3, "look"), (5, "result")]
+    assert json.dumps(payload).count("cache_control") == 3
+    assert messages == stored
+    # And a client without them sends the plain messages.
+    plain = _request(providers.OpenAICompatibleClient("secret", model="gpt-test"), messages[1:6])["messages"]
+    assert plain == [
+        {"role": "system", "content": [{"type": "text", "text": "rules"}]},
+        {"role": "system", "content": "more rules\n\ntoday"},
+        {"role": "user", "content": [image, {"type": "text", "text": "look"}]},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+        },
+        {"role": "tool", "content": "result", "tool_call_id": "call_1"},
+    ]
+
+
+LOOKUP_TOOLS: Final[list[base.ToolDefinition]] = [
+    {
+        "type": "function",
+        "function": {"name": "lookup", "description": "", "parameters": {"type": "object", "properties": {}}},
+    }
+]
+
+
+def _tool_turn() -> list[types.LLMMessage]:
+    return [
+        types.LLMMessage(role="system", content="rules", dynamic_content="today"),
+        types.LLMMessage(role="user", content="question"),
+        _call("call_1"),
+        _result("call_1", "result"),
+    ]
+
+
+@pytest.mark.parametrize("tools", [LOOKUP_TOOLS, None], ids=["tools", "no-tools"])
+def test_direct_qwen_marks_requests_with_and_without_tools(tools: list[base.ToolDefinition] | None) -> None:
+    payload = _request(factory.create_llm_client("qwen", "secret", "qwen-test"), _tool_turn()[:2], tools)
+    assert _marked(payload["messages"]) == [(0, "rules"), (1, "question")]
+    assert "cache_control" not in payload
 
 
 KEY: Final = UUID(int=7)
