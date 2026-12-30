@@ -377,6 +377,16 @@ async def test_download_to_refuses_a_body_that_ends_before_its_announced_length(
         _ = await s3_backend(wire).download_to("k", io.BytesIO(), expected=listed(OBJECT), max_bytes=MIB)
 
 
+async def test_a_snapshot_refuses_a_body_that_ends_before_its_announced_length(wire: S3Server):
+    wire.state.objects["k"] = OBJECT
+    wire.state.short_bodies["k"] = 4
+
+    with pytest.raises(StorageReadChangedError):
+        _ = await s3_backend(wire).read_snapshot_bounded("k", MIB)
+
+    assert wire.state.calls == [("GET", "k")]
+
+
 async def test_download_to_refuses_an_object_over_the_cap_before_reading_a_byte(wire: S3Server):
     wire.state.objects["k"] = OBJECT
     destination = io.BytesIO()

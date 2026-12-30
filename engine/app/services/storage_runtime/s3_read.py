@@ -118,13 +118,18 @@ def _response_version(response: Mapping[str, object], key: str, size: int) -> St
 
 
 def read_object_snapshot(get_object: Callable[[], Mapping[str, object]], key: str, max_bytes: int) -> StorageSnapshot:
-    """Own one GET, bounded content, identity and close even when abandoned."""
+    """Own one GET, bounded content, identity and close even when abandoned; a body that ends early is a change."""
     response = _get_response(get_object)
     with closing(_response_body(response)) as body:
         declared_size = json_as_int(response.get("ContentLength"))
         if declared_size > max_bytes:
             raise StorageReadLimitExceededError(max_bytes, declared_size)
-        data = read_bounded(body, max_bytes)
+        try:
+            data = read_bounded(body, max_bytes)
+        except IncompleteReadError, ResponseStreamingError:
+            raise StorageReadChangedError(key) from None
+        if len(data) < declared_size:
+            raise StorageReadChangedError(key)
         return StorageSnapshot(
             data=data, version=_response_version(response, key, len(data)), sha256=content_hash_bytes(data)
         )
