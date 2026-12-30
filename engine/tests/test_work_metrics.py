@@ -474,6 +474,7 @@ def test_every_tool_of_a_family_is_in_its_category(prefix: str, category: str) -
         ("set_trigger", "planning"),
         ("manage_tasks", "planning"),
         ("send_message_to_agent", "messaging"),
+        ("find_colleagues", "messaging"),
         ("read_emails", "messaging"),
         ("send_feishu_message", "feishu"),
         ("read_webpage", "web"),

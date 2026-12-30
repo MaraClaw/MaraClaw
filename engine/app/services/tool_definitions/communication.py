@@ -85,4 +85,24 @@ COMMUNICATION_TOOLS: list[BuiltinToolDefinition] = [
         "config": {},
         "config_schema": {},
     },
+    {
+        "name": "find_colleagues",
+        "display_name": "Find Colleagues",
+        "description": "Find people and digital employees in your relationship network by part of their name. Use this when the 'Relationships' section in your system prompt does not list the person you need, then pass the returned name to a messaging tool. Returns at most 20 people and 20 digital employees, and how many more match.",
+        "category": "communication",
+        "icon": "🔎",
+        "is_default": True,
+        "parameters_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Part of the name to look for, or the full name, written with its accents, e.g. 'Nguyễn'. Upper and lower case do not matter.",
+                },
+            },
+            "required": ["name"],
+        },
+        "config": {},
+        "config_schema": {},
+    },
 ]

@@ -7,7 +7,7 @@ from app.core.json_types import is_json_object
 from app.services import tool_seeder
 
 TABLE_COUNTS = {
-    "BUILTIN_TOOLS": 93,
+    "BUILTIN_TOOLS": 94,
     "OKR_BUILTIN_TOOLS": 3,
     "DEPLOY_BUILTIN_TOOLS": 6,
 }
@@ -169,6 +169,14 @@ def test_search_x_is_a_default_search_tool():
     assert "search_x" in tool_seeder.SYNC_IS_DEFAULT_TOOL_NAMES
 
 
+def test_find_colleagues_is_a_default_communication_tool():
+    row = next(entry for entry in _table_entries(tool_seeder.BUILTIN_TOOLS) if entry["name"] == "find_colleagues")
+
+    assert row["is_default"] is True
+    assert row["category"] == "communication"
+    assert row["parameters_schema"].get("required") == ["name"]
+
+
 def test_board_tools_are_seeded_as_defaults_for_one_shot_runs_only():
     names = {tool.value for tool in BoardToolName}
     seeded = [entry for entry in _table_entries(tool_seeder.BUILTIN_TOOLS) if entry["name"] in names]
@@ -204,6 +212,7 @@ BUILTIN_TOOL_NAME_ORDER = [
     "send_platform_message",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "read_webpage",
     "search_x",
     "clawbook_get_new_posts",
@@ -296,6 +305,7 @@ AGENT_TOOLS_NAME_ORDER = [
     "send_platform_message",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "read_webpage",
     "search_x",
     "read_document",

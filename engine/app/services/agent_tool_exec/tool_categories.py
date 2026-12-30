@@ -69,6 +69,7 @@ _TOOLS: Final[dict[ToolCategory, tuple[str, ...]]] = {
         "send_channel_file",
         "send_message_to_agent",
         "send_file_to_agent",
+        "find_colleagues",
         "send_email",
         "read_emails",
         "reply_email",

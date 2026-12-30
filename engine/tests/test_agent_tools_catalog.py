@@ -41,7 +41,7 @@ tool_names = _catalog_fakes.tool_names
 
 def test_catalog_shape_when_imported_from_public_module():
     # Given: the public agent_tools module import surface.
-    expected_tool_count = 63
+    expected_tool_count = 64
 
     # When: callers inspect the static OpenAI function-calling catalog.
     tool_names = [tool["function"]["name"] for tool in _catalog_tools]
@@ -132,6 +132,29 @@ async def test_explicitly_disabled_always_core_tool_is_not_readded(monkeypatch):
     assert "db_default_builtin" in names
     assert "finish" in names
     assert "write_file" not in names
+
+
+async def test_find_colleagues_is_offered_until_an_assignment_switches_it_off(monkeypatch):
+    # Given: a readable catalog in which the seeder has not created the find_colleagues row yet.
+    default_tool = db_tool(DbToolSpec("db_default_builtin"))
+    unseeded, _db_session = await run_catalog(monkeypatch, CatalogCase(db_tools=(default_tool,)))
+
+    # Then: the static definition is offered.
+    assert "find_colleagues" in tool_names(unseeded)
+
+    # When: the tool tables cannot be read, the fallback offers it too.
+    fallback, _db_session = await run_catalog(
+        monkeypatch, CatalogCase(db_tools=(), db_error=RuntimeError("catalog unavailable"))
+    )
+    assert "find_colleagues" in tool_names(fallback)
+
+    # When: an administrator switched it off for this agent, it stays hidden.
+    row = db_tool(DbToolSpec("find_colleagues"))
+    switched_off, _db_session = await run_catalog(
+        monkeypatch,
+        CatalogCase(db_tools=(default_tool, row), assignments=(assignment(row, enabled=False),)),
+    )
+    assert "find_colleagues" not in tool_names(switched_off)
 
 
 async def test_db_failure_or_empty_result_returns_minimal_fallback_catalog(monkeypatch):

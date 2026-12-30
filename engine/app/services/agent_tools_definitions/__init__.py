@@ -38,6 +38,7 @@ AGENT_TOOLS: list[ToolDefinition] = [
 # to avoid sending duplicate tool definitions to the LLM.
 _ALWAYS_INCLUDE_CORE: set[str] = {
     "complete_focus_item",
+    "find_colleagues",
     FINISH_TOOL_NAME,
     "list_focus_items",
     "send_channel_file",

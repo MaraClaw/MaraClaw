@@ -45,6 +45,7 @@ EXPECTED_DISPATCH_NAMES: Final = (
     "send_channel_message",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "send_channel_file",
     "read_webpage",
     "search_x",
@@ -134,6 +135,7 @@ EXPECTED_CATALOG_NAMES: Final = (
     "send_platform_message",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "read_webpage",
     "search_x",
     "read_document",
@@ -201,6 +203,7 @@ MIGRATED_DISPATCH_NAMES: Final = (
     "list_triggers",
     "send_message_to_agent",
     "send_file_to_agent",
+    "find_colleagues",
     "read_webpage",
     "search_x",
     "send_feishu_message",
@@ -358,7 +361,7 @@ def test_execute_tool_dispatch_names_match_pinned_ast_contract():
 
     assert actual_names == EXPECTED_DISPATCH_NAMES
     assert "finish" not in actual_names
-    assert len(actual_names) == 91
+    assert len(actual_names) == 92
 
 
 async def test_execute_tool_autonomy_denial_preserves_l2_message(monkeypatch):
