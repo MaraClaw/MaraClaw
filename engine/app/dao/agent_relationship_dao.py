@@ -33,6 +33,13 @@ _WITH_PROVIDERS = (
     "LEFT JOIN identity_providers p ON p.id = m.provider_id "
 )
 
+# A literal, case-insensitive piece of a member's name or its transliterations: `%` and `_` match themselves.
+_NAME_PART_SQL = (
+    "strpos(lower(m.name), lower(%(name_part)s::text)) > 0 "
+    "OR strpos(lower(m.name_translit_full), lower(%(name_part)s::text)) > 0 "
+    "OR strpos(lower(m.name_translit_initial), lower(%(name_part)s::text)) > 0"
+)
+
 # The login behind an org member, read by the statement that links it: same tenant, active, and an active identity
 # if it has one.
 _ELIGIBLE_LOGIN_SQL = (
@@ -247,20 +254,30 @@ class AgentRelationshipDAO(BaseDAO[AgentRelationshipRecord]):
             return [uuid_from_row(row["id"]) for row in rows]
 
     async def list_for_agent_with_members_and_providers(
-        self, agent_id: UUID, *, relationship_ids: Sequence[UUID] | None = None, member_name: str | None = None
+        self,
+        agent_id: UUID,
+        *,
+        relationship_ids: Sequence[UUID] | None = None,
+        member_name: str | None = None,
+        name_part: str | None = None,
     ) -> list[AgentRelationshipRecord]:
-        """Relationships with org member + identity provider labels, optionally only those of members of that name."""
+        """Relationships with org member + identity provider labels, optionally only those of members of that name.
+
+        ``name_part`` keeps the members whose name or transliteration holds it, whatever the letter case.
+        """
         if relationship_ids is not None and not relationship_ids:
             return []
         retained = " AND r.id = ANY(%(ids)s)" if relationship_ids is not None else ""
         named = " AND m.name = %(member_name)s" if member_name is not None else ""
+        matching = f" AND ({_NAME_PART_SQL})" if name_part is not None else ""
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {_WITH_PROVIDERS}WHERE r.agent_id = %(agent_id)s{retained}{named} ORDER BY r.id ASC",
+                f"SELECT {_WITH_PROVIDERS}WHERE r.agent_id = %(agent_id)s{retained}{named}{matching} ORDER BY r.id ASC",
                 {
                     "agent_id": agent_id,
                     "ids": list(relationship_ids) if relationship_ids is not None else None,
                     "member_name": member_name,
+                    "name_part": name_part,
                 },
             )
             return [relationship_with_member(row, include_provider=True) for row in rows]
