@@ -12,13 +12,15 @@ from app.services.agent_tools_definitions import AGENT_TOOLS, _always_core_tools
 
 `__init__.py` composes family lists + gate sets (`_ALWAYS_INCLUDE_CORE`, `_FEISHU_TOOL_NAMES`, `_CHANNEL_MESSAGE_TOOL_NAMES`) and the derived slices.
 
+`find_colleagues` (last in `messaging.py`) is in `_ALWAYS_INCLUDE_CORE`, because the relationships text in the system prompt tells the model to call it: it is offered before the seeder has made its row and when the tool tables cannot be read. A switched-off assignment still hides it.
+
 ## Layout
 
 | File | Contents |
 |------|----------|
 | `core.py` / `core_2.py` | Files, focus, then `read_webpage` / `search_x` / `read_document` (split so compose order matches the old list) |
 | `triggers.py` | Cron/once/interval/poll/on_message tools |
-| `messaging.py` | Channel / platform / A2A / `send_channel_message` |
+| `messaging.py` | Channel / platform / A2A / `send_channel_message` / `find_colleagues` |
 | `code_media.py` | `execute_code*` + image generators |
 | `mcp.py` / `mcp_2.py` | `discover_resources` then later `import_mcp_server` |
 | `feishu.py` | Feishu/bitable OpenAI schemas |
