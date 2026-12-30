@@ -32,6 +32,7 @@ from app.services.agent_tool_exec.registry import (
     use_execution_context,
 )
 from app.services.focus_service import SerializedFocusItem
+from app.services.llm.tool_result import clip_tool_result
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     CopyRequest,
@@ -2515,6 +2516,30 @@ async def test_registered_read_file_closes_the_window_at_the_output_budget(
             f"\n\n... [{10 - kept} more lines not shown, lines {kept + 1}-10; continue with offset={kept}]"
         )
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("count", "width", "whole_file_read"),
+    [(1_000, 100, True), (3_000, 100, False), (40, 20_000, False)],
+    ids=["ends_inside_the_first_read", "goes_past_the_first_read", "lines_over_the_line_cap"],
+)
+async def test_registered_read_file_page_fits_the_model_limit(search_backend, count, width, whole_file_read):
+    lines = [f"line {number} ".ljust(width, "x") for number in range(1, count + 1)]
+    agent_id = await _stored_notes(search_backend, "".join(f"{line}\n" for line in lines).encode())
+
+    page = await _registered_read(agent_id)
+
+    # The model gets the page unclipped, and it holds more than one line however long the lines are.
+    assert clip_tool_result("read_file", page) == page
+    shown = len(_row_texts(page))
+    assert shown > 1
+    assert (f" of {count})" in page.split("\n", 1)[0]) is whole_file_read
+    # The last line names the offset of the first line that was left out.
+    continuation = re.search(r"continue with offset=(\d+)\]$", page)
+    assert continuation is not None
+    assert int(continuation.group(1)) == shown
+    following = await _registered_read(agent_id, offset=shown)
+    assert following.split("\n")[1].startswith(f"{shown + 1:6}\tline {shown + 1} ")
 
 
 async def test_registered_read_file_issues_only_chunk_sized_ranged_reads_on_a_large_single_line(monkeypatch):

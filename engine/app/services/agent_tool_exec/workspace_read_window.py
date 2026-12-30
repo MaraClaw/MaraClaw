@@ -9,7 +9,8 @@ What is held never depends on the file: the rows (at most ``MAX_WINDOW_CHARS`` c
 from typing import Final
 
 MAX_LINE_CHARS: Final = 16 * 1024
-MAX_WINDOW_CHARS: Final = 1024 * 1024
+# A page (these rows, its header and its last line) must stay below ``TOOL_RESULT_MAX_CHARS`` of ``llm/tool_result.py``.
+MAX_WINDOW_CHARS: Final = 50_000
 # The characters ``str.splitlines`` breaks on; "\r\n" is one break made of two of them.
 _LINE_BREAKS: Final = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 

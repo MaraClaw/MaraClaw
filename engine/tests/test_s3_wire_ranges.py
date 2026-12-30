@@ -239,8 +239,13 @@ class RecordedWindows(LocalStorageBackend):
 
 @pytest.mark.parametrize(
     "arguments",
-    [{"offset": 31_464, "limit": 5}, {"offset": 20_000, "limit": 2}, {"offset": 10**6}, {"limit": 3000}],
-    ids=["tail_to_the_end", "deep_window_that_stops_early", "offset_past_the_end", "first_page_over_two_reads"],
+    [
+        {"offset": 31_464, "limit": 5},
+        {"offset": 20_000, "limit": 2},
+        {"offset": 10**6},
+        {"offset": 2_600, "limit": 100},
+    ],
+    ids=["tail_to_the_end", "deep_window_that_stops_early", "offset_past_the_end", "page_over_two_reads"],
 )
 async def test_read_file_of_a_multi_mebibyte_file_matches_the_local_backend_in_ranged_reads_only(
     wire: S3Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: ToolArguments
