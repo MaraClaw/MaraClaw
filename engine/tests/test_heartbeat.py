@@ -18,6 +18,7 @@ from app.runtime.tasks import loop_progress
 from app.services import heartbeat
 from app.services.llm.provider_health import Admission, is_unavailable, model_key
 from app.services.llm.retry_policy import LLMHTTPError
+from app.services.llm.tool_result import TOOL_RESULT_MAX_CHARS, clip_tool_result
 from app.services.llm.types import LLMResponse, LLMToolCall, ToolPayload
 from app.services.oneshot_contract import OneshotOutcome, OneshotStatus, OneshotTask, ToolGate, ToolVerdict
 from app.services.storage_runtime.text_head import TRUNCATED_MARKER, head_bytes_for_chars
@@ -575,6 +576,46 @@ async def test_oneshot_offers_and_runs_only_allowlisted_tools(monkeypatch):
     refusal = pair.primary_client.messages_seen[1][-1]
     assert refusal.role == "tool"
     assert "not available" in str(refusal.content)
+
+
+@pytest.mark.parametrize("path", ["heartbeat", "oneshot"])
+@pytest.mark.parametrize("tool_name", ["list_files", "search_files"])
+async def test_a_large_tool_result_is_clipped_in_the_next_request(monkeypatch, path, tool_name):
+    # Given a tool whose result is far over the limit, its last line included.
+    result = "row\n" * 250_000 + "c" * 100_000
+    pair = install_model_pair(monkeypatch, [_call(tool_name), _finish_response("done")])
+    _ = _wire(monkeypatch, pair)
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", AsyncMock(return_value=result))
+
+    # When the run finishes.
+    _ = await _run(path, pair.agent.id)
+
+    # Then the next request holds the text as clipped for this tool, still answering its call.
+    message = pair.primary_client.messages_seen[1][-1]
+    assert (message.role, message.tool_call_id) == ("tool", f"call_{tool_name}")
+    assert isinstance(message.content, str)
+    assert len(message.content) < len(result)
+    assert message.content == clip_tool_result(tool_name, result)
+
+
+async def test_oneshot_observer_gets_the_full_tool_result(monkeypatch):
+    # Given an observed run whose tool returns 1,000,000 characters.
+    result = "x" * 1_000_000
+    pair = install_model_pair(monkeypatch, [_call("list_files"), _finish_response("done")])
+    _ = _wire(monkeypatch, pair)
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", AsyncMock(return_value=result))
+    observer = _Observer(ToolGate(ToolVerdict.PROCEED))
+
+    # When the run finishes.
+    outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task", observer=observer))
+
+    # Then the model got the clipped text while the observer judges by all of it.
+    assert outcome.status is OneshotStatus.FINISHED
+    content = pair.primary_client.messages_seen[1][-1].content
+    assert isinstance(content, str)
+    assert len(content) <= TOOL_RESULT_MAX_CHARS
+    ((observed_tool, observed),) = observer.after
+    assert (observed_tool, observed == result) == ("list_files", True)
 
 
 def _record_catalog_requests(monkeypatch: pytest.MonkeyPatch, catalog: list[dict[str, object]]) -> list[frozenset[str]]:
