@@ -66,8 +66,9 @@ symlinks while opening the file. This is stricter than reference existence check
 Inbound IM downloads use the configured `STORAGE_BACKEND` through the storage
 facade. Local storage writes under `STORAGE_LOCAL_ROOT` (or `AGENT_DATA_DIR`);
 managed S3, GCS and R2 writes retain quota accounting, including when legacy local
-read-through is enabled. New uploads use conditional creation: repeated filenames
-receive a numeric suffix instead of replacing an earlier chat attachment.
+read-through is enabled. New uploads use conditional creation and never replace an
+earlier chat attachment: the first repeated filename gets the ending `_1`, later
+ones a short random ending such as `photo_9f3a61c2.jpg`.
 Provider failures and unconfirmed storage writes do not publish a successful
 attachment reference.
 
