@@ -350,6 +350,7 @@ async def test_storage_that_cannot_say_what_landed_still_fails_with_the_first_er
     copies = "move_destination" if call == "delete" else "move_destination_unconfirmed"
     sources = [(path, "move_source_unconfirmed") for path in FEW] if call == "delete" else []
     assert sorted(effects.operations) == [(path.replace(SOURCE, DESTINATION), copies) for path in FEW] + sources
+    assert effects.inserts == 1
     assert effects.invalidated == [(SOURCE, DESTINATION)]
 
 

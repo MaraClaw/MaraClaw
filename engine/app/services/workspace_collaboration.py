@@ -42,6 +42,7 @@ EDIT_LOCK_TTL_SECONDS = 90
 TASKS_SNAPSHOT_FILE = "tasks.json"
 PROTECTED_WORKSPACE_FILES = frozenset({TASKS_SNAPSHOT_FILE, "soul.md"})
 MAX_REVISION_TEXT_BYTES = 512 * 1024
+MAX_REVISION_PATH_CHARS = 500  # the width of workspace_file_revisions.path
 _COPY_STAYED = "the agent's own copy changed or could not be removed, and is still there"
 MAX_NAMED_REJECTED_PATHS = 50
 # Operations that are recorded even when neither side of the change has any text.
@@ -334,7 +335,7 @@ async def delete_workspace_file(
     before = await read_revision_text(storage, storage_key) if storage_is_file else RevisionText()
     async with workspace_locks(agent_id, [normalized]):
         if storage_is_dir:
-            before = RevisionText(omitted=True)
+            before = None
             outcome = await delete_storage_tree(storage, storage_key)
             failure = tree_failure(agent_id, "deleting", normalized, outcome)
         else:
@@ -452,6 +453,8 @@ async def move_workspace_path(
         case WorkspaceWriteResult():
             return outcome
         case FolderMove(replaced=replaced, replaced_text=replaced_text, moved=moved, held=held):
+            # The rows of one insert have the same time. A moved file can take the path of a replaced one, whose row
+            # has to be older, so the replaced files are recorded first, on their own.
             revision = await _record_each_file(
                 agent_id,
                 _delete_entries(agent_id, replaced),
@@ -711,7 +714,7 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
     if (destination_exists or destination_is_dir) and not move.overwrite:
         return _destination_exists(move.destination)
     versions = await _collect_tree_versions(storage, move.source_key)
-    replaced, replaced_text = TreeOutcome([], []), RevisionText(omitted=True)
+    replaced, replaced_text = TreeOutcome([], []), None
     if destination_is_dir:
         replaced = await _delete_files(
             storage, move.destination_key, await _collect_tree_versions(storage, move.destination_key)
@@ -838,13 +841,13 @@ class TreeOutcome:
 class FolderMove:
     """A folder move: what became of the files it replaces, removed first, and of the files it moved after that.
 
-    ``replaced_text`` is the text of a single file the folder took the place of; a replaced folder's files are not
-    read. ``moved`` is ``None`` when the destination could not be cleared, so nothing was moved. ``held`` marks a folder
-    without files that is still at the source, for what it holds cannot be moved.
+    ``replaced_text`` is the text of a single file the folder took the place of; it is ``None`` for a replaced folder,
+    whose files are not read. ``moved`` is ``None`` when the destination could not be cleared, so nothing was moved.
+    ``held`` marks a folder without files that is still at the source, for what it holds cannot be moved.
     """
 
     replaced: TreeOutcome
-    replaced_text: RevisionText
+    replaced_text: RevisionText | None
     moved: TreeOutcome | None
     held: bool = False
 
@@ -1030,28 +1033,54 @@ async def _record_each_file(
     actor_type: str,
     actor_id: uuid.UUID | None,
     session_id: str | None,
-    before: RevisionText = RevisionText(omitted=True),
+    before: RevisionText | None = None,
 ) -> WorkspaceFileRevisionRecord | None:
-    """One revision per (path, operation), written in order on purpose: a folder must not open a pool's worth of
-    connections at once. A tree's files are not read back, so these carry no content and say so, unless the caller
-    read the one file there was (``before``). Returns the last one."""
-    last: WorkspaceFileRevisionRecord | None = None
-    for path, operation in entries:
-        last = (
-            await record_revision(
-                agent_id=agent_id,
-                path=path,
-                operation=operation,
-                actor_type=actor_type,
-                actor_id=actor_id,
-                before_content=before.text,
-                after_content=None,
-                session_id=session_id,
-                content_omitted=before.omitted,
-            )
-            or last
+    """One revision per (path, operation). Returns the last one.
+
+    The files of a folder are not read back, so their revisions carry no content and say so. One insert writes them
+    all: the history of the operation is complete or empty, and a folder of any size takes one connection. A path that
+    the column cannot hold is logged and left out. ``before`` is the text of a single file, which has one revision at
+    most and is recorded like any other change of a file.
+    """
+    if before is not None and entries:
+        [(path, operation)] = entries
+        return await record_revision(
+            agent_id=agent_id,
+            path=path,
+            operation=operation,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            before_content=before.text,
+            after_content=None,
+            session_id=session_id,
+            content_omitted=before.omitted,
         )
-    return last
+    fitting: list[tuple[uuid.UUID, str, str]] = []
+    left_out: list[str] = []
+    for path, operation in entries:
+        normalized = normalize_workspace_path(path)
+        # A guest's file name can be any bytes, and what is no UTF-8 comes as characters that no encoding takes.
+        is_text = normalized.encode(errors="replace").decode() == normalized
+        if not is_text or len(normalized) > MAX_REVISION_PATH_CHARS:
+            left_out.append(normalized)
+        else:
+            fitting.append((uuid.uuid4(), normalized, operation))
+    if left_out:
+        first = left_out[0].encode(errors="backslashreplace").decode()
+        logger.warning(
+            f"{len(left_out)} revision(s) of agent {agent_id} were left out: a path has over "
+            f"{MAX_REVISION_PATH_CHARS} characters or is no UTF-8 text, the first is {first}"
+        )
+    if not fitting:
+        return None
+    return await workspace_file_revision_dao.create_for_files(
+        agent_id=agent_id,
+        entries=fitting,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        session_id=session_id,
+        content_hash=content_hash(None),
+    )
 
 
 def _lock_lost() -> bool:

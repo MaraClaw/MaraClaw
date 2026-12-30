@@ -32,9 +32,13 @@ def _free_workspace_locks(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @dataclass
 class Effects:
-    """What a move leaves behind besides storage: the revisions it recorded and the context caches it dropped."""
+    """What a move leaves behind besides storage: the revisions it recorded and the context caches it dropped.
+
+    ``inserts`` counts the calls that recorded the files of a folder, all of them at once.
+    """
 
     revisions: list[dict[str, object]] = field(default_factory=list)
+    inserts: int = 0
     invalidated: list[tuple[str, ...]] = field(default_factory=list)
 
     @property
@@ -49,10 +53,18 @@ def effects(monkeypatch: pytest.MonkeyPatch) -> Effects:
     async def record(**revision: object) -> None:
         seen.revisions.append(revision)
 
+    async def record_files(*, entries: Sequence[tuple[uuid.UUID, str, str]], **shared: object) -> None:
+        assert entries, "there is nothing to insert"
+        seen.inserts += 1
+        seen.revisions.extend(
+            {**shared, "path": path, "operation": operation, "before_content": None} for _, path, operation in entries
+        )
+
     async def invalidate(_agent_id: uuid.UUID, *paths: str) -> None:
         seen.invalidated.append(paths)
 
     monkeypatch.setattr(workspace_collaboration, "record_revision", record)
+    monkeypatch.setattr(workspace_collaboration.workspace_file_revision_dao, "create_for_files", record_files)
     monkeypatch.setattr(agent_context_cache, "invalidate_for_workspace_paths", invalidate)
     return seen
 
@@ -405,6 +417,7 @@ async def test_a_folder_records_the_files_it_replaces_before_the_files_it_moves(
         (f"{PLANS}/a.md", "move_source"),
         (f"{old}/a.md", "move_destination"),
     ]
+    assert effects.inserts == 2
     assert effects.invalidated == [(PLANS, old)]
 
 
@@ -421,6 +434,7 @@ async def test_a_folder_records_the_text_of_the_file_it_replaces(
         (f"{PLANS}/a.md", "move_source"),
         (f"{REPORT}/a.md", "move_destination"),
     ]
+    assert effects.inserts == 1  # the moved files only: a single file is recorded with its text
     replaced = effects.revisions[0]
     assert (replaced["before_content"], replaced["content_omitted"]) == ("yesterday's report", False)
 

@@ -1,5 +1,6 @@
 """Tree deletion and read-through promotion under the managed quota (opt-in ``MARACLAW_TEST_POSTGRES_DSN``)."""
 
+import hashlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +11,9 @@ import botocore.endpoint
 import pytest
 
 from agent_deletion_fixtures import deletion_scenario
-from app.db.connection import DbConnection
+from app.db.connection import DbConnection, Row
+from app.db.errors import DbError
+from app.services import workspace_collaboration
 from app.services.storage_runtime import quota_ledger
 from app.services.storage_runtime.base import CopyRequest, StorageVersion
 from app.services.storage_runtime.quota_errors import (
@@ -23,7 +26,9 @@ from app.services.storage_runtime.quota_errors import (
 from app.services.storage_runtime.quota_keys import ManagedKey
 from app.services.storage_runtime.quota_ledger import Reservation, reserve_write
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
+from im_token_cache_fakes import captured_app_log
 from managed_storage_fixtures import StorageWorld, quota_world
+from personal_tick_fixtures import queries, record_statements
 from s3_wire_server import Throttle
 
 __all__ = ["deletion_scenario", "quota_world"]
@@ -385,3 +390,172 @@ async def test_a_folder_move_still_copies_server_side_and_leaves_a_revision_per_
         + [(f"workspace/moved/{index:05d}", "move_destination") for index in range(3)]
     )
     assert world.invalidated == [("workspace/tree", "workspace/moved")]
+
+
+REVISION_INSERT = "INSERT INTO workspace_file_revisions"
+# In workspace/tree this name makes a path of 500 characters (one more in bytes), and one of 501 in workspace/moved.
+LONG_NAME = "é" + "n" * 484
+
+
+async def history(world: StorageWorld, agent: UUID) -> dict[str, Row]:
+    """The agent's stored revisions by id."""
+    rows = await world.scenario.rows("SELECT * FROM workspace_file_revisions WHERE agent_id = %(a)s", {"a": agent})
+    return {str(row["id"]): row for row in rows}
+
+
+async def test_a_folder_move_and_a_folder_delete_each_write_their_history_in_one_insert(quota_world: StorageWorld):
+    world = quota_world
+    agent, member = await world.agent(), world.scenario["owner"].id
+    await seed_tree(world, agent, 3, folder="workspace/tree")
+    await seed_tree(world, agent, 3, folder="workspace/old")
+    statements = record_statements(world.monkeypatch)
+
+    moved = await workspace_collaboration.move_workspace_path(
+        agent_id=agent,
+        source_path="workspace/tree",
+        destination_path="workspace/moved",
+        actor_type="user",
+        actor_id=member,
+        session_id="session-move",
+        enforce_human_lock=False,
+    )
+    inserts = [len(queries(statements, REVISION_INSERT))]
+    deleted = await workspace_collaboration.delete_workspace_file(
+        agent_id=agent,
+        path="workspace/old",
+        actor_type="agent",
+        actor_id=agent,
+        session_id="session-delete",
+        enforce_human_lock=False,
+    )
+    inserts.append(len(queries(statements, REVISION_INSERT)))
+
+    assert (moved.ok, deleted.ok, inserts) == (True, True, [1, 2])
+    rows = await history(world, agent)
+    by_move = {"actor_type": "user", "actor_id": member, "session_id": "session-move"}
+    by_delete = {"actor_type": "agent", "actor_id": agent, "session_id": "session-delete"}
+    written = [
+        (f"workspace/{folder}/{index:05d}", operation, by)
+        for folder, operation, by in (
+            ("moved", "move_destination", by_move),
+            ("old", "delete", by_delete),
+            ("tree", "move_source", by_move),
+        )
+        for index in range(3)
+    ]
+    stored = [
+        {column: value for column, value in row.items() if column not in {"id", "created_at", "updated_at"}}
+        for row in sorted(rows.values(), key=lambda row: str(row["path"]))
+    ]
+    assert stored == [
+        {
+            "agent_id": agent,
+            "path": path,
+            "operation": operation,
+            **by,
+            "before_content": None,
+            "after_content": None,
+            "content_hash": hashlib.sha256(b"").hexdigest(),
+            "group_key": None,
+            "content_omitted": True,
+        }
+        for path, operation, by in written
+    ]
+    assert [
+        (rows[str(result.revision_id)]["path"], rows[str(result.revision_id)]["operation"])
+        for result in (moved, deleted)
+    ] == [
+        ("workspace/moved/00002", "move_destination"),
+        ("workspace/old/00002", "delete"),
+    ]
+
+
+async def test_a_file_moved_over_a_replaced_one_is_the_newest_entry_of_its_path(quota_world: StorageWorld):
+    # The rows of one insert share their time, so the replaced files have theirs in an insert before it.
+    world = quota_world
+    agent = await world.agent()
+    await seed_tree(world, agent, 2, folder="workspace/tree")
+    await seed_tree(world, agent, 2, folder="workspace/moved/tree")
+    statements = record_statements(world.monkeypatch)
+
+    result = await world.move(agent, "workspace/tree", "workspace/moved", overwrite=True)
+
+    assert (result.ok, len(queries(statements, REVISION_INSERT))) == (True, 2)
+    for index in range(2):
+        entries = await workspace_collaboration.list_revisions(agent_id=agent, path=f"workspace/moved/tree/{index:05d}")
+        assert [entry.operation for entry in entries] == ["move_destination", "delete"]
+
+
+async def test_a_path_too_long_for_the_history_leaves_out_its_own_row_only(quota_world: StorageWorld):
+    world = quota_world
+    agent = await world.agent()
+    await seed_tree(world, agent, 2, folder="workspace/tree")
+    await world.backend.write_bytes(world.key(agent, f"workspace/tree/{LONG_NAME}"), b"x")
+
+    with captured_app_log() as lines:
+        result = await world.move(agent, "workspace/tree", "workspace/moved")
+
+    assert (result.ok, world.stored(world.key(agent, f"workspace/moved/{LONG_NAME}"))) == (True, b"x")
+    last = (f"workspace/tree/{LONG_NAME}", "move_source")
+    assert await world.revisions(agent) == sorted(
+        [
+            *((f"workspace/tree/{index:05d}", "move_source") for index in range(2)),
+            *((f"workspace/moved/{index:05d}", "move_destination") for index in range(2)),
+            last,
+        ]
+    )
+    named = (await history(world, agent))[str(result.revision_id)]
+    assert (named["path"], named["operation"]) == last
+    [warning] = [line for line in lines if "WARNING" in line]
+    assert f"workspace/moved/{LONG_NAME}" in warning
+    assert str(agent) in warning
+
+
+async def test_a_path_that_is_no_text_leaves_out_its_own_row_only(quota_world: StorageWorld):
+    # A guest can give a file any bytes as its name. Local storage lists such a file, and its history cannot be stored.
+    world = quota_world
+    agent = await world.agent()
+    paths = ["workspace/tree/a", "workspace/tree/\udcff", "workspace/tree/é"]
+
+    with captured_app_log() as lines:
+        last = await workspace_collaboration._record_each_file(
+            agent, [(path, "delete") for path in paths], actor_type="user", actor_id=agent, session_id=None
+        )
+
+    assert await world.revisions(agent) == [("workspace/tree/a", "delete"), ("workspace/tree/é", "delete")]
+    assert last is not None
+    assert last.path == "workspace/tree/é"
+    [warning] = [line for line in lines if "WARNING" in line]
+    assert r"workspace/tree/\udcff" in warning
+
+
+async def test_a_folder_delete_without_a_path_that_fits_sends_no_insert(quota_world: StorageWorld):
+    world = quota_world
+    agent = await world.agent()
+    await world.backend.write_bytes(world.key(agent, f"workspace/moved/{LONG_NAME}"), b"x")
+    statements = record_statements(world.monkeypatch)
+
+    result = await workspace_collaboration.delete_workspace_file(
+        agent_id=agent, path="workspace/moved", actor_type="user", actor_id=agent, enforce_human_lock=False
+    )
+
+    assert (result.ok, result.revision_id, world.s3.state.objects) == (True, None, {})
+    assert queries(statements, REVISION_INSERT) == []
+
+
+async def test_a_refused_history_insert_reaches_the_caller_and_leaves_no_row_and_the_files_moved(
+    quota_world: StorageWorld, monkeypatch: pytest.MonkeyPatch
+):
+    world = quota_world
+    agent = await world.agent()
+    await seed_tree(world, agent, 2, folder="workspace/tree")
+    await world.backend.write_bytes(world.key(agent, f"workspace/tree/{LONG_NAME}"), b"x")
+    monkeypatch.setattr(workspace_collaboration, "MAX_REVISION_PATH_CHARS", 1000)
+
+    with pytest.raises(DbError):
+        _ = await world.move(agent, "workspace/tree", "workspace/moved")
+
+    assert await world.revisions(agent) == []
+    assert sorted(world.s3.state.objects) == [
+        world.key(agent, f"workspace/moved/{name}") for name in ("00000", "00001", LONG_NAME)
+    ]

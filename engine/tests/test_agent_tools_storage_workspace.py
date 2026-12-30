@@ -965,10 +965,10 @@ async def test_delete_workspace_directory_uses_prefix_existence(monkeypatch, tmp
     )
     monkeypatch.setattr(workspace_collaboration, "get_storage_backend", lambda: storage)
 
-    async def _noop_revision(*args, **kwargs):
+    async def _noop_revisions(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(workspace_collaboration, "record_revision", _noop_revision)
+    monkeypatch.setattr(workspace_collaboration.workspace_file_revision_dao, "create_for_files", _noop_revisions)
 
     result = await workspace_collaboration.delete_workspace_file(
         agent_id=agent_id,
@@ -2031,10 +2031,10 @@ class EditingStorage(MemoryStorageBackend):
 def revisions(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     written: list[tuple[str, str]] = []
 
-    async def record(*, path: str, operation: str, **_rest: object) -> None:
-        written.append((path, operation))
+    async def record(*, entries: Sequence[tuple[uuid.UUID, str, str]], **_rest: object) -> None:
+        written.extend((path, operation) for _, path, operation in entries)
 
-    monkeypatch.setattr(workspace_collaboration, "record_revision", record)
+    monkeypatch.setattr(workspace_collaboration.workspace_file_revision_dao, "create_for_files", record)
     return written
 
 
