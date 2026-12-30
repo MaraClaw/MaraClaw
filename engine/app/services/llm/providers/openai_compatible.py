@@ -42,7 +42,14 @@ from app.services.llm.retry_policy import (
     stream_http_error,
 )
 from app.services.llm.stream_deadline import deadline_lines
-from app.services.llm.types import LLMMessage, LLMResponse, LLMStreamChunk, LLMToolCall, LLMUsage
+from app.services.llm.types import (
+    LLMMessage,
+    LLMResponse,
+    LLMStreamChunk,
+    LLMToolCall,
+    LLMUsage,
+    OpenRouterCache,
+)
 
 # The system prompt has its own marker, so that its dynamic part never gets one.
 _UNMARKED_ROLES: Final = frozenset({"system"})
@@ -87,11 +94,13 @@ class OpenAICompatibleClient(LLMClient):
         supports_tool_choice: bool = True,
         supports_cache_control: bool = False,
         stream_only: bool = False,
+        openrouter_cache: OpenRouterCache | None = None,
     ):
         super().__init__(api_key, base_url or self.DEFAULT_BASE_URL, model, timeout)
         self.supports_tool_choice: bool = supports_tool_choice
         self.supports_cache_control: bool = supports_cache_control
         self.stream_only: bool = stream_only
+        self.openrouter_cache: OpenRouterCache | None = openrouter_cache
         self._client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -125,7 +134,8 @@ class OpenAICompatibleClient(LLMClient):
         **kwargs: object,
     ) -> dict[str, object]:
         """Build request payload."""
-        messages_payload = self._messages_to_openai_payload(messages)
+        mark_cache = self.supports_cache_control or (bool(tools) and self.openrouter_cache == "markers")
+        messages_payload = self._messages_to_openai_payload(messages, mark_cache=mark_cache)
         logger.debug(
             f"[LLM-Debug] OpenAICompatibleClient payload messages for model {self.model}: {json.dumps(messages_payload, indent=2, ensure_ascii=False)}"
         )
@@ -149,6 +159,8 @@ class OpenAICompatibleClient(LLMClient):
             if self.supports_tool_choice:
                 payload["tool_choice"] = "auto"
                 payload["parallel_tool_calls"] = True
+            if self.openrouter_cache == "automatic":
+                payload["cache_control"] = {"type": "ephemeral"}
 
         from app.services.llm.reasoning import apply_reasoning_effort
 
@@ -161,9 +173,9 @@ class OpenAICompatibleClient(LLMClient):
 
         return payload
 
-    def _messages_to_openai_payload(self, messages: list[LLMMessage]) -> list[dict[str, object]]:
+    def _messages_to_openai_payload(self, messages: list[LLMMessage], *, mark_cache: bool) -> list[dict[str, object]]:
         """Convert messages, optionally adding DashScope/OpenAI-compatible cache hints."""
-        if not self.supports_cache_control:
+        if not mark_cache:
             return [dict(message.to_openai_format()) for message in messages]
 
         payload: list[dict[str, object]] = []

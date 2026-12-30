@@ -14,6 +14,8 @@ from app.core.json_types import json_loads_object, json_object_from
 
 type LLMRole = Literal["system", "user", "assistant", "tool"]
 type LLMUsage = dict[str, int]
+# "automatic" is one field at the top level of the request, "markers" is a field on single messages.
+type OpenRouterCache = Literal["automatic", "markers"]
 type ToolPayloadValue = str | int | float | bool | dict[str, "ToolPayloadValue"] | list["ToolPayloadValue"] | None
 type ToolPayload = dict[str, ToolPayloadValue]
 

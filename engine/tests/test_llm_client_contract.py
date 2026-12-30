@@ -525,11 +525,64 @@ def _tool_turn() -> list[types.LLMMessage]:
     ]
 
 
+PLAIN_TOOL_TURN: Final = [
+    {"role": "system", "content": "rules\n\ntoday"},
+    {"role": "user", "content": "question"},
+    {
+        "role": "assistant",
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+    },
+    {"role": "tool", "content": "result", "tool_call_id": "call_1"},
+]
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url"), [("openrouter", None), ("custom", "https://eu.openrouter.ai/api/v1")]
+)
+def test_openrouter_requests_ask_for_prompt_caching(provider: str, base_url: str | None) -> None:
+    # Given a turn with tools on a row whose host is OpenRouter, whatever its provider is called.
+    for model in ("anthropic/claude-test", "~anthropic/claude-test"):
+        # When a Claude model is asked.
+        payload = _request(factory.create_llm_client(provider, "secret", model, base_url), _tool_turn(), LOOKUP_TOOLS)
+        # Then the request asks once, at the top level, and its messages stay plain.
+        assert payload["cache_control"] == CACHED
+        assert payload["messages"] == PLAIN_TOOL_TURN
+        assert json.dumps(payload).count("cache_control") == 1
+    # And a Qwen model gets the messages of the direct Qwen provider, and nothing at the top level.
+    routed = _request(
+        factory.create_llm_client(provider, "secret", "qwen/qwen-test", base_url), _tool_turn(), LOOKUP_TOOLS
+    )
+    direct = _request(factory.create_llm_client("qwen", "secret", "qwen-test"), _tool_turn(), LOOKUP_TOOLS)
+    assert routed["messages"] == direct["messages"]
+    assert _marked(routed["messages"]) == [(0, "rules"), (1, "question"), (3, "result")]
+    assert "cache_control" not in routed
+
+
 @pytest.mark.parametrize("tools", [LOOKUP_TOOLS, None], ids=["tools", "no-tools"])
 def test_direct_qwen_marks_requests_with_and_without_tools(tools: list[base.ToolDefinition] | None) -> None:
     payload = _request(factory.create_llm_client("qwen", "secret", "qwen-test"), _tool_turn()[:2], tools)
     assert _marked(payload["messages"]) == [(0, "rules"), (1, "question")]
     assert "cache_control" not in payload
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "base_url", "tools"),
+    [
+        ("openrouter", "openrouter/auto", None, LOOKUP_TOOLS),
+        ("openrouter", "openai/gpt-test", None, LOOKUP_TOOLS),
+        ("openrouter", "anthropic/claude-test", "https://proxy.example/v1", LOOKUP_TOOLS),
+        ("custom", "anthropic/claude-test", "https://notopenrouter.ai/v1", LOOKUP_TOOLS),
+        ("openrouter", "anthropic/claude-test", None, None),
+        ("openrouter", "qwen/qwen-test", None, None),
+    ],
+    ids=["auto", "other-family", "proxy", "other-host", "claude-without-tools", "qwen-without-tools"],
+)
+def test_other_requests_carry_no_cache_control(
+    provider: str, model: str, base_url: str | None, tools: list[base.ToolDefinition] | None
+) -> None:
+    payload = _request(factory.create_llm_client(provider, "secret", model, base_url), _tool_turn(), tools)
+    assert payload["messages"] == PLAIN_TOOL_TURN
+    assert "cache_control" not in json.dumps(payload)
 
 
 KEY: Final = UUID(int=7)
