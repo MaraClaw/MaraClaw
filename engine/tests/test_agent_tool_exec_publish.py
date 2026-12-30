@@ -601,13 +601,15 @@ async def test_a_folder_page_is_served_publicly_and_a_root_file_is_still_refused
     await shelf.storage.write_bytes(f"{shelf.agent_id}/index.html", html)
     await shelf.storage.write_bytes(f"{shelf.agent_id}/workspace/site/index.html", html)
 
-    # When both are published and the folder page is opened at its public URL
+    # When both are published and the folder page is opened twice at its public URL
     root = await publish_path(shelf, "index.html")
     contained = await publish_path(shelf, "workspace/site/index.html")
     page = contained.json()
     served = await shelf.client.get(page["url"])
+    unchanged = await shelf.client.get(page["url"], headers={"If-None-Match": served.headers["etag"]})
 
-    # Then the root file stays unreachable, the folder page answers with its own row and /p serves it unchanged
+    # Then the root file stays unreachable, the folder page answers with its own row and /p serves it unchanged,
+    # without a body to a browser that holds it; both views are counted
     assert root.status_code == 404
     assert contained.status_code == 200, contained.text
     assert (page["source_path"], page["title"], page["view_count"], page["url"]) == (
@@ -620,6 +622,7 @@ async def test_a_folder_page_is_served_publicly_and_a_root_file_is_still_refused
     assert served.content == html
     assert served.headers["content-security-policy"] == "sandbox allow-scripts allow-forms allow-popups allow-modals"
     assert served.headers["x-content-type-options"] == "nosniff"
+    assert (unchanged.status_code, unchanged.content) == (304, b"")
     listed = (await shelf.client.get("/api/pages/page", params={"agent_id": str(shelf.agent_id)})).json()
-    assert [(row["id"], row["view_count"]) for row in listed["items"]] == [(page["id"], 1)]
+    assert [(row["id"], row["view_count"]) for row in listed["items"]] == [(page["id"], 2)]
     assert listed["next_cursor"] is None
