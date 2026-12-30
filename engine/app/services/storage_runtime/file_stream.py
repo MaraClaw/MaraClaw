@@ -34,6 +34,17 @@ def stream_chunks(stream: BinaryIO, size: int) -> Iterator[bytes]:
             yield chunk
 
 
+def file_etag(info: os.stat_result) -> str:
+    """The ETag of a file, from its modification time and size alone, so nothing is hashed."""
+    return f'"{info.st_mtime_ns:x}-{info.st_size:x}"'
+
+
+def etag_matches(if_none_match: str, etag: str) -> bool:
+    """Whether an `If-None-Match` value names `etag` (weak comparison), in a list or with `*`."""
+    listed = {tag.strip().removeprefix("W/") for tag in if_none_match.split(",")}
+    return "*" in listed or etag.removeprefix("W/") in listed
+
+
 def file_response(
     request_headers: Headers,
     stream: BinaryIO,
@@ -50,7 +61,7 @@ def file_response(
     the exact ETag or a strong Last-Modified value. `headers` go on the 200 and 206 only. The stream is closed here for a 304 or
     416; otherwise the body closes it, and a background task does when the body never starts.
     """
-    etag = f'"{info.st_mtime_ns:x}-{info.st_size:x}"'
+    etag = file_etag(info)
     modified = formatdate(info.st_mtime, usegmt=True)
     validators = {"Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": modified, "Cache-Control": _CACHE_CONTROL}
     if _is_not_modified(request_headers, etag, info.st_mtime):
@@ -132,8 +143,7 @@ async def _stored_chunks(stream: StorageReadStream, key: str, size: int) -> Asyn
 
 def _is_not_modified(request_headers: Headers, etag: str, mtime: float) -> bool:
     if (tags := request_headers.get("if-none-match")) is not None:
-        listed = {tag.strip().removeprefix("W/") for tag in tags.split(",")}
-        return "*" in listed or etag in listed
+        return etag_matches(tags, etag)
     if (since := request_headers.get("if-modified-since")) is None:
         return False
     try:
