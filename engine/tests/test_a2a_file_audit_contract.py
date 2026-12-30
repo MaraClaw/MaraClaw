@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TypedDict, override
 from unittest.mock import AsyncMock, MagicMock
@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg import OperationalError
+from tests.bounded_read_fakes import record_local_reads
 
 from app.core.domain.activity import ActivityAction
 from app.core.json_types import JsonObject
@@ -18,8 +19,13 @@ from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     StorageBackend,
     StorageEntry,
+    StorageReadChangedError,
     StorageReadLimitExceededError,
+    StorageSnapshot,
+    StorageVersion,
+    content_hash_bytes,
 )
+from app.services.storage_runtime.local import LocalStorageBackend
 
 
 class MemoryStorage(StorageBackend):
@@ -46,6 +52,13 @@ class MemoryStorage(StorageBackend):
         if len(data) > max_bytes:
             raise StorageReadLimitExceededError(max_bytes, len(data))
         return data
+
+    @override
+    async def read_snapshot_bounded(self, key: str, max_bytes: int) -> StorageSnapshot:
+        data = await self.read_bytes_bounded(key, max_bytes)
+        digest = content_hash_bytes(data)
+        version = StorageVersion(key=key, exists=True, is_dir=False, size=len(data), etag=digest)
+        return StorageSnapshot(data, version, digest)
 
     @override
     async def create_bytes_if_absent(
@@ -133,16 +146,85 @@ async def test_delivery_rejects_unsafe_source_before_storage(
     assert result.startswith("❌")
 
 
-async def test_delivery_refuses_growth_after_stat(delivery: Delivery, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def overflow(_key: str, max_bytes: int) -> bytes:
+async def test_delivery_refuses_a_file_that_grows_while_it_is_read(
+    delivery: Delivery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def overflow(_key: str, max_bytes: int) -> StorageSnapshot:
         raise StorageReadLimitExceededError(max_bytes, max_bytes + 1)
 
-    monkeypatch.setattr(delivery.storage, "read_bytes_bounded", overflow)
+    monkeypatch.setattr(delivery.storage, "read_snapshot_bounded", overflow)
     result = await a2a_send._send_file_to_agent(
         delivery.source.id, {"agent_name": delivery.target.name, "file_path": "workspace/report.bin"}
     )
-    assert "too large" in result
+    assert result == "❌ File too large (50.0 MB). Maximum allowed is 50 MB."
     assert all(not key.startswith(str(delivery.target.id)) for key in delivery.storage.files)
+
+
+@pytest.mark.parametrize(
+    ("failure", "answer"),
+    [
+        (
+            StorageReadChangedError,
+            "❌ Source file changed while it was read: workspace/report.bin. Please try again.",
+        ),
+        (FileNotFoundError, "❌ Source file not found: workspace/report.bin"),
+    ],
+)
+async def test_delivery_refuses_a_file_that_changes_or_vanishes_while_it_is_read(
+    delivery: Delivery, monkeypatch: pytest.MonkeyPatch, failure: type[OSError], answer: str
+) -> None:
+    async def interrupted(key: str, _max_bytes: int) -> StorageSnapshot:
+        raise failure(key)
+
+    monkeypatch.setattr(delivery.storage, "read_snapshot_bounded", interrupted)
+    result = await a2a_send._send_file_to_agent(
+        delivery.source.id, {"agent_name": delivery.target.name, "file_path": "workspace/report.bin"}
+    )
+    assert result == answer
+    assert all(not key.startswith(str(delivery.target.id)) for key in delivery.storage.files)
+
+
+LOCAL_REPORT = b"\x00canonical delivery\xff" * 1000
+
+
+@pytest.fixture
+def local_source(delivery: Delivery, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """The sending agent's `workspace/report.bin`, holding `LOCAL_REPORT` on real local storage."""
+    storage = LocalStorageBackend(str(tmp_path))
+    monkeypatch.setattr(a2a_send, "get_storage_backend", lambda: storage)
+    source = tmp_path / str(delivery.source.id) / "workspace" / "report.bin"
+    source.parent.mkdir(parents=True)
+    _ = source.write_bytes(LOCAL_REPORT)
+    return source
+
+
+async def test_delivery_refuses_a_local_file_over_the_limit_with_its_size_and_unread(
+    delivery: Delivery, monkeypatch: pytest.MonkeyPatch, local_source: Path, tmp_path: Path
+) -> None:
+    with local_source.open("ab") as stream:
+        _ = stream.truncate(60 * 1024 * 1024)
+    reads = record_local_reads(monkeypatch)
+    result = await a2a_send._send_file_to_agent(
+        delivery.source.id, {"agent_name": delivery.target.name, "file_path": "workspace/report.bin"}
+    )
+    assert result == "❌ File too large (60.0 MB). Maximum allowed is 50 MB."
+    assert reads == []
+    assert not (tmp_path / str(delivery.target.id)).exists()
+
+
+@pytest.mark.usefixtures("local_source")
+async def test_delivery_reads_a_local_file_once(
+    delivery: Delivery, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(a2a_send, "write_audit_log", AsyncMock())
+    reads = record_local_reads(monkeypatch)
+    result = await a2a_send._send_file_to_agent(
+        delivery.source.id, {"agent_name": delivery.target.name, "file_path": "workspace/report.bin"}
+    )
+    assert result.startswith("✅")
+    assert sum(reads) == len(LOCAL_REPORT)
+    delivered = tmp_path / str(delivery.target.id) / "workspace" / "inbox" / "files" / "report.bin"
+    assert delivered.read_bytes() == LOCAL_REPORT
 
 
 async def test_delivery_keeps_existing_file_on_collision(delivery: Delivery, monkeypatch: pytest.MonkeyPatch) -> None:
