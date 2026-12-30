@@ -33,6 +33,7 @@ from app.services.storage_runtime.base import (
     WriteCondition,
     checked_page_limit,
     content_hash_bytes,
+    deleted_result,
 )
 from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.local_batch import copy_batch, delete_batch, gone_keys
@@ -178,6 +179,28 @@ class LocalStorageBackend(StorageBackend):
         return _written(key, info, content_hash_bytes(data))
 
     @override
+    async def write_bytes_if_match(
+        self,
+        key: str,
+        data: bytes,
+        *,
+        condition: WriteCondition | None = None,
+        content_type: str | None = None,
+    ) -> ConditionalWriteResult:
+        if condition is not None and (condition.require_absent or condition.version_token is not None):
+            return await super().write_bytes_if_match(key, data, condition=condition, content_type=content_type)
+        return await self._put_bytes(key, data, content_type)
+
+    @override
+    async def delete_if_match(self, key: str, *, condition: WriteCondition | None = None) -> ConditionalWriteResult:
+        if condition is not None and (condition.require_absent or condition.version_token is not None):
+            return await super().delete_if_match(key, condition=condition)
+        # A key below a file is missing, while `delete` would fail on it.
+        if await self._in_thread(lstat_entry, key) is not None:
+            await self.delete(key)
+        return deleted_result(normalize_storage_key(key))
+
+    @override
     async def write_source_if_match(
         self,
         key: str,
@@ -199,9 +222,10 @@ class LocalStorageBackend(StorageBackend):
             if source.record_local_create is not None:
                 await source.record_local_create(local_publication_id(published[0]))
             return _written(key, *published)
-        current = await self.get_version(key)
-        if condition is not None and condition.version_token is not None and current.token != condition.version_token:
-            return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
+        if condition is not None and condition.version_token is not None:
+            current = await self.get_version(key)
+            if current.token != condition.version_token:
+                return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
 
         def rewrite(root: Path, relative: str) -> tuple[os.stat_result, str]:
             return write_contained_file(root, relative, source), _source_hash(source)

@@ -1454,6 +1454,71 @@ async def test_local_bounded_version_refuses_a_file_that_grows_while_it_is_hashe
     assert (sum(consumed), raised.value.size_bytes) == (65_537, 65_537)
 
 
+async def changed_if_match(
+    backend: LocalStorageBackend, change: str, key: str, body: Path, condition: WriteCondition | None
+) -> ConditionalWriteResult:
+    """Delete `key`, or overwrite it with the content of `body`, sent as bytes or as an open source."""
+    with open_upload_source(body, with_md5=False) as source:
+        match change:
+            case "delete":
+                return await backend.delete_if_match(key, condition=condition)
+            case "bytes":
+                return await backend.write_bytes_if_match(key, source.body().read(), condition=condition)
+            case _:
+                return await backend.write_source_if_match(key, source, condition=condition)
+
+
+@pytest.mark.parametrize("condition", [None, WriteCondition()], ids=["none", "empty"])
+@pytest.mark.parametrize("change", ["delete", "bytes", "source"])
+async def test_local_change_without_a_version_to_match_reads_neither_the_old_file_nor_the_new_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, condition: WriteCondition | None
+):
+    # Given
+    root, body = tmp_path / "root", tmp_path / "body"
+    root.mkdir()
+    sparse_file(root / "recording.mp4")
+    _ = body.write_bytes(b"new")
+    backend = LocalStorageBackend(str(root))
+    # When
+    with monkeypatch.context() as patch:
+        reads = record_local_reads(patch)
+        result = await changed_if_match(backend, change, "recording.mp4", body, condition)
+    # Then
+    assert reads == []
+    assert (result.ok, result.conflict) == (True, False)
+    assert left_in(root) == ({} if change == "delete" else {"recording.mp4": b"new"})
+    assert result.current_version == await backend.get_version("recording.mp4")
+
+
+@pytest.mark.parametrize("change", ["delete", "bytes", "source"])
+async def test_local_change_with_a_stale_token_leaves_a_file_edited_in_place_with_its_stamp_restored(
+    tmp_path: Path, change: str
+):
+    # Given
+    root, body = tmp_path / "root", tmp_path / "body"
+    backend = LocalStorageBackend(str(root))
+    await backend.write_bytes("report.txt", b"old text")
+    stale = WriteCondition(version_token=(await backend.get_version("report.txt")).token)
+    edit_keeping_the_stamp(root / "report.txt", b"new text")
+    _ = body.write_bytes(b"my text")
+    # When
+    result = await changed_if_match(backend, change, "report.txt", body, stale)
+    # Then
+    assert (result.ok, result.conflict) == (False, True)
+    assert result.current_version == await backend.get_version("report.txt")
+    assert left_in(root) == {"report.txt": b"new text"}
+
+
+@pytest.mark.parametrize("key", ["missing.txt", "report.txt/deeper.txt"])
+async def test_local_delete_without_a_version_to_match_answers_a_missing_key_as_gone(tmp_path: Path, key: str):
+    _ = (tmp_path / "report.txt").write_bytes(b"report")
+
+    result = await LocalStorageBackend(str(tmp_path)).delete_if_match(key)
+
+    assert (result.ok, result.current_version) == (True, StorageVersion(key=key, exists=False, is_dir=False))
+    assert left_in(tmp_path) == {"report.txt": b"report"}
+
+
 @pytest.mark.parametrize("edited", [False, True])
 async def test_local_batch_delete_checks_the_hash_a_full_version_carries(tmp_path: Path, edited: bool):
     backend = LocalStorageBackend(str(tmp_path))
