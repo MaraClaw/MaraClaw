@@ -828,6 +828,32 @@ async def test_relationship_reads_cost_the_same_statements_for_three_and_thirty_
     assert per_row_agent[0] < per_row_agent[1]
 
 
+async def test_linked_agents_are_read_oldest_first_then_by_id(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+    first_day = datetime(2026, 1, 1, tzinfo=UTC)
+    # Name, days after the first and relationship id, in an insertion order that is neither.
+    links = [("Newest", 3, 1), ("Tied, higher id", 0, 9), ("Tied, lower id", 0, 2), ("Middle", 1, 5)]
+    for name, days, key in links:
+        target = await add_agent(data.tenant_id, data.actor.id, name)
+        _ = await agent_agent_relationship_dao.create(
+            obj_in={
+                "id": UUID(int=key),
+                "agent_id": data.agent.id,
+                "target_agent_id": target.id,
+                "created_at": first_day + timedelta(days=days),
+            }
+        )
+
+    rels = await agent_agent_relationship_dao.list_for_agent_with_targets(data.agent.id)
+
+    assert [rel.target_agent.name for rel in rels if rel.target_agent] == [
+        "Tied, lower id",
+        "Tied, higher id",
+        "Middle",
+        "Newest",
+    ]
+
+
 async def test_member_candidates_cost_the_same_statements_for_three_and_thirty_people(
     relationship_database: RelationshipDatabase, access_cache_unavailable: None, statements: list[str]
 ) -> None:

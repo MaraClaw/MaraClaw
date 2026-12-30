@@ -139,7 +139,7 @@ class AgentAgentRelationshipDAO(BaseDAO[AgentAgentRelationshipRecord]):
             return [AgentAgentRelationshipRecord.from_row(row) for row in rows]
 
     async def list_for_agent_with_targets(self, agent_id: UUID) -> list[AgentAgentRelationshipRecord]:
-        """Relationships for an agent with attached target agent records."""
+        """Relationships for an agent with attached target agent records, oldest first."""
         from app.dao.agent_dao import agent_dao
 
         agent_cols = ", ".join(f"a.{col} AS a_{col}" for col in agent_dao.columns)
@@ -148,7 +148,7 @@ class AgentAgentRelationshipDAO(BaseDAO[AgentAgentRelationshipRecord]):
                 f"SELECT {self._select_list('r')}, {agent_cols} "
                 "FROM agent_agent_relationships r "
                 "LEFT JOIN agents a ON a.id = r.target_agent_id "
-                "WHERE r.agent_id = %(agent_id)s",
+                "WHERE r.agent_id = %(agent_id)s ORDER BY r.created_at, r.id",
                 {"agent_id": agent_id},
             )
             return [_relationship_with_target(row, agent_dao.columns) for row in rows]
