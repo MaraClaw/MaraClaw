@@ -6,6 +6,7 @@ the descriptors held. A link anywhere on the path, planted before the call or sw
 """
 
 import errno
+import hashlib
 import os
 import stat
 import sys
@@ -13,6 +14,7 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, suppress
 from io import FileIO
 from pathlib import Path, PurePosixPath
+from typing import Final
 
 from app.services.storage_runtime.base import (
     StorageEntry,
@@ -20,13 +22,12 @@ from app.services.storage_runtime.base import (
     StoragePage,
     StorageReadLimitExceededError,
     StorageVersion,
-    content_hash_bytes,
 )
-from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.utils import normalize_storage_key
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _ENTRY = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+HASH_CHUNK_BYTES: Final = 1024 * 1024
 MAX_DEPTH = 64  # a walk holds one descriptor open per level, and the guest chooses how deep its folders go
 
 
@@ -210,13 +211,23 @@ def token_digest(token: str) -> str:
     return token.rpartition(":")[2]
 
 
-def _read_regular(fd: int, info: os.stat_result, relative: str, max_bytes: int | None) -> bytes:
+def _hash_regular(fd: int, info: os.stat_result, relative: str, max_bytes: int | None) -> str:
+    """The SHA-256 of the regular file open at `fd`, holding one chunk; more than `max_bytes` is refused."""
     if not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError(relative)
     if max_bytes is not None and info.st_size > max_bytes:
         raise StorageReadLimitExceededError(max_bytes, info.st_size)
+    # A read allocates all it asks for, so a small file asks for little more than its size.
+    step = min(HASH_CHUNK_BYTES, info.st_size + 64 * 1024)
+    digest = hashlib.sha256()
+    total = 0
     with FileIO(fd, "rb", closefd=False) as stream:
-        return stream.readall() if max_bytes is None else read_bounded(stream, max_bytes)
+        while chunk := stream.read(step if max_bytes is None else min(step, max_bytes + 1 - total)):
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise StorageReadLimitExceededError(max_bytes, total)
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def read_version(root: Path, relative: str, max_bytes: int | None) -> StorageVersion:
@@ -233,8 +244,7 @@ def read_version(root: Path, relative: str, max_bytes: int | None) -> StorageVer
                 modified_at=str(info.st_mtime),
                 version_id=local_version_token(info, None),
             )
-        data = _read_regular(fd, info, relative, max_bytes)
-    digest = content_hash_bytes(data)
+        digest = _hash_regular(fd, info, relative, max_bytes)
     return StorageVersion(
         key=relative,
         exists=True,
@@ -255,7 +265,7 @@ def read_entry(root: Path, relative: str) -> StorageEntry:
             raise FileNotFoundError(relative)
         fd, info = opened
         regular = stat.S_ISREG(info.st_mode)
-        digest = content_hash_bytes(_read_regular(fd, info, relative, None)) if regular else ""
+        digest = _hash_regular(fd, info, relative, None) if regular else ""
     return StorageEntry(
         name=PurePosixPath(relative).name or root.name,
         key=relative,

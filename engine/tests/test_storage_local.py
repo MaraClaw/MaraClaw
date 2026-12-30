@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import multiprocessing
 import os
 import shutil
+import tracemalloc
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
 from io import FileIO
@@ -18,6 +20,7 @@ from unittest.mock import Mock
 import anyio
 import pytest
 from fastapi import HTTPException
+from tests.bounded_read_fakes import record_local_reads
 
 from app.services.storage_runtime import local, local_contained, local_create
 from app.services.storage_runtime.base import (
@@ -1000,7 +1003,17 @@ async def test_local_reads_need_no_read_access_to_the_folders_above_the_root(
 
 
 @pytest.mark.parametrize(
-    "operation", ["read_bytes", "read_bytes_bounded", "read_snapshot_bounded", "materialize", "open_local_file"]
+    "operation",
+    [
+        "read_bytes",
+        "read_bytes_bounded",
+        "read_snapshot_bounded",
+        "stat",
+        "get_version",
+        "get_version_bounded",
+        "materialize",
+        "open_local_file",
+    ],
 )
 async def test_local_storage_refuses_a_file_swapped_for_a_link_during_the_call(
     tmp_path: Path, temp_root: Path, monkeypatch: pytest.MonkeyPatch, operation: str
@@ -1369,6 +1382,76 @@ async def test_local_batch_copy_refuses_a_destination_edited_in_place_with_its_s
     assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
     assert left_in(tmp_path / "t") == {"report": b"YESTERDAY'S REPORT"}
     assert (tmp_path / "s" / "draft").read_bytes() == b"the draft"
+
+
+SPARSE_BYTES = 100_000_000
+
+
+def sparse_file(path: Path) -> None:
+    """A file of `SPARSE_BYTES` that stores no blocks."""
+    with path.open("wb") as stream:
+        _ = stream.truncate(SPARSE_BYTES)
+
+
+@pytest.mark.parametrize("operation", ["stat", "get_version"])
+async def test_local_version_hashes_a_large_file_without_holding_it(tmp_path: Path, operation: str):
+    # Given
+    target = tmp_path / "recording.mp4"
+    sparse_file(target)
+    with target.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    backend = LocalStorageBackend(str(tmp_path))
+    # When
+    tracemalloc.start()
+    try:
+        described = await getattr(backend, operation)("recording.mp4")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # Then
+    assert peak < 8 * 1024 * 1024
+    assert described.content_hash == digest
+    assert described.version_id == f"{target.stat().st_mtime_ns}:{SPARSE_BYTES}:{digest}"
+
+
+async def test_local_bounded_version_refuses_a_file_over_the_limit_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    sparse_file(tmp_path / "recording.mp4")
+    reads = record_local_reads(monkeypatch)
+
+    with pytest.raises(StorageReadLimitExceededError) as raised:
+        _ = await LocalStorageBackend(str(tmp_path)).get_version_bounded("recording.mp4", SPARSE_BYTES - 1)
+
+    assert raised.value.size_bytes == SPARSE_BYTES
+    assert reads == []
+
+
+async def test_local_bounded_version_refuses_a_file_that_grows_while_it_is_hashed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: the guest appends to the file after its first chunk was read
+    target = tmp_path / "growing.bin"
+    _ = target.write_bytes(b"ok")
+    consumed: list[int] = []
+
+    class GrowingFile(FileIO):
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            chunk = super().read(size)
+            assert isinstance(chunk, bytes)
+            if not consumed:
+                with target.open("ab") as writer:
+                    _ = writer.write(b"x" * 200_000)
+            consumed.append(len(chunk))
+            return chunk
+
+    monkeypatch.setattr(local_contained, "FileIO", GrowingFile)
+    # When
+    with pytest.raises(StorageReadLimitExceededError) as raised:
+        _ = await LocalStorageBackend(str(tmp_path)).get_version_bounded("growing.bin", 65_536)
+    # Then
+    assert (sum(consumed), raised.value.size_bytes) == (65_537, 65_537)
 
 
 @pytest.mark.parametrize("edited", [False, True])

@@ -16,7 +16,7 @@ from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Final, override
+from typing import BinaryIO, override
 
 import anyio
 
@@ -37,6 +37,7 @@ from app.services.storage_runtime.base import (
 from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.local_batch import copy_batch, delete_batch, gone_keys
 from app.services.storage_runtime.local_contained import (
+    HASH_CHUNK_BYTES,
     listed_file,
     local_publication_id,
     local_version_token,
@@ -59,8 +60,6 @@ from app.services.storage_runtime.local_snapshot import read_file_snapshot
 from app.services.storage_runtime.owned_copy import materialize_copy
 from app.services.storage_runtime.upload_source import UploadSource
 from app.services.storage_runtime.utils import normalize_storage_key
-
-_HASH_CHUNK_BYTES: Final = 1024 * 1024
 
 
 class LocalStorageBackend(StorageBackend):
@@ -270,7 +269,7 @@ def _source_hash(source: UploadSource) -> str:
     """The content hash of the bytes ``source`` sends, read in bounded chunks."""
     digest = hashlib.sha256()
     body = source.body()
-    while chunk := body.read(_HASH_CHUNK_BYTES):
+    while chunk := body.read(HASH_CHUNK_BYTES):
         digest.update(chunk)
     return digest.hexdigest()
 

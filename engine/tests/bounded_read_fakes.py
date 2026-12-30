@@ -3,14 +3,17 @@
 `RecordingStorage` keeps files as bytes and answers `read_bytes_bounded` like the real backends: with `offset` it returns
 a range, without it a file over `max_bytes` raises `StorageReadLimitExceededError`. A whole-file `read_bytes` (and so
 `read_text`) is recorded in `whole_reads` and fails, so a test sees the read whether or not the code under test swallows
-the error. `record_existence_questions` lists the existence calls any storage backend is asked.
+the error. `record_existence_questions` lists the existence calls any storage backend is asked, and
+`record_local_reads` the reads local storage makes.
 """
 
 from collections.abc import Awaitable, Callable
+from io import FileIO
 from typing import override
 
 import pytest
 
+from app.services.storage_runtime import local_contained
 from app.services.storage_runtime.base import StorageBackend, StorageEntry, StorageReadLimitExceededError
 
 
@@ -28,6 +31,29 @@ def record_existence_questions(monkeypatch: pytest.MonkeyPatch, storage: Storage
     for name in ("exists", "is_file", "is_dir"):
         monkeypatch.setattr(storage, name, recording(name, getattr(storage, name)))
     return asked
+
+
+def record_local_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The size of each read `local_contained` makes from a file, in order."""
+    sizes: list[int] = []
+
+    class RecordedFile(FileIO):
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            chunk = super().read(size)
+            assert isinstance(chunk, bytes)
+            sizes.append(len(chunk))
+            return chunk
+
+        @override
+        def readall(self) -> bytes:
+            data = super().readall()
+            assert isinstance(data, bytes)
+            sizes.append(len(data))
+            return data
+
+    monkeypatch.setattr(local_contained, "FileIO", RecordedFile)
+    return sizes
 
 
 class RecordingStorage(StorageBackend):
