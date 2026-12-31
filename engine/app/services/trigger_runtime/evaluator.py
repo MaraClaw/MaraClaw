@@ -10,6 +10,8 @@ from typing import TypeIs, assert_never
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from app.core.json_types import (
     JsonObject,
     JsonValue,
@@ -35,6 +37,7 @@ from app.dao.tenant_dao import tenant_dao
 from app.dao.trigger_dao import agent_trigger_dao
 from app.db.session import connection_ctx
 from app.records.trigger import AgentTriggerRecord
+from app.services.channels.outbound_errors import raise_for_status_without_url
 from app.services.trigger_runtime.keys import POLL_OBSERVED_KEY, poll_sequence
 from app.services.trigger_runtime.message_watch import MessageCheckFailed, MessageMatch, MessageMiss, scan_messages
 
@@ -272,7 +275,7 @@ async def poll_check(trigger: AgentTriggerRecord) -> PollObservation | None:
             return None
         async with public_http_client(timeout=10, follow_redirects=False) as client:
             resp = await client.request(method, url, headers=headers)
-            _ = resp.raise_for_status()
+            raise_for_status_without_url(resp, "Poll target")
 
         data = json_value_from_response(resp)
         json_path = cfg.get("json_path", "$")
@@ -291,7 +294,9 @@ async def poll_check(trigger: AgentTriggerRecord) -> PollObservation | None:
         logger.warning("Poll blocked by outbound policy for trigger {}: {}", trigger.id, exc)
         return None
     except Exception as e:
-        logger.warning(f"Poll failed for trigger {trigger.name}: {e}")
+        # Only the status text is free of the request: a refused header is quoted with its value.
+        detail = str(e) if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
+        logger.warning(f"Poll failed for trigger {trigger.id}: {detail}")
         return None
 
 
