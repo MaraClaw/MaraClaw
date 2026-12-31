@@ -1332,6 +1332,54 @@ async def test_registered_search_line_budget_preserves_unfinished_file(search_ba
     assert _search_metadata(second).complete
 
 
+async def test_registered_search_pauses_by_interval_and_not_by_line(search_backend, monkeypatch):
+    import anyio
+
+    from app.services.agent_tool_exec.workspace_search_cursor import LINE_STEPS
+
+    agent_id = await _stored_notes(search_backend, b"\n" * LINE_STEPS + b"needle")
+    original = anyio.lowlevel.checkpoint
+    pauses = 0
+
+    async def counted_checkpoint() -> None:
+        nonlocal pauses
+        pauses += 1
+        await original()
+
+    monkeypatch.setattr(anyio.lowlevel, "checkpoint", counted_checkpoint)
+    result = await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"})
+
+    assert _search_metadata(result).lines_scanned == LINE_STEPS
+    # One pause per 200 lines, and up to three before the first line: the folder, the read and the first line itself.
+    assert 50 <= pauses <= 53
+
+
+async def test_registered_search_cancelled_between_lines_stops_at_the_next_pause(search_backend, monkeypatch):
+    import anyio
+
+    from app.services.agent_tool_exec import workspace_search
+    from app.services.agent_tool_exec.workspace_search_cursor import LINE_STEPS
+
+    agent_id = await _stored_notes(search_backend, b"\n" * LINE_STEPS + b"needle")
+    original = workspace_search.take_line
+    calls = 0
+
+    with anyio.CancelScope() as scope:
+
+        async def cancelling_take_line(*arguments):
+            nonlocal calls
+            calls += 1
+            if calls == 300:
+                scope.cancel()
+            return await original(*arguments)
+
+        monkeypatch.setattr(workspace_search, "take_line", cancelling_take_line)
+        await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"})
+
+    assert scope.cancelled_caught
+    assert 300 <= calls <= 500
+
+
 async def test_registered_search_preserves_captured_text_but_reads_unvisited_changes(search_backend):
     agent_id, backend = search_backend
     await backend.write_bytes(f"{agent_id}/workspace/a.md", b"needle old1\nneedle old2\n")

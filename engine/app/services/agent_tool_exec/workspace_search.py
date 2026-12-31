@@ -2,6 +2,8 @@
 
 Budgets bound origin reads, returned entries and completed lines, not backend
 listing internals, spill reconstruction, or Python regex time/memory per line.
+The line loop pauses for other work every LINES_PER_PAUSE (200) lines, so a slow
+pattern can run over 200 lines before the next pause.
 """
 
 import fnmatch
@@ -34,6 +36,7 @@ from .workspace_search_cursor import (
 )
 from .workspace_search_scope import search_key_allowed
 
+LINES_PER_PAUSE: Final = 200
 _BINARY_SUFFIXES: Final = frozenset(
     {".pyc", ".pyo", ".so", ".dll", ".exe", ".bin", ".png", ".jpg", ".jpeg", ".gif", ".zip", ".tar", ".gz"}
 )
@@ -56,7 +59,9 @@ async def search_page(storage: StorageBackend, position: SearchPosition) -> str:
     if reservation > CONTENT_BYTES:
         return "Search failed: configured storage read amplification exceeds content budget"
     while directories or window is not None:
-        await anyio.lowlevel.checkpoint()
+        # The line count stands still while the walk goes through folders, so those passes always pause.
+        if window is None or lines_scanned % LINES_PER_PAUSE == 0:
+            await anyio.lowlevel.checkpoint()
         while directories and directories[-1].done:
             directories.pop()
         if not directories and window is None:
