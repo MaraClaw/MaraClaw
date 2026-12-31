@@ -34,8 +34,11 @@ async def _run_convert(
     named: ToolArguments = {**arguments, **settled}
     target = settled.get("target_path", "")
     # Without both paths the converter answers what is missing.
-    if target and settled.get("source_path", "") and (refusal := workspace.read_only_refusal(target)) is not None:
-        return refusal
+    if target and settled.get("source_path", ""):
+        if (refusal := workspace.read_only_refusal(target)) is not None:
+            return refusal
+        if (parent := await workspace.file_in_the_way(agent_id, target)) is not None:
+            return workspace.below_a_file(parent)
 
     async def runner(temp_ws: Path) -> str:
         return await convert(agent_id, temp_ws, named)

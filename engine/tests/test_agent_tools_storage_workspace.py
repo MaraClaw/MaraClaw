@@ -1744,7 +1744,9 @@ async def test_a_conversion_keeps_its_source_and_stores_its_target_however_they_
     assert f"{stored}.xlsx" in reply
     assert backend.files[source] == b"name,count\nfox,1\n"
     assert backend.files[target].startswith(b"PK")
-    assert {key for _operation, key in backend.calls} == {source, target}
+    probes = _parent_probes(agent_id, f"{stored}.xlsx")
+    assert backend.calls[: len(probes)] == probes
+    assert {key for _operation, key in backend.calls[len(probes) :]} == {source, target}
 
 
 @pytest.mark.parametrize("folder", [".", "docs/.."])
@@ -1789,6 +1791,17 @@ async def test_a_conversion_into_a_read_only_place_is_refused_before_any_copy(me
 
     assert reply == refusal
     assert backend.calls == []
+
+
+@pytest.mark.parametrize("tool", _CONVERTERS)
+async def test_a_conversion_below_a_file_is_refused_before_any_copy(media_agent, tool):
+    agent_id, backend = media_agent
+    paths: ToolArguments = {"source_path": "workspace/absent.md", "target_path": "workspace/notes.md/deep/x.out"}
+
+    reply = await _registered_tool(tool, agent_id, paths)
+
+    assert reply == "❌ workspace/notes.md is a file, so nothing can be saved below it."
+    assert backend.calls == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/notes.md")]
 
 
 @pytest.mark.parametrize(("tool", "missing"), _CONVERTERS.items())
