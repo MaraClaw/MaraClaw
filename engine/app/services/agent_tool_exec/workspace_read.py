@@ -62,19 +62,14 @@ async def _storage_list_dir(
     if not dir_count and not file_count:
         return f"📂 {rel_path or 'root'}: Empty directory (0 files, 0 folders)"
 
-    last_shown = (not after.endswith("/"), after.removesuffix("/"))
-    start = bisect_right(visible, last_shown, key=_row_order) if after else 0
+    start = bisect_right(visible, (not after.endswith("/"), after.removesuffix("/")), key=_row_order) if after else 0
     page = visible[start : start + LIST_ROWS]
     child_counts = await _child_counts(storage, [entry for entry in page if entry.is_dir])
 
     items: list[str] = []
     if shared_folder and not after:
         items.append("  📁 enterprise_info/ (shared company info)")
-    for entry in page:
-        if entry.is_dir:
-            items.append(f"  📁 {entry.name}/ ({child_counts[entry.key]} items)")
-        else:
-            items.append(f"  📄 {entry.name} ({display_size(entry.size)})")
+    items.extend(_list_row(entry, child_counts.get(entry.key, 0), display_size) for entry in page)
     remaining = len(visible) - start - len(page)
     if remaining:
         last = page[-1]
@@ -89,6 +84,12 @@ async def _storage_list_dir(
 
 def _row_order(entry: StorageEntry) -> tuple[bool, str]:
     return (not entry.is_dir, entry.name)
+
+
+def _list_row(entry: StorageEntry, item_count: int, display_size: DisplaySizeFn) -> str:
+    if entry.is_dir:
+        return f"  📁 {entry.name}/ ({item_count} items)"
+    return f"  📄 {entry.name} ({display_size(entry.size)})"
 
 
 async def _child_counts(storage: StorageBackend, folders: list[StorageEntry]) -> dict[str, int]:
