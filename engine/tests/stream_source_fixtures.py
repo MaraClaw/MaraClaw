@@ -3,6 +3,10 @@ from unittest.mock import ANY, AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from websockets.asyncio.client import connect
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus, SecurityError
+from websockets.http11 import Response
 
 from app.core.domain.channels import ChannelType
 from app.core.stored_credentials import StoredCredentialError
@@ -111,3 +115,11 @@ async def check_corrupt_row_fails_the_pass_before_any_client_is_touched(monkeypa
     start.assert_not_awaited()
     stop.assert_not_awaited()
     assert manager.tracked_agents() == set()
+
+
+def refused_redirect(url: str) -> Exception:
+    """The WebSocket library's own refusal to follow ``url`` to an address without TLS; its text quotes that address."""
+    moved = Response(302, "Found", Headers(Location=url.replace("wss://", "ws://")))
+    refusal = connect(url).process_redirect(InvalidStatus(moved))
+    assert isinstance(refusal, SecurityError)
+    return refusal

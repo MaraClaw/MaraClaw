@@ -1,6 +1,8 @@
 import asyncio
 import json
 import threading
+from functools import partial
+from typing import override
 from uuid import uuid4
 
 import dingtalk_stream
@@ -14,7 +16,8 @@ from app.services import dingtalk_stream as dingtalk_manager
 from app.services.channels import dingtalk_stream_transport, stream_reconcile
 from app.services.channels.stream_source import stream_source
 from app.services.dingtalk_stream import DingTalkStreamManager
-from stream_source_fixtures import configured_rows, connection_config
+from im_token_cache_fakes import captured_app_log
+from stream_source_fixtures import configured_rows, connection_config, refused_redirect
 
 
 @pytest.mark.parametrize("phase", ["open", "receive", "callback"])
@@ -154,6 +157,35 @@ async def test_connection_recovers_after_more_than_six_transient_failures(monkey
     await asyncio.to_thread(manager._run_client_thread, uuid4(), "app", "secret", stop)
     assert len(attempts) == 9
     assert delays == [3, 6, 12, 24, 45, 45, 45, 45]
+
+
+@pytest.mark.parametrize("refusal", ["InvalidURI", "SecurityError"])
+async def test_an_unusable_stream_endpoint_is_logged_without_the_ticket_in_its_url(monkeypatch, refusal):
+    # Given DingTalk answering with a ticket and an endpoint that is no WebSocket URL, or that redirects to one without
+    # TLS
+    pin_reconnect_timing(monkeypatch, 0.5)
+    endpoint = "unusable" if refusal == "InvalidURI" else "wss://dingtalk.example/connect"
+    answer = httpx.Response(200, json={"endpoint": endpoint, "ticket": "credential-42"})
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(lambda _: answer))
+    monkeypatch.setattr(dingtalk_stream_transport.httpx, "AsyncClient", client)
+    if refusal == "SecurityError":
+
+        class RedirectedConnect(dingtalk_stream_transport.connect):
+            @override
+            async def __aenter__(self):
+                raise refused_redirect(self.uri)
+
+        monkeypatch.setattr(dingtalk_stream_transport, "connect", RedirectedConnect)
+
+    manager, stop = DingTalkStreamManager(), threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda timeout: True)
+    # When the stream tries to connect once
+    with captured_app_log() as log:
+        await asyncio.to_thread(manager._run_client_thread, uuid4(), "app", "secret", stop)
+    # Then
+    assert "credential-42" not in "".join(log)
+    (line,) = [entry for entry in log if "Connection error" in entry]
+    assert line.endswith(f"(attempt 1): DingTalk's stream endpoint was refused ({refusal})\n")
 
 
 async def test_client_that_ends_immediately_escalates_instead_of_restarting_at_two_seconds(monkeypatch):
