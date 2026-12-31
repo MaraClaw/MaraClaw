@@ -58,7 +58,7 @@ async def _upload_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments)
         config = await agent_tools._get_tool_config(agent_id, "upload_image") or {}
         private_key = json_as_str_or(config.get("private_key"))
     except Exception as e:
-        logger.error(f"[UploadImage] Config load error: {e}")
+        logger.error(f"[UploadImage] Config load error for agent {agent_id}: {type(e).__name__}")
 
     if not private_key:
         return "❌ ImageKit Private Key not configured. Ask your admin to configure it in Enterprise Settings → Tools → Upload Image, or set it in your agent's tool config."

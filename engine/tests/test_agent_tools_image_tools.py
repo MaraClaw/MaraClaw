@@ -18,6 +18,7 @@ from app.services import agent_tools
 from app.services.agent_tool_exec import image_downloads, images
 from app.services.agent_tool_exec.registry import resolve
 from app.services.storage_runtime.local import LocalStorageBackend
+from im_token_cache_fakes import captured_app_log
 from provider_download_fixtures import download_wire, response_bytes
 
 __all__ = ["download_wire", "image_downloads"]
@@ -139,6 +140,19 @@ async def test_upload_image_returns_http_failure_without_retrying(monkeypatch, t
 
     assert result == "❌ Upload failed (HTTP 502): upstream unavailable"
     assert len(fake_httpx.calls) == 1
+
+
+async def test_upload_image_logs_a_failed_config_lookup_without_the_error_text(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(side_effect=RuntimeError("marker-42")))
+    agent_id = uuid.uuid4()
+
+    with captured_app_log() as log:
+        result = await agent_tools._upload_image(agent_id, tmp_path, {"file_path": "photo.png"})
+
+    assert result.startswith("❌ ImageKit Private Key not configured.")
+    [line] = log
+    assert f"agent {agent_id}: RuntimeError" in line
+    assert "marker-42" not in line
 
 
 async def test_upload_image_never_sends_a_file_of_its_company(monkeypatch, tmp_path):
