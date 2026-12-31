@@ -43,6 +43,7 @@ This package owns provider protocol handling and agent-facing LLM orchestration.
 
 - Final assistant text is expected through the `finish` tool. Do not bypass finish-protocol enforcement casually.
 - Tool calls are sanitized before appending back into model context.
+- `caller.py` logs a tool call by tool name, argument names and length, never by value.
 - Tool execution goes through `app.services.agent_tools.execute_tool(...)`.
 - One tool result enters the history with at most `TOOL_RESULT_MAX_CHARS` (60,000) characters. Every engine loop (`_process_tool_call`, `BackgroundToolLoop.try_model`, the heartbeat and one-shot loops in `heartbeat.py`) appends `clip_tool_result(tool_name, result)` from `tool_result.py`; a longer text keeps its beginning and its last 10,000 characters around a note with the number of characters left out. The end is kept because `read_file` names the next offset there and a command prints its error there. `search_files` alone, by its exact name, keeps its last line whole on top of the limit: it holds the encrypted `next_cursor`, and a cut cursor is refused. Clip where the result is appended, once: `execute_tool`, the `on_tool_call` callbacks and the one-shot observer keep the whole text, and shortening a message that was already sent loses the provider's prompt cache. Tests: `tests/test_tool_result.py` and a large-result case beside each loop's own tests.
 - Vision/screenshot injection is conditional on the selected model supporting vision.
