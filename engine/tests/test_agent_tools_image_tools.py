@@ -16,6 +16,8 @@ from app.services import agent_tools
 
 # ``image_downloads`` is loaded here so that it binds the real httpx before a test swaps the module.
 from app.services.agent_tool_exec import image_downloads, images
+from app.services.agent_tool_exec.registry import resolve
+from app.services.storage_runtime.local import LocalStorageBackend
 from provider_download_fixtures import download_wire, response_bytes
 
 __all__ = ["download_wire", "image_downloads"]
@@ -137,6 +139,33 @@ async def test_upload_image_returns_http_failure_without_retrying(monkeypatch, t
 
     assert result == "❌ Upload failed (HTTP 502): upstream unavailable"
     assert len(fake_httpx.calls) == 1
+
+
+async def test_upload_image_never_sends_a_file_of_its_company(monkeypatch, tmp_path):
+    # Given
+    from app.services.agent_tool_exec import workspace_temp
+
+    logo = tmp_path / "enterprise_info_tenant-a/brand/logo.png"
+    logo.parent.mkdir(parents=True)
+    logo.write_bytes(b"logo")
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: LocalStorageBackend(str(tmp_path)))
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"private_key": "private-key"}))
+    fake_httpx = install_fake_httpx(monkeypatch, [FakeResponse(201, {"url": "https://cdn.test/logo.png"})])
+    upload = resolve("upload_image")
+    assert upload is not None
+    # When
+    reply = upload(
+        arguments={"file_path": "enterprise_info/brand/logo.png"},
+        agent_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        session_id="session",
+        on_output=None,
+    )
+    result = reply if isinstance(reply, str) else await reply
+    # Then
+    assert result == "❌ File not found: enterprise_info/brand/logo.png"
+    assert fake_httpx.calls == []
 
 
 async def test_upload_image_rejects_rollback_sibling_symlink(monkeypatch, tmp_path):
