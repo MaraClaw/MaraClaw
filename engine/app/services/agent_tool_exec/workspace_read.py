@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import codecs
 import fnmatch
+import json
 import re
 import uuid
+from bisect import bisect_right
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from pathlib import Path
@@ -19,6 +21,7 @@ from .workspace_search_scope import search_key_allowed, search_path_allowed
 
 READ_CHUNK_BYTES: Final = FILE_BYTES
 MAX_READ_CHUNK_BYTES: Final = 4 * FILE_BYTES
+LIST_ROWS: Final = 200
 COUNTS_AT_ONCE: Final = 4
 
 type StorageBackendFactory = Callable[[], StorageBackend]
@@ -37,6 +40,7 @@ async def _storage_list_dir(
     rel_path: str,
     tenant_id: str | None = None,
     *,
+    after: str = "",
     get_storage_backend: StorageBackendFactory,
     tool_storage_key: ToolStorageKeyFn,
     display_size: DisplaySizeFn,
@@ -58,16 +62,27 @@ async def _storage_list_dir(
     if not dir_count and not file_count:
         return f"📂 {rel_path or 'root'}: Empty directory (0 files, 0 folders)"
 
-    child_counts = await _child_counts(storage, [entry for entry in visible if entry.is_dir])
+    last_shown = (not after.endswith("/"), after.removesuffix("/"))
+    start = bisect_right(visible, last_shown, key=_row_order) if after else 0
+    page = visible[start : start + LIST_ROWS]
+    child_counts = await _child_counts(storage, [entry for entry in page if entry.is_dir])
 
     items: list[str] = []
-    if shared_folder:
+    if shared_folder and not after:
         items.append("  📁 enterprise_info/ (shared company info)")
-    for entry in visible:
+    for entry in page:
         if entry.is_dir:
             items.append(f"  📁 {entry.name}/ ({child_counts[entry.key]} items)")
         else:
             items.append(f"  📄 {entry.name} ({display_size(entry.size)})")
+    remaining = len(visible) - start - len(page)
+    if remaining:
+        last = page[-1]
+        marker = json.dumps(f"{last.name}/" if last.is_dir else last.name, ensure_ascii=False)
+        hint = f"To continue, call list_files with the same path and after={marker}"
+        items.append(f"  ... [{remaining} more entries not shown. {hint}]")
+    if not items:
+        items.append(f"  No entries after {json.dumps(after, ensure_ascii=False)}.")
     header = f"📂 {rel_path or 'root'}: {dir_count} folder(s), {file_count} file(s)\n"
     return header + "\n".join(items)
 

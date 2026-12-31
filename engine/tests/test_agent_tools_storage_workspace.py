@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -470,7 +471,11 @@ async def test_storage_read_callbacks_use_direct_owners_with_facade_dependencies
     monkeypatch.setattr(agent_tools, "_storage_read_file", legacy_owner)
 
     list_result = storage.list_files(
-        arguments={"path": "workspace"}, agent_id=agent_id, user_id=agent_id, session_id="storage", on_output=None
+        arguments={"path": "workspace", "after": "reports/"},
+        agent_id=agent_id,
+        user_id=agent_id,
+        session_id="storage",
+        on_output=None,
     )
     assert not isinstance(list_result, str)
     assert await list_result == "list result"
@@ -490,6 +495,7 @@ async def test_storage_read_callbacks_use_direct_owners_with_facade_dependencies
             (agent_id, "workspace"),
             {
                 "tenant_id": "tenant-storage",
+                "after": "reports/",
                 "get_storage_backend": agent_tools.get_storage_backend,
                 "tool_storage_key": agent_tools._tool_storage_key,
                 "display_size": agent_tools._display_size,
@@ -1123,8 +1129,73 @@ async def test_list_dir_checks_the_directory_once_and_lists_each_child_once(monk
     assert backend.listed() == [f"{agent_id}/workspace", f"{agent_id}/workspace/a", f"{agent_id}/workspace/b"]
 
 
+_MORE_ENTRIES = re.compile(
+    r'  \.\.\. \[(\d+) more entries not shown\. To continue, call list_files with the same path and after=(".*")\]'
+)
+
+
 async def _registered_list(agent_id: uuid.UUID, **arguments: ToolArgumentValue) -> str:
     return await _registered_tool("list_files", agent_id, arguments)
+
+
+async def test_registered_list_files_pages_through_a_large_folder_without_gaps(search_backend):
+    # Given: folder names that sort behind the file names, and quotes that the value for `after` has to escape
+    agent_id, backend = search_backend
+    folders = [f"reports {index}" for index in range(3)]
+    files = [f'chapter {index:03} "final".txt' for index in range(400)]
+    for name in (*(f"{folder}/summary.md" for folder in folders), *files, ".cache/page.html", ".draft.txt"):
+        await backend.write_bytes(f"{agent_id}/workspace/{name}", b"x")
+    arguments: dict[str, ToolArgumentValue] = {"path": "workspace"}
+    pages: list[list[str]] = []
+    headers: list[str] = []
+    remaining: list[int] = []
+    # When
+    for _ in range(4):
+        header, *rows = (await _registered_list(agent_id, **arguments)).split("\n")
+        more = _MORE_ENTRIES.fullmatch(rows[-1])
+        headers.append(header)
+        pages.append(rows if more is None else rows[:-1])
+        if more is None:
+            break
+        remaining.append(int(more.group(1)))
+        arguments["after"] = json.loads(more.group(2))
+    # Then
+    assert [len(page) for page in pages] == [200, 200, 3]
+    assert [row for page in pages for row in page] == [
+        *(f"  📁 {name}/ (1 items)" for name in folders),
+        *(f"  📄 {name} (1B)" for name in files),
+    ]
+    assert remaining == [203, 3]
+    assert headers == ["📂 workspace: 3 folder(s), 400 file(s)"] * 3
+
+
+async def test_list_files_continues_after_a_folder(monkeypatch):
+    # Given
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    backend = MemoryStorageBackend(
+        {f"{root}/a/x.md": b"x", f"{root}/báo cáo/x.md": b"x", f"{root}/c/x.md": b"x", f"{root}/a.md": b"x"}
+    )
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(workspace_read, "LIST_ROWS", 2)
+    # When
+    first = await _registered_list(agent_id, path="workspace")
+    second = await _registered_list(agent_id, path="workspace", after="báo cáo/")
+    # Then
+    assert first == (
+        "📂 workspace: 3 folder(s), 1 file(s)\n  📁 a/ (1 items)\n  📁 báo cáo/ (1 items)\n"
+        "  ... [2 more entries not shown. "
+        'To continue, call list_files with the same path and after="báo cáo/"]'
+    )
+    assert second == "📂 workspace: 3 folder(s), 1 file(s)\n  📁 c/ (1 items)\n  📄 a.md (1B)"
+
+    # When: the named folder goes and two earlier ones come before the next call
+    await backend.delete_tree(f"{root}/báo cáo")
+    await backend.write_bytes(f"{root}/a1/x.md", b"x")
+    await backend.write_bytes(f"{root}/a2/x.md", b"x")
+    changed = await _registered_list(agent_id, path="workspace", after="báo cáo/")
+    # Then: no other entry is repeated or lost
+    assert changed == "📂 workspace: 4 folder(s), 1 file(s)\n  📁 c/ (1 items)\n  📄 a.md (1B)"
 
 
 class _HeldListings(CountingStorageBackend):
@@ -1154,6 +1225,27 @@ class _HeldListings(CountingStorageBackend):
             self.open -= 1
             self.closed.append(key)
         return entries
+
+
+async def test_list_files_counts_only_the_folders_on_the_page_four_at_a_time(monkeypatch):
+    import anyio
+
+    # Given: folder d0 holds one file, d1 two, and so on
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    files = {f"{root}/d{folder}/{index}.md": b"x" for folder in range(10) for index in range(folder + 1)}
+    backend = _HeldListings(files, root, together=4)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(workspace_read, "LIST_ROWS", 8)
+    # When: counting one folder after the other would wait forever
+    with anyio.fail_after(5):
+        listing = await _registered_list(agent_id, path="workspace")
+    # Then
+    header, *rows, _more = listing.split("\n")
+    assert header == "📂 workspace: 10 folder(s), 0 file(s)"
+    assert rows == [f"  📁 d{folder}/ ({folder + 1} items)" for folder in range(8)]
+    assert backend.peak == 4
+    assert sorted(backend.listed()) == [root, *(f"{root}/d{folder}" for folder in range(8))]
 
 
 async def test_list_files_shows_zero_for_a_folder_it_cannot_count(monkeypatch):
@@ -1196,6 +1288,27 @@ async def test_list_files_cancelled_while_counting_stops_the_open_listings(monke
     started = [f"{root}/d{index}" for index in range(4)]
     assert backend.listed() == [root, *started]
     assert sorted(backend.closed) == started
+
+
+async def test_list_files_shows_the_shared_folder_on_the_first_page_only(monkeypatch):
+    # Given
+    agent_id, new_agent_id = uuid.uuid4(), uuid.uuid4()
+    files = {f"{agent_id}/memory/memory.md": b"x", f"{agent_id}/workspace/notes.md": b"x"}
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: MemoryStorageBackend(files))
+    monkeypatch.setattr(workspace_read, "LIST_ROWS", 1)
+    # When
+    first = await _registered_list(agent_id)
+    second = await _registered_list(agent_id, after="memory/")
+    only_shared = await _registered_list(new_agent_id)
+    after_shared = await _registered_list(new_agent_id, after="workspace/")
+    # Then: the shared folder comes on top of the page and stays in the header
+    assert first == (
+        "📂 root: 3 folder(s), 0 file(s)\n  📁 enterprise_info/ (shared company info)\n  📁 memory/ (1 items)\n"
+        '  ... [1 more entries not shown. To continue, call list_files with the same path and after="memory/"]'
+    )
+    assert second == "📂 root: 3 folder(s), 0 file(s)\n  📁 workspace/ (1 items)"
+    assert only_shared == "📂 root: 1 folder(s), 0 file(s)\n  📁 enterprise_info/ (shared company info)"
+    assert after_shared == '📂 root: 1 folder(s), 0 file(s)\n  No entries after "workspace/".'
 
 
 async def test_search_files_cancelled_while_listing_requests_no_further_directories(monkeypatch):
