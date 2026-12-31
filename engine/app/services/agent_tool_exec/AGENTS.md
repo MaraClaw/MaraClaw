@@ -39,7 +39,7 @@ Tool execution dispatch helpers live here. This package is the split-out registr
 
 ## Workspace Containment
 
-- Authorized root: the agent workspace, or `enterprise_info_{tenant_id}` for `enterprise_info/` paths (`_allowed_root_for_tool_path`). Resolve every target and check `Path.is_relative_to(root.resolve())`; never `str.startswith` (a `<agent_id>-other` sibling passes it).
+- Authorized root (`_allowed_root_for_tool_path`): the agent workspace, or `enterprise_info_{tenant_id}` for exactly `enterprise_info` and the paths below it when the caller passes a tenant id. Without one every path stays in the workspace the caller gave. The storage key of a path (`_tool_storage_key`) follows the same rule: without a tenant id `enterprise_info/...` is `{agent_id}/enterprise_info/...`, still marked as a company path that tools only read, so an agent without a company, or one whose tenant lookup failed, reaches nothing outside its own folder. Resolve every target and check `Path.is_relative_to(root.resolve())`; never `str.startswith` (a `<agent_id>-other` sibling passes it).
 - Explicit escaping paths return the existing access-denied string.
 - The normalized-filename fallback in `_resolve_tool_source_path` returns `sibling.resolve()` only when inside the root; a match that escapes raises access denied.
 - `_send_channel_file` checks once with no fallback path. Inside-root symlinks keep working. It gets the private copy `_run_with_temp_workspace` made, which no guest mounts, so nothing can swap a link in after the check. A handler that gets the live folder (`vercel_deploy`, `install_skill`) opens files with the contained helpers instead (`services/AGENTS.md`).
