@@ -187,13 +187,18 @@ async def _send_dingtalk_media_message(
 
             data = json_object_from_response(resp)
             if resp.status_code >= 400 or ((errcode := data.get("errcode")) is not None and errcode):
-                logger.error(f"[DingTalk] Send media failed: {data}")
+                logger.error(
+                    f"[DingTalk] Send media failed: HTTP {resp.status_code} code={data.get('code') or data.get('errcode')} "
+                    f"(AppKey: {app_key[:8]}...)"
+                )
                 return False
 
-            logger.info(f"[DingTalk] Sent {media_type} message to {target_id[:16]}... (conv_type={conversation_type})")
+            logger.info(
+                f"[DingTalk] Sent {media_type} message (conv_type={conversation_type}, AppKey: {app_key[:8]}...)"
+            )
             return True
     except Exception as e:
-        logger.error(f"[DingTalk] Send media error: {e}")
+        logger.error(f"[DingTalk] Send media error: {type(e).__name__} (AppKey: {app_key[:8]}...)")
         return False
 
 
