@@ -136,13 +136,12 @@ async def execute_code(
     from app.services import agent_tools as tools
 
     tenant_id = await tools._get_agent_tenant_id(agent_id)
-    return await tools._run_with_temp_workspace(
+    return await tools._execute_code(
         agent_id,
-        tenant_id,
-        lambda temp_ws: tools._execute_code(
-            agent_id, temp_ws, arguments, tool_name="execute_code", on_output=on_output
-        ),
-        sync_back=True,
+        lambda run: tools._run_with_temp_workspace(agent_id, tenant_id, run, sync_back=True),
+        arguments,
+        tool_name="execute_code",
+        on_output=on_output,
     )
 
 
@@ -159,13 +158,12 @@ async def execute_code_e2b(
     from app.services import agent_tools as tools
 
     tenant_id = await tools._get_agent_tenant_id(agent_id)
-    return await tools._run_with_temp_workspace(
+    return await tools._execute_code(
         agent_id,
-        tenant_id,
-        lambda temp_ws: tools._execute_code(
-            agent_id, temp_ws, arguments, tool_name="execute_code_e2b", on_output=on_output
-        ),
-        sync_back=True,
+        lambda run: tools._run_with_temp_workspace(agent_id, tenant_id, run, sync_back=True),
+        arguments,
+        tool_name="execute_code_e2b",
+        on_output=on_output,
     )
 
 

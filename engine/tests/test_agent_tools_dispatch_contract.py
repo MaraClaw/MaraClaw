@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 from app.core.json_types import JsonObject
 from app.services import activity_logger, agent_tools, agent_tools_definitions
 from app.services.agent_tool_exec import registry
+from app.services.agent_tool_exec.workspace import WorkspaceScope
 from app.services.agent_tools import ToolParameters
 
 AGENT_TOOLS_PATH: Final = Path("app/services/agent_tool_exec/dispatcher.py")
@@ -959,9 +960,12 @@ async def test_direct_code_dispatch_uses_facade_without_output_callback(monkeypa
     async def tenant_lookup(_agent_id: uuid.UUID) -> str:
         return "tenant-direct"
 
-    async def execute_code(*args, **kwargs) -> str:
-        calls.append(("execute", args, kwargs))
-        return "code result"
+    async def execute_code(received_id, in_workspace: WorkspaceScope, arguments, **kwargs) -> str:
+        async def run(ws: Path) -> str:
+            calls.append(("execute", (received_id, ws, arguments), kwargs))
+            return "code result"
+
+        return await in_workspace(run)
 
     async def run_with_temp_workspace(_agent_id, _tenant_id, runner: Callable[[Path], Awaitable[str]], **kwargs) -> str:
         calls.append(("workspace", kwargs))
@@ -990,9 +994,12 @@ async def test_normal_code_dispatch_propagates_output_callback(monkeypatch, tmp_
     async def tenant_lookup(_agent_id: uuid.UUID) -> str:
         return "tenant-normal"
 
-    async def execute_code(*args, **kwargs) -> str:
-        calls.append(("execute", args, kwargs))
-        return "code result"
+    async def execute_code(received_id, in_workspace: WorkspaceScope, arguments, **kwargs) -> str:
+        async def run(ws: Path) -> str:
+            calls.append(("execute", (received_id, ws, arguments), kwargs))
+            return "code result"
+
+        return await in_workspace(run)
 
     async def run_with_temp_workspace(_agent_id, _tenant_id, runner: Callable[[Path], Awaitable[str]], **kwargs) -> str:
         calls.append(("workspace", kwargs))

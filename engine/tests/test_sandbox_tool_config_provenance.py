@@ -4,10 +4,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.code_workspace_fakes import CountingWorkspace
 
 from app.core.json_types import JsonObject
 from app.core.security import encrypt_data
 from app.services import agent_tools
+from app.services.sandbox.base import SandboxCapabilities
 from app.services.sandbox.config import SandboxConfig, SandboxType
 from app.services.tool_runtime import tool_config
 from app.services.tool_runtime.provenance import ConfigLayer, config_provenance
@@ -22,6 +24,9 @@ TOOL_NAME = "execute_code"
 class RecordingBackend:
     def __init__(self) -> None:
         self.calls: int = 0
+
+    def get_capabilities(self) -> SandboxCapabilities:
+        return SandboxCapabilities(["python"], 7, 256, False, True, uses_work_dir=True)
 
     async def execute(self, **kwargs: object) -> SimpleNamespace:
         self.calls += 1
@@ -125,7 +130,7 @@ async def test_tenant_endpoint_override_reaches_the_backend_without_platform_key
     stored.tenant_config = {"api_url": TENANT_URL, "operator_url": TENANT_URL, "private": True}
     recorder, selected = backend
     # When: code runs through the real loader, cache facade and code-exec handler.
-    result = await agent_tools._execute_code(uuid.uuid4(), tmp_path, {"code": "pass"})
+    result = await agent_tools._execute_code(uuid.uuid4(), CountingWorkspace(tmp_path), {"code": "pass"})
     # Then: the backend receives the tenant endpoint with no platform key and no private authority.
     assert result == "ok"
     assert [(config.api_url, config.api_key, config.operator_url) for config in selected] == [(TENANT_URL, "", None)]
@@ -142,7 +147,7 @@ async def test_tenant_pair_and_operator_endpoint_reach_the_backend_through_the_c
     _, selected = backend
     # When: code runs twice, the second time from the cache.
     for _ in range(2):
-        _ = await agent_tools._execute_code(agent_id, tmp_path, {"code": "pass"})
+        _ = await agent_tools._execute_code(agent_id, CountingWorkspace(tmp_path), {"code": "pass"})
     # Then: both runs keep the tenant key and operator authority for that origin.
     assert [(config.api_url, config.api_key, config.operator_url) for config in selected] == [
         (GLOBAL_URL, "tenant-key", GLOBAL_URL)
@@ -163,7 +168,7 @@ async def test_decryption_failure_is_fixed_sanitized_and_never_falls_back(
         case _:
             stored.tenant_error = ValueError("Decryption failed: not-ciphertext-leak")
     # When
-    result = await agent_tools._execute_code(uuid.uuid4(), tmp_path, {"code": "pass"})
+    result = await agent_tools._execute_code(uuid.uuid4(), CountingWorkspace(tmp_path), {"code": "pass"})
     # Then: a fixed configuration error surfaces, with no detail, no backend and no platform-key fallback.
     assert result == "❌ Sandbox configuration error: Tool configuration credentials could not be decrypted"
     assert selected == []

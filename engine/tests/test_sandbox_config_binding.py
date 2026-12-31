@@ -2,6 +2,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
+from tests.code_workspace_fakes import CountingWorkspace
 
 from app.core.json_types import JsonObject
 from app.services.agent_tool_exec.code_exec import _sandbox_overrides
@@ -291,7 +292,7 @@ async def test_execute_code_reports_unsupported_memory_limit_without_launch(
     monkeypatch.setattr(agent_tools, "_get_tool_config", get_tool_config)
     monkeypatch.setattr("app.services.sandbox.registry.get_sandbox_backend", selected.append)
     # When
-    result = await agent_tools._execute_code(None, tmp_path, {"code": "print(1)"})
+    result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "print(1)"})
     # Then: the existing configuration error is returned and no backend is ever selected.
     assert result.startswith("\u274c Sandbox configuration error:")
     assert selected == []

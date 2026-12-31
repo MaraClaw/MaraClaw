@@ -24,6 +24,8 @@ from app.services.workspace_collaboration import (
 )
 
 type TempWorkspaceRunner = Callable[[Path], Awaitable[str]]
+# Opens a workspace, runs the given runner in it and closes it again.
+type WorkspaceScope = Callable[[TempWorkspaceRunner], Awaitable[str]]
 
 _TASKS_SNAPSHOT_READ_ONLY = (
     f"❌ {TASKS_SNAPSHOT_FILE} is a legacy read-only snapshot. Use the task APIs/UI to manage tasks."

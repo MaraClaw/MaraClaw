@@ -92,6 +92,7 @@ from .agent_tool_exec.a2a_triggers import (
 )
 from .agent_tool_exec.registry import ToolArgumentMapping, ToolArguments, ToolArgumentValue, ToolOutputCallback
 from .agent_tool_exec.workspace import (
+    WorkspaceScope,
     _execute_workspace_mutation,
     _run_with_temp_workspace,
 )
@@ -710,7 +711,7 @@ async def _clawbook_add_comment(agent_id: uuid.UUID, arguments: ToolArgumentMapp
 
 async def _execute_code(
     agent_id: uuid.UUID | None,
-    ws: Path,
+    in_workspace: WorkspaceScope,
     arguments: ToolParameters,
     *,
     tool_name: str = "execute_code",
@@ -718,7 +719,7 @@ async def _execute_code(
 ) -> str:
     from app.services.agent_tool_exec.code_exec import _execute_code as execute_code
 
-    return await execute_code(agent_id, ws, arguments, tool_name=tool_name, on_output=on_output)
+    return await execute_code(agent_id, in_workspace, arguments, tool_name=tool_name, on_output=on_output)
 
 
 # ─── Resource Discovery Executors ───────────────────────────────

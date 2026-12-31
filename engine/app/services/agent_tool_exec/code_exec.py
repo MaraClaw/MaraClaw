@@ -4,17 +4,26 @@ import asyncio
 import threading
 import uuid
 from collections import deque
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Final
 
 from app.core.json_types import JsonObject, json_as_str
 from app.core.logging import logger
 from app.services import agent_tools
-from app.services.sandbox.base import ExecutionDeadline, ExecutionResult, TerminationReason, active_execution_deadline
+from app.services.sandbox.base import (
+    ExecutionDeadline,
+    ExecutionResult,
+    SandboxBackend,
+    TerminationReason,
+    active_execution_deadline,
+)
 from app.services.sandbox.config import SandboxConfigOverrides
 from app.services.tool_runtime.provenance import config_provenance
 
 from .registry import ToolArguments, ToolOutputCallback
+from .workspace import WorkspaceScope
 
 SANDBOX_BUSY_MESSAGE: Final = (
     "❌ Sandbox busy: every code execution slot is in use and none freed up in time. Please retry later."
@@ -146,15 +155,38 @@ def _sandbox_overrides(config: JsonObject) -> SandboxConfigOverrides:
     return overrides
 
 
+@dataclass(frozen=True, slots=True)
+class _CodeCall:
+    """A checked code call and the backend that runs it."""
+
+    backend: SandboxBackend
+    code: str
+    language: str
+    timeout: int
+
+
 async def _execute_code(
     agent_id: uuid.UUID | None,
-    ws: Path,
+    in_workspace: WorkspaceScope,
     arguments: ToolArguments,
     *,
     tool_name: str = "execute_code",
     on_output: ToolOutputCallback | None = None,
 ) -> str:
-    """Execute code using platform sandbox settings with per-agent overrides."""
+    """Execute code using platform sandbox settings with per-agent overrides.
+
+    ``in_workspace`` copies the agent's files, so it is opened only for a checked call, and never inside a ``try``: an
+    error of the copy or of the write-back belongs to the dispatcher, and its text must not reach the log here.
+    """
+    call = await _prepare_code_call(agent_id, arguments, tool_name)
+    if isinstance(call, str):
+        return call
+    run = partial(_run_code_call, call, agent_id=agent_id, tool_name=tool_name, on_output=on_output)
+    return await in_workspace(run)
+
+
+async def _prepare_code_call(agent_id: uuid.UUID | None, arguments: ToolArguments, tool_name: str) -> _CodeCall | str:
+    """Check the arguments, merge the settings and build the backend. A refusal is returned as its text."""
     language = _string_argument(arguments, "language", "python")
     code = _string_argument(arguments, "code", "")
     requested_timeout = _integer_argument(arguments, "timeout", 30)
@@ -166,7 +198,7 @@ async def _execute_code(
         return f"❌ Unsupported language: {language}. Use: python, bash, or node"
 
     # Import here to avoid circular imports.
-    from app.config import get_sandbox_config, get_settings
+    from app.config import get_sandbox_config
     from app.services.sandbox.config import SandboxConfig
     from app.services.sandbox.registry import get_sandbox_backend
 
@@ -184,10 +216,34 @@ async def _execute_code(
             sandbox_config = fallback_config
             logger.info(f"[Sandbox] No per-agent config found for '{tool_name}', using fallback")
 
-        # Working directory is the agent's absolute root directory.
-        work_dir = _prepare_work_dir(ws)
-        timeout = min(requested_timeout, sandbox_config.max_timeout)
         backend = get_sandbox_backend(sandbox_config)
+        return _CodeCall(
+            backend=backend,
+            code=code,
+            language=language,
+            timeout=min(requested_timeout, sandbox_config.max_timeout),
+        )
+    except Exception as error:
+        return _failure_text(error, agent_id=agent_id, tool_name=tool_name)
+
+
+async def _run_code_call(
+    call: _CodeCall,
+    ws: Path,
+    *,
+    agent_id: uuid.UUID | None,
+    tool_name: str,
+    on_output: ToolOutputCallback | None,
+) -> str:
+    """Run a prepared call in an execution slot."""
+    # Import here to avoid circular imports.
+    from app.config import get_settings
+
+    backend = call.backend
+    try:
+        # Working directory is the agent's absolute root directory.
+        work_dir = str(_prepare_work_dir(ws))
+
         # Admission follows configuration, so a configuration error never waits for or holds a slot, and precedes the
         # deadline, so time spent queued is not taken from the code's own timeout.
         settings = get_settings()
@@ -201,17 +257,18 @@ async def _execute_code(
             )
             return SANDBOX_BUSY_MESSAGE
         logger.info(
-            f"[Sandbox] Executing code with backend: {backend.__class__.__name__} (tool={tool_name}, timeout={timeout}s)"
+            f"[Sandbox] Executing code with backend: {backend.__class__.__name__} "
+            f"(tool={tool_name}, timeout={call.timeout}s)"
         )
-        deadline = ExecutionDeadline(timeout)
+        deadline = ExecutionDeadline(call.timeout)
         token = active_execution_deadline.set(deadline)
         try:
             execution = asyncio.create_task(
                 backend.execute(
-                    code=code,
-                    language=language,
-                    exec_timeout=timeout,
-                    work_dir=str(work_dir),
+                    code=call.code,
+                    language=call.language,
+                    exec_timeout=call.timeout,
+                    work_dir=work_dir,
                     on_output=on_output,
                     agent_id=agent_id,
                 )

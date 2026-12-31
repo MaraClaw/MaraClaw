@@ -70,11 +70,11 @@ async def _execute_tool_direct(
                 )
             elif tool_name in ("execute_code", "execute_code_e2b"):
                 logger.info(f"[DirectTool] Executing code ({tool_name})")
-                result = await agent_tools._run_with_temp_workspace(
+                result = await agent_tools._execute_code(
                     agent_id,
-                    agent_tenant_id,
-                    lambda temp_ws: agent_tools._execute_code(agent_id, temp_ws, arguments, tool_name=tool_name),
-                    sync_back=True,
+                    lambda run: agent_tools._run_with_temp_workspace(agent_id, agent_tenant_id, run, sync_back=True),
+                    arguments,
+                    tool_name=tool_name,
                 )
             elif tool_name == "read_webpage":
                 result = await agent_tools._read_webpage(arguments)

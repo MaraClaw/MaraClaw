@@ -15,6 +15,7 @@ from app.services import agent_tools
 from app.services.agent_tool_exec.dispatcher import _execute_tool_direct
 from app.services.agent_tools import ToolParameters
 from app.services.approval_execution import ApprovalExecution, classify, execute_approval, run_approved_call
+from app.services.sandbox.config import SandboxConfig
 
 
 def _approved(details: JsonObject | None = None) -> ApprovalRequestRecord:
@@ -183,6 +184,9 @@ async def test_the_executor_logs_neither_approved_arguments_nor_the_text_of_a_fa
 ) -> None:
     # Given the real post-approval executor over a tool that fails with a provider's raw answer.
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value=None))
+    # The code tool reads its settings before the copy that fails.
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.config.get_sandbox_config", SandboxConfig)
 
     async def failing(*args: object, **kwargs: object) -> str:
         raise RuntimeError("provider body sk-body-secret")
