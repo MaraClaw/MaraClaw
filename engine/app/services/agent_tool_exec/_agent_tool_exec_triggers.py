@@ -60,7 +60,9 @@ async def _handle_set_trigger(
     try:
         focus_ref = await ensure_focus_item(agent_id, focus_ref=focus_ref, description=reason or name, system=False)
     except Exception as error:
-        logger.warning(f"[Trigger] Failed to ensure Focus item for trigger {name}: {error}")
+        logger.warning(
+            f"[Trigger] Failed to ensure the Focus item of a trigger for agent {agent_id}: {type(error).__name__}"
+        )
         focus_ref = focus_ref or name
 
     validation_error = trigger_helpers._validate_trigger_config(ttype, config)

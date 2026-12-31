@@ -17,6 +17,7 @@ from app.services.agent_tool_exec import (
     _agent_tool_exec_triggers as triggers,
     registry,
 )
+from im_token_cache_fakes import captured_app_log
 
 
 def _agent(*, max_triggers: int | None = 20):
@@ -142,6 +143,29 @@ async def test_set_trigger_creates_trigger_and_links_focus(monkeypatch: pytest.M
     assert trigger.reason == "check metrics"
     assert trigger.focus_ref == "focus-linked"
     audit_log.assert_awaited_once()
+
+
+async def test_set_trigger_logs_a_failed_focus_item_without_the_name_or_the_error_text(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    agent_id = uuid.uuid4()
+    created_holder = _install_dao_defaults(monkeypatch)
+    monkeypatch.setattr(
+        triggers, "ensure_focus_item", AsyncMock(side_effect=LookupError("no item for follow up with marker-42"))
+    )
+    monkeypatch.setattr(audit_logger, "write_audit_log", AsyncMock())
+
+    with captured_app_log() as log:
+        result = await agent_tools._handle_set_trigger(
+            agent_id, _set_args(name="marker-42", reason="follow up with marker-42")
+        )
+
+    (line,) = log
+    assert "marker-42" not in line
+    assert str(agent_id) in line
+    assert "LookupError" in line
+    assert result.startswith("✅ Trigger 'marker-42' created (interval).")
+    assert created_holder[0].focus_ref == "marker-42"
 
 
 @pytest.mark.parametrize(
