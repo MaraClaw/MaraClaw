@@ -25,6 +25,7 @@ from app.services import wechat_channel, wechat_message_processor
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.channels import binding, submissions
 from app.services.openclaw_routing import PreparedOpenClawMessage
+from im_token_cache_fakes import captured_app_log
 from personal_tick_fixtures import record_statements, touching
 from test_openclaw_update_postgres import db
 from wechat_poll_fixtures import (
@@ -452,6 +453,37 @@ async def test_poll_errors_back_off_within_the_jitter_window_and_the_cap(
     await manager._run_client(uuid.uuid4())
     # Then every wait came from the doubling window and stayed within the 2 to 30 second bounds.
     assert delays == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "fact"),
+    [
+        (500, {"errmsg": "marker-42 is blocked"}, "HTTP 500"),
+        (200, {"ret": -2, "errcode": 40001, "errmsg": "marker-42 is blocked"}, "ret=-2, errcode=40001"),
+        (200, None, "JSONDecodeError"),
+    ],
+    ids=["http-error", "refused", "unreadable"],
+)
+async def test_a_poll_error_is_logged_by_code_or_type_without_the_reply(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: dict[str, object] | None, fact: str
+) -> None:
+    # Given a poll that iLink answers with an error, and a session that expires on the next one.
+    manager, _ = poll_manager(monkeypatch, [])
+    monkeypatch.delattr(manager, "_fetch_updates")
+    broken = httpx.Response(status, text="marker-42") if body is None else httpx.Response(status, json=body)
+    answers = iter([broken, httpx.Response(200, json={"ret": -14})])
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(answers)))
+    monkeypatch.setattr(manager, "_client", lambda: client)
+    _ = record_retry_waits(monkeypatch)
+    agent_id = uuid.uuid4()
+    # When the poller runs.
+    with captured_app_log() as log:
+        async with client:
+            await manager._run_client(agent_id)
+    # Then its line leads to the agent and holds what the answer says in codes.
+    assert "marker-42" not in "".join(log)
+    (line,) = [entry for entry in log if "Poll error" in entry]
+    assert line.endswith(f"[WeChat] Poll error for agent {agent_id}: {fact}\n")
 
 
 async def test_a_successful_poll_resets_the_poll_error_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
