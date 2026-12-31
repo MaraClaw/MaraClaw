@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -1434,6 +1435,46 @@ async def test_an_image_upload_by_url_reads_no_storage(monkeypatch, media_agent)
 
     upload.assert_awaited_once()
     assert backend.calls == []
+
+
+@pytest.mark.parametrize(
+    ("spelled", "stored"),
+    [
+        (".docs/a", "docs/a"),
+        ("drafts/../ a", "a"),
+        (unicodedata.normalize("NFD", "tài liệu/Báo cáo"), unicodedata.normalize("NFC", "tài liệu/Báo cáo")),
+    ],
+)
+async def test_a_conversion_keeps_its_source_and_stores_its_target_however_they_are_spelled(
+    media_agent, spelled, stored
+):
+    # Given
+    agent_id, backend = media_agent
+    source, target = f"{agent_id}/{stored}.csv", f"{agent_id}/{stored}.xlsx"
+    await backend.write_bytes(source, b"name,count\nfox,1\n")
+    # When
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": f"{spelled}.csv", "target_path": f"{spelled}.xlsx"}
+    )
+    # Then
+    assert reply.startswith("✅")
+    assert f"{stored}.xlsx" in reply
+    assert backend.files[source] == b"name,count\nfox,1\n"
+    assert backend.files[target].startswith(b"PK")
+    assert {key for _operation, key in backend.calls} == {source, target}
+
+
+@pytest.mark.parametrize("folder", [".", "docs/.."])
+async def test_a_conversion_of_the_workspace_itself_deletes_nothing(media_agent, folder):
+    agent_id, backend = media_agent
+    before = dict(backend.files)
+
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": folder, "target_path": "docs/a.xlsx"}
+    )
+
+    assert backend.files == before
+    assert reply == "❌ Missing 'source_path' or 'target_path'."
 
 
 class _SearchStorage(MemoryStorageBackend):

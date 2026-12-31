@@ -25,17 +25,22 @@ async def _run_convert(
 
     context = current_execution_context()
     tenant_id = context.tenant_id if context is not None else await agent_tools._get_agent_tenant_id(agent_id)
+    # The converter reads and writes under the names that are copied and written back.
+    settled = {
+        name: workspace.settle_tool_path(path)
+        for name in ("source_path", "target_path")
+        if (path := _path_argument(arguments, name)) is not None
+    }
+    named: ToolArguments = {**arguments, **settled}
 
     async def runner(temp_ws: Path) -> str:
-        return await convert(agent_id, temp_ws, arguments)
+        return await convert(agent_id, temp_ws, named)
 
     return await workspace._run_with_temp_workspace(
         agent_id,
         tenant_id,
         runner,
-        paths=agent_tools._non_empty_paths(
-            _path_argument(arguments, "source_path"), _path_argument(arguments, "target_path")
-        ),
+        paths=agent_tools._non_empty_paths(*settled.values()),
         sync_back=True,
     )
 
