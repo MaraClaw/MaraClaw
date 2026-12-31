@@ -270,13 +270,14 @@ class FeishuWSManager:
         if not callable(client_cls):
             logger.error("[Feishu WS] lark-oapi ws Client is unavailable")
             return
-        log_level_info: object = getattr(getattr(_lark_mod, "LogLevel", None), "INFO", None)
+        # At INFO the SDK logs its connection URL, which holds the access key and the ticket.
+        log_level: object = getattr(getattr(_lark_mod, "LogLevel", None), "WARNING", None)
         built = _construct_ws_client(
             client_cls,
             app_id,
             app_secret,
             event_handler=event_handler,
-            log_level=log_level_info,
+            log_level=log_level,
             auto_reconnect=True,
         )
         if not _is_lark_ws_client(built):

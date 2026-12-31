@@ -1,10 +1,12 @@
 import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import anyio
 import pytest
+from lark_oapi.ws import client as lark_ws_client
 from lark_oapi.ws.client import Client
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
@@ -293,3 +295,35 @@ async def test_live_sdk_frames_reject_revoked_sources_without_waiting_for_shutdo
     assert acknowledgements == [200, 500]
     accept.assert_awaited_once()
     assert not manager._tasks[agent_id].done()
+
+
+async def test_the_sdk_never_logs_the_key_of_its_connection(monkeypatch, caplog):
+    # Given the real SDK client, and an endpoint whose URL holds the key and the ticket of the connection.
+    url = "wss://feishu.example/ws?device_id=1&service_id=2&access_key=marker-42&ticket=marker-43"
+    connected = asyncio.Event()
+
+    class Connection:
+        async def recv(self):
+            connected.set()
+            await asyncio.Event().wait()
+
+        async def send(self, _data):
+            return None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(Client, "_get_conn_url", lambda self: url)
+    monkeypatch.setattr(lark_ws_client, "loop", lark_ws_client.loop)
+    monkeypatch.setattr(lark_ws_client.websockets, "connect", AsyncMock(return_value=Connection()))
+    manager, agent_id = FeishuWSManager(), uuid4()
+    connection_config(monkeypatch, agent_id, "feishu")
+    monkeypatch.setattr(logging.getLogger("Lark"), "handlers", [caplog.handler])
+    # When it connects and the manager closes it again.
+    await manager.start_client(agent_id, "app", "secret")
+    try:
+        await asyncio.wait_for(connected.wait(), 5)
+    finally:
+        await manager.stop_all()
+    # Then no line of the SDK quotes the URL.
+    assert "marker-4" not in caplog.text
