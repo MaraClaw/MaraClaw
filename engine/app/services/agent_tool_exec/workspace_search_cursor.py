@@ -109,7 +109,8 @@ _POSITION = TypeAdapter(Annotated[SearchPosition | _StoredPosition, Field(discri
 class InvalidSearchCursorError(ValueError):
     def __init__(self) -> None:
         super().__init__(
-            "Invalid search_files cursor: malformed, altered, expired, unavailable, or bound to another search"
+            "Invalid search_files cursor: malformed, altered, expired, unavailable, or bound to another search. "
+            "To start the search again, call search_files without a cursor."
         )
 
 

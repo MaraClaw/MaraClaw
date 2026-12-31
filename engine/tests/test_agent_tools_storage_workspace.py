@@ -2948,9 +2948,9 @@ async def test_registered_search_future_ranges_observe_current_bytes_at_saved_of
 
 
 @pytest.mark.parametrize("continuation_storage", ["inline", "stored"])
-@pytest.mark.parametrize("failure", ["missing", "corrupt", "expired", "foreign"])
+@pytest.mark.parametrize("failure", ["missing", "corrupt", "expired", "foreign", "another data folder"])
 async def test_registered_search_spill_or_cursor_loss_fails_explicitly(
-    search_backend, monkeypatch, failure, continuation_storage
+    search_backend, monkeypatch, tmp_path, failure, continuation_storage
 ):
     import sqlite3
 
@@ -2968,6 +2968,8 @@ async def test_registered_search_spill_or_cursor_loss_fails_explicitly(
     if failure == "expired":
         now = workspace_search_cursor.time()
         monkeypatch.setattr(workspace_search_cursor, "time", lambda: now + workspace_search_cursor.CURSOR_TTL + 1)
+    elif failure == "another data folder":
+        monkeypatch.setattr(workspace_search_spill, "_cache_path", lambda: tmp_path / "elsewhere" / "lines.sqlite3")
     elif failure != "foreign":
         with sqlite3.connect(workspace_search_spill._cache_path()) as connection:
             if failure == "missing":
@@ -2980,6 +2982,7 @@ async def test_registered_search_spill_or_cursor_loss_fails_explicitly(
     )
 
     assert result.startswith("Invalid search_files cursor:")
+    assert "without a cursor" in result
     assert "Search page:" not in result
 
 
