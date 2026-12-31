@@ -360,13 +360,16 @@ async def deliver_claim(claim: GatewayReportDeliveryRecord, clock: Callable[[], 
         await _finish_failed(claim, "payload_rejected", error, clock)
     except ProviderPermanentError as error:
         timing.result = "terminal"
-        logger.warning("[GatewayReportRelay] permanent failure intent={}: {}", claim.id, error)
+        logger.warning("[GatewayReportRelay] permanent failure intent={}: {}", claim.id, _failure_detail(error))
         await _finish_failed(claim, "provider_permanent_error", error, clock)
     except Exception as exc:
-        logger.warning("[GatewayReportRelay] delivery failed intent={} attempt={}: {}", claim.id, claim.attempts, exc)
+        detail = _failure_detail(exc)
+        logger.warning(
+            "[GatewayReportRelay] delivery failed intent={} attempt={}: {}", claim.id, claim.attempts, detail
+        )
         now = clock()
         available_at = max(now + retry_delay(claim.attempts, jitter_unit()), retry_at(exc, now) or now)
-        timing.result = await retry_or_expire(claim, clock, Retry(available_at, _failure_detail(exc)))
+        timing.result = await retry_or_expire(claim, clock, Retry(available_at, detail))
     finally:
         timing.emit()
 
