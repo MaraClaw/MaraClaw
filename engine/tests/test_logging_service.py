@@ -7,13 +7,15 @@ import logging
 import re
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any, override
 from uuid import uuid4
 
+import httpcore
 import httpx
 import pytest
+import requests
 from fastapi import APIRouter, FastAPI, Response, WebSocket
 from starlette.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
@@ -116,6 +118,35 @@ def test_opt_exception_includes_traceback() -> None:
         logger.opt(exception=exc).error("task failed")
     assert "task failed" in sink.text
     assert "RuntimeError: boom" in sink.text
+
+
+def _send_with_httpcore(headers: dict[str, str]) -> None:
+    with httpcore.ConnectionPool(network_backend=httpcore.MockBackend([])) as pool:
+        _ = pool.request("GET", "http://public.example/", headers=list(headers.items()))
+
+
+def _send_with_requests(headers: dict[str, str]) -> None:
+    _ = requests.Request("GET", "http://public.example/", headers=headers).prepare()
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("key", ["PASTED-KEY\n", "PASTED-'KEY\n", 'PASTED-"KEY\n'])
+@pytest.mark.parametrize("send", [_send_with_httpcore, _send_with_requests])
+def test_a_refused_header_is_logged_without_the_value_its_client_quotes(
+    send: Callable[[dict[str, str]], None], key: str, fmt: str
+) -> None:
+    # Given a real HTTP client that refuses a pasted key and quotes it in the text of its error.
+    sink = _capture(fmt=fmt)
+    with pytest.raises(Exception, match="PASTED-") as refusal:
+        send({"Authorization": f"Bearer {key}"})
+    # When the error is logged by its text, with its traceback and by its representation.
+    logger.opt(exception=refusal.value).error(f"Call failed: {refusal.value}")
+    logger.error(f"Call failed: {refusal.value!r}")
+    # Then each says what was wrong and none holds the key.
+    assert "PASTED" not in sink.text
+    assert "KEY" not in sink.text
+    assert sink.text.count("header value") >= 3
+    assert "Traceback" in sink.text
 
 
 def test_named_logger_uses_bound_name() -> None:
