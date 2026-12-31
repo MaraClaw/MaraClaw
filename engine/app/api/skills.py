@@ -73,7 +73,8 @@ async def _get_tenant_setting(tenant_id: str | None, key: str) -> str:
                 if row is not None:
                     token = json_as_str(mapping_from_row(row.get("value")).get("token"))
                     if token not in (None, ""):
-                        return token
+                        # An HTTP client refuses a key with spaces pasted around it, and its error quotes the key.
+                        return token.strip()
         except Exception as error:
             logger.warning(f"[Skills] Failed to retrieve tenant setting: {error}")
     return ""
