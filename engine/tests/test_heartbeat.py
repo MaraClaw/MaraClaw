@@ -319,6 +319,27 @@ async def test_a_missing_or_blank_heartbeat_file_keeps_the_default_instruction(m
     assert text.startswith(heartbeat.DEFAULT_HEARTBEAT_INSTRUCTION)
 
 
+@pytest.mark.parametrize(
+    ("reply", "summary"), [("HEARTBEAT_OK marker-42", "OK"), ("text marker-42", "reply of 14 characters")]
+)
+async def test_a_finished_heartbeat_is_logged_by_agent_and_length_without_its_reply(monkeypatch, reply, summary):
+    # Given an agent and a reply that carry a marker.
+    pair = install_model_pair(monkeypatch, [_finish_response(reply)])
+    pair.agent.name = "Worker marker-42"
+    seams = _wire(monkeypatch, pair)
+
+    # When the heartbeat runs.
+    with captured_app_log() as log:
+        await heartbeat._run_heartbeat(pair.agent.id)
+
+    # Then its line leads to the agent, and only the activity log keeps the reply.
+    assert "marker-42" not in "".join(log)
+    assert f"Heartbeat for agent {pair.agent.id}: {summary}\n" in "".join(log)
+    assert ["marker-42" in str(entry) for entry in seams.activity.await_args_list] == (
+        [] if summary == "OK" else [True]
+    )
+
+
 async def _run(path: str, agent_id: uuid.UUID) -> OneshotOutcome | None:
     if path == "heartbeat":
         await heartbeat._run_heartbeat(agent_id)

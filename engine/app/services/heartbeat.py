@@ -561,7 +561,7 @@ async def _run_heartbeat(agent_id: uuid.UUID) -> None:
                 detail={"reply": reply[:500]},
             )
 
-        logger.info(f"💓 Heartbeat for {agent_name}: {'OK' if is_ok else reply[:60]}")
+        logger.info(f"💓 Heartbeat for agent {agent_id}: {'OK' if is_ok else f'reply of {len(reply)} characters'}")
 
     except Exception as e:
         logger.exception(f"Heartbeat error for agent {agent_id}: {e}")
