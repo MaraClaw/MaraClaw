@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import posixpath
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -42,6 +43,29 @@ def _string_argument(arguments: ToolArguments, name: str) -> str:
 
 def _is_tasks_snapshot(path: str) -> bool:
     return normalize_workspace_path(path) == TASKS_SNAPSHOT_FILE
+
+
+def climbs_out(path: str) -> bool:
+    """Whether the ``..`` segments of a relative path lead above the folder it starts in."""
+    return posixpath.normpath(path).split("/", 1)[0] == ".."
+
+
+def settle_tool_path(raw: str) -> str:
+    """The one spelling of a tool path, or "" when it names nothing below the workspace root.
+
+    The copy into a temporary workspace strips leading dots and composes Unicode, the write-back does not, so a tool that
+    writes back uses this spelling for ``paths`` and for its own reads and writes. It drops leading ``../`` as the copy
+    does: whoever has to refuse a path that climbs out checks ``climbs_out`` on the raw one first.
+    """
+    path = _normalize_tool_rel_path(raw)
+    while (settled := _normalize_tool_rel_path(path)) != path:
+        path = settled
+    stored = normalize_workspace_path(path)
+    if stored and posixpath.normpath(path) != stored and not climbs_out(path):
+        # An inner ``..`` stays as written, unless resolving it leaves a space at an end of the path (``a/../ x.png``):
+        # storage trims that space, a tool would write it into the name.
+        return settle_tool_path(stored)
+    return path if stored else ""
 
 
 async def _run_with_temp_workspace(
