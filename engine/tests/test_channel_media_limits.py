@@ -390,6 +390,31 @@ async def test_read_capped_lets_transient_failures_propagate(failure):
         await read(handler)
 
 
+@pytest.mark.parametrize("status", [206, 500])
+async def test_any_status_leaves_the_status_to_the_caller_and_keeps_the_limit(status):
+    # Given: a body whose status read_capped refuses before it takes a byte
+    refused = Chunked([b"not ", b"found"])
+    async with streamed(lambda _: httpx.Response(status, stream=refused)) as response:
+        with pytest.raises(httpx.HTTPStatusError):
+            await read_capped(response, LIMIT)
+    assert refused.consumed == 0
+    # When / Then: with the keyword the body is returned, and the caller reads the status itself
+    async with streamed(lambda _: httpx.Response(status, stream=Chunked([b"not ", b"found"]))) as response:
+        assert await read_capped(response, LIMIT, any_status=True) == b"not found"
+    # Then: the size rule still holds, for a body that streams and for one that declares its size
+    oversize = CountingStream(total=2 * LIMIT)
+    async with streamed(lambda _: httpx.Response(status, stream=oversize)) as response:
+        with pytest.raises(MediaTooLargeError):
+            await read_capped(response, LIMIT, any_status=True)
+    assert LIMIT < oversize.consumed <= LIMIT + READ_CHUNK_BYTES
+    declared = CountingStream(total=2 * LIMIT)
+    sizes = {"content-length": str(2 * LIMIT)}
+    async with streamed(lambda _: httpx.Response(status, headers=sizes, stream=declared)) as response:
+        with pytest.raises(MediaTooLargeError):
+            await read_capped(response, LIMIT, any_status=True)
+    assert declared.consumed == 0
+
+
 @pytest.mark.parametrize(("count", "kept"), [(0, 0), (1, 1), (2, 2), (3, 2), (7, 2)])
 def test_limit_attachments_keeps_the_first_descriptors_in_provider_order(monkeypatch, count, kept):
     # Given: a deliberately low limit and descriptors in provider order

@@ -14,7 +14,8 @@ with a note for each file left out.
 
 A file body a webhook stores is read into an owned disk spool (``spool_capped`` into ``media_spool``) and published from it,
 so it is never held in memory whole. ``read_capped`` is the bytes adapter over the same read, for small metadata responses
-and for the providers that still store bytes.
+and for the providers that still store bytes. The agent image tools (``agent_tool_exec/image_downloads.py``) read generated
+images and the replies of image providers with it too.
 """
 
 from __future__ import annotations
@@ -155,7 +156,9 @@ async def spool_capped(
     await _spool_stream(response, sink, limit, budget)
 
 
-async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget | None = None) -> bytes:
+async def read_capped(
+    response: httpx.Response, limit: int, budget: MediaBudget | None = None, *, any_status: bool = False
+) -> bytes:
     """Read an open streaming response, raising ``MediaTooLargeError`` the moment decoded bytes pass ``limit``.
 
     With a ``budget`` the read is also abandoned with ``MediaDeadlineError`` once its deadline has passed, checked as each
@@ -172,8 +175,12 @@ async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget 
     before reading. In particular, Brotli's output-buffer limit is not an exact bound. Never fall back to HTTPX decoding.
     A compressed body whose wire ends before its stream does fails the same way, so it is never read as a shorter body;
     a body with no wire bytes at all stays an empty one.
+
+    With ``any_status`` an error status and a 206 are read like any other body and the caller judges the status itself. The
+    agent image tools ask for it, because the body of an error reply holds the provider's message. The size, encoding and
+    chunk rules are the same.
     """
-    content = _admitted_content(response, limit)
+    content = _admitted_content(response, limit, any_status=any_status)
     if content is not None:
         return content
     with media_spool() as spool:
@@ -182,12 +189,18 @@ async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget 
         return spool.source().body().read()
 
 
-def _admitted_content(response: httpx.Response, limit: int, *, partial: bool = False) -> bytes | None:
-    """Refuse an error status, an unrequested 206 or a declared oversize; the body HTTPX decoded, or None if unread."""
-    _ = response.raise_for_status()
-    if response.status_code == 206 and not partial:
-        message = "Attachment host answered 206 Partial Content to a request for the whole file"
-        raise httpx.HTTPStatusError(message, request=response.request, response=response)
+def _admitted_content(
+    response: httpx.Response, limit: int, *, partial: bool = False, any_status: bool = False
+) -> bytes | None:
+    """Refuse an error status, an unrequested 206 or a declared oversize; the body HTTPX decoded, or None if unread.
+
+    ``any_status`` leaves the first two to the caller.
+    """
+    if not any_status:
+        _ = response.raise_for_status()
+        if response.status_code == 206 and not partial:
+            message = "Attachment host answered 206 Partial Content to a request for the whole file"
+            raise httpx.HTTPStatusError(message, request=response.request, response=response)
     declared = http_header(response.headers, "content-length")
     if declared.isdecimal() and int(declared) > limit:
         raise MediaTooLargeError(limit)
