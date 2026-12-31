@@ -1311,6 +1311,21 @@ async def test_list_files_shows_the_shared_folder_on_the_first_page_only(monkeyp
     assert after_shared == '📂 root: 1 folder(s), 0 file(s)\n  No entries after "workspace/".'
 
 
+async def test_list_files_catalogs_advertise_the_same_continuation():
+    from app.services.agent_tools_definitions import AGENT_TOOLS
+    from app.services.tool_definitions.file import FILE_TOOLS
+
+    seeded = next(tool for tool in FILE_TOOLS if tool["name"] == "list_files")
+    runtime = next(tool["function"] for tool in AGENT_TOOLS if tool["function"]["name"] == "list_files")
+
+    assert seeded["parameters_schema"]["properties"]["after"] == runtime["parameters"]["properties"]["after"]
+    assert runtime["parameters"]["properties"]["after"]["type"] == "string"
+    for schema in (seeded["parameters_schema"], runtime["parameters"]):
+        assert "after" not in schema.get("required", [])
+    for description in (seeded["description"], runtime["description"]):
+        assert f"at most {workspace_read.LIST_ROWS} entries" in description
+
+
 async def test_search_files_cancelled_while_listing_requests_no_further_directories(monkeypatch):
     # Given
     agent_id = uuid.uuid4()

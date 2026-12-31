@@ -6,14 +6,18 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
     {
         "name": "list_files",
         "display_name": "List Files",
-        "description": "List files and folders in a directory within the workspace. Use this before writing new workspace documents so you can inspect the current folder structure, reuse existing topical subfolders when appropriate, and avoid dumping files directly into the workspace root unless there is a clear reason. Can also list enterprise_info/ for shared company information.",
+        "description": "List files and folders in a directory within the workspace. Use this before writing new workspace documents so you can inspect the current folder structure, reuse existing topical subfolders when appropriate, and avoid dumping files directly into the workspace root unless there is a clear reason. Can also list enterprise_info/ for shared company information. Shows at most 200 entries per call.",
         "category": "file",
         "icon": "📁",
         "is_default": True,
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Directory path to list, defaults to root (empty string)"}
+                "path": {"type": "string", "description": "Directory path to list, defaults to root (empty string)"},
+                "after": {
+                    "type": "string",
+                    "description": "Continue after this entry. Copy the value from the last line of the previous page; folder names end with a slash.",
+                },
             },
         },
         "config": {},
