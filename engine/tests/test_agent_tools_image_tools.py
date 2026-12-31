@@ -3,6 +3,7 @@ import json
 import re
 import sys
 import types
+import unicodedata
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
@@ -514,6 +515,85 @@ async def test_generate_image_rejects_sibling_prefix_output_path(monkeypatch, tm
     )
 
     assert result == "❌ Access denied: save path is outside the workspace"
+
+
+@pytest.mark.parametrize(
+    ("given", "settled"),
+    [
+        ("./images/x.png", "images/x.png"),
+        (".images/x.png", "images/x.png"),
+        ("images\\x.png", "images/x.png"),
+        (". x.png", "x.png"),
+        (" images//x.png ", "images/x.png"),
+        ("drafts/../images/x.png", "drafts/../images/x.png"),
+        ("drafts/../ x.png", "x.png"),
+        ("images/x.png /.", "images/x.png"),
+        (unicodedata.normalize("NFD", "ảnh/Bức tranh.png"), unicodedata.normalize("NFC", "ảnh/Bức tranh.png")),
+    ],
+)
+def test_image_save_path_gives_a_path_its_one_spelling(given, settled):
+    assert images.image_save_path({"prompt": "paint a tree", "save_path": given}) == settled
+    assert images.image_save_path({"prompt": "paint a tree", "save_path": settled}) == settled
+
+
+OUTSIDE = "❌ Access denied: save path is outside the workspace"
+NO_FILE = "❌ 'save_path' must name a file with an extension, such as images/x.png"
+TASKS = "❌ tasks.json is a legacy read-only snapshot. Use the task APIs/UI to manage tasks."
+ENTERPRISE = "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
+
+
+@pytest.mark.parametrize(
+    ("given", "refusal"),
+    [
+        ("../x.png", OUTSIDE),
+        (" ../x.png", OUTSIDE),
+        ("..\\x.png", OUTSIDE),
+        ("images/../../x.png", OUTSIDE),
+        (". /images/../../x.png", OUTSIDE),
+        ("..", OUTSIDE),
+        ("/etc/x.png", OUTSIDE),
+        ("\\etc\\x.png", OUTSIDE),
+        (".", NO_FILE),
+        ("images/..", NO_FILE),
+        ("workspace/images", NO_FILE),
+        ("images/x.png/", NO_FILE),
+        ("images/.png", NO_FILE),
+        ("tasks.json", TASKS),
+        ("./tasks.json", TASKS),
+        ("images/../tasks.json", TASKS),
+        ("enterprise_info/x.png", ENTERPRISE),
+        ("./enterprise_info/x.png", ENTERPRISE),
+        ("images/../enterprise_info/x.png", ENTERPRISE),
+    ],
+)
+async def test_generate_image_refuses_a_path_it_may_not_write_before_the_provider(
+    monkeypatch, tmp_path, given, refusal
+):
+    paint = AsyncMock(return_value=b"image")
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", paint)
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key"}))
+    arguments = {"prompt": "paint a tree", "save_path": given}
+
+    with pytest.raises(ValueError, match=f"^{re.escape(refusal)}$"):
+        images.image_save_path(arguments)
+    assert await images._generate_image(uuid.uuid4(), tmp_path, arguments, "openai") == refusal
+
+    paint.assert_not_awaited()
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_generate_image_refuses_an_existing_folder_with_a_dot_before_the_provider(monkeypatch, tmp_path):
+    (tmp_path / "workspace/v1.2").mkdir(parents=True)
+    paint = AsyncMock(return_value=b"image")
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", paint)
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key"}))
+
+    result = await images._generate_image(
+        uuid.uuid4(), tmp_path, {"prompt": "paint a tree", "save_path": "workspace/v1.2"}, "openai"
+    )
+
+    assert result == NO_FILE
+    paint.assert_not_awaited()
 
 
 @pytest.mark.asyncio

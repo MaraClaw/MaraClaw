@@ -1,6 +1,8 @@
 import importlib
 import uuid
-from pathlib import Path
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import Final
 
 import anyio
 
@@ -8,8 +10,20 @@ from app.core.json_types import json_as_int, json_as_str_or, json_object_from_re
 from app.core.logging import logger
 from app.services import agent_tools
 from app.services.storage_runtime.local_create import write_contained_file
+from app.services.workspace_collaboration import normalize_workspace_path
 
 from .registry import ToolArguments, ToolArgumentValue
+from .workspace import (
+    _ENTERPRISE_INFO_READ_ONLY,
+    _TASKS_SNAPSHOT_READ_ONLY,
+    _is_tasks_snapshot,
+    climbs_out,
+    settle_tool_path,
+)
+from .workspace_temp import _is_enterprise_info_path
+
+_OUTSIDE_WORKSPACE: Final = "❌ Access denied: save path is outside the workspace"
+_NAMES_NO_FILE: Final = "❌ 'save_path' must name a file with an extension, such as images/x.png"
 
 
 def _string_value(value: ToolArgumentValue | None, default: str = "") -> str:
@@ -126,6 +140,31 @@ async def _upload_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments)
         return f"❌ Upload error: {type(e).__name__}: {str(e)[:300]}"
 
 
+def image_save_path(arguments: ToolArguments) -> str:
+    """The workspace path a generated image goes to; ``ValueError`` carries the reply for a path that is not allowed.
+
+    The handler decides it once, before the copy, and passes it on both as the path to copy and write back and as
+    ``save_path``: a default name built a second time can carry the next second. The result settles to itself.
+    """
+    given = _string_value(arguments.get("save_path")).strip().replace("\\", "/")
+    if not given:
+        ts = datetime.now(UTC).astimezone().strftime("%Y%m%d_%H%M%S")
+        slug = "_".join(_string_value(arguments.get("prompt")).split()[:4]).lower()
+        slug = "".join(c for c in slug if c.isalnum() or c == "_")[:40]
+        return settle_tool_path(f"workspace/images/{slug}_{ts}.png")
+
+    path = settle_tool_path(given)
+    if given.startswith("/") or climbs_out(given) or climbs_out(path):
+        raise ValueError(_OUTSIDE_WORKSPACE)
+    if given.endswith("/") or not PurePosixPath(path).suffix:
+        raise ValueError(_NAMES_NO_FILE)
+    if _is_tasks_snapshot(path):
+        raise ValueError(_TASKS_SNAPSHOT_READ_ONLY)
+    if _is_enterprise_info_path(normalize_workspace_path(path)):
+        raise ValueError(_ENTERPRISE_INFO_READ_ONLY)
+    return path
+
+
 async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments, provider: str) -> str:
     """Generate an image using the configured provider and save to workspace.
 
@@ -139,8 +178,6 @@ async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArgument
     The tool config is resolved via the standard _get_tool_config() hierarchy:
     global tool config (admin-set) -> per-agent tool config override.
     """
-    from datetime import UTC, datetime
-
     import httpx
 
     prompt = _string_value(arguments.get("prompt"))
@@ -148,7 +185,6 @@ async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArgument
         return "❌ Missing required argument 'prompt' for generate_image"
 
     size = _string_value(arguments.get("size"), "1024x1024")
-    save_path = _string_value(arguments.get("save_path"))
 
     _ = importlib.import_module("app.services.agent_tools")
     tool_key = f"generate_image_{provider}"
@@ -178,16 +214,17 @@ async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArgument
             "Ask your admin to configure it in Enterprise Settings → Tools → Generate Image."
         )
 
-    if not save_path:
-        ts = datetime.now(UTC).astimezone().strftime("%Y%m%d_%H%M%S")
-        slug = "_".join(prompt.split()[:4]).lower()
-        slug = "".join(c for c in slug if c.isalnum() or c == "_")[:40]
-        save_path = f"workspace/images/{slug}_{ts}.png"
+    try:
+        save_path = image_save_path(arguments)
+    except ValueError as error:
+        return str(error)
 
     full_save_path = Path(await anyio.Path(ws / save_path).resolve())
     workspace_root = Path(await anyio.Path(ws).resolve())
     if not full_save_path.is_relative_to(workspace_root):
-        return "❌ Access denied: save path is outside the workspace"
+        return _OUTSIDE_WORKSPACE
+    if await anyio.Path(full_save_path).is_dir():
+        return _NAMES_NO_FILE
 
     try:
         if provider == "siliconflow":
