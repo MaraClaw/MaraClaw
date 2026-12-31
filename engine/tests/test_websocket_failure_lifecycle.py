@@ -32,6 +32,7 @@ from app.services.realtime_runtime import chat_authorization, router as realtime
 from app.services.realtime_runtime.chat_authorization import DeliveryVerdict
 from app.services.realtime_runtime.fanout import LOCAL_FANOUT_CONCURRENCY
 from app.services.realtime_runtime.router import PRESENCE_TTL_SECONDS
+from im_token_cache_fakes import captured_app_log
 from loop_clock_fixtures import SETTLE_TURNS, freeze_loop_clock
 from test_chunk_live_delivery import TRANSIENT_FAILURES, Gate, HeldDecisionTime, decisions
 from test_realtime_presence_refresh import Clock, FakeRedis, closable_socket
@@ -176,8 +177,11 @@ async def test_malformed_frame_reports_error_and_next_submission_is_processed(
         peer_socket(sent, frames=(malformed, valid)), binding.agent_id, "opaque", str(binding.session_id)
     )
 
-    await handler.run()
+    with captured_app_log() as log:
+        await handler.run()
 
+    assert "hello" not in "".join(log)
+    assert "5 characters" in "".join(log)
     events = [json.loads(frame["text"]) for frame in sent if frame["type"] == "websocket.send"]
     assert [event["type"] for event in events] == ["connected", "error", "turn_accepted"]
     assert isinstance(events[1]["content"], str)

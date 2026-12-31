@@ -781,7 +781,9 @@ class WebSocketChatHandler:
             display_content = _payload_str(data.get("display_content", ""))
             file_name = _payload_str(data.get("file_name", ""))
             is_onboarding_trigger = data.get("kind") == "onboarding_trigger"
-            logger.info(f"[WS] Received: {content[:50]}" + (" [onboarding]" if is_onboarding_trigger else ""))
+            logger.info(
+                f"[WS] Received: {len(content)} characters" + (" [onboarding]" if is_onboarding_trigger else "")
+            )
 
             if not is_onboarding_trigger and not self._submission_window.admit():
                 await _send_chat_event(self.websocket, _rate_limited_rejection(data))
