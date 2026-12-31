@@ -190,12 +190,15 @@ async def evaluate_trigger(trigger: AgentTriggerRecord, now: datetime, *, agent_
             if local_now >= next_run:
                 if await should_skip_non_workday(trigger, local_now):
                     await mark_trigger_skipped(trigger.id, now)
-                    logger.info(f"[Trigger] Skipped {trigger.name} on non-workday {local_now.date()}")
+                    logger.info(
+                        f"[Trigger] Skipped trigger {trigger.id} of agent {trigger.agent_id} "
+                        f"on non-workday {local_now.date()}"
+                    )
                     return False
                 return True
             return False
         except Exception as e:
-            logger.warning(f"Invalid cron expr '{expr}' for trigger {trigger.name}: {e}")
+            logger.warning(f"Invalid cron expr '{expr}' for trigger {trigger.id} of agent {trigger.agent_id}: {e}")
             return False
 
     if t == "once":
