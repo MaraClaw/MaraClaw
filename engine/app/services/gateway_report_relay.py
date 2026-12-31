@@ -448,7 +448,7 @@ async def start_gateway_report_relay(*, idle_timeout: float = 1.0, clock: Callab
                     count = len(await _claim_into(tasks, slots, clock, wake.set))
                     progress.beat()
                 except Exception as exc:
-                    logger.warning("[GatewayReportRelay] batch failed: {}", exc)
+                    logger.warning("[GatewayReportRelay] batch failed: {}", _failure_detail(exc))
                     count = 0
                 else:
                     # An empty claim can also mean that every due report belongs to a provider already at its share.
