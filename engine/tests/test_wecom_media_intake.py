@@ -18,6 +18,7 @@ from app.services import wecom_stream
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.channels import submissions, wecom_kf, wecom_media
 from app.services.storage_runtime import facade
+from im_token_cache_fakes import captured_app_log
 from im_webhook_fixtures import AGENT_ID, channel_config, webhook_client
 from stream_source_fixtures import connection_config
 
@@ -270,6 +271,21 @@ async def test_callback_from_an_unlinked_sender_is_acknowledged_without_acceptan
     (text_accept if kind == "text" else replay).assert_awaited_once()
     assert wire.requests == []
     accept.assert_not_awaited()
+
+
+async def test_a_callback_message_is_logged_by_agent_and_message_id_without_sender_or_text(intake, text_accept):
+    # Given: a group message whose sender and text carry a marker
+    config, *_ = intake
+    inner = message_xml("text", "native-1").replace("sender", "marker-42").replace("hello", "text marker-42")
+    async with webhook_client(wecom.router) as client:
+        # When
+        with captured_app_log() as log:
+            response = await post_xml(client, config, inner.replace("</xml>", "<ChatId>group-7</ChatId></xml>"))
+    # Then
+    output = "".join(log)
+    assert response.status_code == 200
+    assert "marker-42" not in output
+    assert f"Message for agent {config.agent_id}: type=text, msg_id=native-1, chat_id=group-7" in output
 
 
 def kf_text(msg_id, sender="customer"):
