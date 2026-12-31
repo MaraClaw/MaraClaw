@@ -35,6 +35,7 @@ _LANE_NAMES: Final = (
     "system-email-lane",
     "task-goal-pause-lane",
     "task-goal-read-lane",
+    "web-read-lane",
 )
 _refused: Refusals[str] = Refusals()
 _registered: dict[str, tuple[ReferenceType[ThreadSlots], ...]] = dict.fromkeys(_LANE_NAMES, ())

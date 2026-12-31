@@ -4,6 +4,7 @@ import importlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol, TypeIs, cast
 from urllib.parse import urljoin, urlparse
 
@@ -12,7 +13,13 @@ from httpx import AsyncClient, Response, TimeoutException
 
 from app.core.outbound_policy import OutboundPolicyError, validate_public_url
 from app.core.outbound_transport import public_http_client
+from app.core.thread_lanes import ThreadLane
+from app.core.thread_slots import SlotsBusyError
 from app.services.agent_tool_exec.registry import ToolArguments
+
+# Two threads let a small page pass a heavy one; more bring little, because Python runs one of them at a time. The queue
+# is bounded because every waiting page keeps its text in memory.
+WEB_READ_LANE = ThreadLane(2, name="web-read-lane", max_waiters=16)
 
 type TrafilaturaExtract = Callable[..., object]
 
@@ -110,7 +117,7 @@ class _ParsedPage:
 
 
 def _parse_page(html: str, url: str, *, include_links: bool) -> _ParsedPage:
-    """Everything a reply takes from one HTML page."""
+    """Everything a reply takes from one HTML page. Seconds of work for a heavy page, so only `WEB_READ_LANE` runs it."""
     extract_readable = _trafilatura_extract()
     soup = _beautiful_soup()(html, "html.parser")
     title = ""
@@ -220,7 +227,10 @@ async def _read_webpage(arguments: ToolArguments) -> str:
         links: list[str] = []
 
         if content_type in {"", "text/html", "application/xhtml+xml"} or "<html" in text[:500].lower():
-            page = _parse_page(text, final_url, include_links=include_links)
+            page = await WEB_READ_LANE.run(
+                partial(_parse_page, text, final_url, include_links=include_links),
+                abandon_on_cancel=True,
+            )
             title, description, extracted, links = page.title, page.description, page.text, page.links
         elif content_type.startswith("text/") or content_type in {"application/json", "application/xml", "text/xml"}:
             title = final_url
@@ -257,5 +267,7 @@ async def _read_webpage(arguments: ToolArguments) -> str:
         return f"❌ {exc}"
     except TimeoutException:
         return f"❌ Webpage fetch timed out: {url}"
+    except SlotsBusyError:
+        return "❌ Too many webpages are being read right now. Try again in a few seconds."
     except Exception as e:
         return f"❌ Webpage read error: {str(e)[:300]}"
