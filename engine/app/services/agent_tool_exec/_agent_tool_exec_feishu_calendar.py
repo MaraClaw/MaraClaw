@@ -279,7 +279,8 @@ async def _feishu_calendar_create(agent_id: uuid.UUID, arguments: ToolArguments)
     token = await _feishu_service().get_tenant_access_token(app_id, app_secret)
     if user_email and (await agent_tools._feishu_resolve_open_id(token, user_email)) in (None, ""):
         logger.warning(
-            f"[Feishu Calendar] Could not resolve open_id for '{user_email}', continuing without organizer invite"
+            f"[Feishu Calendar] Could not resolve the open_id of an organizer named by agent {agent_id}, "
+            "continuing without organizer invite"
         )
 
     agent_cal_id, cal_err = await agent_tools._get_agent_calendar_id(token)
