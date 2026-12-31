@@ -39,5 +39,5 @@ async def send_notification(
         }
     )
     recipient = f"user {user_id}" if user_id else f"agent {agent_id}"
-    logger.info(f"Notification [{notification_kind}] sent to {recipient}: {title}")
+    logger.info(f"Notification [{notification_kind}] sent to {recipient}")
     return notif
