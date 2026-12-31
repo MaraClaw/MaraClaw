@@ -194,7 +194,11 @@ async def test_siliconflow_generates_then_downloads_url_with_expected_timeouts(m
             {"timeout": 120},
             {
                 "json": {"model": "flux", "prompt": "draw a fox", "image_size": "768x1024", "n": 1},
-                "headers": {"Authorization": "Bearer key", "Content-Type": "application/json"},
+                "headers": {
+                    "Authorization": "Bearer key",
+                    "Content-Type": "application/json",
+                    "Accept-Encoding": "identity",
+                },
             },
         ),
     ]
@@ -234,7 +238,11 @@ async def test_openai_and_google_preserve_provider_payloads(monkeypatch):
                     "n": 1,
                     "response_format": "b64_json",
                 },
-                "headers": {"Authorization": "Bearer openai-key", "Content-Type": "application/json"},
+                "headers": {
+                    "Authorization": "Bearer openai-key",
+                    "Content-Type": "application/json",
+                    "Accept-Encoding": "identity",
+                },
             },
         ),
         (
@@ -246,7 +254,11 @@ async def test_openai_and_google_preserve_provider_payloads(monkeypatch):
                     "contents": [{"parts": [{"text": "draw a bird"}]}],
                     "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "16:9"}},
                 },
-                "headers": {"Content-Type": "application/json", "x-goog-api-key": "google-key"},
+                "headers": {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": "google-key",
+                    "Accept-Encoding": "identity",
+                },
             },
         ),
     ]
@@ -277,7 +289,11 @@ async def test_grok_preserves_imagine_payload_and_maps_size_to_aspect_ratio(monk
                     "aspect_ratio": "16:9",
                     "resolution": "1k",
                 },
-                "headers": {"Authorization": "Bearer xai-key", "Content-Type": "application/json"},
+                "headers": {
+                    "Authorization": "Bearer xai-key",
+                    "Content-Type": "application/json",
+                    "Accept-Encoding": "identity",
+                },
             },
         )
     ]
@@ -588,6 +604,7 @@ async def test_custom_image_api_renders_template_headers_and_data_url(monkeypatc
                     "Content-Type": "application/json",
                     "X-Trace": "trace-1",
                     "X-Number": "7",
+                    "Accept-Encoding": "identity",
                 },
             },
         )

@@ -13,7 +13,7 @@ from app.core.json_types import (
     json_value_from_response,
 )
 from app.services import agent_tools
-from app.services.agent_tool_exec.image_downloads import download_image
+from app.services.agent_tool_exec.image_downloads import download_image, post_for_image
 from app.services.agent_tool_exec.registry import ToolArgumentValue
 
 
@@ -210,9 +210,10 @@ async def _generate_image_custom_api(
 
     _ = importlib.import_module("app.services.agent_tools")
     variables = {"prompt": prompt, "size": size, "model": model}
+    payload: JsonObject
     if request_body_template_json.strip():
         try:
-            payload: JsonObject = agent_tools._render_json_template(request_body_template_json, variables)
+            payload = agent_tools._render_json_template(request_body_template_json, variables)
         except Exception as e:
             raise ValueError(f"Invalid request_body_template_json: {e}") from e
     else:
@@ -237,7 +238,7 @@ async def _generate_image_custom_api(
         headers.update({str(k): str(v) for k, v in extra_raw.items() if v is not None})
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(url, json=payload, headers=headers)
+        resp = await post_for_image(client, url, payload, headers)
         if resp.status_code < 200 or resp.status_code >= 300:
             try:
                 err_body = json_object_from_response(resp)

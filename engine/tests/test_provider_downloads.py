@@ -1,23 +1,32 @@
+import base64
+import gzip
+import json
 import re
 import ssl
 from typing import Literal
 
+import httpx
 import pytest
 
 from app.core.outbound_policy import OutboundPolicyError
 from app.services.agent_tool_exec import image_downloads, images_custom, images_providers
-from provider_download_fixtures import dns_answers, download_wire, generation_api, response_bytes
+from app.services.agent_tool_exec.workspace_temp import TOOL_MATERIALIZE_MAX_FILE_BYTES
+from channel_source_fixtures import Chunked, ExactStream, slices
+from provider_download_fixtures import dns_answers, download_wire, generation_api, ordinary_api, response_bytes
 from test_outbound_transport import RecordingBackend
 
 __all__ = ["download_wire"]
 
-Provider = Literal["siliconflow", "openai", "grok", "custom"]
+Provider = Literal["siliconflow", "openai", "grok", "google", "custom"]
 PROVIDERS: tuple[Provider, ...] = ("siliconflow", "openai", "grok", "custom")
+EVERY_PROVIDER: tuple[Provider, ...] = (*PROVIDERS, "google")
 MIB = 1024 * 1024
 KIB = 1024
 
 
-async def generate(provider: Provider) -> bytes:
+async def generate(
+    provider: Provider, extra_headers: str = '{"X-API-Key":"custom-secret","Cookie":"custom-cookie=private"}'
+) -> bytes:
     if provider == "custom":
         return await images_custom._generate_image_custom_api(
             "generation-key",
@@ -26,7 +35,7 @@ async def generate(provider: Provider) -> bytes:
             "/generate",
             "",
             "data.0.url",
-            '{"X-API-Key":"custom-secret","Cookie":"custom-cookie=private"}',
+            extra_headers,
             30,
             "draw",
             "1024x1024",
@@ -35,6 +44,7 @@ async def generate(provider: Provider) -> bytes:
         "siliconflow": images_providers._generate_image_siliconflow,
         "openai": images_providers._generate_image_openai,
         "grok": images_providers._generate_image_grok,
+        "google": images_providers._generate_image_google,
     }
     return await generators[provider]("generation-key", "model", "https://images.example", "draw", "1024x1024")
 
@@ -178,3 +188,125 @@ async def test_a_redirect_body_is_never_read(
     assert b"GET /next.png " in second.written
     for stream in (first, second):
         assert re.findall(rb"(?im)^accept-encoding: (.*)\r$", stream.written) == [b"identity"]
+
+
+@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.parametrize("provider", EVERY_PROVIDER)
+async def test_a_provider_reply_over_the_limit_is_refused_while_it_streams(
+    monkeypatch: pytest.MonkeyPatch, provider: Provider, status: int
+) -> None:
+    reply = ExactStream(2 * MIB)
+    monkeypatch.setattr(image_downloads, "PROVIDER_REPLY_MAX_BYTES", MIB)
+    ordinary_api(monkeypatch, lambda _: httpx.Response(status, stream=reply))
+
+    with pytest.raises(ValueError, match=re.escape(f"Image provider reply (HTTP {status}) is larger than 1 MiB")):
+        await generate(provider)
+
+    assert MIB < reply.consumed <= MIB + 64 * KIB
+
+
+@pytest.mark.parametrize(("declared", "pulled"), [(2, MIB + 64 * KIB), (2 * MIB, 0)])
+@pytest.mark.parametrize("provider", EVERY_PROVIDER)
+async def test_a_declared_reply_size_refuses_early_but_never_admits(
+    monkeypatch: pytest.MonkeyPatch, provider: Provider, declared: int, pulled: int
+) -> None:
+    reply = ExactStream(2 * MIB)
+    monkeypatch.setattr(image_downloads, "PROVIDER_REPLY_MAX_BYTES", MIB)
+    ordinary_api(monkeypatch, lambda _: httpx.Response(200, headers={"content-length": str(declared)}, stream=reply))
+
+    with pytest.raises(ValueError, match=re.escape("Image provider reply (HTTP 200) is larger than 1 MiB")):
+        await generate(provider)
+
+    assert reply.consumed == pulled
+
+
+def test_a_reply_has_room_for_the_largest_image_as_base64() -> None:
+    assert image_downloads.IMAGE_MAX_BYTES == TOOL_MATERIALIZE_MAX_FILE_BYTES
+    assert image_downloads.PROVIDER_REPLY_MAX_BYTES == 16 * MIB
+    assert len(base64.b64encode(bytes(image_downloads.IMAGE_MAX_BYTES))) < image_downloads.PROVIDER_REPLY_MAX_BYTES
+
+
+def inline_reply(provider: Provider, image: bytes) -> bytes:
+    """The JSON in which ``provider`` returns ``image`` as base64."""
+    encoded = base64.b64encode(image).decode()
+    if provider == "google":
+        return json.dumps({"candidates": [{"content": {"parts": [{"inlineData": {"data": encoded}}]}}]}).encode()
+    return json.dumps({"data": [{"b64_json": encoded}]}).encode()
+
+
+@pytest.mark.parametrize("provider", EVERY_PROVIDER)
+async def test_a_reply_is_asked_for_uncompressed_and_still_decoded_when_it_is_gzip(
+    monkeypatch: pytest.MonkeyPatch, provider: Provider
+) -> None:
+    # Given: a gateway that compresses whatever was asked for, and a tool that asks for Brotli itself
+    requests: list[httpx.Request] = []
+    wire = gzip.compress(inline_reply(provider, b"inline-image"))
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=Chunked(slices(wire, 10)))
+
+    ordinary_api(monkeypatch, answer)
+
+    assert await generate(provider, '{"accept-encoding":"br","ACCEPT-ENCODING":"gzip"}') == b"inline-image"
+
+    assert requests[0].headers.get_list("accept-encoding") == ["identity"]
+
+
+@pytest.mark.parametrize("provider", EVERY_PROVIDER)
+async def test_a_brotli_reply_is_refused_unread(monkeypatch: pytest.MonkeyPatch, provider: Provider) -> None:
+    reply = ExactStream(MIB)
+    ordinary_api(monkeypatch, lambda _: httpx.Response(200, headers={"content-encoding": "br"}, stream=reply))
+
+    with pytest.raises(httpx.DecodingError, match="Unsupported attachment Content-Encoding: br"):
+        await generate(provider)
+
+    assert reply.consumed == 0
+
+
+LABELS: dict[Provider, str] = {
+    "siliconflow": "SiliconFlow API error",
+    "openai": "OpenAI API error",
+    "grok": "Grok Imagine API error",
+    "google": "Google Gemini API error",
+    "custom": "Custom image API error",
+}
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "said"),
+    [
+        ("application/json", b'{"error":{"message":"out of credit"}}', "out of credit"),
+        ("application/json", b'{"detail":"no message"}', '{"detail":"no message"}'),
+        ("text/html; charset=iso-8859-1", "<p>überlastet</p>".encode("latin-1"), "<p>überlastet</p>"),
+        ("text/html; charset=no-such-charset", "<p>überlastet</p>".encode(), "<p>überlastet</p>"),
+        ("text/plain", b"cut \xff here", "cut \ufffd here"),
+        ("text/plain", b"y" * 400, "y" * 300),
+    ],
+)
+@pytest.mark.parametrize("provider", EVERY_PROVIDER)
+async def test_an_error_reply_keeps_the_words_of_the_provider(
+    monkeypatch: pytest.MonkeyPatch, provider: Provider, content_type: str, body: bytes, said: str
+) -> None:
+    ordinary_api(
+        monkeypatch, lambda _: httpx.Response(503, headers={"content-type": content_type}, stream=Chunked([body]))
+    )
+
+    with pytest.raises(ValueError, match=f"^{re.escape(f'{LABELS[provider]} (503): {said}')}$"):
+        await generate(provider)
+
+
+@pytest.mark.parametrize(
+    ("provider", "said"),
+    [
+        *((name, "Expecting value: line 1 column 1 (char 0)") for name in EVERY_PROVIDER if name != "custom"),
+        ("custom", "Custom image API returned non-JSON response."),
+    ],
+)
+async def test_a_successful_reply_that_is_no_json_keeps_its_error(
+    monkeypatch: pytest.MonkeyPatch, provider: Provider, said: str
+) -> None:
+    ordinary_api(monkeypatch, lambda _: httpx.Response(200, stream=Chunked([b"<html>hello</html>"])))
+
+    with pytest.raises(ValueError, match=re.escape(said)):
+        await generate(provider)
