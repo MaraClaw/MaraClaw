@@ -1,7 +1,9 @@
+import json
 from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.logging import configure_logging
 from app.services.llm import caller
 from app.services.llm.base import ToolCallbackData
 from app.services.llm.tool_result import clip_tool_result
@@ -43,6 +45,63 @@ async def test_process_tool_call_keeps_plain_result(monkeypatch: pytest.MonkeyPa
 
     assert error == ""
     assert messages == [LLMMessage(role="tool", tool_call_id="call-read", content="notes.txt")]
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "raw_arguments", "names"),
+    [
+        ("write_file", '{"path": "notes.md", "content": "customer-text-42"}', "['path', 'content']"),
+        ("list_files", '["customer-text-42"]', "[]"),
+    ],
+    ids=["object", "array"],
+)
+async def test_tool_call_log_holds_argument_names_and_no_values(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, raw_arguments: str, names: str
+) -> None:
+    # Given a tool call that carries a customer's text in its arguments.
+    call: LLMToolCall = {
+        "id": "call-log",
+        "type": "function",
+        "function": {"name": tool_name, "arguments": raw_arguments},
+    }
+    received: list[ToolPayload] = []
+
+    async def execute(
+        tool_name: str,
+        arguments: ToolPayload,
+        *,
+        agent_id: UUID,
+        user_id: UUID,
+        session_id: str,
+        on_output: None,
+    ) -> str:
+        received.append(arguments)
+        return "done"
+
+    monkeypatch.setattr(caller, "execute_tool", execute)
+    chunks: list[str] = []
+    configure_logging(level="DEBUG", enqueue=False, sink=chunks.append)
+    try:
+        # When the call is processed.
+        error = await caller._process_tool_call(
+            tc=call,
+            api_messages=[],
+            agent_id=uuid4(),
+            user_id=None,
+            session_id="session-1",
+            on_tool_call=None,
+            full_reasoning_content="",
+            allowed_tool_names=set(),
+        )
+    finally:
+        configure_logging()
+
+    # Then the log names the tool, its arguments and their length, and the tool still gets the values.
+    assert error == ""
+    log = "".join(chunks)
+    assert f"Calling tool: {tool_name} args={names} length={len(raw_arguments)}" in log
+    assert "customer-text-42" not in log
+    assert received == [json.loads(raw_arguments)]
 
 
 @pytest.mark.parametrize("tool_name", ["list_files", "search_files"])

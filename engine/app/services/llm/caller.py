@@ -322,6 +322,11 @@ def _convert_messages_for_vision(api_messages: list[LLMMessage], supports_vision
     return new_messages
 
 
+def _argument_names(arguments: object) -> list[str]:
+    """Names only. Arguments that are not a JSON object have no names, and their values must not be logged."""
+    return list(arguments) if is_str_dict(arguments) else []
+
+
 def _check_tool_requires_args(tool_name: str, args: ToolPayload) -> tuple[bool, str]:
     """Check if tool requires arguments and return (should_execute, result_or_error)."""
     if not args and tool_name in TOOLS_REQUIRING_ARGS:
@@ -369,7 +374,6 @@ async def _process_tool_call(
     tool_name = fn.get("name") or ""
     raw_args = fn.get("arguments", "{}")
     args_are_mapping = isinstance(raw_args, dict)
-    logger.info(f"[LLM] Calling tool: {tool_name}({json.dumps(raw_args, ensure_ascii=False)})")
 
     if isinstance(raw_args, str):
         try:
@@ -381,6 +385,12 @@ async def _process_tool_call(
         args = raw_args
     else:
         args = {}
+    logger.info(
+        "[LLM] Calling tool: {} args={} length={}",
+        tool_name,
+        _argument_names(args),
+        len(raw_args) if isinstance(raw_args, str) else None,
+    )
 
     # Guard: check if tool requires arguments
     should_execute, error_msg = _check_tool_requires_args(tool_name, args)
