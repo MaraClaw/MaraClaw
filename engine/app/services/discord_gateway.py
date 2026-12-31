@@ -227,7 +227,7 @@ class DiscordGatewayManager:
                 await callbacks.report_refusal(report)
 
         async def process_message(message: _DiscordMessageLike, user_text: str) -> None:
-            logger.info(f"[Discord GW] Message for agent {agent_id} from {message.author.name}: {user_text[:80]}")
+            logger.info(f"[Discord GW] Message for agent {agent_id}: {len(user_text)} characters")
 
             # Show typing indicator while processing
             await authorize_stream_source(source)
