@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from typing import override
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -12,11 +13,13 @@ from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
 from app.api import feishu
 from app.dao.channel_config_dao import channel_config_dao
+from app.services import feishu_ws
 from app.services.channels import feishu_submissions
 from app.services.channels.feishu_ws_acceptance import accept_event_frame
 from app.services.channels.stream_source import stream_source
 from app.services.feishu_ws import FeishuWSManager
-from stream_source_fixtures import connection_config
+from im_token_cache_fakes import captured_app_log
+from stream_source_fixtures import connection_config, refused_redirect
 
 
 def event_frame(payload, *, total=1, sequence=0, kind="event"):
@@ -327,3 +330,59 @@ async def test_the_sdk_never_logs_the_key_of_its_connection(monkeypatch, caplog)
         await manager.stop_all()
     # Then no line of the SDK quotes the URL.
     assert "marker-4" not in caplog.text
+
+
+@pytest.mark.parametrize("refusal", ["InvalidURI", "SecurityError"])
+async def test_a_refused_connection_address_is_logged_by_neither_the_engine_nor_the_sdk(monkeypatch, refusal):
+    # Given the real SDK client, and an address the WebSocket library refuses by quoting it: one without the scheme of a
+    # WebSocket, or one that redirects to an address without TLS.
+    address = "wss://feishu.example/ws?device_id=1&service_id=2&access_key=marker-42&ticket=marker-43"
+    refusals = iter([True, False])
+    connect = lark_ws_client.websockets.connect
+    reconnect_failed = asyncio.Event()
+
+    class DroppedConnection:
+        async def recv(self):
+            raise ConnectionError("dropped")
+
+        async def close(self):
+            return None
+
+    class SdkLog(logging.Handler):
+        @override
+        def emit(self, record):
+            if "connect failed" in record.getMessage():
+                reconnect_failed.set()
+
+    def given_address(client):
+        client._reconnect_nonce = 0
+        return address
+
+    async def dial(url, **options):
+        if not next(refusals, True):
+            return DroppedConnection()
+        if refusal == "SecurityError":
+            raise refused_redirect(url)
+        return await connect(url.replace("wss", "https"), **options)
+
+    monkeypatch.setattr(Client, "_get_conn_url", given_address)
+    monkeypatch.setattr(lark_ws_client, "loop", lark_ws_client.loop)
+    monkeypatch.setattr(lark_ws_client.websockets, "connect", dial)
+    monkeypatch.setattr(feishu_ws, "_initial_connect_delay", lambda _attempt: 0.0)
+    manager, agent_id = FeishuWSManager(), uuid4()
+    connection_config(monkeypatch, agent_id, "feishu")
+    # When the first connect is refused, the second is dropped and the SDK's own reconnect is refused again.
+    with captured_app_log() as log:
+        sdk_log = logging.getLogger("Lark")
+        monkeypatch.setattr(sdk_log, "handlers", [*sdk_log.handlers, SdkLog()])
+        await manager.start_client(agent_id, "app", "secret")
+        try:
+            await asyncio.wait_for(reconnect_failed.wait(), 5)
+        finally:
+            await manager.stop_all()
+    # Then both report the refusal, and neither quotes the address with the key and the ticket.
+    assert "marker-4" not in "".join(log)
+    reason = f"the address Feishu gave for the connection was refused ({refusal})"
+    lines = [line for line in log if reason in line]
+    assert [f"Initial connect failed for agent {agent_id}" in line for line in lines] == [True, False]
+    assert f"connect failed, err: {reason}" in lines[1]

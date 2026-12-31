@@ -11,6 +11,7 @@ from typing import Protocol, TypeIs
 from weakref import WeakValueDictionary
 
 from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import InvalidURI, SecurityError
 from websockets.protocol import State
 
 from app.core.domain.channels import ChannelType
@@ -53,8 +54,7 @@ def _json_object(value: object) -> JsonObject:
 
 class LarkWSClient(Protocol):
     _handle_data_frame: Callable[[EventFrame], Awaitable[None]]
-
-    async def _connect(self) -> None: ...
+    _connect: Callable[[], Awaitable[None]]
 
     async def _ping_loop(self) -> None: ...
 
@@ -299,6 +299,17 @@ class FeishuWSManager:
             callback: object = getattr(client, name, None)
             if is_async_callback(callback):
                 setattr(client, name, callbacks.wrap(callback))
+        connect = client._connect
+
+        async def connect_without_naming_the_address() -> None:
+            """Both this manager and the SDK's reconnect log a failure, and the address holds the connection's key."""
+            try:
+                await connect()
+            except (InvalidURI, SecurityError) as error:
+                refusal = type(error).__name__
+                raise ValueError(f"the address Feishu gave for the connection was refused ({refusal})") from None
+
+        client._connect = connect_without_naming_the_address
 
         async def _run_async_client() -> None:
             attempt = 0
