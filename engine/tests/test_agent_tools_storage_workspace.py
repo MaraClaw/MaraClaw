@@ -1090,7 +1090,8 @@ async def test_search_files_stops_listing_directories_once_it_holds_fifty_matche
     # Then
     assert "Found 50+ match(es) in 17 file(s)" in result
     assert backend.listed() == [
-        key for index in range(17) for key in (f"{agent_id}/workspace", f"{agent_id}/workspace/d{index:02d}")
+        f"{agent_id}/workspace",
+        *(f"{agent_id}/workspace/d{index:02d}" for index in range(17)),
     ]
 
 
@@ -1280,6 +1281,33 @@ async def test_registered_search_scan_budget_can_return_an_empty_progressing_pag
     assert _search_metadata(second).complete
 
 
+async def test_registered_search_lists_a_flat_folder_once_per_page(monkeypatch):
+    agent_id = uuid.uuid4()
+    backend = CountingStorageBackend(
+        {
+            f"{agent_id}/workspace/f{index:04}.txt": b"needle" if index % 100 == 0 else b"other"
+            for index in range(1, 1001)
+        }
+    )
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace"}
+    rows: list[str] = []
+    scanned: list[int] = []
+    for _ in range(9):
+        result = await _registered_search(agent_id, arguments)
+        metadata = _search_metadata(result)
+        rows.extend(row for row in result.splitlines() if row.startswith("workspace/"))
+        scanned.append(metadata.entries_scanned)
+        if metadata.next_cursor is None:
+            assert metadata.complete
+            break
+        arguments["cursor"] = metadata.next_cursor
+
+    assert rows == [f"workspace/f{index:04}.txt:1: needle" for index in range(100, 1001, 100)]
+    assert scanned == [128] * 7 + [104]
+    assert backend.listed() == [f"{agent_id}/workspace"] * 8
+
+
 async def test_registered_search_content_budget_and_file_size_boundary(search_backend):
     from app.services.agent_tool_exec.workspace_search_cursor import CONTENT_BYTES, FILE_BYTES
 
@@ -1352,6 +1380,28 @@ async def test_registered_search_pauses_by_interval_and_not_by_line(search_backe
     assert _search_metadata(result).lines_scanned == LINE_STEPS
     # One pause per 200 lines, and up to three before the first line: the folder, the read and the first line itself.
     assert 50 <= pauses <= 53
+
+
+async def test_registered_search_pauses_on_every_folder_step_after_an_uneven_line_count(search_backend, monkeypatch):
+    import anyio
+
+    # Given one line in the first file, so the count of read lines stays at 1 while the walk skips the images.
+    agent_id = await _stored_notes(search_backend, b"one line")
+    for index in range(100):
+        await search_backend[1].write_bytes(f"{agent_id}/workspace/p{index:03}.png", b"image")
+    original = anyio.lowlevel.checkpoint
+    pauses = 0
+
+    async def counted_checkpoint() -> None:
+        nonlocal pauses
+        pauses += 1
+        await original()
+
+    monkeypatch.setattr(anyio.lowlevel, "checkpoint", counted_checkpoint)
+    metadata = _search_metadata(await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"}))
+
+    assert (metadata.entries_scanned, metadata.lines_scanned) == (101, 1)
+    assert pauses >= 101
 
 
 async def test_registered_search_cancelled_between_lines_stops_at_the_next_pause(search_backend, monkeypatch):
@@ -1507,6 +1557,33 @@ async def test_registered_search_resumes_nested_traversal_with_filename_and_case
     assert _search_metadata(sensitive).complete
 
 
+async def test_registered_search_page_ending_inside_a_batch_keeps_only_the_position(search_backend):
+    from app.services.agent_tool_exec.workspace_search_cursor import SearchPosition, _cipher
+
+    agent_id, backend = search_backend
+    for name in ("a.md", "b/x.md", "c.md"):
+        await backend.write_bytes(f"{agent_id}/workspace/{name}", b"needle")
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace", "limit": 1}
+    first = await _registered_search(agent_id, arguments)
+    cursor = _search_metadata(first).next_cursor
+    assert cursor is not None
+    position = SearchPosition.model_validate_json(_cipher().decrypt(cursor.encode()))
+    second = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    cursor = _search_metadata(second).next_cursor
+    assert cursor is not None
+    third = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+
+    assert [directory.model_dump() for directory in position.directories] == [
+        {"key": "", "after": "a.md", "done": False}
+    ]
+    assert [row for page in (first, second, third) for row in page.splitlines() if row.startswith("workspace/")] == [
+        "workspace/a.md:1: needle",
+        "workspace/b/x.md:1: needle",
+        "workspace/c.md:1: needle",
+    ]
+    assert _search_metadata(third).complete
+
+
 async def test_registered_search_unreadable_file_is_incomplete_but_traversal_continues(
     search_backend: tuple[uuid.UUID, StorageBackend], monkeypatch
 ):
@@ -1529,6 +1606,38 @@ async def test_registered_search_unreadable_file_is_incomplete_but_traversal_con
     assert metadata.unreadable_files == 1
     assert metadata.issues == ["workspace/a.md: content unreadable"]
     assert "workspace/b.md:1: needle" in result
+
+
+async def test_registered_search_reports_an_unreadable_folder_and_finishes_the_batch(
+    search_backend: tuple[uuid.UUID, StorageBackend], monkeypatch
+):
+    from app.services.agent_tool_exec.workspace_search_cursor import SCAN_STEPS
+
+    agent_id, backend = search_backend
+    for name in ("a.md", "b/x.md", "c.md"):
+        await backend.write_bytes(f"{agent_id}/workspace/{name}", b"needle")
+    original = backend.list_dir_page
+    listings: list[tuple[str, int]] = []
+
+    async def refusing_listing(key: str, *, limit: int, after: str = "") -> StoragePage:
+        listings.append((key, limit))
+        if key.endswith("/b"):
+            raise PermissionError(key)
+        return await original(key, limit=limit, after=after)
+
+    monkeypatch.setattr(backend, "list_dir_page", refusing_listing)
+    result = await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"})
+
+    metadata = _search_metadata(result)
+    assert [row for row in result.splitlines() if row.startswith("workspace/")] == [
+        "workspace/a.md:1: needle",
+        "workspace/c.md:1: needle",
+    ]
+    assert metadata.issues == ["workspace/b: directory unreadable"]
+    assert metadata.unreadable_files == 1
+    assert metadata.entries_scanned == 4
+    # Each listing asks for the steps its page has left: two entries were consumed before the folder b was listed.
+    assert listings == [(f"{agent_id}/workspace", SCAN_STEPS), (f"{agent_id}/workspace/b", SCAN_STEPS - 2)]
 
 
 @pytest.mark.parametrize("operation", ["listing", "read"])

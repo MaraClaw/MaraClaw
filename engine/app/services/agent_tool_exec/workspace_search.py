@@ -1,14 +1,22 @@
 """Resumable search using bounded directory pages and origin content windows.
 
-Budgets bound origin reads, returned entries and completed lines, not backend
+Budgets bound origin reads, consumed entries and completed lines, not backend
 listing internals, spill reconstruction, or Python regex time/memory per line.
 The line loop pauses for other work every LINES_PER_PAUSE (200) lines, so a slow
 pattern can run over 200 lines before the next pause.
+
+A listed batch lives for one page. Changes to the entries a page walks from a
+batch are not seen: a file added among them is left out, also after the last name
+if the batch reached the end of the folder, and a deleted file that passes the
+filters is reported as unreadable when it is read. Entries the page did not reach
+are listed again by the next page.
 """
 
 import fnmatch
 import json
 import re
+from collections import deque
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Final, Literal, assert_never
 
@@ -19,6 +27,7 @@ from fastapi import HTTPException
 from app.services.storage_runtime.base import (
     StorageBackend,
     StorageConditionalRaceError,
+    StorageEntry,
     walk_order,
 )
 from app.services.storage_runtime.fallback import FallbackStorageBackend
@@ -43,10 +52,19 @@ _BINARY_SUFFIXES: Final = frozenset(
 type StopReason = Literal["exhausted", "result_limit", "scan_budget", "content_budget", "line_budget"]
 
 
+@dataclass(slots=True)
+class _Batch:
+    """The entries of one folder that are listed and not yet consumed."""
+
+    entries: deque[StorageEntry]
+    more: bool
+
+
 async def search_page(storage: StorageBackend, position: SearchPosition) -> str:
     query = position.query
     regex = re.compile(query.pattern, re.IGNORECASE if query.ignore_case else 0)
     directories = list(position.directories)
+    batches: dict[str, _Batch] = {}
     window = None if position.pending is None else OpenWindow(position.pending)
     unreadable = position.unreadable
     results: list[str] = []
@@ -121,23 +139,28 @@ async def search_page(storage: StorageBackend, position: SearchPosition) -> str:
             directories.pop()
             continue
         steps += 1
-        try:
-            page = await storage.list_dir_page(directory.key, limit=1, after=directory.after)
-        except OSError, HTTPException, BotoCoreError, ClientError:
-            issues.append(f"{_display(directory.key, query)}: directory unreadable")
-            unreadable += 1
-            directories.pop()
-            continue
-        if not page.entries:
-            if page.has_more:
-                return "Search failed: storage listing returned no resumable position"
-            directories.pop()
-            continue
-        entry = page.entries[0]
+        batch = batches.get(directory.key)
+        if batch is None or not batch.entries:
+            try:
+                page = await storage.list_dir_page(directory.key, limit=SCAN_STEPS - steps + 1, after=directory.after)
+            except OSError, HTTPException, BotoCoreError, ClientError:
+                issues.append(f"{_display(directory.key, query)}: directory unreadable")
+                unreadable += 1
+                directories.pop()
+                continue
+            if not page.entries:
+                if page.has_more:
+                    return "Search failed: storage listing returned no resumable position"
+                directories.pop()
+                continue
+            batch = _Batch(deque(page.entries), page.has_more)
+            batches[directory.key] = batch
+        entry = batch.entries.popleft()
         order = walk_order(entry)
         if order <= directory.after or entry.key != f"{directory.key}/{entry.name}":
             return "Search failed: invalid storage listing position"
-        directories[-1] = DirectoryPosition(key=directory.key, after=order, done=not page.has_more)
+        done = not batch.entries and not batch.more
+        directories[-1] = DirectoryPosition(key=directory.key, after=order, done=done)
         if entry.name.startswith(".") or not search_key_allowed(storage, entry.key, query.root):
             continue
         if entry.is_dir:
