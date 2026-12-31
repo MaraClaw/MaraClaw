@@ -109,7 +109,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
         try:
             project_res = await client.get(f"https://api.vercel.com/v9/projects/{project_name}", headers=headers)
             if project_res.status_code == 200:
-                logger.info(f"Vercel project '{project_name}' exists.")
+                logger.info(f"[Vercel] Agent {agent_id} deploys to a project that exists")
             else:
                 payload = {"name": project_name}
                 if framework:
@@ -123,9 +123,11 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 f"https://api.vercel.com/v9/projects/{project_name}", headers=headers, json=patch_payload
             )
             if patch_res.status_code == 200:
-                logger.info(f"Successfully disabled deployment protection for project '{project_name}'")
+                logger.info(f"[Vercel] Successfully disabled deployment protection for agent {agent_id}")
             else:
-                logger.warning(f"Failed to disable deployment protection: {patch_res.text}")
+                logger.warning(
+                    f"[Vercel] Failed to disable deployment protection for agent {agent_id}: HTTP {patch_res.status_code}"
+                )
 
             dep_id = None
             dep_url = None
@@ -138,7 +140,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                     f"https://api.vercel.com/v9/projects/{project_name}/link", headers=headers, json=link_payload
                 )
                 if link_res.status_code not in (200, 201, 409):
-                    logger.warning(f"Repo linking returned status {link_res.status_code}: {link_res.text}")
+                    logger.warning(f"[Vercel] Repo linking for agent {agent_id} returned HTTP {link_res.status_code}")
                 deploy_payload: dict[str, ToolArgumentValue] = {
                     "name": project_name,
                     "gitSource": {"type": "github", "repo": github_repo, "ref": "main"},
@@ -163,7 +165,9 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                         limit = too_large.max_bytes // (1024 * 1024)
                         return f"❌ '{rel_path}' is larger than the {limit} MB a deployed file may have. Nothing was deployed."
                     except Exception as e:
-                        logger.warning(f"Could not read file {file_path}: {e}")
+                        logger.warning(
+                            f"[Vercel] Could not read a project file of agent {agent_id}: {type(e).__name__}"
+                        )
                         left_out.append(str(rel_path))
                         continue
                     file_size = len(file_bytes)
@@ -177,7 +181,9 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                         "https://api.vercel.com/v2/files", headers=file_headers, content=file_bytes
                     )
                     if upload_res.status_code not in (200, 201):
-                        logger.error(f"Failed to upload file {rel_path}: {upload_res.text}")
+                        logger.error(
+                            f"[Vercel] Failed to upload a file for agent {agent_id}: HTTP {upload_res.status_code}"
+                        )
                     files_payload.append({"file": str(rel_path), "sha": sha1, "size": file_size})
 
                 deploy_payload = {"name": project_name, "files": files_payload}

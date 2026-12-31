@@ -9,7 +9,9 @@ import httpx
 import pytest
 
 from app.services import agent_tools
-from app.services.agent_tool_exec import _agent_tool_exec_deploy as deploy_mod
+from app.services.agent_tool_exec import (
+    _agent_tool_exec_deploy as deploy_mod,
+)
 from app.services.agent_tools import (
     _check_neon_quota_limit,
     _get_vercel_quota_summary,
@@ -22,6 +24,7 @@ from app.services.agent_tools import (
     _vercel_set_env,
 )
 from guest_config_fakes import act_before_open
+from im_token_cache_fakes import captured_app_log
 
 
 @pytest.mark.asyncio
@@ -267,6 +270,56 @@ async def test_vercel_deploy_reads_the_project_off_the_event_loop(
     assert list(deployed) == ["css/a.css"]
     assert threads
     assert threading.current_thread() not in threads
+
+
+@pytest.mark.parametrize("method", ["github", "upload"])
+async def test_vercel_deploy_logs_ids_and_statuses_and_no_name_path_or_reply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str
+):
+    # Given a project whose name, files and provider replies all carry the marker.
+    agent_id, site = uuid.uuid4(), tmp_path / "workspace/marker-42"
+    (site / "css").mkdir(parents=True)
+    _ = (site / "css/marker-42.css").write_text("body {}")
+    (site / "marker-42.md").symlink_to(tmp_path / "secret")
+    refused = httpx.Response(500, text="marker-42 refused")
+
+    def vercel(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            return httpx.Response(403, text="marker-42 denied") if method == "github" else httpx.Response(200)
+        if request.url.path in ("/v9/projects/marker-42/link", "/v2/files"):
+            return refused
+        return httpx.Response(200, json={"id": "dep_123", "readyState": "READY", "url": "marker-42.vercel.app"})
+
+    monkeypatch.setattr(agent_tools, "_get_vercel_token", AsyncMock(return_value="fake-token"))
+    monkeypatch.setattr(agent_tools, "_get_vercel_quota_summary", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        deploy_mod, "_httpx_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(vercel))
+    )
+
+    # When it is deployed.
+    with captured_app_log() as log:
+        result = await _vercel_deploy(
+            agent_id,
+            tmp_path,
+            {
+                "project_name": "marker-42",
+                "source_dir": "workspace/marker-42",
+                "deploy_method": method,
+                "github_repo": "owner/marker-42",
+            },
+        )
+
+    # Then each line names the agent and the status or the error's type, and the answer keeps the names.
+    facts = {
+        "github": ["exists", "HTTP 403", "HTTP 500"],
+        "upload": ["exists", "disabled", "StorageLinkRefusedError", "HTTP 500"],
+    }[method]
+    assert "marker-42" not in "".join(log)
+    assert [fact for line, fact in zip(log, facts, strict=True) if fact not in line or str(agent_id) not in line] == []
+    assert result.startswith("✅")
+    assert "- **URL**: https://marker-42.vercel.app\n" in result
+    assert "- **Project Name**: marker-42\n" in result
+    assert ("- **Left out** (a link, or not readable): marker-42.md\n" in result) is (method == "upload")
 
 
 @pytest.mark.asyncio
