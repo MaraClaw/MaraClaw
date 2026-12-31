@@ -30,6 +30,9 @@ type WorkspaceScope = Callable[[TempWorkspaceRunner], Awaitable[str]]
 _TASKS_SNAPSHOT_READ_ONLY = (
     f"❌ {TASKS_SNAPSHOT_FILE} is a legacy read-only snapshot. Use the task APIs/UI to manage tasks."
 )
+_ENTERPRISE_INFO_READ_ONLY = (
+    "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
+)
 
 
 def _string_argument(arguments: ToolArguments, name: str) -> str:
@@ -84,9 +87,7 @@ async def _execute_workspace_mutation(
         if _is_tasks_snapshot(path):
             return _TASKS_SNAPSHOT_READ_ONLY
         if _is_enterprise_info_path(path):
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+            return _ENTERPRISE_INFO_READ_ONLY
         write_result = await write_workspace_file(
             agent_id=agent_id,
             path=path,
@@ -113,9 +114,7 @@ async def _execute_workspace_mutation(
         if is_focus_file_path(source_path) or is_focus_file_path(destination_path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
         if _is_enterprise_info_path(source_path) or _is_enterprise_info_path(destination_path):
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+            return _ENTERPRISE_INFO_READ_ONLY
         move_result = await move_workspace_path(
             agent_id=agent_id,
             source_path=source_path,
@@ -133,9 +132,7 @@ async def _execute_workspace_mutation(
         if is_focus_file_path(path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
         if _is_enterprise_info_path(path):
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+            return _ENTERPRISE_INFO_READ_ONLY
         delete_result = await delete_workspace_file(
             agent_id=agent_id,
             path=path,
@@ -173,9 +170,7 @@ async def _execute_workspace_mutation(
             normalize_storage_key_fn=normalize_storage_key,
         )
         if is_enterprise:
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+            return _ENTERPRISE_INFO_READ_ONLY
         if not await storage.is_file(storage_key):
             return f"File not found: {path}"
 
