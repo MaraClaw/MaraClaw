@@ -354,7 +354,7 @@ async def _write_message(msg: MIMEMultipart, agent_prefix: str, attachments: lis
                 f"❌ Attachment {rel_path} changed while it was being read. Nothing was sent."
             ) from None
         except Exception as error:
-            logger.warning(f"Could not read email attachment {storage_key}: {error}")
+            logger.warning(f"Could not read an email attachment of agent {agent_prefix}: {type(error).__name__}")
             raise AttachmentRefusedError(
                 f"❌ Could not read attachment {rel_path}: {str(error)[:200]}. Nothing was sent."
             ) from error
