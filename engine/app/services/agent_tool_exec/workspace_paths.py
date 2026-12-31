@@ -54,16 +54,13 @@ def _allowed_root_for_tool_path(
     *,
     workspace_root: Path,
     normalize_tool_rel_path: NormalizeRelPathFn,
+    is_enterprise_info_path: EnterpriseInfoPathCheck,
 ) -> tuple[Path, str]:
+    """The folder a tool path must stay in and the path below it; without a tenant id that is always the workspace."""
     normalized = normalize_tool_rel_path(rel_path)
-    if normalized.startswith("enterprise_info"):
-        enterprise_root = (
-            (workspace_root / f"enterprise_info_{tenant_id}").resolve()
-            if tenant_id is not None and tenant_id
-            else (workspace_root / "enterprise_info").resolve()
-        )
+    if tenant_id not in (None, "") and is_enterprise_info_path(normalized):
         sub = normalized[len("enterprise_info") :].lstrip("/")
-        return enterprise_root, sub
+        return (workspace_root / f"enterprise_info_{tenant_id}").resolve(), sub
     return ws.resolve(), normalized
 
 

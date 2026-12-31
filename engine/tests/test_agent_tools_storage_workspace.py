@@ -388,6 +388,26 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
         agent_tools._resolve_tool_target_path(workspace, "workspace/../../escape.md")
 
 
+@pytest.mark.parametrize(
+    ("tenant_id", "path", "root", "rest"),
+    [
+        ("tenant-a", "enterprise_info", "enterprise_info_tenant-a", ""),
+        ("tenant-a", "enterprise_info_2026/a.md", "agent", "enterprise_info_2026/a.md"),
+        ("tenant-a", "enterprise_information.md", "agent", "enterprise_information.md"),
+        (None, "enterprise_info/a.md", "agent", "enterprise_info/a.md"),
+        ("", "enterprise_info", "agent", "enterprise_info"),
+    ],
+)
+def test_only_a_caller_with_a_company_reaches_exactly_its_company_folder(
+    monkeypatch, tmp_path, tenant_id, path, root, rest
+):
+    monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", tmp_path)
+
+    allowed = agent_tools._allowed_root_for_tool_path(tmp_path / "agent", path, tenant_id=tenant_id)
+
+    assert allowed == ((tmp_path / root).resolve(), rest)
+
+
 @pytest.mark.parametrize("tenant_id", [None, ""])
 @pytest.mark.parametrize("path", ["enterprise_info", "enterprise_info/docs/a.md"])
 def test_a_company_path_without_a_company_is_stored_in_the_own_folder_and_stays_read_only(tenant_id, path):
@@ -1638,6 +1658,9 @@ async def test_a_conversion_of_the_workspace_itself_deletes_nothing(media_agent,
     assert reply == "❌ Missing 'source_path' or 'target_path'."
 
 
+_CSV = b"name,count\nfox,one\n"
+
+
 @pytest.fixture
 def companies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """The root of a real local storage that holds the folders of every agent and every company."""
@@ -1659,6 +1682,24 @@ def _put(root: Path, files: dict[str, bytes]) -> None:
 
 def _on_disk(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("tenant", ["tenant-b", None])
+@pytest.mark.parametrize("folder", ["enterprise_info", "enterprise_info_tenant-a"])
+async def test_a_conversion_finds_no_company_file_outside_the_folder_of_its_company(companies, tenant, folder):
+    agent_id = uuid.uuid4()
+    before = {f"{folder}/salary.csv": _CSV}
+    _put(companies, before)
+
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx",
+        agent_id,
+        {"source_path": "enterprise_info/salary.csv", "target_path": "workspace/salary.xlsx"},
+        tenant,
+    )
+
+    assert reply == "❌ Source file not found: enterprise_info/salary.csv"
+    assert _on_disk(companies) == before
 
 
 @pytest.mark.parametrize("lookup", ["no company", "failed"])
@@ -1697,6 +1738,17 @@ async def test_an_agent_without_a_company_is_shown_no_file_another_company_left(
     # Then
     assert (reply if isinstance(reply, str) else await reply) == answer
     assert _on_disk(companies) == before
+
+
+async def test_a_conversion_works_in_an_own_folder_whose_name_begins_like_the_company_folder(companies):
+    agent_id = uuid.uuid4()
+    source, target = "enterprise_info_2026/a.csv", "enterprise_info_2026/a.xlsx"
+    _put(companies, {f"{agent_id}/{source}": _CSV})
+
+    reply = await _registered_tool("convert_csv_to_xlsx", agent_id, {"source_path": source, "target_path": target})
+
+    assert reply == f"✅ Successfully converted CSV to Excel: {target}"
+    assert set(_on_disk(companies)) == {f"{agent_id}/{source}", f"{agent_id}/{target}"}
 
 
 class _SearchStorage(MemoryStorageBackend):

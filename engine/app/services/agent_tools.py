@@ -440,6 +440,7 @@ def _allowed_root_for_tool_path(ws: Path, rel_path: str, tenant_id: str | None =
         tenant_id=tenant_id,
         workspace_root=WORKSPACE_ROOT,
         normalize_tool_rel_path=_normalize_tool_rel_path,
+        is_enterprise_info_path=_is_enterprise_info_path,
     )
 
 
