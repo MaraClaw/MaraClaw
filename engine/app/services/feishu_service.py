@@ -47,6 +47,16 @@ def _response_json_object(resp: httpx.Response) -> JsonObject:
     return json_object_from_response(resp)
 
 
+def _logged_refusal(resp: httpx.Response) -> str:
+    """What the log may hold of a refused call: the codes and log ID Feishu support finds it by, not the reply's text."""
+    try:
+        data = _response_json_object(resp)
+    except ValueError:
+        return f"http_status={resp.status_code}"
+    log_id = _json_object(data.get("error")).get("log_id")
+    return f"http_status={resp.status_code}, code={data.get('code')}, log_id={log_id}"
+
+
 def _json_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -238,15 +248,12 @@ class FeishuService:
         troubleshooter = json_as_str(error_info.get("troubleshooter"))
 
         if resp.status_code >= 400:
-            logger.warning(
-                f"[Feishu] {stage} HTTP failure "
-                f"(http_status={resp.status_code}, message_id={message_id}, body={str(raw)[:300]})"
-            )
+            logger.warning(f"[Feishu] {stage} HTTP failure (message_id={message_id}, {_logged_refusal(resp)})")
 
         code: object = data_obj.get("code")
         msg = json_as_str_or(data_obj.get("msg"), "")
         if code is not None and code != 0:
-            logger.warning(f"[Feishu] {stage} business failure (message_id={message_id}, code={code}, msg={msg})")
+            logger.warning(f"[Feishu] {stage} business failure (message_id={message_id}, {_logged_refusal(resp)})")
             raise FeishuAPIError(
                 stage=stage,
                 http_status=resp.status_code,

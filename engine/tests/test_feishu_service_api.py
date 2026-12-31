@@ -6,7 +6,7 @@ import pytest
 from app.core.json_types import JsonObject
 from app.services import feishu_service as feishu_service_module
 from app.services.feishu_service import FeishuAPIError
-from im_token_cache_fakes import install_token_cache
+from im_token_cache_fakes import captured_app_log, install_token_cache
 
 
 @pytest.fixture(autouse=True)
@@ -89,6 +89,27 @@ async def test_patch_message_raises_when_business_code_nonzero(monkeypatch):
             '{"content":"test"}',
             stage="unit_test_patch",
         )
+
+
+REFUSAL: JsonObject = {"code": 230002, "msg": "marker-42 is blocked", "error": {"log_id": "log-7"}}
+REFUSAL_FACTS = ("http_status=400", "code=230002", "log_id=log-7")
+
+
+def test_a_refused_call_is_logged_by_codes_and_log_id_without_the_provider_text() -> None:
+    # Given a refusal whose text carries a marker.
+    refused = httpx.Response(400, json=REFUSAL)
+
+    # When it is parsed.
+    with captured_app_log() as log, pytest.raises(FeishuAPIError) as error:
+        _ = feishu_service_module.FeishuService._parse_api_response(refused, stage="send_reply", message_id="om_1")
+
+    # Then both lines lead Feishu support to the request, and only the exception keeps the text.
+    assert "marker-42" not in "".join(log)
+    http_failure, business_failure = log
+    for fact in ("send_reply", "message_id=om_1", *REFUSAL_FACTS):
+        assert fact in http_failure
+        assert fact in business_failure
+    assert "marker-42 is blocked" in str(error.value)
 
 
 def _mock_feishu(monkeypatch: pytest.MonkeyPatch, token_body: JsonObject) -> list[httpx.Request]:
