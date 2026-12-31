@@ -1,3 +1,4 @@
+import re
 import ssl
 from typing import Literal
 
@@ -150,3 +151,30 @@ async def test_an_image_of_exactly_the_limit_is_returned_whole(
     download_wire.responses = [response_bytes(image) if declared else undeclared]
 
     assert await image_downloads.download_image("https://images.example/result.png") == image
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_a_redirect_body_is_never_read(
+    download_wire: RecordingBackend, monkeypatch: pytest.MonkeyPatch, provider: Provider
+) -> None:
+    # Given: httpx reads the body of every redirect it follows before the caller sees a response
+    generation_api(monkeypatch, "https://images.example/result.png")
+    redirect = response_bytes(b"x" * (2 * MIB), status=302, headers="Location: /next.png\r\n")
+    download_wire.responses = [redirect, response_bytes()]
+    closed_at_dial: list[list[bool]] = []
+
+    def resolve(_host: str) -> tuple[str, ...]:
+        closed_at_dial.append([stream.closed for stream in download_wire.streams])
+        return ("8.8.8.8",)
+
+    dns_answers(monkeypatch, resolve)
+
+    assert await generate(provider) == b"image-bytes"
+
+    # Then: only the read that brought the headers was made, and the connection was given up before the next one opened
+    first, second = download_wire.streams
+    assert len(redirect) - len(first.response) <= 64 * KIB
+    assert closed_at_dial == [[], [True]]
+    assert b"GET /next.png " in second.written
+    for stream in (first, second):
+        assert re.findall(rb"(?im)^accept-encoding: (.*)\r$", stream.written) == [b"identity"]
