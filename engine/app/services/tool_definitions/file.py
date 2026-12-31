@@ -205,7 +205,7 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
     {
         "name": "search_files",
         "display_name": "Search Files",
-        "description": "Search file contents using regex, returning at most 50 matching lines per page. Pass next_cursor as cursor with identical arguments to continue, including after an empty partial page. Searches expire one hour after starting. Metadata distinguishes exhaustion, budgets, and unreadable files. Origin reads use bounded ranges; long unfinished lines and oversized traversal positions spill privately on the server. Captured windows survive changes; future ranges use current bytes at saved offsets and can mix versions. Directory changes can affect results. No snapshot isolation or bound on regex time or memory for one logical line.",
+        "description": "Search file contents using regex, returning at most 50 matching lines per page. Pass next_cursor as cursor with identical arguments to continue, including after an empty partial page. Searches expire one hour after starting. Metadata distinguishes exhaustion, budgets, and unreadable files. Origin reads use bounded ranges; long unfinished lines and long positions, the unread rest of a file included, are stored privately on the server. Captured windows survive changes; future ranges use current bytes at saved offsets and can mix versions. Directory changes can affect results. No snapshot isolation or bound on regex time or memory for one logical line.",
         "category": "file",
         "icon": "🔍",
         "is_default": True,

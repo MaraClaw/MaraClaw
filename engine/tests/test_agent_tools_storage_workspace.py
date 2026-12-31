@@ -2381,12 +2381,14 @@ async def test_search_catalogs_advertise_equivalent_continuation_schema():
     from app.services.agent_tools_definitions import AGENT_TOOLS
     from app.services.tool_definitions.file import FILE_TOOLS
 
-    seeded = next(tool for tool in FILE_TOOLS if tool["name"] == "search_files")["parameters_schema"]
-    runtime = next(tool["function"] for tool in AGENT_TOOLS if tool["function"]["name"] == "search_files")["parameters"]
+    seeded = next(tool for tool in FILE_TOOLS if tool["name"] == "search_files")
+    runtime = next(tool["function"] for tool in AGENT_TOOLS if tool["function"]["name"] == "search_files")
+    seeded_properties, properties = seeded["parameters_schema"]["properties"], runtime["parameters"]["properties"]
 
+    assert seeded["description"] == runtime["description"]
     for name in ("cursor", "limit"):
-        assert seeded["properties"][name] == runtime["properties"][name]
-    assert runtime["properties"]["limit"]["maximum"] == 50
+        assert seeded_properties[name] == properties[name]
+    assert properties["limit"]["maximum"] == 50
 
 
 @pytest.mark.parametrize("filename", ["*.md", "workspace/a/nested/*.md", "*"])
