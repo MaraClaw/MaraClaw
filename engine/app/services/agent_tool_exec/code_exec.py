@@ -157,12 +157,13 @@ def _sandbox_overrides(config: JsonObject) -> SandboxConfigOverrides:
 
 @dataclass(frozen=True, slots=True)
 class _CodeCall:
-    """A checked code call and the backend that runs it."""
+    """A checked code call and the one backend that says whether it needs the workspace and then runs the code."""
 
     backend: SandboxBackend
     code: str
     language: str
     timeout: int
+    uses_work_dir: bool
 
 
 async def _execute_code(
@@ -175,14 +176,17 @@ async def _execute_code(
 ) -> str:
     """Execute code using platform sandbox settings with per-agent overrides.
 
-    ``in_workspace`` copies the agent's files, so it is opened only for a checked call, and never inside a ``try``: an
-    error of the copy or of the write-back belongs to the dispatcher, and its text must not reach the log here.
+    ``in_workspace`` copies the agent's files, so it is opened only for a backend that uses its ``work_dir``, and never
+    inside a ``try``: an error of the copy or of the write-back belongs to the dispatcher, and its text must not reach
+    the log here.
     """
     call = await _prepare_code_call(agent_id, arguments, tool_name)
     if isinstance(call, str):
         return call
     run = partial(_run_code_call, call, agent_id=agent_id, tool_name=tool_name, on_output=on_output)
-    return await in_workspace(run)
+    if call.uses_work_dir:
+        return await in_workspace(run)
+    return await run(None)
 
 
 async def _prepare_code_call(agent_id: uuid.UUID | None, arguments: ToolArguments, tool_name: str) -> _CodeCall | str:
@@ -222,6 +226,7 @@ async def _prepare_code_call(agent_id: uuid.UUID | None, arguments: ToolArgument
             code=code,
             language=language,
             timeout=min(requested_timeout, sandbox_config.max_timeout),
+            uses_work_dir=backend.get_capabilities().uses_work_dir,
         )
     except Exception as error:
         return _failure_text(error, agent_id=agent_id, tool_name=tool_name)
@@ -229,20 +234,20 @@ async def _prepare_code_call(agent_id: uuid.UUID | None, arguments: ToolArgument
 
 async def _run_code_call(
     call: _CodeCall,
-    ws: Path,
+    ws: Path | None,
     *,
     agent_id: uuid.UUID | None,
     tool_name: str,
     on_output: ToolOutputCallback | None,
 ) -> str:
-    """Run a prepared call in an execution slot."""
+    """Run a prepared call in an execution slot. ``ws`` is ``None`` for a backend that does not use the workspace."""
     # Import here to avoid circular imports.
     from app.config import get_settings
 
     backend = call.backend
     try:
         # Working directory is the agent's absolute root directory.
-        work_dir = str(_prepare_work_dir(ws))
+        work_dir = None if ws is None else str(_prepare_work_dir(ws))
 
         # Admission follows configuration, so a configuration error never waits for or holds a slot, and precedes the
         # deadline, so time spent queued is not taken from the code's own timeout.

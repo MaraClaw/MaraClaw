@@ -297,6 +297,39 @@ async def test_invalid_inputs_do_not_execute(
     assert backend.calls == []
 
 
+@pytest.mark.parametrize(
+    ("platform", "agent", "opened"),
+    [(SandboxType.SUBPROCESS, SandboxType.DOCKER, 0), (SandboxType.DOCKER, SandboxType.SUBPROCESS, 1)],
+)
+async def test_the_workspace_is_copied_only_for_a_merged_sandbox_that_works_in_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: RecordingBackend,
+    platform: SandboxType,
+    agent: SandboxType,
+    opened: int,
+) -> None:
+    # Given: the platform names one sandbox type and the agent's tool settings the other.
+    async def get_tool_config(agent_id: uuid.UUID | None, tool_name: str) -> JsonObject:
+        return {"sandbox_type": agent.value}
+
+    def select(config: SandboxConfig) -> RecordingBackend:
+        # The recorder declares exactly what the real backend of the merged settings declares.
+        backend.capabilities = get_registered_backends()[config.type](config).get_capabilities()
+        return backend
+
+    monkeypatch.setattr("app.config.get_sandbox_config", lambda: SandboxConfig(type=platform))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", get_tool_config)
+    monkeypatch.setattr("app.services.sandbox.registry.get_sandbox_backend", select)
+    workspace = CountingWorkspace(tmp_path)
+    # When
+    result = await agent_tools._execute_code(None, workspace, {"code": "pass"})
+    # Then: the agent's setting decides, and a backend without the copy is told so with no path.
+    assert "backend output" in result
+    assert workspace.opened == opened
+    assert [work_dir for _, _, _, work_dir, _ in backend.calls] == [str(tmp_path) if opened else None]
+
+
 def test_only_the_subprocess_backend_declares_that_it_uses_the_work_dir() -> None:
     # Given: every registered backend, built with a dummy key and URL.
     declared = {
