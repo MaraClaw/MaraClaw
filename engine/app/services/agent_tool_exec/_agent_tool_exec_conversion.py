@@ -42,6 +42,7 @@ async def _run_convert(
         runner,
         paths=agent_tools._non_empty_paths(*settled.values()),
         sync_back=True,
+        company_files=True,
     )
 
 

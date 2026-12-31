@@ -108,8 +108,9 @@ async def test_conversion_handler_when_called_then_uses_extracted_adapter(
         *,
         paths: list[str] | None,
         sync_back: bool,
+        company_files: bool,
     ) -> str:
-        captured["workspace"] = (received_agent_id, tenant_id, paths, sync_back)
+        captured["workspace"] = (received_agent_id, tenant_id, paths, sync_back, company_files)
         return await runner(Path("/fake/workspace"))
 
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", get_tenant_id)
@@ -129,7 +130,7 @@ async def test_conversion_handler_when_called_then_uses_extracted_adapter(
     result = await handler_result
 
     assert result == "converted"
-    assert captured["workspace"] == (agent_id, "tenant-2", ["input.md", "output.pdf"], True)
+    assert captured["workspace"] == (agent_id, "tenant-2", ["input.md", "output.pdf"], True, True)
     assert captured["adapter"] == (Path("/fake/workspace"), {"source_path": "input.md", "target_path": "output.pdf"})
 
 
@@ -155,8 +156,10 @@ async def test_conversion_handler_when_no_path_is_given_then_copies_nothing(
         *,
         paths: list[str] | None,
         sync_back: bool,
+        company_files: bool,
     ) -> str:
         assert sync_back
+        assert company_files
         copied.append(paths)
         return await runner(tmp_path)
 

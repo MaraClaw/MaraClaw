@@ -1759,6 +1759,36 @@ def _on_disk(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
+async def test_a_conversion_reads_a_file_of_its_company_and_leaves_it_as_it_was(monkeypatch, companies):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    # Given: two companies with a file of the same name, which only the storage holds, as with S3
+    monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", companies.with_name("empty"))
+    agent_id = uuid.uuid4()
+    before = {
+        "enterprise_info_tenant-a/prices/q1.csv": _CSV,
+        "enterprise_info_tenant-b/prices/q1.csv": b"name\nother company\n",
+        f"{agent_id}/workspace/notes.md": b"notes",
+    }
+    _put(companies, before)
+    # When
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx",
+        agent_id,
+        {"source_path": "enterprise_info/prices/q1.csv", "target_path": "workspace/q1.xlsx"},
+    )
+    # Then
+    assert reply == "✅ Successfully converted CSV to Excel: workspace/q1.xlsx"
+    after = _on_disk(companies)
+    book = load_workbook(BytesIO(after.pop(f"{agent_id}/workspace/q1.xlsx")))
+    rows = [[cell.value for cell in row] for row in book.worksheets[0].iter_rows()]
+    assert rows == [["name", "count"], ["fox", "one"]]
+    assert after == before
+    assert not (companies / str(agent_id) / "enterprise_info").exists()
+
+
 @pytest.mark.parametrize("tenant", ["tenant-b", None])
 @pytest.mark.parametrize("folder", ["enterprise_info", "enterprise_info_tenant-a"])
 async def test_a_conversion_finds_no_company_file_outside_the_folder_of_its_company(companies, tenant, folder):
@@ -1824,6 +1854,37 @@ async def test_a_conversion_works_in_an_own_folder_whose_name_begins_like_the_co
 
     assert reply == f"✅ Successfully converted CSV to Excel: {target}"
     assert set(_on_disk(companies)) == {f"{agent_id}/{source}", f"{agent_id}/{target}"}
+
+
+@pytest.mark.parametrize("limit", ["copy", "conversion"])
+async def test_a_company_file_over_a_limit_is_answered_like_an_own_file_over_it(monkeypatch, companies, limit):
+    from app.services.agent_tool_exec import workspace_temp
+
+    # Given
+    agent_id = uuid.uuid4()
+    before = {f"{agent_id}/workspace/a.csv": _CSV, "enterprise_info_tenant-a/a.csv": _CSV}
+    _put(companies, before)
+    if limit == "copy":
+        monkeypatch.setattr(workspace_temp, "TOOL_MATERIALIZE_MAX_FILE_BYTES", 8)
+    else:
+        monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", 8)
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
+    monkeypatch.setattr(activity_logger, "log_activity", AsyncMock())
+    # When
+    own, shared = [
+        await agent_tools.execute_tool(
+            "convert_csv_to_xlsx",
+            {"source_path": f"{folder}/a.csv", "target_path": "workspace/a.xlsx"},
+            agent_id,
+            agent_id,
+        )
+        for folder in ("workspace", "enterprise_info")
+    ]
+    # Then
+    assert "8" in own
+    assert "✅" not in own
+    assert shared == own
+    assert _on_disk(companies) == before
 
 
 class _SearchStorage(MemoryStorageBackend):
