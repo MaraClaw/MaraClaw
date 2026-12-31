@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import override
 from unittest.mock import AsyncMock
@@ -1522,6 +1522,11 @@ _PAINTERS = {
 }
 
 
+def _parent_probes(agent_id: uuid.UUID, path: str) -> list[tuple[str, str]]:
+    """The calls that ask, from the workspace root down, whether a parent folder of a target is stored as a file."""
+    return [("is_file", f"{agent_id}/{parent}") for parent in reversed(PurePosixPath(path).parents[:-1])]
+
+
 @pytest.fixture
 def media_agent(monkeypatch: pytest.MonkeyPatch) -> tuple[uuid.UUID, _CopyStorage]:
     """An agent with files in its default folders, a storage that records every call, and an image provider key."""
@@ -1532,7 +1537,8 @@ def media_agent(monkeypatch: pytest.MonkeyPatch) -> tuple[uuid.UUID, _CopyStorag
         {f"{agent_id}/workspace/notes.md": b"notes", f"{agent_id}/workspace/images/old.png": b"old picture"}
         | {f"{agent_id}/memory/memory.md": b"memory"}
     )
-    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: backend)
+    for module in (workspace, workspace_temp):
+        monkeypatch.setattr(module, "get_storage_backend", lambda: backend)
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
     monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key", "model": "model"}))
     return agent_id, backend
@@ -1554,7 +1560,8 @@ async def test_an_image_touches_only_its_target_and_is_kept_outside_the_default_
     assert "✅ Image generated and saved to: images/x.png\n" in reply
     assert f"(/api/agents/{agent_id}/files/download?path=images/x.png)" in reply
     assert backend.listed() == []
-    assert {key for _operation, key in backend.calls} == {f"{agent_id}/images/x.png"}
+    assert backend.calls[0] == ("is_file", f"{agent_id}/images")
+    assert {key for _operation, key in backend.calls[1:]} == {f"{agent_id}/images/x.png"}
 
 
 @pytest.mark.parametrize(
@@ -1577,9 +1584,11 @@ async def test_an_image_is_stored_however_its_path_is_spelled(monkeypatch, media
     reply = await _registered_tool("generate_image_openai", agent_id, {"prompt": "a fox", "save_path": spelled})
     # Then
     assert reply.startswith("✅")
-    key = f"{agent_id}/{unicodedata.normalize('NFC', stored)}"
+    path = unicodedata.normalize("NFC", stored)
+    key, probes = f"{agent_id}/{path}", _parent_probes(agent_id, path)
     assert backend.files[key] == b"picture"
-    assert {used for _operation, used in backend.calls} == {key}
+    assert backend.calls[: len(probes)] == probes
+    assert {used for _operation, used in backend.calls[len(probes) :]} == {key}
 
 
 @pytest.mark.parametrize(
@@ -1617,7 +1626,8 @@ async def test_an_image_without_a_path_is_one_new_file_and_the_reply_names_it(mo
     assert path.startswith("workspace/images/")
     assert path == unicodedata.normalize("NFC", path)
     assert backend.listed() == []
-    assert {used for _operation, used in backend.calls} == {key}
+    assert backend.calls[:2] == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/images")]
+    assert {used for _operation, used in backend.calls[2:]} == {key}
 
 
 async def test_an_image_never_replaces_a_picture_someone_else_changed_meanwhile(monkeypatch, media_agent):
@@ -1681,6 +1691,21 @@ async def test_an_image_path_that_is_not_allowed_is_refused_before_any_copy_or_p
     assert reply.startswith("❌")
     assert refusal in reply
     assert backend.calls == []
+    paint.assert_not_awaited()
+
+
+@pytest.mark.parametrize("provider", _PAINTERS)
+@pytest.mark.parametrize("path", ["workspace/notes.md/x.png", "workspace/drafts/../notes.md/deep/x.png"])
+async def test_an_image_below_a_file_is_refused_before_any_copy_or_payment(monkeypatch, media_agent, provider, path):
+    # Given
+    agent_id, backend = media_agent
+    paint = AsyncMock(return_value=b"picture")
+    monkeypatch.setattr(agent_tools, _PAINTERS[provider], paint)
+    # When
+    reply = await _registered_tool(f"generate_image_{provider}", agent_id, {"prompt": "a fox", "save_path": path})
+    # Then: the first file on the way ends the questions, and nothing is listed
+    assert reply == "❌ workspace/notes.md is a file, so nothing can be saved below it."
+    assert backend.calls == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/notes.md")]
     paint.assert_not_awaited()
 
 

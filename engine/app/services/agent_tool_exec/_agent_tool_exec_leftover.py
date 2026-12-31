@@ -203,11 +203,14 @@ def _register_generate_image(name: str, provider: str) -> None:
         del user_id, session_id, on_output
         from app.services import agent_tools as tools
         from app.services.agent_tool_exec.images import image_save_path
+        from app.services.agent_tool_exec.workspace import below_a_file, file_in_the_way
 
         try:
             save_path = image_save_path(arguments)
         except ValueError as error:
             return str(error)
+        if (parent := await file_in_the_way(agent_id, save_path)) is not None:
+            return below_a_file(parent)
         named: ToolArguments = {**arguments, "save_path": save_path}
         tenant_id = await tools._get_agent_tenant_id(agent_id)
         return await tools._run_with_temp_workspace(

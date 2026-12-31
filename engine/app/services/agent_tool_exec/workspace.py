@@ -3,7 +3,7 @@ from __future__ import annotations
 import posixpath
 import uuid
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from app.config import get_settings
 from app.services.agent_tool_exec.registry import ToolArguments
@@ -75,6 +75,23 @@ def read_only_refusal(path: str) -> str | None:
     if _is_enterprise_info_path(normalize_workspace_path(path)):
         return _ENTERPRISE_INFO_READ_ONLY
     return None
+
+
+async def file_in_the_way(agent_id: uuid.UUID, path: str) -> str | None:
+    """The first parent of a settled path, from the workspace root down, that is stored as a file, or None.
+
+    No disk keeps anything below a file, while S3 would take the object. Each parent folder is probed once.
+    """
+    storage = get_storage_backend()
+    for parent in reversed(PurePosixPath(normalize_workspace_path(path)).parents[:-1]):
+        if await storage.is_file(normalize_storage_key(f"{agent_id}/{parent}")):
+            return str(parent)
+    return None
+
+
+def below_a_file(parent: str) -> str:
+    """The reply to a tool that would save something below the file ``parent``."""
+    return f"❌ {parent} is a file, so nothing can be saved below it."
 
 
 async def _run_with_temp_workspace(

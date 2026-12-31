@@ -13,9 +13,10 @@ from unittest.mock import AsyncMock
 
 from app.core.json_types import JsonObject
 from app.services import activity_logger, agent_tools, agent_tools_definitions
-from app.services.agent_tool_exec import registry
+from app.services.agent_tool_exec import registry, workspace
 from app.services.agent_tool_exec.workspace import WorkspaceScope
 from app.services.agent_tools import ToolParameters
+from app.services.storage_runtime.local import LocalStorageBackend
 
 AGENT_TOOLS_PATH: Final = Path("app/services/agent_tool_exec/dispatcher.py")
 
@@ -896,6 +897,7 @@ async def test_normal_image_dispatch_routes_registered_tools_through_workspace(m
 
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", tenant_lookup)
     monkeypatch.setattr(agent_tools, "_run_with_temp_workspace", run_with_temp_workspace)
+    monkeypatch.setattr(workspace, "get_storage_backend", lambda: LocalStorageBackend(str(tmp_path)))
     monkeypatch.setattr(agent_tools, "_upload_image", upload_image)
     monkeypatch.setattr(agent_tools, "_generate_image", generate_image)
     monkeypatch.setattr(activity_logger, "log_activity", _noop_log_activity)
