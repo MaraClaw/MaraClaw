@@ -137,6 +137,7 @@ async def test_shutdown_closes_tavily_then_mcp_after_outbound_client(monkeypatch
 async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_for_a_new_lifespan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from app.services.agent_tool_exec.web_read import WEB_READ_LANE
     from app.services.document_conversion.conversion_lane import CONVERSION_LANE
     from app.services.email_service import AGENT_EMAIL_LANE
     from app.services.guest_io import GUEST_IO_LANE
@@ -159,7 +160,7 @@ async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_fo
         storage = facade.get_storage_backend()
         assert isinstance(storage, ManagedS3StorageBackend)
         thread_lanes = (CONVERSION_LANE, AGENT_EMAIL_LANE, SYSTEM_EMAIL_LANE, GOAL_READ_LANE, GOAL_PAUSE_LANE)
-        for lane in (*thread_lanes, SIDE_QUESTION_LANE, GUEST_IO_LANE, storage.lane):
+        for lane in (*thread_lanes, SIDE_QUESTION_LANE, GUEST_IO_LANE, WEB_READ_LANE, storage.lane):
             with pytest.raises(SlotsClosedError):
                 await lane.run(lambda: pytest.fail("a shutdown lane ran work"))
         with pytest.raises(document_parser.DocumentParseError, match="parser is closed"):
@@ -176,6 +177,7 @@ async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_fo
     assert await GOAL_PAUSE_LANE.run(lambda: 7) == 7
     assert await SIDE_QUESTION_LANE.run(lambda: 7) == 7
     assert await GUEST_IO_LANE.run(lambda: 7) == 7
+    assert await WEB_READ_LANE.run(lambda: 7) == 7
     storage = facade.get_storage_backend()
     assert isinstance(storage, ManagedS3StorageBackend)
     assert await storage.lane.run(lambda: 7) == 7
