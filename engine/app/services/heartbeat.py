@@ -585,11 +585,11 @@ async def _claim_and_start_heartbeat(agent: AgentRecord, now: datetime, interval
     try:
         if not await agent_dao.claim_heartbeat(agent.id, now=now, interval=interval):
             return 0
-        logger.info(f"💓 Triggering heartbeat for {agent.name}")
+        logger.info(f"💓 Triggering heartbeat for agent {agent.id}")
         try:
             await write_audit_log("heartbeat_fire", {"agent_name": agent.name}, agent_id=agent.id)
         except Exception as e:
-            logger.warning(f"Failed to write heartbeat_fire audit log for {agent.name}: {e}")
+            logger.warning(f"Failed to write heartbeat_fire audit log for agent {agent.id}: {e}")
         # Enter the run's cleanup before shutdown can cancel the task.
         task = asyncio.create_task(_execute_heartbeat(agent.id), eager_start=True)
         started = True

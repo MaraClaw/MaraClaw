@@ -982,6 +982,21 @@ async def test_audit_failure_does_not_drop_a_claimed_heartbeat(tick: _TickHarnes
     assert tick.executed == [tick.agent_id]
 
 
+async def test_a_claimed_heartbeat_is_logged_by_agent_id(tick: _TickHarness) -> None:
+    # Given an agent whose name carries a marker and an audit write that fails.
+    tick.agent.name = "Beat marker-42"
+    tick.fail = "audit"
+    tick.run_until.set()
+    # When its heartbeat is claimed.
+    with captured_app_log() as log:
+        await _completed_tick()
+    # Then both lines lead to the agent without naming it.
+    output = "".join(log)
+    assert "marker-42" not in output
+    assert f"Triggering heartbeat for agent {tick.agent_id}\n" in output
+    assert f"Failed to write heartbeat_fire audit log for agent {tick.agent_id}: audit write failed\n" in output
+
+
 async def test_heartbeat_budget_releases_the_slot_and_next_interval_runs(
     tick: _TickHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
