@@ -76,6 +76,8 @@ class _LarkApiResponse(Protocol):
 
     def success(self) -> bool: ...
 
+    def get_log_id(self) -> str | None: ...
+
 
 class _LarkCardResource(Protocol):
     async def acreate(self, request: object) -> _LarkApiResponse: ...
@@ -792,7 +794,7 @@ class FeishuService:
 
         try:
             resp = await cardkit.v1.card.acreate(request)
-            logger.info(f"[Feishu CardKit] create_card_entity response: code={resp.code}, msg={resp.msg}")
+            logger.info(f"[Feishu CardKit] create_card_entity response: code={resp.code}, log_id={resp.get_log_id()}")
             if not resp.success():
                 raise RuntimeError(f"Feishu CardKit create_card_entity failed: code={resp.code}, msg={resp.msg}")
             card_id: object = getattr(getattr(resp, "data", None), "card_id", None)
@@ -858,7 +860,7 @@ class FeishuService:
             resp = await cardkit.v1.card_element.acontent(request)
             logger.info(
                 "[Feishu CardKit] stream_card_content response: "
-                f"code={resp.code}, msg={resp.msg}, card_id={card_id}, "
+                f"code={resp.code}, log_id={resp.get_log_id()}, card_id={card_id}, "
                 f"element_id={element_id}, sequence={sequence}"
             )
             if not resp.success():
@@ -899,7 +901,7 @@ class FeishuService:
             resp = await cardkit.v1.card.asettings(request)
             logger.info(
                 "[Feishu CardKit] set_card_streaming_mode response: "
-                f"code={resp.code}, msg={resp.msg}, card_id={card_id}, "
+                f"code={resp.code}, log_id={resp.get_log_id()}, card_id={card_id}, "
                 f"streaming_mode={streaming_mode}, sequence={sequence}"
             )
             if not resp.success():
@@ -937,7 +939,7 @@ class FeishuService:
             resp = await cardkit.v1.card.aupdate(request)
             logger.info(
                 "[Feishu CardKit] update_cardkit_card response: "
-                f"code={resp.code}, msg={resp.msg}, card_id={card_id}, "
+                f"code={resp.code}, log_id={resp.get_log_id()}, card_id={card_id}, "
                 f"sequence={sequence}"
             )
             if not resp.success():
