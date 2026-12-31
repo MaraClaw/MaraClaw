@@ -432,7 +432,7 @@ async def _process_tool_call(
         session_id=session_id,
         on_output=_on_output,
     )
-    logger.debug(f"[LLM] Tool result: {result[:100]}")
+    logger.debug(f"[LLM] Tool result: {tool_name} length={len(result)}")
 
     # Notify client about tool call result
     if on_tool_call:

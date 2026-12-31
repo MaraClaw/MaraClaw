@@ -104,6 +104,49 @@ async def test_tool_call_log_holds_argument_names_and_no_values(
     assert received == [json.loads(raw_arguments)]
 
 
+async def test_tool_result_log_holds_the_length_and_no_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a tool whose result carries a customer's text.
+    result = "customer-text-42 is due on Friday"
+    call: LLMToolCall = {"id": "call-log", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+
+    async def execute(
+        tool_name: str,
+        arguments: ToolPayload,
+        *,
+        agent_id: UUID,
+        user_id: UUID,
+        session_id: str,
+        on_output: None,
+    ) -> str:
+        return result
+
+    monkeypatch.setattr(caller, "execute_tool", execute)
+    messages: list[LLMMessage] = []
+    chunks: list[str] = []
+    configure_logging(level="DEBUG", enqueue=False, sink=chunks.append)
+    try:
+        # When the call is processed.
+        error = await caller._process_tool_call(
+            tc=call,
+            api_messages=messages,
+            agent_id=uuid4(),
+            user_id=None,
+            session_id="session-1",
+            on_tool_call=None,
+            full_reasoning_content="",
+            allowed_tool_names=set(),
+        )
+    finally:
+        configure_logging()
+
+    # Then the log names the tool and the result's length, and the model still gets the text.
+    assert error == ""
+    log = "".join(chunks)
+    assert "customer-text-42" not in log
+    assert f"Tool result: list_files length={len(result)}" in log
+    assert [message.content for message in messages] == [result]
+
+
 @pytest.mark.parametrize("tool_name", ["list_files", "search_files"])
 async def test_process_tool_call_clips_the_history_but_not_the_callback(
     monkeypatch: pytest.MonkeyPatch, tool_name: str
