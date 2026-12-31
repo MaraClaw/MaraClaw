@@ -2,10 +2,11 @@ import uuid
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from app.records.identity import AuthProviderType
-from app.services.auth_provider import FeishuAuthProvider
+from app.services.auth_provider import DingTalkAuthProvider, FeishuAuthProvider
 from app.services.auth_registry import AuthProviderRegistry
 from app.services.google_workspace_oauth import (
     GOOGLE_SSO_STATE_KIND,
@@ -14,6 +15,7 @@ from app.services.google_workspace_oauth import (
     sign_google_sso_state,
 )
 from app.services.identity_provider_lookup import get_preferred_identity_provider
+from im_token_cache_fakes import captured_app_log
 
 
 class _DummyResponse:
@@ -162,3 +164,15 @@ def test_google_workspace_legacy_sso_state_still_parses():
     parsed = parse_google_oauth_state(state)
 
     assert parsed == (GOOGLE_SSO_STATE_KIND, (sid,))
+
+
+async def test_a_dingtalk_login_logs_nothing_about_the_person():
+    profile = {"nick": "marker-42", "email": "marker-42@example.com", "mobile": "marker-42", "unionId": "union"}
+    client = _DummyAsyncClient([httpx.Response(200, json=profile)])
+    provider = DingTalkAuthProvider(config={"app_key": "key", "app_secret": "secret"})
+
+    with patch("app.services.auth_provider.httpx.AsyncClient", return_value=client), captured_app_log() as log:
+        info = await provider.get_user_info("token")
+
+    assert (info.name, info.email, info.mobile) == ("marker-42", "marker-42@example.com", "marker-42")
+    assert "marker-42" not in "".join(log)

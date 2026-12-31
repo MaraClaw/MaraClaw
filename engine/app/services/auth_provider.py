@@ -434,7 +434,6 @@ class DingTalkAuthProvider(BaseAuthProvider):
                 )
 
             # DingTalk new OAuth2 returns openId, unionId, nick, avatarUrl, mobile, email
-            logger.info(f"DingTalk user info: {info_data}")
             return ExternalUserInfo(
                 provider_type=self.provider_type,
                 provider_union_id=self._payload_string(info_data, "unionId") or None,
