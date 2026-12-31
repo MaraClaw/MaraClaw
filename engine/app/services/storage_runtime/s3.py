@@ -126,16 +126,19 @@ class S3StorageBackend(S3CopyBackend):
         return f"{prefix}/" if prefix else ""
 
     def _listing_entries(self, page: Mapping[str, object], prefix: str) -> list[StorageEntry]:
-        """The children on one page, but for a name its key cannot say: the key ``skills/ `` read again is ``skills``."""
+        """The children on one page, but for a name its key cannot say: the key ``skills/ `` read again is ``skills``.
+
+        An object ``skills//x`` makes such a name too, an empty one: the folder ``skills/`` in ``skills``.
+        """
         entries: list[StorageEntry] = []
         for item in mapping_items(page.get("CommonPrefixes")):
-            rel = _strip_prefix(str(item.get("Prefix", "")).rstrip("/"), self.prefix)
+            rel = _strip_prefix(str(item.get("Prefix", "")).removesuffix("/"), self.prefix)
             entries.append(StorageEntry(name=rel.split("/")[-1], key=rel, is_dir=True))
         for item in mapping_items(page.get("Contents")):
             raw = str(item.get("Key", ""))
             if raw and raw != prefix:
                 entries.append(self._file_entry(item, _strip_prefix(raw, self.prefix)))
-        return [entry for entry in entries if normalize_storage_key(entry.key) == entry.key]
+        return [entry for entry in entries if entry.name and normalize_storage_key(entry.key) == entry.key]
 
     @override
     def walk(self, key: str) -> AsyncGenerator[StorageEntry]:

@@ -348,6 +348,24 @@ async def test_snapshot_workspace_asks_s3_once_for_each_file_and_folder(workspac
     assert (client.headed, folders_probed) == ([root], [f"{root}/"])
 
 
+async def test_snapshot_workspace_ends_for_a_folder_with_an_empty_segment_in_a_key(workspace_backend, monkeypatch):
+    agent = uuid.uuid4()
+    root = f"{agent}/workspace"
+    client = DownloadS3Client(keys={f"{root}/{name}": 3 for name in ("a.txt", "/x.txt", "one/b.txt", "one//y.txt")})
+    backend = s3_backend(client, monkeypatch)
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: backend)
+
+    with anyio.fail_after(5):
+        temp = await workspace_temp._prepare_temp_workspace(agent, paths=["workspace"])
+    try:
+        assert {path: (temp.root / path).read_bytes() for path in temp.manifest} == {
+            "workspace/a.txt": b"xxx",
+            "workspace/one/b.txt": b"xxx",
+        }
+    finally:
+        temp.cleanup()
+
+
 async def test_snapshot_workspace_downloads_eight_files_at_once_in_listing_order(workspace_backend, monkeypatch):
     agent = uuid.uuid4()
     await write_numbered(workspace_backend, agent, [1] * 20)

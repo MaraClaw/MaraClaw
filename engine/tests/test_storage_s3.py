@@ -23,6 +23,7 @@ from app.services.storage_runtime.base import (
     CopyRequest,
     StorageConditionalRaceError,
     StorageDeleteFailedError,
+    StoragePage,
     StorageReadLimitExceededError,
     StorageVersion,
     WriteCondition,
@@ -607,6 +608,29 @@ async def test_s3_lists_no_folder_that_its_key_cannot_say(monkeypatch):
     assert [entry.key for entry in page.entries] == ["w/a.txt", "w/c"]
     assert [entry.key for entry in walked if entry.is_dir] == ["w/c"]
     assert [entry.key for entry in walked if not entry.is_dir] == ["w/ /x.txt", "w/a.txt", "w/b /y.txt", "w/c/z.txt"]
+
+
+@pytest.mark.parametrize(("prefix", "folder"), [("", "w"), ("tenant", "w"), ("tenant", ""), ("", "")])
+async def test_s3_lists_no_folder_that_an_empty_segment_makes(monkeypatch, prefix, folder):
+    # The object "w//x.txt" puts a folder without a name into "w". Its key read again is "w", the folder being listed.
+    root = "".join(f"{part}/" for part in (prefix, folder) if part)
+    names = ("-a.txt", "/x.txt", "/deep/y.txt", "b.txt", "c/z.txt", "c//y.txt")
+    backend = s3_backend(PagedS3Client({f"{root}{name}": 1 for name in names}), monkeypatch, prefix)
+    # When
+    listed = await backend.list_dir(folder)
+    whole = await backend.list_dir_page(folder, limit=10)
+    first = await backend.list_dir_page(folder, limit=1)
+    second = await backend.list_dir_page(folder, limit=1, after="-a.txt")
+    last = await backend.list_dir_page(folder, limit=1, after="b.txt")
+    # Then the pages go on over it, and the folder beside it can be listed
+    assert page_shape(StoragePage(listed, False)) == [("c", True), ("-a.txt", False), ("b.txt", False)]
+    assert page_shape(whole) == [("-a.txt", False), ("b.txt", False), ("c", True)]
+    assert [(page_shape(page), page.has_more) for page in (first, second, last)] == [
+        ([("-a.txt", False)], True),
+        ([("b.txt", False)], True),
+        ([("c", True)], False),
+    ]
+    assert [entry.name for entry in await backend.list_dir(listed[0].key)] == ["z.txt"]
 
 
 async def test_s3_listing_and_walk_follow_every_page_past_one_thousand_entries(monkeypatch):
