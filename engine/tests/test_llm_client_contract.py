@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from dataclasses import fields, is_dataclass
 from importlib import import_module
 from types import SimpleNamespace
-from typing import Any, Final
+from typing import Any, Final, cast
 from uuid import UUID
 
 import httpx
@@ -14,6 +14,7 @@ import pytest
 from tests.llm_retry_fakes import FakeClock, health_model, install_provider_health, trip
 
 from app.config import Settings
+from app.core.logging import configure_logging
 from app.services.llm import base, caller, factory, provider_health, providers, registry, types, utils
 from app.services.llm.failover import FailoverErrorType, classify_error
 from app.services.llm.provider_health import (
@@ -583,6 +584,48 @@ def test_other_requests_carry_no_cache_control(
     payload = _request(factory.create_llm_client(provider, "secret", model, base_url), _tool_turn(), tools)
     assert payload["messages"] == PLAIN_TOOL_TURN
     assert "cache_control" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_request_log_holds_counts_and_no_message_text(level: str) -> None:
+    # Given a turn whose tool arguments json.dumps refuses, so serializing the messages for a log line fails.
+    messages = [
+        types.LLMMessage(role="system", content="system-secret"),
+        types.LLMMessage(
+            role="user",
+            content=[
+                {"type": "text", "text": "text-secret"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,secret"}},
+            ],
+        ),
+        types.LLMMessage(
+            role="assistant",
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": {"value": cast("Any", object())}},
+                }
+            ],
+        ),
+        types.LLMMessage(role="tool", content="result-secret", tool_call_id="call_1"),
+    ]
+    client = providers.OpenAICompatibleClient("key", model="gpt-test")
+    chunks: list[str] = []
+    configure_logging(level=level, enqueue=False, sink=chunks.append)
+    try:
+        # When the request is built.
+        payload = client._build_payload(messages, None, None, None)
+    finally:
+        configure_logging()
+    # Then the request carries the messages as they are, and the log holds sizes only, at DEBUG alone.
+    assert payload["messages"] == [message.to_openai_format() for message in messages]
+    log = "".join(chunks)
+    if level == "DEBUG":
+        assert "model=gpt-test messages=4 chars=65" in log
+    else:
+        assert "[LLM] Request" not in log
+    assert "secret" not in log
 
 
 KEY: Final = UUID(int=7)

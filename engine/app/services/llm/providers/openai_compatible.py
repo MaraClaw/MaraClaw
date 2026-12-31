@@ -21,7 +21,8 @@ from app.core.json_types import (
     json_object_from_response,
     object_list_from_row,
 )
-from app.core.logging import logger
+from app.core.logging import get_logging_service, logger
+from app.core.logging.levels import DEBUG
 from app.core.work_metrics import mark_first_output
 from app.services.llm.answer_entry import answer_entry
 from app.services.llm.attribution import openrouter_attribution_headers
@@ -80,6 +81,24 @@ def _first_json_object(value: object) -> JsonObject:
     return json_object_from(value)
 
 
+def _request_chars(messages: list[LLMMessage]) -> int:
+    """Characters of text, image data and tool arguments, counted without serializing them."""
+    total = 0
+    for message in messages:
+        total += len(message.dynamic_content or "") + len(message.reasoning_content or "")
+        if isinstance(message.content, str):
+            total += len(message.content)
+        else:
+            for part in message.content or []:
+                image = part.get("image_url") or {}
+                total += len(part.get("text") or "") + len(image.get("url") or "")
+        for call in message.tool_calls or []:
+            function = call.get("function") or {}
+            arguments = function.get("arguments")
+            total += len(arguments) if isinstance(arguments, str) else 0
+    return total
+
+
 class OpenAICompatibleClient(LLMClient):
     """Client for OpenAI-compatible APIs (OpenAI, DeepSeek, Qwen, etc.)."""
 
@@ -136,9 +155,10 @@ class OpenAICompatibleClient(LLMClient):
         """Build request payload."""
         mark_cache = self.supports_cache_control or (bool(tools) and self.openrouter_cache == "markers")
         messages_payload = self._messages_to_openai_payload(messages, mark_cache=mark_cache)
-        logger.debug(
-            f"[LLM-Debug] OpenAICompatibleClient payload messages for model {self.model}: {json.dumps(messages_payload, indent=2, ensure_ascii=False)}"
-        )
+        if get_logging_service().is_enabled_for(DEBUG):
+            logger.debug(
+                "[LLM] Request: model={} messages={} chars={}", self.model, len(messages), _request_chars(messages)
+            )
         payload: dict[str, object] = {
             "model": self.model,
             "messages": messages_payload,
