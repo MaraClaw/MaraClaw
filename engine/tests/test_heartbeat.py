@@ -22,6 +22,7 @@ from app.services.llm.tool_result import TOOL_RESULT_MAX_CHARS, clip_tool_result
 from app.services.llm.types import LLMResponse, LLMToolCall, ToolPayload
 from app.services.oneshot_contract import OneshotOutcome, OneshotStatus, OneshotTask, ToolGate, ToolVerdict
 from app.services.storage_runtime.text_head import TRUNCATED_MARKER, head_bytes_for_chars
+from im_token_cache_fakes import captured_app_log
 from test_finish_protocol import _finish_response, _model
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
@@ -38,15 +39,56 @@ class _Client:
         self.closed = True
 
 
-def test_tool_argument_preview_formats_mapping_arguments() -> None:
-    # Given: a tool call with already-parsed mapping arguments.
-    arguments: ToolPayload = {"recipient": "ops"}
+def _tool_response(name: str, arguments: str | ToolPayload) -> LLMResponse:
+    call: LLMToolCall = {"id": "call-1", "type": "function", "function": {"name": name, "arguments": arguments}}
+    return LLMResponse(content="", tool_calls=[call])
 
-    # When: heartbeat prepares the arguments for a bounded log preview.
-    preview = heartbeat._tool_argument_preview(arguments, 20)
 
-    # Then: the mapping is represented without slice-based failure.
-    assert preview == "{'recipient': 'ops'}"
+NAMED_ARGUMENTS: ToolPayload = {"recipient": "ops marker-42", "note": "text marker-42"}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "length"),
+    [(NAMED_ARGUMENTS, None), (json.dumps(NAMED_ARGUMENTS), len(json.dumps(NAMED_ARGUMENTS)))],
+    ids=["mapping", "string"],
+)
+async def test_a_tool_call_is_logged_by_argument_names_and_length_without_values(
+    monkeypatch: pytest.MonkeyPatch, arguments: str | ToolPayload, length: int | None
+) -> None:
+    # Given: a model that calls a tool with values nobody should find in the log.
+    pair = install_model_pair(monkeypatch, [_tool_response("list_files", arguments), _finish_response("done")])
+    _ = _wire(monkeypatch, pair)
+    execute = AsyncMock(return_value="listed")
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", execute)
+
+    # When: the heartbeat runs the call.
+    with captured_app_log() as log:
+        await heartbeat._run_heartbeat(pair.agent.id)
+
+    # Then: the log names the arguments and their length, and the tool still got the values.
+    assert "marker-42" not in "".join(log)
+    assert f"[Heartbeat] Calling tool: list_files args=['recipient', 'note'] length={length}\n" in "".join(log)
+    execute.assert_awaited_once_with("list_files", NAMED_ARGUMENTS, pair.agent.id, pair.agent.creator_id)
+
+
+async def test_unreadable_tool_arguments_are_logged_by_length_and_position_without_their_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: a model whose arguments break off inside a value.
+    arguments = '{"note": "text marker-42'
+    pair = install_model_pair(monkeypatch, [_tool_response("list_files", arguments), _finish_response("done")])
+    seams = _wire(monkeypatch, pair)
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", AsyncMock(return_value="listed"))
+
+    # When: the heartbeat runs the call.
+    with captured_app_log() as log:
+        await heartbeat._run_heartbeat(pair.agent.id)
+
+    # Then: the warning says where the JSON broke, and no line quotes it.
+    assert "marker-42" not in "".join([*log, *seams.warnings])
+    assert seams.warnings == [
+        "[Heartbeat] JSON parse failed for list_files: Unterminated string starting at (pos=9, length=24)"
+    ]
 
 
 def test_tool_call_parts_rejects_missing_function() -> None:

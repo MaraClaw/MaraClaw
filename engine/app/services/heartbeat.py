@@ -73,12 +73,6 @@ async def drain_heartbeat_tasks(grace_seconds: float = 20.0) -> None:
     await _admission.drain(grace_seconds)
 
 
-def _tool_argument_preview(arguments: str | ToolPayload, length: int) -> str:
-    if isinstance(arguments, str):
-        return arguments[:length]
-    return repr(arguments)[:length]
-
-
 def _tool_call_parts(tool_call: LLMToolCall) -> tuple[str, str, LLMToolFunction]:
     tool_call_id = tool_call.get("id")
     function = tool_call.get("function")
@@ -244,6 +238,7 @@ async def _run_heartbeat(agent_id: uuid.UUID) -> None:
         from app.dao.activity_log_dao import agent_activity_log_dao
         from app.dao.agent_dao import agent_dao
         from app.dao.notification_dao import notification_dao
+        from app.services.llm.caller import _argument_names
 
         # ── Phase 1: Read all context from DB (short transactions via DAOs) ──
         agent_name = ""
@@ -489,18 +484,18 @@ async def _run_heartbeat(agent_id: uuid.UUID) -> None:
 
                 for tool_call_id, tool_name, function in tool_call_parts:
                     raw_args = function.get("arguments", "{}")
-                    logger.info(
-                        f"[Heartbeat] Raw arguments for {tool_name} (len={len(raw_args) if raw_args else 0}): "
-                        f"{_tool_argument_preview(raw_args, 300) if raw_args else 'None'}"
-                    )
                     try:
                         args = parse_tool_arguments(raw_args)
                     except json.JSONDecodeError as je:
                         logger.warning(
-                            f"[Heartbeat] JSON parse failed for {tool_name}: {je}. "
-                            f"Raw: {_tool_argument_preview(raw_args, 200)!r}"
+                            f"[Heartbeat] JSON parse failed for {tool_name}: {je.msg} "
+                            f"(pos={je.pos}, length={len(raw_args)})"
                         )
                         args = {}
+                    logger.info(
+                        f"[Heartbeat] Calling tool: {tool_name} args={_argument_names(args)} "
+                        f"length={len(raw_args) if isinstance(raw_args, str) else None}"
+                    )
 
                     # Guard: if a tool that requires arguments received empty args,
                     # return an error to LLM instead of executing
