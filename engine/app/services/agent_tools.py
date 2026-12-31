@@ -325,9 +325,8 @@ def _agent_workspace_root(agent_id: uuid.UUID) -> Path:
     return workspace_paths._agent_workspace_root(agent_id, workspace_root=WORKSPACE_ROOT)
 
 
-def _non_empty_paths(*paths: str | None) -> list[str] | None:
-    selected = [path for path in paths if path not in (None, "")]
-    return selected or None
+def _non_empty_paths(*paths: str | None) -> list[str]:
+    return [path for path in paths if path not in (None, "")]
 
 
 async def _execute_tool_direct(

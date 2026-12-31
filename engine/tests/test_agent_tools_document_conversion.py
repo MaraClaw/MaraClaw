@@ -133,6 +133,47 @@ async def test_conversion_handler_when_called_then_uses_extracted_adapter(
     assert captured["adapter"] == (Path("/fake/workspace"), {"source_path": "input.md", "target_path": "output.pdf"})
 
 
+@pytest.mark.parametrize(
+    ("handler_name", "error"),
+    [
+        ("convert_csv_to_xlsx", "❌ Missing 'source_path' or 'target_path'."),
+        ("convert_html_to_pdf", "❌ Missing 'source_path' or 'target_path'."),
+        ("convert_html_to_pptx", "❌ Missing paths."),
+        ("convert_markdown_to_docx", "❌ Missing paths."),
+        ("convert_markdown_to_pdf", "❌ Missing paths."),
+    ],
+)
+async def test_conversion_handler_when_no_path_is_given_then_copies_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, handler_name: str, error: str
+) -> None:
+    copied: list[list[str] | None] = []
+
+    async def run_workspace(
+        _agent_id: uuid.UUID,
+        _tenant_id: str,
+        runner: Callable[[Path], Awaitable[str]],
+        *,
+        paths: list[str] | None,
+        sync_back: bool,
+    ) -> str:
+        assert sync_back
+        copied.append(paths)
+        return await runner(tmp_path)
+
+    async def get_tenant_id(_: uuid.UUID) -> str:
+        return "tenant-2"
+
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", get_tenant_id)
+    monkeypatch.setattr(workspace, "_run_with_temp_workspace", run_workspace)
+
+    result = await getattr(conversion, handler_name)(
+        arguments={}, agent_id=uuid.uuid4(), user_id=uuid.uuid4(), session_id="session", on_output=None
+    )
+
+    assert result == error
+    assert copied == [[]]
+
+
 def test_document_reader_when_text_exceeds_limit_then_clamps_and_truncates(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

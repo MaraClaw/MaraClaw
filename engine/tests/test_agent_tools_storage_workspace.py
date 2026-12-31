@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import override
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -1380,6 +1381,59 @@ async def _registered_tool(
 
 async def _registered_search(agent_id: uuid.UUID, arguments: ToolArguments, tenant: str | None = "tenant-a") -> str:
     return await _registered_tool("search_files", agent_id, arguments, tenant)
+
+
+class _CopyStorage(CountingStorageBackend):
+    """Also records the calls with which a temporary workspace copies files in and writes them back."""
+
+    @override
+    async def is_file(self, key: str) -> bool:
+        self.calls.append(("is_file", key))
+        return await super().is_file(key)
+
+    @override
+    async def read_snapshot_bounded(self, key: str, max_bytes: int) -> StorageSnapshot:
+        self.calls.append(("read_snapshot_bounded", key))
+        return await super().read_snapshot_bounded(key, max_bytes)
+
+    @override
+    async def write_bytes_if_match(
+        self,
+        key: str,
+        data: bytes,
+        *,
+        condition: WriteCondition | None = None,
+        content_type: str | None = None,
+    ) -> ConditionalWriteResult:
+        self.calls.append(("write_bytes_if_match", key))
+        return await super().write_bytes_if_match(key, data, condition=condition, content_type=content_type)
+
+
+@pytest.fixture
+def media_agent(monkeypatch: pytest.MonkeyPatch) -> tuple[uuid.UUID, _CopyStorage]:
+    """An agent with files in its default folders, a storage that records every call, and an image provider key."""
+    from app.services.agent_tool_exec import workspace_temp
+
+    agent_id = uuid.uuid4()
+    backend = _CopyStorage(
+        {f"{agent_id}/workspace/notes.md": b"notes", f"{agent_id}/workspace/images/old.png": b"old picture"}
+        | {f"{agent_id}/memory/memory.md": b"memory"}
+    )
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key", "model": "model"}))
+    return agent_id, backend
+
+
+async def test_an_image_upload_by_url_reads_no_storage(monkeypatch, media_agent):
+    agent_id, backend = media_agent
+    upload = AsyncMock(return_value="uploaded")
+    monkeypatch.setattr(agent_tools, "_upload_image", upload)
+
+    assert await _registered_tool("upload_image", agent_id, {"url": "https://images.example/x.png"}) == "uploaded"
+
+    upload.assert_awaited_once()
+    assert backend.calls == []
 
 
 class _SearchStorage(MemoryStorageBackend):
