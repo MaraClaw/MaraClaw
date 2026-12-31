@@ -44,7 +44,7 @@ class DingTalkTokenManager:
             token = json_as_str_or(data.get("accessToken"), "")
             expires_in = json_as_int(data.get("expireIn"), 7200)
             if not token:
-                logger.error(f"[DingTalk Token] Failed to get token: {data}")
+                logger.error(f"[DingTalk Token] Failed to get token: HTTP {resp.status_code} code={data.get('code')}")
                 return MintedToken("")
             self._cache[local_key] = (token, time.time() + expires_in)
             logger.debug(f"[DingTalk Token] Refreshed for {app_key[:8]}..., expires in {expires_in}s")

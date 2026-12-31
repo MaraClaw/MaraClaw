@@ -11,8 +11,8 @@ from tests.channel_wire_fixtures import dingtalk as dingtalk_wire, failing, repl
 from tests.test_dingtalk_acceptance_ack import acknowledge, bot_message
 
 from app.api import dingtalk
-from app.services import dingtalk_reaction, dingtalk_stream as stream_service
-from im_token_cache_fakes import captured_app_log
+from app.services import dingtalk_reaction, dingtalk_stream as stream_service, dingtalk_token
+from im_token_cache_fakes import captured_app_log, install_token_cache
 from stream_source_fixtures import connection_config
 
 CANARY = "canary-member-9f31"
@@ -137,3 +137,17 @@ async def test_a_media_send_is_logged_without_its_recipient_or_the_reply(monkeyp
     (line,) = log
     assert [fact for fact in ("robot-ke...", *facts) if fact not in line] == []
     assert sent is ("Sent file message" in facts)
+
+
+async def test_a_token_reply_without_a_token_is_logged_by_status_and_code(monkeypatch):
+    # Given an answer that holds a refusal where the token belongs
+    _ = install_token_cache(monkeypatch)
+    dingtalk_wire(monkeypatch, accessToken=reply(200, {"code": "invalidClient", "message": CANARY}))
+    # When
+    with captured_app_log() as log:
+        token = await dingtalk_token.DingTalkTokenManager().get_token("robot-key-1", "secret")
+    # Then
+    assert token is None
+    assert CANARY not in "".join(log)
+    (line,) = log
+    assert line.endswith("[DingTalk Token] Failed to get token: HTTP 200 code=invalidClient\n")
