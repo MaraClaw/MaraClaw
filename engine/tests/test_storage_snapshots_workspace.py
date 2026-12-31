@@ -22,6 +22,7 @@ from app.services.storage_runtime.base import StorageBackend, StorageReadLimitEx
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
+from im_token_cache_fakes import captured_app_log
 from storage_walk_fixtures import PagedS3Client, s3_backend
 from test_storage_s3 import CountedBody
 
@@ -235,6 +236,26 @@ async def test_snapshot_workspace_aggregate_skip_consumes_only_remaining_cap_plu
         assert [(body.consumed, body.close_count) for body in bodies.values()] == [(8, 1), (3, 1), (2, 1)]
         # Each file is asked for once, so no key is asked twice.
         assert sorted(headed) == sorted(bodies)
+    finally:
+        temp.cleanup()
+
+
+async def test_a_file_too_large_to_write_back_is_logged_by_agent_and_never_by_name(workspace_backend, monkeypatch):
+    agent = uuid.uuid4()
+    temp = await workspace_temp._prepare_temp_workspace(agent, paths=[])
+    try:
+        (temp.root / "workspace/marker-42.md").write_bytes(b"x" * 9)
+        temp.selected_paths.append("workspace")
+        monkeypatch.setattr(workspace_temp, "TOOL_MATERIALIZE_MAX_FILE_BYTES", 8)
+
+        with captured_app_log() as log:
+            result = await workspace_temp.flush_temp_workspace(temp)
+
+        assert result["conflicted"] == ["workspace/marker-42.md"]
+        [line] = log
+        assert f"agent {agent}" in line
+        assert "8 bytes" in line
+        assert "marker-42" not in line
     finally:
         temp.cleanup()
 

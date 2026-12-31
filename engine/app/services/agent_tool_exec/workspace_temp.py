@@ -112,6 +112,7 @@ async def _prepare_temp_workspace(
     paths: list[str] | None = None,
     company_files: bool = False,
 ) -> TempWorkspace:
+    """Copy what ``paths`` names, or the default set; ``company_files`` also copies named company files, to be read."""
     tmp = tempfile.TemporaryDirectory(prefix=f"maraclaw-agent-{str(agent_id)[:8]}-")
     temp_ws = Path(tmp.name)
     for folder in ("workspace", "memory", "skills"):
@@ -320,7 +321,10 @@ async def flush_temp_workspace(
                     continue
                 data = None if digest is None else await anyio.to_thread.run_sync(_read_local_file, local_path)
                 if data is None:
-                    logger.warning(f"[temp-workspace] {rel_path} exceeds {TOOL_MATERIALIZE_MAX_FILE_BYTES} bytes")
+                    logger.warning(
+                        f"[temp-workspace] A file of agent {temp_workspace.agent_id} exceeds "
+                        f"{TOOL_MATERIALIZE_MAX_FILE_BYTES} bytes"
+                    )
                     conflicted.append(rel_path)
                     if conflict_mode == "fail":
                         return {"updated": updated, "deleted": deleted, "conflicted": conflicted, "skipped": skipped}
