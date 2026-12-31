@@ -759,7 +759,6 @@ class _OneshotState:
     """One running one-shot: what was said, what it cost and how far it got."""
 
     agent_id: uuid.UUID
-    agent_name: str
     creator_id: uuid.UUID
     model: LLMModelRecord
     client: LLMClient
@@ -858,7 +857,7 @@ async def _call_tool(state: _OneshotState, name: str, arguments: ToolPayload) ->
                 actor_id = gate.actor_id or actor_id
             case _:
                 assert_never(gate.verdict)
-    logger.info(f"[Oneshot:{state.agent_name}] Tool call: {name}({list(arguments)})")
+    logger.info(f"[Oneshot:{state.agent_id}] Tool call: {name}({list(arguments)})")
     with delivery_target.set(target):
         result = str(await execute_tool(name, arguments, state.agent_id, actor_id))
     if observer is not None:
@@ -981,11 +980,10 @@ async def _run_oneshot(agent_id: uuid.UUID, task: OneshotTask) -> OneshotOutcome
     try:
         model, client = await create_fresh_llm_client_from_model(model, timeout=float(model.request_timeout or 120.0))
     except Exception as error:
-        logger.error(f"[Oneshot] Failed to create LLM client for {agent.name}: {error}")
+        logger.error(f"[Oneshot] Failed to create LLM client for agent {agent_id}: {error}")
         return _failed(f"Failed to initialise the LLM client: {error}")
     state = _OneshotState(
         agent_id=agent_id,
-        agent_name=agent.name,
         creator_id=agent.creator_id,
         model=model,
         client=client,
@@ -1000,7 +998,7 @@ async def _run_oneshot(agent_id: uuid.UUID, task: OneshotTask) -> OneshotOutcome
         outcome = await _play(state)
     finally:
         await _release(state)
-    logger.info(f"[Oneshot] {agent.name} completed ({state.rounds} rounds, {state.usage.total_tokens} tokens)")
+    logger.info(f"[Oneshot] Agent {agent_id} completed ({state.rounds} rounds, {state.usage.total_tokens} tokens)")
     if outcome.reply:
         await _log_oneshot_activity(agent_id, outcome.reply)
     return outcome

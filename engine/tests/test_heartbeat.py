@@ -175,6 +175,44 @@ async def test_run_agent_oneshot_logs_zero_completed_rounds(monkeypatch: pytest.
     assert any("completed (0 rounds" in message for message in info_messages)
 
 
+async def test_a_oneshot_is_logged_by_agent_id_and_argument_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given: an agent and a tool call that carry a marker.
+    pair = install_model_pair(
+        monkeypatch, [_tool_response("send_platform_message", NAMED_ARGUMENTS), _finish_response("done")]
+    )
+    pair.agent.name = "Worker marker-42"
+    _ = _wire(monkeypatch, pair)
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", AsyncMock(return_value="sent"))
+
+    # When: the one-shot runs.
+    with captured_app_log() as log:
+        outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task"))
+
+    # Then: its lines lead to the agent without naming it.
+    output = "".join(log)
+    assert "marker-42" not in output
+    assert f"[Oneshot:{pair.agent.id}] Tool call: send_platform_message(['recipient', 'note'])\n" in output
+    assert f"[Oneshot] Agent {pair.agent.id} completed (2 rounds, {outcome.tokens} tokens)\n" in output
+
+
+async def test_a_oneshot_without_a_client_is_logged_by_agent_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given: an agent whose model client cannot be built.
+    pair = install_model_pair(monkeypatch, [])
+    pair.agent.name = "Worker marker-42"
+    _ = _wire(monkeypatch, pair)
+    broken = AsyncMock(side_effect=ValueError("no key"))
+    monkeypatch.setattr("app.services.llm.create_fresh_llm_client_from_model", broken)
+
+    # When: the one-shot starts.
+    with captured_app_log() as log:
+        outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task"))
+
+    # Then
+    assert "marker-42" not in "".join(log)
+    assert f"[Oneshot] Failed to create LLM client for agent {pair.agent.id}: no key\n" in "".join(log)
+    assert outcome.error == "Failed to initialise the LLM client: no key"
+
+
 @pytest.mark.parametrize("path", ["heartbeat", "oneshot"])
 @pytest.mark.parametrize("budget", [0, 1, 2], ids=["already-capped", "midloop-cap", "finish"])
 async def test_daily_quota_charges_each_heartbeat_request_and_skips_when_capped(monkeypatch, path, budget):
