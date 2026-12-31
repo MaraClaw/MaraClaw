@@ -17,6 +17,7 @@ from app.db.session import connection_ctx
 from app.records.trigger import AgentTriggerRecord, TriggerExecutionRecord
 from app.services.okr_report_failure import ReportTooLongError
 from app.services.trigger_runtime import dispatch, executions, invoker, okr
+from im_token_cache_fakes import captured_app_log
 from test_crud_perf import _FakeCursor, _FakePool, _FakeRawConnection, _PoolConnectionCM
 
 
@@ -1448,3 +1449,26 @@ async def test_retry_write_is_fenced_to_the_lease_owner(table, monkeypatch):
     # Then only the owned execution is reported as queued again
     assert retried == [lease.execution_ids[0]]
     assert calls == [(lease.execution_ids[0], lease.token), (stolen, lease.token)]
+
+
+@pytest.mark.parametrize(
+    ("error", "words"),
+    [(ReportTooLongError(), "failed for good"), (RuntimeError("provider down"), "failed")],
+    ids=["for-good", "to-retry"],
+)
+async def test_a_failed_okr_firing_is_logged_by_trigger_and_agent(monkeypatch, error, words):
+    # Given an OKR firing whose trigger name carries a marker
+    firing = AgentTriggerRecord(uuid4(), uuid4(), name="marker-42", type="cron")
+
+    async def run(_firing, *, guard):
+        raise error
+
+    monkeypatch.setattr(invoker, "run_okr_firing", run)
+    # When it fails
+    with captured_app_log() as log:
+        async with executions.ExecutionLeaseHold(()) as hold:
+            await invoker._run_okr_firings([firing], hold)
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"OKR firing {firing.id} of agent {firing.agent_id} {words}: {error}\n")

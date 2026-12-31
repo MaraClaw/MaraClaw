@@ -177,10 +177,10 @@ async def _run_okr_firings(firings: list[AgentTriggerRecord], hold: ExecutionLea
         except ExecutionLeaseLostError:
             raise
         except (CollectionUnresolvedError, ReportTooLongError) as exc:
-            logger.error(f"OKR firing {firing.name} failed for good: {exc}")
+            logger.error(f"OKR firing {firing.id} of agent {firing.agent_id} failed for good: {exc}")
             outcomes.unresolved.append((firing, str(exc)[:2000]))
         except Exception as exc:
-            logger.error(f"OKR firing {firing.name} failed: {exc}")
+            logger.error(f"OKR firing {firing.id} of agent {firing.agent_id} failed: {exc}")
             outcomes.retry.append((firing, str(exc)[:2000]))
         else:
             outcomes.succeeded.append(firing)
