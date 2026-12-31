@@ -4,7 +4,7 @@ from typing import Literal
 import pytest
 
 from app.core.outbound_policy import OutboundPolicyError
-from app.services.agent_tool_exec import images_custom, images_providers
+from app.services.agent_tool_exec import image_downloads, images_custom, images_providers
 from provider_download_fixtures import dns_answers, download_wire, generation_api, response_bytes
 from test_outbound_transport import RecordingBackend
 
@@ -12,6 +12,8 @@ __all__ = ["download_wire"]
 
 Provider = Literal["siliconflow", "openai", "grok", "custom"]
 PROVIDERS: tuple[Provider, ...] = ("siliconflow", "openai", "grok", "custom")
+MIB = 1024 * 1024
+KIB = 1024
 
 
 async def generate(provider: Provider) -> bytes:
@@ -117,3 +119,34 @@ async def test_generation_rechecks_dns_for_redirect_and_failed_dial(
 
     assert download_wire.connections == ["8.8.8.8"]
     assert all(stream.closed for stream in download_wire.streams)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_an_image_over_the_limit_stops_the_download_at_the_first_chunk_past_it(
+    download_wire: RecordingBackend, monkeypatch: pytest.MonkeyPatch, provider: Provider
+) -> None:
+    # Given: a 2 MiB image whose size is declared nowhere
+    generation_api(monkeypatch, "https://images.example/result.png")
+    monkeypatch.setattr(image_downloads, "IMAGE_MAX_BYTES", MIB)
+    sent = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + b"x" * (2 * MIB)
+    download_wire.responses = [sent]
+
+    with pytest.raises(ValueError, match="Generated image is larger than 1 MiB"):
+        await generate(provider)
+
+    # Then: the rest of the image was never taken off the wire
+    stream = download_wire.streams[0]
+    assert MIB < len(sent) - len(stream.response) <= MIB + 128 * KIB
+    assert stream.closed
+
+
+@pytest.mark.parametrize("declared", [False, True])
+async def test_an_image_of_exactly_the_limit_is_returned_whole(
+    download_wire: RecordingBackend, monkeypatch: pytest.MonkeyPatch, declared: bool
+) -> None:
+    monkeypatch.setattr(image_downloads, "IMAGE_MAX_BYTES", MIB)
+    image = b"x" * MIB
+    undeclared = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + image
+    download_wire.responses = [response_bytes(image) if declared else undeclared]
+
+    assert await image_downloads.download_image("https://images.example/result.png") == image

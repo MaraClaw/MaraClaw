@@ -1,18 +1,23 @@
 import base64
+import json
 import re
 import sys
 import types
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app.services import agent_tools
-from app.services.agent_tool_exec import images
+
+# ``image_downloads`` is loaded here so that it binds the real httpx before a test swaps the module.
+from app.services.agent_tool_exec import image_downloads, images
 from provider_download_fixtures import download_wire, response_bytes
 
-__all__ = ["download_wire"]
+__all__ = ["download_wire", "image_downloads"]
 
 
 class FakeResponse:
@@ -31,6 +36,10 @@ class FakeResponse:
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
 
+    def as_httpx(self, method, url):
+        content = self.content or (json.dumps(self._payload) if self._payload else self.text)
+        return httpx.Response(self.status_code, content=content, request=httpx.Request(method, url))
+
 
 class FakeAsyncClient:
     def __init__(self, transport, client_kwargs):
@@ -48,6 +57,10 @@ class FakeAsyncClient:
 
     async def get(self, url, **kwargs):
         return self._transport.request("GET", url, self._client_kwargs, kwargs)
+
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
+        yield self._transport.request(method, url, self._client_kwargs, kwargs).as_httpx(method, url)
 
 
 class FakeTimeoutError(Exception):
