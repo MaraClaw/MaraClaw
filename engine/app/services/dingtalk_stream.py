@@ -341,7 +341,7 @@ class DingTalkStreamManager:
                 conversation_id = incoming.conversation_id or ""
                 conversation_type = incoming.conversation_type or "1"
 
-                logger.info(f"[DingTalk Stream] Received {msgtype} message from {sender_staff_id}")
+                logger.info(f"[DingTalk Stream] Received {msgtype} message for agent {agent_id}")
 
                 if not message_id:
                     # The ID is the receipt key's only per-message part, so messages without one would share a key.
@@ -359,7 +359,7 @@ class DingTalkStreamManager:
                     if not user_text:
                         return dingtalk_stream.AckMessage.STATUS_OK, "empty message"
 
-                    logger.info(f"[DingTalk Stream] Text from {sender_staff_id}: {user_text[:80]}")
+                    logger.info(f"[DingTalk Stream] Text for agent {agent_id}: {len(user_text)} characters")
 
                     from app.api.dingtalk import process_dingtalk_message
 

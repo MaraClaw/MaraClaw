@@ -1,6 +1,7 @@
-"""A failed SDK callback answers DingTalk with one fixed message and logs the error type alone: nothing raised leaves."""
+"""What a DingTalk stream logs and answers: ids, lengths, codes and error types, never a sender, a text or a file name."""
 
 import json
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import dingtalk_stream
@@ -37,3 +38,19 @@ async def test_failed_acceptance_answers_with_one_fixed_message_and_logs_only_th
     assert CANARY not in output
     assert "Traceback" not in output
     assert all(name in output for name in ("RuntimeError", "KeyError"))
+
+
+async def test_a_received_text_is_logged_by_agent_and_length_without_sender_or_text(monkeypatch):
+    # Given: a text message whose sender and content carry an identifier
+    agent_id = uuid4()
+    connection_config(monkeypatch, agent_id, "dingtalk")
+    monkeypatch.setattr(dingtalk, "process_dingtalk_message", AsyncMock())
+    message = bot_message("text", CANARY, msgId="native-1", senderStaffId=CANARY)
+    # When
+    with captured_app_log() as log:
+        _ = await acknowledge(monkeypatch, agent_id, [message])
+    # Then: both lines lead to the agent, and the text is only measured
+    output = "".join(log)
+    assert CANARY not in output
+    assert f"Received text message for agent {agent_id}" in output
+    assert f"Text for agent {agent_id}: {len(CANARY)} characters" in output
