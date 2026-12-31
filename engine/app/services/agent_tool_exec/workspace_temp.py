@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import os
 import tempfile
@@ -25,6 +27,8 @@ from app.services.workspace_locking import workspace_locks
 _FLUSH_CHUNK_BYTES: Final = 1024 * 1024
 TOOL_MATERIALIZE_MAX_FILE_BYTES: Final = 10 * 1024 * 1024
 TOOL_MATERIALIZE_MAX_TOTAL_BYTES: Final = 100 * 1024 * 1024
+# A choice, not a measurement: a quarter of the threads the S3 backend has by default, and the most files a copy holds.
+_DOWNLOADS_AT_ONCE: Final = 8
 TEMP_WORKSPACE_DEFAULT_PATHS: Final = ["workspace", "memory", "skills", "focus.md", "soul.md", "HEARTBEAT.md"]
 
 type FlushTempWorkspaceResult = dict[str, list[str]]
@@ -53,12 +57,13 @@ class TempWorkspace:
 
 
 @dataclass(frozen=True)
-class _StoredFile:
-    """One file to copy: where it is stored and where it goes."""
+class _ListedFile:
+    """One file to copy: where it is stored, where it goes, and the size its listing gave."""
 
     key: str
     rel_path: str
     target: Path
+    size: int
 
 
 def _safe_local_target(local_root: Path, rel_path: str) -> Path | None:
@@ -144,27 +149,98 @@ async def _materialize_storage_path_with_budget(
     budget: dict[str, int],
     manifest: dict[str, TempWorkspaceManifestEntry],
 ) -> None:
-    """Copy one selected path and add its files to ``manifest``; a file that no longer fits into the total is left out."""
+    """Copy one selected path and add its files to ``manifest``; a file that no longer fits into the total is left out.
+
+    Only the selected path is probed. Below a folder the listings say what each entry is and how large, and listing
+    order decides which files fit, whichever download ends first.
+    """
     if await storage.is_file(storage_key):
         target = _safe_local_target(local_root, rel_path)
         if target is None:
             return
-        selected = await _copy_within_budget(storage, _StoredFile(storage_key, rel_path, target), budget)
+        # Nothing listed this file, so its size is not known; the copy goes by the bytes it reads.
+        selected = await _copy_within_budget(storage, _ListedFile(storage_key, rel_path, target, size=0), budget)
         if selected is not None:
             manifest[selected.rel_path] = selected
         return
-    if await storage.is_dir(storage_key):
-        target = _safe_local_target(local_root, rel_path)
-        if target is None:
-            return
-        target.mkdir(parents=True, exist_ok=True)
-        for entry in await storage.list_dir(storage_key):
-            child_rel = f"{rel_path.rstrip('/')}/{entry.name}" if rel_path else entry.name
-            await _materialize_storage_path_with_budget(storage, entry.key, child_rel, local_root, budget, manifest)
+    if not await storage.is_dir(storage_key):
+        return
+
+    files: list[_ListedFile] = []
+    await _list_folder(storage, storage_key, rel_path, local_root, files)
+
+    remaining = TOOL_MATERIALIZE_MAX_TOTAL_BYTES - budget["total"]
+    admitted: list[_ListedFile] = []
+    for file in files:
+        if file.size > TOOL_MATERIALIZE_MAX_FILE_BYTES:
+            raise StorageReadLimitExceededError(TOOL_MATERIALIZE_MAX_FILE_BYTES, file.size)
+        if file.size <= remaining:
+            admitted.append(file)
+            remaining -= file.size
+
+    copied: list[TempWorkspaceManifestEntry | None] = [None] * len(admitted)
+    grown: list[int] = []
+    pending = iter(enumerate(admitted))
+
+    async def download() -> None:
+        for index, file in pending:
+            try:
+                copied[index] = await _copy_file(storage, file, file.size)
+            except StorageReadLimitExceededError:
+                grown.append(index)
+            except OSError as error:
+                if not _not_a_file(error):
+                    raise
+
+    caller = asyncio.current_task()
+    cancels = caller.cancelling() if caller is not None else 0
+    try:
+        async with anyio.create_task_group() as group:
+            for _ in range(min(_DOWNLOADS_AT_ONCE, len(admitted))):
+                group.start_soon(download)
+    except ExceptionGroup as failed:
+        if caller is not None and caller.cancelling() > cancels:
+            # A task group that collected an error reports it even when its caller was cancelled meanwhile.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            raise asyncio.CancelledError from None
+        raise failed.exceptions[0] from None
+
+    budget["total"] += sum(entry.size for entry in copied if entry is not None)
+    for index in sorted(grown):
+        try:
+            copied[index] = await _copy_within_budget(storage, admitted[index], budget)
+        except OSError as error:
+            if not _not_a_file(error):
+                raise
+    for entry in copied:
+        if entry is not None:
+            manifest[entry.rel_path] = entry
+
+
+async def _list_folder(
+    storage: StorageBackend, key: str, rel_path: str, local_root: Path, files: list[_ListedFile]
+) -> None:
+    """Create the local folder and append every file below it to ``files``, in listing order, one listing per folder."""
+    folder = _safe_local_target(local_root, rel_path)
+    if folder is None:
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    entries = await storage.list_dir(key)
+    file_keys = {entry.key for entry in entries if not entry.is_dir}
+    for entry in entries:
+        child_rel = f"{rel_path.rstrip('/')}/{entry.name}" if rel_path else entry.name
+        if entry.is_dir:
+            # S3 can hold a file and a folder under one key; on disk only the file can have the name.
+            if entry.key not in file_keys:
+                await _list_folder(storage, entry.key, child_rel, local_root, files)
+            continue
+        target = _safe_local_target(local_root, child_rel)
+        if target is not None:
+            files.append(_ListedFile(entry.key, child_rel, target, entry.size))
 
 
 async def _copy_within_budget(
-    storage: StorageBackend, file: _StoredFile, budget: dict[str, int]
+    storage: StorageBackend, file: _ListedFile, budget: dict[str, int]
 ) -> TempWorkspaceManifestEntry | None:
     """Copy one file and count it, or return None when it does not fit into the remaining total.
 
@@ -181,7 +257,7 @@ async def _copy_within_budget(
     return entry
 
 
-async def _copy_file(storage: StorageBackend, file: _StoredFile, max_bytes: int) -> TempWorkspaceManifestEntry:
+async def _copy_file(storage: StorageBackend, file: _ListedFile, max_bytes: int) -> TempWorkspaceManifestEntry:
     """Copy one file of at most ``max_bytes``; its version and hash are those of the snapshot that held the bytes."""
     snapshot = await storage.read_snapshot_bounded(file.key, max_bytes)
     # A cancelled task leaves its thread writing, which could create the removed temporary directory again.
@@ -195,6 +271,14 @@ async def _copy_file(storage: StorageBackend, file: _StoredFile, max_bytes: int)
         base_hash=snapshot.sha256,
         size=len(snapshot.data),
     )
+
+
+def _not_a_file(error: OSError) -> bool:
+    """Whether a listed entry turned out to be gone, or to be something else than a file.
+
+    ENXIO (Linux) and EOPNOTSUPP (macOS) are what opening a Unix socket reports.
+    """
+    return isinstance(error, FileNotFoundError) or error.errno in (errno.ENXIO, errno.EOPNOTSUPP)
 
 
 async def flush_temp_workspace(
