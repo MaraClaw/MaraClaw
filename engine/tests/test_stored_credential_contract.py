@@ -1,5 +1,5 @@
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -198,3 +198,24 @@ def test_a_tool_key_pasted_with_spaces_around_it_is_read_without_them(secret_set
     schema = {"fields": [{"key": "custom_key", "type": "password"}]}
     stored = tool_config.encrypt_sensitive_fields({"api_key": "key \n", "custom_key": " custom"}, schema)
     assert runtime_config.decrypt_sensitive_fields(stored, schema) == {"api_key": "key", "custom_key": "custom"}
+
+
+async def test_a_company_key_pasted_with_spaces_around_it_reaches_the_tool_without_them(secret_settings, monkeypatch):
+    schema = {"fields": [{"key": "custom_key", "type": "password"}]}
+    pasted = {"api_key": "key \n", "custom_key": " custom", "ordinary": " kept "}
+    connection = AsyncMock()
+    connection.fetchone.return_value = {"value": {"config": tool_config.encrypt_sensitive_fields(pasted, schema)}}
+    monkeypatch.setattr(tool_config, "connection_ctx", lambda: nullcontext(connection))
+    tool = SimpleNamespace(name="configured", source="builtin", config={}, config_schema=schema)
+    agent = SimpleNamespace(tenant_id=uuid.uuid4())
+    monkeypatch.setattr(runtime_config.agent_dao, "get", AsyncMock(return_value=agent))
+    unassigned = AsyncMock(return_value=None)
+    monkeypatch.setattr(runtime_config.agent_tool_dao, "get_assignment_with_tool_by_name", unassigned)
+    monkeypatch.setattr(runtime_config.tool_dao, "get_by_name", AsyncMock(return_value=tool))
+    dependencies = runtime_config.ToolConfigDependencies(
+        decrypt_sensitive_fields=runtime_config.decrypt_sensitive_fields,
+        get_cached_tool_config=lambda _agent_id, _name: None,
+        set_cached_tool_config=lambda _agent_id, _name, _config: None,
+    )
+    config = await runtime_config.get_tool_config(uuid.uuid4(), "configured", dependencies=dependencies)
+    assert config == {"api_key": "key", "custom_key": "custom", "ordinary": " kept "}

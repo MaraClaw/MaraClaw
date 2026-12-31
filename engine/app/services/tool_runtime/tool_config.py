@@ -15,7 +15,7 @@ from app.core.security import decrypt_data
 from app.core.tool_types import ToolConfigField, ToolConfigSchema
 from app.dao.agent_dao import agent_dao
 from app.dao.tool_dao import agent_tool_dao, tool_dao
-from app.services.tool_config import SENSITIVE_FIELD_KEYS, get_tenant_tool_config
+from app.services.tool_config import SENSITIVE_FIELD_KEYS, get_sensitive_keys, get_tenant_tool_config
 from app.services.tool_runtime.provenance import ConfigLayer, merge_layers
 
 _tool_config_cache: OrderedDict[tuple[str | None, str], tuple[JsonObject, datetime]] = OrderedDict()
@@ -149,9 +149,13 @@ def _decrypt_layer(
 
 async def _tenant_layer(tenant_id: uuid.UUID | None, tool_name: str, schema: ToolConfigSchema | None) -> JsonObject:
     try:
-        return await get_tenant_tool_config(tenant_id, tool_name, schema)
+        config = await get_tenant_tool_config(tenant_id, tool_name, schema)
     except ValueError:
         raise ToolConfigDecryptionError from None
+    # Read as ``decrypt_sensitive_fields`` reads the other layers: without spaces pasted around a key.
+    return config | {
+        key: key_text.strip() for key in get_sensitive_keys(schema) if isinstance(key_text := config.get(key), str)
+    }
 
 
 def _global_layer(source: object) -> ConfigLayer:
