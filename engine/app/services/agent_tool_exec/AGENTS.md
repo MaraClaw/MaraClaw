@@ -43,6 +43,7 @@ Tool execution dispatch helpers live here. This package is the split-out registr
 - Explicit escaping paths return the existing access-denied string.
 - The normalized-filename fallback in `_resolve_tool_source_path` returns `sibling.resolve()` only when inside the root; a match that escapes raises access denied.
 - `_send_channel_file` checks once with no fallback path. Inside-root symlinks keep working. It gets the private copy `_run_with_temp_workspace` made, which no guest mounts, so nothing can swap a link in after the check. A handler that gets the live folder (`vercel_deploy`, `install_skill`) opens files with the contained helpers instead (`services/AGENTS.md`).
+- `_run_with_temp_workspace(..., paths=)` says what the private copy holds: `None` copies the default set (`workspace_temp.TEMP_WORKSPACE_DEFAULT_PATHS`), `[]` copies nothing, and a list copies only the files and folders it names. With `sync_back=True` only files under these paths are written back; a file a tool saves anywhere else is lost with the temporary directory. Name a target also when it exists already: the copy records its storage version, which is how the write-back notices that someone else changed it.
 - Regression tests build real dirs/symlinks under `tmp_path`: `test_agent_tools_storage_workspace.py`, `test_channel_file_send_containment.py`.
 
 ## Protected Workspace Files
