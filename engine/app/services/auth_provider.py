@@ -519,7 +519,9 @@ class WeComAuthProvider(BaseAuthProvider):
             token_data = _payload_from_response(token_resp)
             access_token = token_data.get("access_token")
             if not isinstance(access_token, str) or not access_token:
-                logger.error(f"[WeCom SSO] gettoken failed: {token_data}")
+                logger.error(
+                    f"[WeCom SSO] gettoken failed: HTTP {token_resp.status_code} errcode={token_data.get('errcode')}"
+                )
                 return {}
 
             # Step 2: Exchange OAuth code for userid + user_ticket

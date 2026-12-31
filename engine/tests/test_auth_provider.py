@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from app.records.identity import AuthProviderType
-from app.services.auth_provider import DingTalkAuthProvider, FeishuAuthProvider
+from app.services.auth_provider import DingTalkAuthProvider, FeishuAuthProvider, WeComAuthProvider
 from app.services.auth_registry import AuthProviderRegistry
 from app.services.google_workspace_oauth import (
     GOOGLE_SSO_STATE_KIND,
@@ -176,3 +176,16 @@ async def test_a_dingtalk_login_logs_nothing_about_the_person():
 
     assert (info.name, info.email, info.mobile) == ("marker-42", "marker-42@example.com", "marker-42")
     assert "marker-42" not in "".join(log)
+
+
+async def test_a_refused_wecom_login_token_is_logged_by_status_and_code():
+    client = _DummyAsyncClient([httpx.Response(200, json={"errcode": 40013, "errmsg": "marker-42 is blocked"})])
+    provider = WeComAuthProvider(config={"corp_id": "corp", "secret": "secret"})
+
+    with patch("app.services.auth_provider.httpx.AsyncClient", return_value=client), captured_app_log() as log:
+        token = await provider.exchange_code_for_token("code")
+
+    assert token == {}
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith("[WeCom SSO] gettoken failed: HTTP 200 errcode=40013\n")
