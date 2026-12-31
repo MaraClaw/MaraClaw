@@ -12,6 +12,7 @@ from app.records.trigger import AgentTriggerRecord, DueTrigger
 from app.runtime.tasks import OwnedTasks
 from app.services import trigger_daemon
 from app.services.trigger_runtime.scan import Cursor, TriggerScanner
+from im_token_cache_fakes import captured_app_log
 
 DUE_AT = datetime(2026, 1, 1, tzinfo=UTC)
 ZONE = "Asia/Ho_Chi_Minh"
@@ -491,3 +492,22 @@ async def test_the_scan_journal_is_pruned_every_fourth_tick(monkeypatch: pytest.
     _ = await asyncio.gather(loop, return_exceptions=True)
     # Then the journal was pruned after the fourth tick
     assert ticks_before_prune == [4]
+
+
+async def test_a_failed_evaluation_is_logged_by_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a trigger whose name carries a marker and whose evaluation fails
+    trigger = make_trigger("marker-42")
+    _ = use_table(monkeypatch, [trigger])
+
+    async def evaluate(_trigger: AgentTriggerRecord) -> bool:
+        raise RuntimeError("pool closed")
+
+    patch_evaluate(monkeypatch, evaluate)
+    # When a tick evaluates it
+    with captured_app_log() as log:
+        await trigger_daemon._tick()
+        await settle_tasks()
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"Error evaluating trigger {trigger.id} of agent {trigger.agent_id}: pool closed\n")
