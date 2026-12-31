@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol, TypeIs, cast
 from urllib.parse import urljoin, urlparse
 
@@ -75,9 +76,7 @@ def _fallback_extract_visible_text(html: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def _extract_page_links(html: str, base_url: str, limit: int = 30) -> list[str]:
-    beautiful_soup = _beautiful_soup()
-    soup = beautiful_soup(html, "html.parser")
+def _links_from_soup(soup: BeautifulSoup, base_url: str, limit: int = 30) -> list[str]:
     links: list[str] = []
     seen: set[str] = set()
     for anchor in soup.find_all("a", href=True):
@@ -96,6 +95,49 @@ def _extract_page_links(html: str, base_url: str, limit: int = 30) -> list[str]:
     return links
 
 
+def _extract_page_links(html: str, base_url: str, limit: int = 30) -> list[str]:
+    return _links_from_soup(_beautiful_soup()(html, "html.parser"), base_url, limit)
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedPage:
+    """Plain strings only: a BeautifulSoup node would keep its whole document in memory."""
+
+    title: str
+    description: str
+    text: str
+    links: list[str]
+
+
+def _parse_page(html: str, url: str, *, include_links: bool) -> _ParsedPage:
+    """Everything a reply takes from one HTML page."""
+    extract_readable = _trafilatura_extract()
+    soup = _beautiful_soup()(html, "html.parser")
+    title = ""
+    description = ""
+    if soup.title is not None and soup.title.string not in (None, ""):
+        title = str(soup.title.string).strip()
+    meta_description = soup.find("meta", attrs={"name": "description"})
+    meta_content = meta_description.get("content") if meta_description is not None else None
+    if isinstance(meta_content, str) and meta_content:
+        description = meta_content.strip()
+
+    extracted = extract_readable(
+        html,
+        url=url,
+        output_format="markdown",
+        include_links=include_links,
+        include_comments=False,
+        include_tables=True,
+    )
+    return _ParsedPage(
+        title=title,
+        description=description,
+        text=extracted if isinstance(extracted, str) and extracted else _fallback_extract_visible_text(html),
+        links=_links_from_soup(soup, url) if include_links else [],
+    )
+
+
 def _string_argument(arguments: ToolArguments, name: str, default: str = "") -> str:
     value = arguments.get(name)
     return value if isinstance(value, str) else default
@@ -107,8 +149,6 @@ def _integer_argument(arguments: ToolArguments, name: str, default: int) -> int:
 
 
 async def _read_webpage(arguments: ToolArguments) -> str:
-    extract_readable = _trafilatura_extract()
-    beautiful_soup = _beautiful_soup()
     url, validation_error = await _validate_public_http_url(_string_argument(arguments, "url"))
     if validation_error not in (None, "") or url is None:
         return validation_error or "❌ Please provide a URL"
@@ -180,29 +220,8 @@ async def _read_webpage(arguments: ToolArguments) -> str:
         links: list[str] = []
 
         if content_type in {"", "text/html", "application/xhtml+xml"} or "<html" in text[:500].lower():
-            soup = beautiful_soup(text, "html.parser")
-            if soup.title is not None and soup.title.string not in (None, ""):
-                title = str(soup.title.string).strip()
-            meta_description = soup.find("meta", attrs={"name": "description"})
-            meta_content = meta_description.get("content") if meta_description is not None else None
-            if isinstance(meta_content, str) and meta_content:
-                description = meta_content.strip()
-
-            extracted_raw = extract_readable(
-                text,
-                url=final_url,
-                output_format="markdown",
-                include_links=include_links,
-                include_comments=False,
-                include_tables=True,
-            )
-            extracted = (
-                extracted_raw
-                if isinstance(extracted_raw, str) and extracted_raw
-                else _fallback_extract_visible_text(text)
-            )
-            if include_links:
-                links = _extract_page_links(text, final_url)
+            page = _parse_page(text, final_url, include_links=include_links)
+            title, description, extracted, links = page.title, page.description, page.text, page.links
         elif content_type.startswith("text/") or content_type in {"application/json", "application/xml", "text/xml"}:
             title = final_url
         else:
