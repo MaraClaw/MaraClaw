@@ -197,13 +197,13 @@ async def _run_trigger_invocation(
         agent = await load_agent_for_new_work(agent_id)
 
         if not agent.primary_model_id:
-            logger.warning(f"Agent {agent.name} has no LLM model, skipping trigger invocation")
+            logger.warning(f"Agent {agent_id} has no LLM model, skipping trigger invocation")
             return "Agent has no LLM model configured"
         model = await llm_model_dao.get(agent.primary_model_id)
         from app.services.enterprise_llm import model_usable_in_tenant
 
         if not model or not model_usable_in_tenant(model, getattr(agent, "tenant_id", None)):
-            logger.warning(f"Agent {agent.name}'s model is unavailable, skipping trigger invocation")
+            logger.warning(f"Agent {agent_id}'s model is unavailable, skipping trigger invocation")
             return "Agent primary model is unavailable or disabled"
 
         context_parts: list[str] = []

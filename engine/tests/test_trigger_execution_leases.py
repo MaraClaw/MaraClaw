@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal, assert_never, override
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -1472,3 +1473,25 @@ async def test_a_failed_okr_firing_is_logged_by_trigger_and_agent(monkeypatch, e
     assert "marker-42" not in "".join(log)
     (line,) = log
     assert line.endswith(f"OKR firing {firing.id} of agent {firing.agent_id} {words}: {error}\n")
+
+
+@pytest.mark.parametrize(
+    ("model_id", "fact"),
+    [(None, "has no LLM model"), (uuid4(), "model is unavailable")],
+    ids=["no-model", "unavailable"],
+)
+async def test_an_invocation_without_a_model_is_logged_by_agent_id(monkeypatch, model_id, fact):
+    # Given an agent whose name carries a marker and who has no model to run on
+    trigger = AgentTriggerRecord(uuid4(), uuid4(), name="research", type="once")
+    agent = SimpleNamespace(name="marker-42", primary_model_id=model_id)
+    monkeypatch.setattr(invoker, "load_agent_for_new_work", AsyncMock(return_value=agent))
+    monkeypatch.setattr(invoker.llm_model_dao, "get", AsyncMock(return_value=None))
+    # When its trigger is invoked
+    with captured_app_log() as log:
+        async with executions.ExecutionLeaseHold(()) as hold:
+            error = await invoker._run_trigger_invocation(trigger.agent_id, [trigger], hold)
+    # Then
+    assert error is not None
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert [known for known in (f"Agent {trigger.agent_id}", fact) if known not in line] == []
