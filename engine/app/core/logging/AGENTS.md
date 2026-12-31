@@ -8,6 +8,7 @@ Process-wide logging service. Application modules import `logger` from here, nev
 - `get_logger(__name__)` when the module name should be bound without a stack walk for the name.
 - `configure_logging()` runs on package import and again in `app.runtime.lifecycle.Runtime.start()` (passes `Settings.LOG_*`). It also installs the stdlib intercept. Records queued before the call are written first, to the sink and in the format they were logged under.
 - `get_trace_id` / `set_trace_id` / `new_trace_id` for request and background-task correlation.
+- Log ids, counts, codes and error types, not message texts, names, addresses, tool values or provider replies. Two exceptions tell operators why a provider refused: the text of an LLM provider's error (`app/services/llm/AGENTS.md`) and a single sign-on provider's refusal in `auth_provider.py`. An HTTP client that refuses a header quotes its value, so both formatters cut a quoted header value from messages and tracebacks (`_without_header_values`); any other secret in an error's text is the caller's to leave out.
 - Background jobs that are not inside an HTTP request should call `new_trace_id()` before emitting related logs.
 
 ## Performance
