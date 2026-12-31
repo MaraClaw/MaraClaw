@@ -98,7 +98,8 @@ async def _send_channel_message(agent_id: uuid.UUID, args: ToolArguments) -> str
             if len(rows) > 1:
                 available = [channel for _, _, channel in rows if channel not in (None, "")]
                 logger.warning(
-                    f"[ChannelMessage] Ambiguous member '{member_name}' found in multiple channels: {available}"
+                    f"[ChannelMessage] Agent {agent_id} named a member found in multiple channels: {available}; "
+                    f"using member {rows[0][1].id}"
                 )
             _relationship, target_member, provider_type = rows[0]
 
@@ -113,8 +114,8 @@ async def _send_channel_message(agent_id: uuid.UUID, args: ToolArguments) -> str
                 if platform_user:
                     platform_identifier = platform_user.email or platform_user.display_name or member_name
                     logger.info(
-                        "[ChannelMessage] %s is a platform user; rerouting send_channel_message -> send_platform_message",
-                        member_name,
+                        f"[ChannelMessage] Member {target_member.id} is a platform user; "
+                        f"rerouting send_channel_message -> send_platform_message for agent {agent_id}"
                     )
                     return await agent_tools._send_platform_message(
                         agent_id,
@@ -129,7 +130,7 @@ async def _send_channel_message(agent_id: uuid.UUID, args: ToolArguments) -> str
                     "If they are a platform user, use send_platform_message instead."
                 )
 
-        logger.info(f"[ChannelMessage] Sending to {member_name} via {provider_type}")
+        logger.info(f"[ChannelMessage] Agent {agent_id} is sending to member {target_member.id} via {provider_type}")
         sender = _outbound_senders().get(provider_type)
         if not sender:
             return f"❌ Unsupported channel type: {provider_type}"
