@@ -1123,6 +1123,81 @@ async def test_list_dir_checks_the_directory_once_and_lists_each_child_once(monk
     assert backend.listed() == [f"{agent_id}/workspace", f"{agent_id}/workspace/a", f"{agent_id}/workspace/b"]
 
 
+async def _registered_list(agent_id: uuid.UUID, **arguments: ToolArgumentValue) -> str:
+    return await _registered_tool("list_files", agent_id, arguments)
+
+
+class _HeldListings(CountingStorageBackend):
+    """Holds each listing of a subfolder of ``folder`` until ``together`` of them are open."""
+
+    def __init__(self, files: dict[str, bytes], folder: str, *, together: int):
+        super().__init__(files)
+        self.folder: str = folder
+        self.held: asyncio.Barrier = asyncio.Barrier(together)
+        self.four_open: asyncio.Event = asyncio.Event()
+        self.open: int = 0
+        self.peak: int = 0
+        self.closed: list[str] = []
+
+    @override
+    async def list_dir(self, key: str) -> list[StorageEntry]:
+        entries = await super().list_dir(key)
+        if key == self.folder:
+            return entries
+        self.open += 1
+        self.peak = max(self.peak, self.open)
+        if self.open == 4:
+            self.four_open.set()
+        try:
+            _ = await self.held.wait()
+        finally:
+            self.open -= 1
+            self.closed.append(key)
+        return entries
+
+
+async def test_list_files_shows_zero_for_a_folder_it_cannot_count(monkeypatch):
+    # Given
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+
+    class DeniedFolder(MemoryStorageBackend):
+        @override
+        async def list_dir(self, key: str) -> list[StorageEntry]:
+            if key == f"{root}/b":
+                raise PermissionError(key)
+            return await super().list_dir(key)
+
+    names = ("a/1.md", "a/2.md", "a/.hidden", "b/1.md", "c/1.md")
+    backend = DeniedFolder({f"{root}/{name}": b"x" for name in names})
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    # When
+    listing = await _registered_list(agent_id, path="workspace")
+    # Then
+    assert listing == "📂 workspace: 3 folder(s), 0 file(s)\n  📁 a/ (2 items)\n  📁 b/ (0 items)\n  📁 c/ (1 items)"
+
+
+async def test_list_files_cancelled_while_counting_stops_the_open_listings(monkeypatch):
+    import anyio
+
+    # Given: seven listings never come together, so every one of the six stays open
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    backend = _HeldListings({f"{root}/d{index}/x.md": b"x" for index in range(6)}, root, together=7)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    task = asyncio.create_task(_registered_list(agent_id, path="workspace"))
+    # When
+    with anyio.fail_after(5):
+        await backend.four_open.wait()
+        task.cancel()
+        _ = await asyncio.wait({task})
+    # Then
+    assert task.cancelled()
+    started = [f"{root}/d{index}" for index in range(4)]
+    assert backend.listed() == [root, *started]
+    assert sorted(backend.closed) == started
+
+
 async def test_search_files_cancelled_while_listing_requests_no_further_directories(monkeypatch):
     # Given
     agent_id = uuid.uuid4()
