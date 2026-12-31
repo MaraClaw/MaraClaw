@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.services.agent_tool_exec import x_search
+from im_token_cache_fakes import captured_app_log
 
 
 def clear_xai_env(monkeypatch):
@@ -186,6 +187,24 @@ async def test_search_x_reports_timeout(monkeypatch):
     result = await x_search._search_x(uuid.uuid4(), {"query": "xAI"})
 
     assert result.startswith("❌ X search timed out after 120 seconds")
+
+
+async def test_search_x_logs_the_type_of_an_error_and_not_its_text(monkeypatch):
+    from app.services import agent_tools
+
+    clear_xai_env(monkeypatch)
+    install_fake_httpx(monkeypatch, [ValueError("marker-42 is not a header")])
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key"}))
+    agent_id = uuid.uuid4()
+
+    with captured_app_log() as log:
+        result = await x_search._search_x(agent_id, {"query": "marker-42"})
+
+    (line,) = log
+    assert "marker-42" not in line
+    assert str(agent_id) in line
+    assert "ValueError" in line
+    assert result == "❌ X search failed: marker-42 is not a header"
 
 
 @pytest.mark.asyncio
