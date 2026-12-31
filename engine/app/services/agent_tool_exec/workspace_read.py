@@ -66,7 +66,7 @@ async def _storage_list_dir(
     if not dir_count and not file_count:
         return f"📂 {rel_path or 'root'}: Empty directory (0 files, 0 folders)"
 
-    start = bisect_right(visible, (not after.endswith("/"), after.removesuffix("/")), key=_row_order) if after else 0
+    start = bisect_right(visible, _last_shown(visible, after), key=_row_order) if after else 0
     page = _fitting(visible[start : start + LIST_ROWS], display_size)
     child_counts = await _child_counts(storage, [entry for entry in page if entry.is_dir])
 
@@ -88,6 +88,12 @@ async def _storage_list_dir(
 
 def _row_order(entry: StorageEntry) -> tuple[bool, str]:
     return (not entry.is_dir, entry.name)
+
+
+def _last_shown(visible: list[StorageEntry], after: str) -> tuple[bool, str]:
+    """The place of ``after`` in the row order; a name without a slash is a folder only when no file has it."""
+    is_folder = after.endswith("/") or {entry.is_dir for entry in visible if entry.name == after} == {True}
+    return (not is_folder, after.removesuffix("/"))
 
 
 def _list_row(entry: StorageEntry, item_count: int, display_size: DisplaySizeFn) -> str:

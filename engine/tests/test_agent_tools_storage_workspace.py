@@ -55,6 +55,7 @@ from app.services.workspace_locking import (
     check_workspace_lock,
     workspace_locks as real_workspace_locks,
 )
+from storage_walk_fixtures import PagedS3Client, s3_backend
 
 
 @pytest.mark.parametrize("source", ["local", "storage", "enterprise"])
@@ -1351,6 +1352,29 @@ async def test_list_files_continues_after_a_folder(monkeypatch):
     changed = await _registered_list(agent_id, path="workspace", after="báo cáo/")
     # Then: no other entry is repeated or lost
     assert changed == "📂 workspace: 4 folder(s), 1 file(s)\n  📁 c/ (1 items)\n  📄 a.md (1B)"
+
+
+@pytest.mark.parametrize(
+    ("after", "shown"),
+    [
+        pytest.param("a", "b/ c/ a.md b z.md", id="a folder without its slash"),
+        pytest.param("a/", "b/ c/ a.md b z.md", id="a folder"),
+        pytest.param("b", "z.md", id="a file that shares its name with a folder"),
+        pytest.param("b/", "c/ a.md b z.md", id="a folder that shares its name with a file"),
+        pytest.param("ab", "b z.md", id="nothing"),
+        pytest.param(".a", "a.md b z.md", id="a hidden folder"),
+    ],
+)
+async def test_list_files_takes_a_bare_name_for_a_folder_when_no_file_has_it(monkeypatch, after, shown):
+    # Given: S3 can hold a file b beside the folder b/
+    agent_id = uuid.uuid4()
+    names = (".a/x.md", "a/x.md", "a.md", "b", "b/x.md", "c/x.md", "z.md")
+    backend = s3_backend(PagedS3Client({f"{agent_id}/workspace/{name}": 1 for name in names}), monkeypatch)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    # When
+    page = await _registered_list(agent_id, path="workspace", after=after)
+    # Then
+    assert " ".join(row.split()[1] for row in _shown_rows(page)) == shown
 
 
 class _HeldListings(CountingStorageBackend):
