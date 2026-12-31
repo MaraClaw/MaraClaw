@@ -558,6 +558,8 @@ async def test_generate_image_rejects_sibling_prefix_output_path(monkeypatch, tm
         ("drafts/../ x.png", "x.png"),
         ("images/x.png /.", "images/x.png"),
         (unicodedata.normalize("NFD", "ảnh/Bức tranh.png"), unicodedata.normalize("NFC", "ảnh/Bức tranh.png")),
+        # 255 bytes in 130 characters, the longest name a disk takes.
+        (f"images/{'é' * 125}a.png", f"images/{'é' * 125}a.png"),
     ],
 )
 def test_image_save_path_gives_a_path_its_one_spelling(given, settled):
@@ -569,6 +571,9 @@ OUTSIDE = "❌ Access denied: save path is outside the workspace"
 NO_FILE = "❌ 'save_path' must name a file with an extension, such as images/x.png"
 TASKS = "❌ tasks.json is a legacy read-only snapshot. Use the task APIs/UI to manage tasks."
 ENTERPRISE = "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
+UNSTORABLE = (
+    "❌ 'save_path' cannot be stored: a folder or file name can have at most 255 bytes of UTF-8 and no NUL character"
+)
 
 
 @pytest.mark.parametrize(
@@ -593,6 +598,12 @@ ENTERPRISE = "❌ enterprise_info is shared company context and is read-only for
         ("enterprise_info/x.png", ENTERPRISE),
         ("./enterprise_info/x.png", ENTERPRISE),
         ("images/../enterprise_info/x.png", ENTERPRISE),
+        ("enterprise_info/a\0.png", ENTERPRISE),
+        ("images/a\0.png", UNSTORABLE),
+        ("a\0/x.png", UNSTORABLE),
+        (f"images/{'é' * 126}.png", UNSTORABLE),
+        (f"{'x' * 256}/x.png", UNSTORABLE),
+        ("images/\ud800.png", UNSTORABLE),
     ],
 )
 async def test_generate_image_refuses_a_path_it_may_not_write_before_the_provider(

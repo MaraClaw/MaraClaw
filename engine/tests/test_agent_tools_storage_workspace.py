@@ -1665,6 +1665,8 @@ async def test_an_image_replaces_a_picture_nobody_else_changed(monkeypatch, medi
         ("workspace/images/", "must name a file with an extension"),
         ("tasks.json", "legacy read-only snapshot"),
         ("enterprise_info/x.png", "enterprise_info is shared company context and is read-only"),
+        ("workspace/a\0.png", "'save_path' cannot be stored"),
+        (f"workspace/{'x' * 256}/a.png", "'save_path' cannot be stored"),
     ],
 )
 async def test_an_image_path_that_is_not_allowed_is_refused_before_any_copy_or_payment(
