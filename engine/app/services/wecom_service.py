@@ -5,6 +5,7 @@ import httpx
 from app.core.json_types import JsonObject, json_as_int, json_as_str_or, json_object_from_response
 from app.core.logging import logger
 from app.services.agent_tool_exec.delivery_target import ensure_lease_held
+from app.services.channels.outbound_errors import raise_for_status_without_url
 from app.services.im_token_cache import (
     ImTokenKey,
     ImTokenRefusedError,
@@ -36,7 +37,7 @@ async def get_wecom_access_token(corp_id: str, secret: str, *, strict: bool = Fa
         token = await get_or_mint_im_token(ImTokenKey("wecom", corp_id, secret), mint)
     except ImTokenRefusedError as refused:
         if strict:
-            _ = refused.response.raise_for_status()
+            raise_for_status_without_url(refused.response, "WeCom")
         data = json_object_from_response(refused.response)
         logger.error(f"[WeCom] Failed to get access_token: {data}")
         return {"errcode": data.get("errcode"), "errmsg": data.get("errmsg")}
@@ -95,7 +96,7 @@ async def send_wecom_message(
         await ensure_lease_held()
         resp = await client.post(url, params=params, json=payload)
         if strict:
-            _ = resp.raise_for_status()
+            raise_for_status_without_url(resp, "WeCom")
         data = json_object_from_response(resp)
 
         if strict and data.get("errcode") is None:

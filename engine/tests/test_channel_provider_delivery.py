@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -18,9 +22,13 @@ from tests.channel_wire_fixtures import (
 )
 
 from app.core.domain.okr import CollectionDeliveryStatus as Status
+from app.core.json_types import JsonObject
+from app.core.logging import logger
 from app.records.org import OrgMemberRecord
-from app.services import okr_collection_run
+from app.services import okr_collection_run, wecom_service
 from app.services.agent_tool_exec import channel_provider_chat, channel_provider_im
+from app.services.channels.outbound_errors import retry_at
+from im_token_cache_fakes import captured_app_log
 
 MEMBER = OrgMemberRecord(id=uuid4(), name="Eve", external_id="UEVE")
 
@@ -129,6 +137,75 @@ async def test_an_interactive_dingtalk_send_has_no_lease_to_check(monkeypatch: p
 
     assert result.startswith("✅")
     assert wire.events == ["gettoken", "batchSend"]
+
+
+# A name, because a logged traceback quotes the source lines of its frames.
+CREDENTIAL = "credential-42"
+SECRET_TOKEN = reply(200, {"errcode": 0, "access_token": CREDENTIAL, "expires_in": 7200})
+
+
+async def _wecom_token() -> JsonObject:
+    return await wecom_service.get_wecom_access_token("corp", CREDENTIAL, strict=True)
+
+
+async def _strict_wecom_message() -> JsonObject:
+    return await wecom_service.send_wecom_message("corp", "secret", "UEVE", "report", "1000002", strict=True)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+@pytest.mark.parametrize(
+    ("call", "endpoint", "provider"),
+    [
+        (_wecom_token, "gettoken", "WeCom"),
+        (_strict_wecom_message, "send", "WeCom"),
+    ],
+    ids=["wecom-token", "wecom-send"],
+)
+async def test_a_failed_strict_call_keeps_its_answer_and_never_names_the_credential_in_its_url(
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[], Awaitable[JsonObject]],
+    endpoint: str,
+    provider: str,
+    status: int,
+) -> None:
+    # Given a provider that takes the app secret or the access token in the URL and refuses the call.
+    requests: list[httpx.Request] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, headers={"Retry-After": "900"}, json={})
+
+    _ = dingtalk(monkeypatch, **{"gettoken": SECRET_TOKEN, endpoint: refuse})
+
+    # When the call fails and its error is logged with a traceback.
+    with captured_app_log() as log:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            _ = await call()
+        logger.opt(exception=failure.value).error("Provider call failed")
+
+    # Then the text names the provider and the status only, and the answer is still there to judge.
+    assert [CREDENTIAL in str(request.url) for request in requests] == [True]
+    assert CREDENTIAL not in "".join(log)
+    assert str(failure.value) == f"{provider} answered HTTP {status}"
+    assert failure.value.response.status_code == status
+    now = datetime.now(UTC)
+    assert retry_at(failure.value, now) == now + timedelta(seconds=900)
+
+
+async def test_a_failed_wecom_send_answers_the_model_without_the_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a send under a lease, which WeCom answers with a server error.
+    config = SimpleNamespace(app_id="corp", app_secret="secret", extra_config={"wecom_agent_id": "7"})
+    lookup = AsyncMock(return_value=config)
+    monkeypatch.setattr(channel_provider_im.channel_config_dao, "get_configured_for_agent", lookup)
+    wire = dingtalk(monkeypatch, gettoken=SECRET_TOKEN, send=reply(500, {}))
+
+    # When the tool reports it.
+    with captured_app_log() as log, wire.fenced(MEMBER.id):
+        result = await channel_provider_im._send_wecom_message(uuid4(), "Eve", "report", MEMBER)
+
+    # Then neither the answer nor the log holds the token.
+    assert CREDENTIAL not in result + "".join(log)
+    assert result == "❌ WeCom message error: WeCom answered HTTP 500"
 
 
 async def send_slack(text: str = "report your OKR") -> str:
