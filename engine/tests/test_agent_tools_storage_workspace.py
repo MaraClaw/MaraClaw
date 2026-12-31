@@ -1794,6 +1794,35 @@ async def test_registered_search_still_accepts_a_long_inline_cursor(search_backe
     assert len(following) <= 4096
 
 
+@pytest.mark.parametrize("first_line", ["short", "two_windows"])
+async def test_registered_search_cursor_holds_only_the_unread_text(search_backend, first_line):
+    from app.services.agent_tool_exec.workspace_search_cursor import FILE_BYTES, SearchPosition, _cipher
+
+    data, limit, text, line = {
+        "short": (b"needle a\r\nneedle b\nneedle c", 2, "needle c", 3),
+        "two_windows": (b"x" * FILE_BYTES + b"needle\nneedle b", 1, "needle b", 2),
+    }[first_line]
+    agent_id = await _stored_notes(search_backend, data)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace", "limit": limit}
+    cursor = _search_metadata(await _registered_search(agent_id, arguments)).next_cursor
+    assert cursor is not None
+    pending = SearchPosition.model_validate_json(_cipher().decrypt(cursor.encode())).pending
+    last = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+
+    assert pending is not None
+    assert pending.model_dump() == {
+        "key": f"{agent_id}/{NOTES}",
+        "text": text,
+        "line": line,
+        "offset": len(data),
+        "utf8": "",
+        "eof": True,
+        "fragments": "",
+    }
+    assert [row for row in last.splitlines() if row.startswith("workspace/")] == [f"{NOTES}:{line}: {text}"]
+    assert _search_metadata(last).complete
+
+
 @pytest.mark.parametrize("boundary", ["utf8", "crlf", "unicode", "invalid_utf8", "eof"])
 async def test_registered_search_window_boundaries_keep_decode_and_line_semantics(search_backend, boundary):
     from app.services.agent_tool_exec.workspace_search_cursor import FILE_BYTES
