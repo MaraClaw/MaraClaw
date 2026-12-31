@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -27,6 +27,7 @@ from app.core.logging import logger
 from app.records.org import OrgMemberRecord
 from app.services import dingtalk_service, okr_collection_run, wecom_service
 from app.services.agent_tool_exec import channel_provider_chat, channel_provider_im
+from app.services.agent_tool_exec.channel_messaging import ChannelSender
 from app.services.channels.outbound_errors import retry_at
 from im_token_cache_fakes import captured_app_log
 
@@ -137,6 +138,33 @@ async def test_an_interactive_dingtalk_send_has_no_lease_to_check(monkeypatch: p
 
     assert result.startswith("✅")
     assert wire.events == ["gettoken", "batchSend"]
+
+
+@pytest.mark.parametrize(
+    ("owner", "function", "send", "provider"),
+    [
+        (dingtalk_service, "send_dingtalk_message", channel_provider_im._send_dingtalk_message, "DingTalk"),
+        (wecom_service, "send_wecom_message", channel_provider_im._send_wecom_message, "WeCom"),
+    ],
+    ids=["dingtalk", "wecom"],
+)
+async def test_a_refused_send_logs_the_member_and_the_code_and_no_recipient_or_reply(
+    monkeypatch: pytest.MonkeyPatch, owner: ModuleType, function: str, send: ChannelSender, provider: str
+) -> None:
+    # Given a provider whose reply names the recipient.
+    agent_id, member = uuid4(), OrgMemberRecord(id=uuid4(), name="Eve marker-42", external_id="marker-42")
+    reply_body = {"errcode": 40078, "errmsg": "marker-42 is blocked", "invaliduser": "marker-42"}
+    monkeypatch.setattr(owner, function, AsyncMock(return_value=reply_body))
+
+    # When the send is refused.
+    with captured_app_log() as log:
+        result = await send(agent_id, member.name, "text marker-42", member)
+
+    # Then the one line leads to the member and holds the provider's code, and the answer keeps the reason.
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert all(str(fact) in line for fact in (agent_id, member.id, "errcode=40078"))
+    assert result == f"❌ {provider} send failed: marker-42 is blocked"
 
 
 # A name, because a logged traceback quotes the source lines of its frames.
