@@ -45,11 +45,11 @@ async def _execute_schedule(schedule_id: uuid.UUID, agent_id: uuid.UUID, instruc
             return
 
         if agent.status != "running":
-            logger.info(f"Schedule {schedule_id}: agent {agent.name} not running, skipping")
+            logger.info(f"Schedule {schedule_id}: agent {agent_id} not running, skipping")
             return
 
         if is_agent_expired(agent):
-            logger.info(f"Schedule {schedule_id}: agent {agent.name} has expired, skipping")
+            logger.info(f"Schedule {schedule_id}: agent {agent_id} has expired, skipping")
             return
 
         from app.dao.schedule_dao import agent_schedule_dao
@@ -87,7 +87,7 @@ async def _execute_schedule(schedule_id: uuid.UUID, agent_id: uuid.UUID, instruc
         finally:
             await log_activity(agent_id, ActivityAction.SCHEDULE_RUN, summary, detail=detail)
 
-        logger.info(f"Schedule {schedule_id} executed for agent {agent.name}: {reply[:80]}")
+        logger.info(f"Schedule {schedule_id} executed for agent {agent_id}: reply of {len(reply)} characters")
 
     except Exception as e:
         logger.exception(f"Schedule {schedule_id} execution error: {e}")

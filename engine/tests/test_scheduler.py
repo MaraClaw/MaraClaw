@@ -162,6 +162,37 @@ async def test_execution_skips_without_counting_when_agent_ineligible(
     assert get_trace_id() not in {None, "request"}
 
 
+@pytest.mark.parametrize(
+    ("status", "is_expired", "fact"),
+    [
+        (AgentStatus.STOPPED, False, "not running, skipping"),
+        (AgentStatus.RUNNING, True, "has expired, skipping"),
+        (AgentStatus.RUNNING, False, "reply of 15 characters"),
+    ],
+    ids=["stopped", "expired", "executed"],
+)
+async def test_an_execution_is_logged_by_ids_and_the_length_of_its_reply(
+    pool: _Pool, monkeypatch: pytest.MonkeyPatch, status: AgentStatus, is_expired: bool, fact: str
+) -> None:
+    # Given an agent whose name and reply carry a marker.
+    row = _schedule()
+    pool.rows[row.id] = row
+    agent = AgentRecord(
+        id=row.agent_id, name="marker-42", creator_id=row.created_by, status=status, is_expired=is_expired
+    )
+    monkeypatch.setattr(agent_dao, "get", AsyncMock(return_value=agent))
+    monkeypatch.setattr("app.services.agent_context.build_agent_context", AsyncMock(return_value=("static", "dynamic")))
+    monkeypatch.setattr("app.services.llm.call_agent_llm_with_tools", AsyncMock(return_value="marker-42 reply"))
+    monkeypatch.setattr("app.services.activity_logger.log_activity", AsyncMock())
+    # When the schedule runs.
+    with captured_app_log() as log:
+        await scheduler._execute_schedule(row.id, row.agent_id, row.instruction)
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert [known for known in (f"Schedule {row.id}", f"agent {row.agent_id}", fact) if known not in line] == []
+
+
 @pytest.mark.parametrize("failure", [None, "provider", "context"])
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_execution_counts_started_attempt_before_detached_llm_and_retains_history(
