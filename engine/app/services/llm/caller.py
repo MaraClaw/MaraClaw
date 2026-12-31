@@ -824,7 +824,9 @@ async def call_llm_with_failover(
 
     # Check if we need to failover
     if not is_retryable_error(primary_result):
-        logger.warning(f"[Failover] Canceled: Primary model returned a non-retryable error: {primary_result[:150]}")
+        logger.warning(
+            f"[Failover] Canceled: the primary model's answer is no retryable error ({len(primary_result)} characters)"
+        )
         return primary_result
 
     # Check guard conditions

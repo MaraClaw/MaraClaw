@@ -10,6 +10,7 @@ from app.records.agent import AgentRecord
 from app.services.llm import caller
 from app.services.llm.retry_policy import LLMHTTPError
 from app.services.llm.types import LLMResponse
+from im_token_cache_fakes import captured_app_log
 from test_finish_protocol import FakeStreamClient, _finish_response, _model
 
 
@@ -170,3 +171,14 @@ async def test_failover_uses_the_fallback_when_the_primary_is_refused(stream_cas
     assert charge.await_count == 1
     assert client.messages_seen == []
     assert len(fallback.messages_seen) == 1
+
+
+async def test_an_answer_that_ends_the_failover_is_logged_by_its_length(monkeypatch):
+    monkeypatch.setattr(caller, "call_llm", AsyncMock(return_value="marker-42"))
+
+    with captured_app_log() as log:
+        reply = await caller.call_llm_with_failover(_model(), replace(_model(), id=uuid4()), [], "Agent", "", uuid4())
+
+    assert reply == "marker-42"
+    assert "marker-42" not in "".join(log)
+    assert "9 characters" in "".join(log)
