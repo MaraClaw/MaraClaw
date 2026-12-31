@@ -252,7 +252,7 @@ async def probe_llm_model(
                 existing = await ensure_chatgpt_token(existing, actor=current_user)
             else:
                 existing = await ensure_fresh_access_token(existing, actor=current_user)
-    api_key = data.api_key if data.api_key not in (None, "") and not data.api_key.startswith("****") else None
+    api_key = data.api_key.strip() if data.api_key not in (None, "") and not data.api_key.startswith("****") else None
     if api_key in (None, "") and existing is not None:
         api_key = get_model_api_key(existing)
     if api_key in (None, ""):
