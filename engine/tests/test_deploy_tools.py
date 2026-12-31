@@ -11,6 +11,7 @@ import pytest
 from app.services import agent_tools
 from app.services.agent_tool_exec import (
     _agent_tool_exec_deploy as deploy_mod,
+    _agent_tool_exec_deploy_ops as deploy_ops_mod,
 )
 from app.services.agent_tools import (
     _check_neon_quota_limit,
@@ -514,6 +515,62 @@ async def test_get_vercel_quota_summary_returns_fallback_when_httpx_raises(mock_
     result = await _get_vercel_quota_summary("fake-token")
 
     assert result == "📊 **Vercel Account status**: Active (Quota details unavailable)"
+
+
+DEPLOY_AGENT = uuid.uuid4()
+
+
+@pytest.mark.parametrize(
+    ("call", "facts", "answer"),
+    [
+        (
+            lambda: _vercel_manage_domain(DEPLOY_AGENT, {"action": "check", "domain": "marker-42.example"}),
+            [[DEPLOY_AGENT, "HTTP 404"], [DEPLOY_AGENT, "HTTP 502"]],
+            "🌐 **Domain Check: marker-42.example**\n- Available for purchase: No\n- Price: $0",
+        ),
+        (
+            lambda: _get_vercel_quota_summary("fake-token"),
+            [["ConnectError"]],
+            "📊 **Vercel Account status**: Active (Quota details unavailable)",
+        ),
+        (
+            lambda: _check_neon_quota_limit("fake-key"),
+            [["ConnectError"]],
+            (False, "📊 **Neon Account Quota**: Normal (unable to retrieve detailed quota)"),
+        ),
+        (
+            lambda: _neon_create_database(DEPLOY_AGENT, {"project_name": "marker-42"}),
+            [["ConnectError"], [DEPLOY_AGENT, "ConnectError"]],
+            "❌ Failed to create Neon project: marker-42 exists",
+        ),
+    ],
+    ids=["domain-check", "vercel-quota", "neon-quota", "neon-organization"],
+)
+async def test_deploy_helpers_log_ids_and_statuses_and_no_provider_text(monkeypatch, call, facts, answer):
+    # Given providers whose replies and errors carry the marker.
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/availability"):
+            return httpx.Response(404, text="marker-42 unknown")
+        if request.url.path.endswith("/price"):
+            return httpx.Response(502, text="marker-42 unavailable")
+        if request.method == "POST":
+            return httpx.Response(409, text="marker-42 exists")
+        raise httpx.ConnectError("marker-42 is unreachable", request=request)
+
+    monkeypatch.setattr(agent_tools, "_get_vercel_token", AsyncMock(return_value="fake-token"))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"neon_api_key": "fake-key"}))
+    monkeypatch.setattr(
+        deploy_ops_mod, "_httpx_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(provider))
+    )
+
+    # When the helper runs.
+    with captured_app_log() as log:
+        result = await call()
+
+    # Then the log holds the status or the error's type, and the answer is unchanged.
+    assert "marker-42" not in "".join(log)
+    assert [fact for line, expected in zip(log, facts, strict=True) for fact in expected if str(fact) not in line] == []
+    assert result == answer
 
 
 @pytest.mark.asyncio

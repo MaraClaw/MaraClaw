@@ -56,7 +56,7 @@ async def _get_vercel_quota_summary(vercel_token: str) -> str:
                     plan = json_as_str(_nested_mapping(user_data.get("billing")).get("plan")) or plan
                 return f"📊 **Vercel Account status ({username} - {plan} Plan)**:\n- Active Projects: {project_count}"
         except Exception as e:
-            logger.warning(f"Error fetching Vercel quota info: {e}")
+            logger.warning(f"[Vercel] Error fetching quota info: {type(e).__name__}")
     return "📊 **Vercel Account status**: Active (Quota details unavailable)"
 
 
@@ -75,7 +75,7 @@ async def _check_neon_quota_limit(api_key: str) -> tuple[bool, str]:
                     )
                 return False, f"📊 **Neon Account Quota**: {project_count}/1 projects used."
         except Exception as e:
-            logger.warning(f"Error checking Neon quota: {e}")
+            logger.warning(f"[Neon] Error checking quota: {type(e).__name__}")
     return False, "📊 **Neon Account Quota**: Normal (unable to retrieve detailed quota)"
 
 
@@ -168,7 +168,9 @@ async def _vercel_manage_domain(agent_id: uuid.UUID, arguments: ToolArguments) -
                 if avail_res.status_code == 200:
                     available = bool(_response_mapping(avail_res).get("available", False))
                 else:
-                    logger.warning(f"Failed to check domain availability: {avail_res.text}")
+                    logger.warning(
+                        f"[Vercel] Failed to check domain availability for agent {agent_id}: HTTP {avail_res.status_code}"
+                    )
                 price: int | float = 0
                 price_res = await client.get(
                     f"https://api.vercel.com/v1/registrar/domains/{domain}/price", headers=headers
@@ -179,7 +181,9 @@ async def _vercel_manage_domain(agent_id: uuid.UUID, arguments: ToolArguments) -
                         price_value if isinstance(price_value, int | float) and not isinstance(price_value, bool) else 0
                     )
                 else:
-                    logger.warning(f"Failed to check domain price: {price_res.text}")
+                    logger.warning(
+                        f"[Vercel] Failed to check domain price for agent {agent_id}: HTTP {price_res.status_code}"
+                    )
                 avail_str = "Yes" if available else "No"
                 return f"🌐 **Domain Check: {domain}**\n- Available for purchase: {avail_str}\n- Price: ${price}"
 
@@ -232,7 +236,7 @@ async def _neon_create_database(agent_id: uuid.UUID, arguments: ToolArguments) -
                             f"{org_list_str}"
                         )
             except Exception as e:
-                logger.warning(f"Failed to auto-resolve Neon org_id: {e}")
+                logger.warning(f"[Neon] Failed to auto-resolve org_id for agent {agent_id}: {type(e).__name__}")
 
         project_body: JsonObject = {"name": project_name, "region_id": region, "pg_version": 15}
         if org_id:
