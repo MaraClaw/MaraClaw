@@ -126,4 +126,4 @@ async def run_okr_firing(trigger: AgentTriggerRecord, *, guard: Callable[[], Non
         _ = await generate_company_weekly_report(tenant_id, period)
     else:
         _ = await generate_company_monthly_report(tenant_id, period)
-    logger.info(f"[Trigger] OKR firing {trigger.name} done for {period}")
+    logger.info(f"[Trigger] OKR firing {trigger.id} of agent {trigger.agent_id} done for {period}")
