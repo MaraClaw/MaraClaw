@@ -33,6 +33,7 @@ from channel_source_fixtures import (
     slices,
     x_fingerprint,
 )
+from im_token_cache_fakes import captured_app_log
 from test_channel_shared_processors import context, deliver_dingtalk_file, pipeline
 from test_feishu_inbound import feishu_acceptance, feishu_event, serve_resource
 from test_slack_webhook import slack_acceptance, slack_body
@@ -196,6 +197,31 @@ async def test_dingtalk_downloads_attach_saved_paths_and_replay(pipeline, monkey
 
 def store_named(agent_id, filename, data, content_type=None):
     return ("key", f"workspace/uploads/{filename}", None)
+
+
+async def test_a_stored_dingtalk_file_is_logged_by_agent_and_size_without_its_name_or_path(pipeline, monkeypatch):
+    # Given: a file message whose file name carries a marker
+    agent, config = pipeline[0], pipeline[4]
+    config.channel_type = "dingtalk"
+    config.app_id, config.app_secret = "app-key", "app-secret"
+    monkeypatch.setattr(dingtalk_media, "store_agent_upload", AsyncMock(side_effect=store_named))
+    monkeypatch.setattr(dingtalk_media.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
+
+    def resource(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"downloadUrl": "https://files.invalid/resource"})
+        return httpx.Response(200, content=b"downloaded-bytes")
+
+    serve(monkeypatch, resource)
+    # When
+    with captured_app_log() as log:
+        await deliver_dingtalk_file(
+            agent.id, {"msgtype": "file", "content": {"downloadCode": "code", "fileName": "marker-42.pdf"}}
+        )
+    # Then
+    output = "".join(log)
+    assert "marker-42" not in output
+    assert f"Saved a file for agent {agent.id} (16 bytes)" in output
 
 
 def record_events(monkeypatch, module):

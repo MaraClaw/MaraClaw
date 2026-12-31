@@ -106,7 +106,7 @@ async def fetch_slot(
     _, path, _ = await store_agent_upload(
         source.agent_id, slot.filename, data, content_type=_IMAGE_TYPE if slot.image else None
     )
-    logger.info("[DingTalk] Saved {} to {} ({} bytes)", slot.filename, path, len(data))
+    logger.info("[DingTalk] Saved a file for agent {} ({} bytes)", source.agent_id, len(data))
     stored = StoredMedia(ordinal=slot.ordinal, read=before - budget.remaining, path=path, name=PurePosixPath(path).name)
     return stored, data_uri(data) if slot.image else None
 
