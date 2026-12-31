@@ -219,3 +219,35 @@ async def test_a_company_key_pasted_with_spaces_around_it_reaches_the_tool_witho
     )
     config = await runtime_config.get_tool_config(uuid.uuid4(), "configured", dependencies=dependencies)
     assert config == {"api_key": "key", "custom_key": "custom", "ordinary": " kept "}
+
+
+@pytest.mark.parametrize(
+    ("field", "saved_for"),
+    [
+        ("smithery_api_key", "agent"),
+        ("smithery_api_key", "company"),
+        ("smithery_api_key", "platform"),
+        ("modelscope_api_token", "company"),
+        ("modelscope_api_token", "platform"),
+    ],
+)
+async def test_a_registry_key_pasted_with_spaces_around_it_is_read_without_them(
+    secret_settings, monkeypatch, field, saved_for
+):
+    stored = {field: encrypt_data(" key \n", secret_settings.SECRET_KEY)}
+    tenant_id = None if saved_for == "platform" else uuid.uuid4()
+    own = [SimpleNamespace(config=stored)] if saved_for == "agent" else []
+    tool = SimpleNamespace(
+        name="discover_resources", config=stored if saved_for == "platform" else {}, config_schema={}
+    )
+    company = {field: " key \n"} if saved_for == "company" else {}
+    agent = SimpleNamespace(tenant_id=tenant_id)
+    monkeypatch.setattr(resource_discovery.agent_dao, "get", AsyncMock(return_value=agent))
+    monkeypatch.setattr(resource_discovery.agent_tool_dao, "list_for_agent", AsyncMock(return_value=own))
+    monkeypatch.setattr(resource_discovery.tool_dao, "get_by_name", AsyncMock(return_value=tool))
+    monkeypatch.setattr(resource_discovery, "get_tenant_tool_config", AsyncMock(return_value=company))
+    read = {
+        "smithery_api_key": resource_discovery._get_smithery_api_key,
+        "modelscope_api_token": resource_discovery._get_modelscope_api_token,
+    }[field]
+    assert await read(uuid.uuid4()) == "key"
