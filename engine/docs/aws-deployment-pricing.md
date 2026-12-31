@@ -16,7 +16,7 @@ The engine drives every agent's OpenClaw guest through the Docker CLI on the hos
 | Pro 1.5 vCPU and Ultra 3 vCPU | Not valid task sizes. Valid sizes include 1 vCPU (2 to 8 GB), 2 vCPU (4 to 16 GB) and 4 vCPU (8 to 30 GB). |
 | Changing a stopped guest's limits in place (`docker update`) | Not possible. A new size needs a new task definition and a new task. |
 
-**Recommended layout:** run the engine API, `web-e` and `web-a` on Fargate, and run the guests on Graviton EC2 Docker hosts (the `r8g` family; guest images are published for `linux/arm64`). The engine reads agent workspaces from `DATA_DIR` and bind-mounts the same path into each guest, so the engine roles that touch workspaces must share a filesystem with the guest host: either run on that host, or mount the same EFS path on both. More than one guest host also needs placement logic; aggregate admission today coordinates only cooperating starts on one host.
+**Recommended layout:** run the engine API, `web-e` and `web-a` on Fargate, and run the guests on Graviton EC2 Docker hosts (the `r8g` family; guest images are published for `linux/arm64`). The engine reads agent workspaces from `DATA_DIR` and bind-mounts the same path into each guest, so the engine roles that touch workspaces must share a filesystem with the guest host: either run on that host, or mount the same EFS path on both. The engine tasks share that path as well: long `search_files` positions are stored in it. More than one guest host also needs placement logic; aggregate admission today coordinates only cooperating starts on one host.
 
 ## Cost of one always-on agent
 
