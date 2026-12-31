@@ -62,6 +62,7 @@ class Judge0Backend(BaseSandboxBackend):
             max_memory_mb=256,
             network_available=False,
             filesystem_available=False,
+            uses_work_dir=False,
         )
 
     @override

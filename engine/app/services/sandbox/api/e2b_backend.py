@@ -104,6 +104,7 @@ class E2bBackend(BaseSandboxBackend):
             max_memory_mb=512,
             network_available=True,
             filesystem_available=True,
+            uses_work_dir=False,
         )
 
     @override

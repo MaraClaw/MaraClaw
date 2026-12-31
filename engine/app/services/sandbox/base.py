@@ -107,6 +107,9 @@ class SandboxCapabilities:
     max_memory_mb: int
     network_available: bool
     filesystem_available: bool
+    # The backend reads or writes the directory passed as ``work_dir``. Only then does the caller copy the agent's files
+    # into one, so a new backend that says nothing here gets the copy.
+    uses_work_dir: bool = True
 
 
 @runtime_checkable

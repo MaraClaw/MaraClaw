@@ -13,9 +13,16 @@ from app.core.json_types import JsonObject
 from app.services import agent_tools
 from app.services.agent_tool_exec import code_exec
 from app.services.agent_tool_exec.registry import ToolArguments, ToolOutputCallback
-from app.services.sandbox.base import ExecutionDeadline, ExecutionResult, TerminationReason, active_execution_deadline
+from app.services.sandbox.base import (
+    ExecutionDeadline,
+    ExecutionResult,
+    SandboxCapabilities,
+    TerminationReason,
+    active_execution_deadline,
+)
 from app.services.sandbox.config import SandboxConfig, SandboxType
 from app.services.sandbox.local.subprocess_backend import SubprocessBackend
+from app.services.sandbox.registry import get_registered_backends
 
 
 class RecordingBackend:
@@ -261,6 +268,19 @@ async def test_invalid_inputs_do_not_execute(
     # Then
     assert expected in result
     assert backend.calls == []
+
+
+def test_only_the_subprocess_backend_declares_that_it_uses_the_work_dir() -> None:
+    # Given: every registered backend, built with a dummy key and URL.
+    declared = {
+        sandbox_type: build(
+            SandboxConfig(type=sandbox_type, api_key="test-key", api_url="https://box.example/exec")
+        ).get_capabilities()
+        for sandbox_type, build in get_registered_backends().items()
+    }
+    # When / Then: one of them works in the copy, and a backend that says nothing gets it.
+    assert [name for name, capabilities in declared.items() if capabilities.uses_work_dir] == [SandboxType.SUBPROCESS]
+    assert SandboxCapabilities(["python"], 7, 256, False, True).uses_work_dir is True
 
 
 async def test_backend_timeout_result_preserves_partial_output(tmp_path: Path, backend: RecordingBackend) -> None:
