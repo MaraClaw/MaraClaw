@@ -17,6 +17,7 @@ from app.records.agent import AgentRecord
 from app.records.schedule import AgentScheduleRecord
 from app.records.schedule_manual_run import ScheduleManualRunRecord
 from app.services import schedule_manual, scheduler, scheduler_tasks
+from im_token_cache_fakes import captured_app_log
 from test_schedule_dao import NEXT, NOW, _next_run, _Pool, _Raw, _schedule, pool
 from test_scheduler_tasks import owner
 from worker_progress_fixtures import WorkerHTTP, worker_http
@@ -83,6 +84,30 @@ async def test_tick_commits_claims_before_detached_launch_and_coalesces_downtime
     assert first_trace is not None
     assert first_trace != "caller"
     assert get_trace_id() not in {"caller", first_trace, None}
+
+
+async def test_a_due_schedule_is_logged_by_its_id_and_agent_without_its_name(
+    pool: _Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a due schedule whose name carries a marker.
+    row = replace(_schedule(), name="marker-42")
+    pool.rows[row.id] = row
+    monkeypatch.setattr(scheduler, "compute_next_run", _next_run)
+    launched = asyncio.Event()
+
+    async def execute(_claim: AgentScheduleRecord) -> None:
+        launched.set()
+
+    monkeypatch.setattr(scheduler, "_execute_periodic_schedule", execute)
+    monkeypatch.setattr("app.services.audit_logger.write_audit_log", AsyncMock())
+    # When the tick launches it.
+    with captured_app_log() as log:
+        await scheduler._tick()
+        await asyncio.wait_for(launched.wait(), timeout=1)
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = [line for line in log if "Triggered schedule" in line]
+    assert line.endswith(f"Triggered schedule {row.id} of agent {row.agent_id} (next: {NEXT})\n")
 
 
 async def test_tick_drops_registered_factories_when_commit_fails(

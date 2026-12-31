@@ -277,7 +277,7 @@ async def _tick(limit: int | None = None) -> bool:
                 agent_id=sched.agent_id,
             )
 
-            logger.info(f"Triggered schedule '{sched.name}' (next: {sched.next_run_at})")
+            logger.info(f"Triggered schedule {sched.id} of agent {sched.agent_id} (next: {sched.next_run_at})")
 
         if unlaunched:
             await _release_unlaunched(unlaunched)
