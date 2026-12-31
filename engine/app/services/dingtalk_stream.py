@@ -68,7 +68,7 @@ async def _upload_dingtalk_media(
 
     file_p = Path(file_path)
     if not await asyncio.to_thread(file_p.exists):
-        logger.error(f"[DingTalk] Upload failed: file not found: {file_path}")
+        logger.error(f"[DingTalk] Upload failed: file not found (AppKey: {app_key[:8]}...)")
         return None
 
     try:
@@ -84,12 +84,17 @@ async def _upload_dingtalk_media(
             # Legacy API returns media_id (snake_case), new API returns mediaId
             media_id = json_as_str(data.get("media_id")) or json_as_str(data.get("mediaId"))
             if media_id not in (None, "") and data.get("errcode", 0) == 0:
-                logger.info(f"[DingTalk] Uploaded {media_type} '{file_p.name}' -> mediaId={media_id[:20]}...")
+                logger.info(
+                    f"[DingTalk] Uploaded {media_type} -> mediaId={media_id[:20]}... (AppKey: {app_key[:8]}...)"
+                )
                 return media_id
-            logger.error(f"[DingTalk] Upload failed: {data}")
+            logger.error(
+                f"[DingTalk] Upload failed: HTTP {resp.status_code} errcode={data.get('errcode')} "
+                f"(AppKey: {app_key[:8]}...)"
+            )
             return None
     except Exception as e:
-        logger.error(f"[DingTalk] Upload error: {e}")
+        logger.error(f"[DingTalk] Upload error: {type(e).__name__} (AppKey: {app_key[:8]}...)")
         return None
 
 

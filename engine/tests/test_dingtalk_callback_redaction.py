@@ -5,9 +5,13 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import dingtalk_stream
+import httpx
+import pytest
+from tests.channel_wire_fixtures import dingtalk as dingtalk_wire, failing, reply
 from tests.test_dingtalk_acceptance_ack import acknowledge, bot_message
 
 from app.api import dingtalk
+from app.services import dingtalk_stream as stream_service
 from im_token_cache_fakes import captured_app_log
 from stream_source_fixtures import connection_config
 
@@ -54,3 +58,32 @@ async def test_a_received_text_is_logged_by_agent_and_length_without_sender_or_t
     assert CANARY not in output
     assert f"Received text message for agent {agent_id}" in output
     assert f"Text for agent {agent_id}: {len(CANARY)} characters" in output
+
+
+@pytest.mark.parametrize(
+    ("answer", "facts"),
+    [
+        (reply(200, {"errcode": 0, "media_id": "media-7"}), ["Uploaded file", "mediaId=media-7"]),
+        (reply(200, {"errcode": 40004, "errmsg": CANARY}), ["HTTP 200 errcode=40004"]),
+        (failing(httpx.ConnectError), ["ConnectError"]),
+        (None, ["file not found"]),
+    ],
+    ids=["uploaded", "refused", "unsent", "missing"],
+)
+async def test_a_media_upload_is_logged_without_its_file_name_or_the_reply(monkeypatch, tmp_path, answer, facts):
+    # Given: a file named after an identifier
+    document = tmp_path / f"{CANARY}.pdf"
+    if answer is not None:
+        document.write_bytes(b"report")
+        dingtalk_wire(monkeypatch, upload=answer)
+    monkeypatch.setattr(stream_service.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
+    # When
+    with captured_app_log() as log:
+        media_id = await stream_service._upload_dingtalk_media("robot-key-1", "secret", str(document))
+    # Then
+    output = "".join(log)
+    assert CANARY not in output
+    assert "transport failure" not in output
+    (line,) = log
+    assert [fact for fact in ("robot-ke...", *facts) if fact not in line] == []
+    assert media_id == ("media-7" if "Uploaded file" in facts else None)
