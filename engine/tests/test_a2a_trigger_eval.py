@@ -17,6 +17,7 @@ from app.services.trigger_runtime.message_watch import (
     MessageOutcome,
     scan_messages,
 )
+from im_token_cache_fakes import captured_app_log
 
 
 def test_is_private_url_blocks_unspecified_ipv4():
@@ -302,5 +303,8 @@ async def test_a_failing_participant_lookup_is_a_failed_check():
             "app.services.trigger_runtime.message_watch.participant_dao.get_by_type_ref",
             AsyncMock(side_effect=ConnectionError("pool closed")),
         ),
+        captured_app_log() as log,
     ):
         assert await scan_messages(trigger) == MessageCheckFailed()
+    (line,) = log
+    assert line.endswith(f"on_message check failed for trigger {trigger.id} of agent {trigger.agent_id}: pool closed\n")
