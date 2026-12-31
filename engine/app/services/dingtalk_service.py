@@ -42,7 +42,9 @@ async def get_dingtalk_access_token(app_id: str, app_secret: str, *, strict: boo
             if strict:
                 raise_for_status_without_url(refused.response, "DingTalk")
             data = json_object_from_response(refused.response)
-            logger.error(f"[DingTalk] Failed to get access_token: {data}")
+            logger.error(
+                f"[DingTalk] Failed to get access_token: HTTP {refused.response.status_code} errcode={data.get('errcode')}"
+            )
             return {"errcode": data.get("errcode"), "errmsg": data.get("errmsg")}
     except Exception as e:
         if strict:
@@ -120,14 +122,17 @@ async def send_dingtalk_v1_robot_oto_message(
             if (strict or resp.status_code == 200) and not _acknowledged(data):
                 raise RuntimeError("DingTalk did not acknowledge the message")
             if resp.status_code == 200:
-                logger.info(f"[DingTalk] Robot v1.0 OTO batch message sent to {user_ids}")
+                logger.info(
+                    f"[DingTalk] Robot v1.0 OTO batch message sent to {len(user_ids)} recipient(s), "
+                    f"processQueryKey={data.get('processQueryKey')}"
+                )
                 return {"errcode": 0, "processQueryKey": data.get("processQueryKey")}
-            logger.error(f"[DingTalk] Failed to send v1.0 OTO message: {data}")
+            logger.error(f"[DingTalk] Failed to send v1.0 OTO message: HTTP {resp.status_code} code={data.get('code')}")
             return {"errcode": resp.status_code, "errmsg": str(data)}
         except _NEVER_SENT as e:
             if strict:
                 raise
-            logger.error(f"[DingTalk] Network error sending v1.0 OTO message: {e}")
+            logger.error(f"[DingTalk] Network error sending v1.0 OTO message: {type(e).__name__}")
             return {"errcode": -1, "errmsg": str(e)}
 
 
@@ -162,10 +167,12 @@ async def send_dingtalk_corp_conversation(
             data = json_object_from_response(resp)
             if data.get("errcode") == 0:
                 return data
-            logger.error(f"[DingTalk] Failed to send corp conversation: {data}")
+            logger.error(
+                f"[DingTalk] Failed to send corp conversation: HTTP {resp.status_code} errcode={data.get('errcode')}"
+            )
             return data
         except Exception as e:
-            logger.error(f"[DingTalk] Network error sending corp conversation: {e}")
+            logger.error(f"[DingTalk] Network error sending corp conversation: {type(e).__name__}")
             return {"errcode": -1, "errmsg": str(e)}
 
 

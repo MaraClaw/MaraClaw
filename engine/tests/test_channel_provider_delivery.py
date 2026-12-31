@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from tests.channel_wire_fixtures import (
+    DINGTALK_ACK,
     DINGTALK_TOKEN,
     SLACK_OPEN,
     Route,
@@ -167,6 +168,15 @@ async def test_a_refused_send_logs_the_member_and_the_code_and_no_recipient_or_r
     assert result == f"❌ {provider} send failed: marker-42 is blocked"
 
 
+async def _robot_message() -> JsonObject:
+    return await dingtalk_service.send_dingtalk_v1_robot_oto_message("app", "secret", ["marker-42"], "text marker-42")
+
+
+async def _work_notice() -> JsonObject:
+    body: JsonObject = {"msgtype": "text", "text": {"content": "text marker-42"}}
+    return await dingtalk_service.send_dingtalk_corp_conversation("app", "secret", "marker-42", body, "7")
+
+
 async def _wecom_message() -> JsonObject:
     return await wecom_service.send_wecom_message("corp", "secret", "marker-42", "text marker-42", "1000002")
 
@@ -177,10 +187,25 @@ REFUSED: dict[str, object] = {"errcode": 40003, "errmsg": "marker-42 is blocked"
 @pytest.mark.parametrize(
     ("send", "endpoint", "answer", "fact"),
     [
+        (_robot_message, "batchSend", DINGTALK_ACK, "1 recipient(s), processQueryKey=query"),
+        (
+            _robot_message,
+            "batchSend",
+            reply(403, {"code": "Forbidden", "message": "marker-42"}),
+            "HTTP 403 code=Forbidden",
+        ),
+        (_robot_message, "batchSend", failing(httpx.ConnectError), "ConnectError"),
+        (_work_notice, "asyncsend_v2", reply(200, REFUSED), "HTTP 200 errcode=40003"),
+        (_work_notice, "asyncsend_v2", failing(httpx.ConnectError), "ConnectError"),
         (_wecom_message, "send", reply(200, {"errcode": 0, "msgid": "msg-7"}), "msgid=msg-7"),
         (_wecom_message, "send", reply(200, REFUSED), "HTTP 200 errcode=40003"),
     ],
     ids=[
+        "robot-sent",
+        "robot-refused",
+        "robot-unsent",
+        "notice-refused",
+        "notice-unsent",
         "wecom-sent",
         "wecom-refused",
     ],
@@ -209,8 +234,8 @@ async def test_a_provider_send_is_logged_by_status_and_code_without_recipient_or
 
 @pytest.mark.parametrize(
     "mint",
-    [wecom_service.get_wecom_access_token],
-    ids=["wecom"],
+    [dingtalk_service.get_dingtalk_access_token, wecom_service.get_wecom_access_token],
+    ids=["dingtalk", "wecom"],
 )
 async def test_a_refused_token_is_logged_by_status_and_code_and_returned_with_the_providers_text(
     monkeypatch: pytest.MonkeyPatch, mint: Callable[[str, str], Awaitable[JsonObject]]
