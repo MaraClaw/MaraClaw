@@ -11,6 +11,7 @@ from typing import Final
 import anyio
 
 from app.core.logging import logger
+from app.services.agent_setup_lock import drain_on_cancel
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import (
     StorageBackend,
@@ -49,6 +50,15 @@ class TempWorkspace:
 
     def cleanup(self) -> None:
         self.temp_dir.cleanup()
+
+
+@dataclass(frozen=True)
+class _StoredFile:
+    """One file to copy: where it is stored and where it goes."""
+
+    key: str
+    rel_path: str
+    target: Path
 
 
 def _safe_local_target(local_root: Path, rel_path: str) -> Path | None:
@@ -134,27 +144,14 @@ async def _materialize_storage_path_with_budget(
     budget: dict[str, int],
     manifest: dict[str, TempWorkspaceManifestEntry],
 ) -> None:
+    """Copy one selected path and add its files to ``manifest``; a file that no longer fits into the total is left out."""
     if await storage.is_file(storage_key):
-        remaining = TOOL_MATERIALIZE_MAX_TOTAL_BYTES - budget["total"]
-        try:
-            snapshot = await storage.read_snapshot_bounded(storage_key, min(TOOL_MATERIALIZE_MAX_FILE_BYTES, remaining))
-        except StorageReadLimitExceededError as exc:
-            if remaining >= TOOL_MATERIALIZE_MAX_FILE_BYTES or exc.size_bytes > TOOL_MATERIALIZE_MAX_FILE_BYTES:
-                raise
-            return
         target = _safe_local_target(local_root, rel_path)
         if target is None:
             return
-        await anyio.to_thread.run_sync(_write_local_file, target, snapshot.data)
-        normalized_rel = normalize_workspace_path(rel_path)
-        manifest[normalized_rel] = TempWorkspaceManifestEntry(
-            rel_path=normalized_rel,
-            storage_key=storage_key,
-            base_version_token=snapshot.version.token,
-            base_hash=snapshot.sha256,
-            size=len(snapshot.data),
-        )
-        budget["total"] += len(snapshot.data)
+        selected = await _copy_within_budget(storage, _StoredFile(storage_key, rel_path, target), budget)
+        if selected is not None:
+            manifest[selected.rel_path] = selected
         return
     if await storage.is_dir(storage_key):
         target = _safe_local_target(local_root, rel_path)
@@ -164,6 +161,40 @@ async def _materialize_storage_path_with_budget(
         for entry in await storage.list_dir(storage_key):
             child_rel = f"{rel_path.rstrip('/')}/{entry.name}" if rel_path else entry.name
             await _materialize_storage_path_with_budget(storage, entry.key, child_rel, local_root, budget, manifest)
+
+
+async def _copy_within_budget(
+    storage: StorageBackend, file: _StoredFile, budget: dict[str, int]
+) -> TempWorkspaceManifestEntry | None:
+    """Copy one file and count it, or return None when it does not fit into the remaining total.
+
+    A file above the single-file limit raises `StorageReadLimitExceededError`.
+    """
+    remaining = TOOL_MATERIALIZE_MAX_TOTAL_BYTES - budget["total"]
+    try:
+        entry = await _copy_file(storage, file, min(TOOL_MATERIALIZE_MAX_FILE_BYTES, remaining))
+    except StorageReadLimitExceededError as exc:
+        if remaining >= TOOL_MATERIALIZE_MAX_FILE_BYTES or exc.size_bytes > TOOL_MATERIALIZE_MAX_FILE_BYTES:
+            raise
+        return None
+    budget["total"] += entry.size
+    return entry
+
+
+async def _copy_file(storage: StorageBackend, file: _StoredFile, max_bytes: int) -> TempWorkspaceManifestEntry:
+    """Copy one file of at most ``max_bytes``; its version and hash are those of the snapshot that held the bytes."""
+    snapshot = await storage.read_snapshot_bounded(file.key, max_bytes)
+    # A cancelled task leaves its thread writing, which could create the removed temporary directory again.
+    await drain_on_cancel(anyio.to_thread.run_sync(_write_local_file, file.target, snapshot.data))
+    # The write lands even while the copy is being stopped: leave here, before another file is asked for.
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    return TempWorkspaceManifestEntry(
+        rel_path=normalize_workspace_path(file.rel_path),
+        storage_key=file.key,
+        base_version_token=snapshot.version.token,
+        base_hash=snapshot.sha256,
+        size=len(snapshot.data),
+    )
 
 
 async def flush_temp_workspace(
