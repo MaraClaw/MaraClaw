@@ -71,6 +71,13 @@ def provider_deadline(response: httpx.Response, now: datetime) -> datetime | Non
     return max(deadlines) if deadlines else None
 
 
+def raise_for_status_without_url(response: httpx.Response, answered_by: str) -> None:
+    """``response.raise_for_status()`` for a URL that holds a secret: the error's text never names the URL, as httpx's does."""
+    if not response.is_success:
+        message = f"{answered_by} answered HTTP {response.status_code}"
+        raise httpx.HTTPStatusError(message, request=response.request, response=response)
+
+
 def response_body(response: httpx.Response, provider: OutboundProvider) -> JsonObject:
     if response.status_code >= 400:
         if provider == OutboundProvider.DISCORD and response.status_code == 400:
@@ -81,7 +88,7 @@ def response_body(response: httpx.Response, provider: OutboundProvider) -> JsonO
             with suppress(ValueError):
                 if json_object_from_response(response).get("code") == _DISCORD_UNKNOWN_CHANNEL:
                     raise ProviderPermanentError(provider, "unknown_channel")
-        response.raise_for_status()
+        raise_for_status_without_url(response, provider)
     body = json_object_from_response(response)
     if provider == OutboundProvider.SLACK and body.get("error") in {"msg_too_long", "no_text"}:
         raise ProviderPayloadRejectedError(provider, str(body["error"]))

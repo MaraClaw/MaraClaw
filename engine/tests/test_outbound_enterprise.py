@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -7,7 +8,7 @@ import pytest
 
 from app.records.outbound_plan import OutboundChunk, OutboundProvider
 from app.services import im_token_cache
-from app.services.channels.outbound_errors import ProviderDeliveryError, ProviderPayloadRejectedError
+from app.services.channels.outbound_errors import ProviderDeliveryError, ProviderPayloadRejectedError, retry_at
 from app.services.channels.outbound_transport import send_chunk
 from app.services.wechat_channel import WECHAT_CONTEXT_CACHE_KEY
 from im_token_cache_fakes import TeamsWire, TokenCache, install_token_cache
@@ -74,6 +75,30 @@ async def test_enterprise_transport_sends_one_exact_chunk_and_requires_ack(
             assert messages[0].headers["Authorization"] == "Bearer live-secret"
         case _:
             raise AssertionError(provider)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_refused_wecom_chunk_keeps_its_answer_and_never_names_the_access_token(monkeypatch, status):
+    # Given WeCom refusing a message whose URL carries the access token
+    _ = install_token_cache(monkeypatch)
+    tokens: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if "gettoken" in request.url.path:
+            return httpx.Response(200, json={"errcode": 0, "access_token": "credential-42", "expires_in": 3600})
+        tokens.append(request.url.params["access_token"])
+        return httpx.Response(status, headers={"Retry-After": "900"}, json={})
+
+    transport(monkeypatch, respond)
+    # When
+    with pytest.raises(httpx.HTTPStatusError) as failure:
+        await send_chunk(configured(OutboundProvider.WECOM), OutboundChunk(text="report", key=uuid4()))
+    # Then
+    assert tokens == ["credential-42"]
+    assert str(failure.value) == f"wecom answered HTTP {status}"
+    assert failure.value.response.status_code == status
+    now = datetime.now(UTC)
+    assert retry_at(failure.value, now) == now + timedelta(seconds=900)
 
 
 @pytest.fixture
