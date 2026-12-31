@@ -70,7 +70,10 @@ def decrypt_sensitive_fields(
     *,
     sensitive_field_keys: set[str] | None = None,
 ) -> JsonObject:
-    """Decrypt sensitive configuration fields without mutating the caller's mapping."""
+    """Decrypt sensitive configuration fields without mutating the caller's mapping.
+
+    Spaces pasted around a key are dropped: an HTTP client refuses such a header, and the tool's answer would quote it.
+    """
     if not config:
         return config
 
@@ -89,7 +92,7 @@ def decrypt_sensitive_fields(
         if (value := result.get(key)) is not None and value:
             value = result[key]
             if isinstance(value, str) and value:
-                result[key] = decrypt_data(value, settings.SECRET_KEY)
+                result[key] = decrypt_data(value, settings.SECRET_KEY).strip()
     return result
 
 

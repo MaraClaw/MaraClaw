@@ -192,3 +192,9 @@ def test_a_model_key_pasted_with_spaces_around_it_is_read_without_them(secret_se
     model_id = uuid.uuid4()
     stored = seal_credential(" model-key \n", model_key_context(None, model_id))
     assert utils.get_model_api_key(StoredModel(stored, model_id)) == "model-key"
+
+
+def test_a_tool_key_pasted_with_spaces_around_it_is_read_without_them(secret_settings):
+    schema = {"fields": [{"key": "custom_key", "type": "password"}]}
+    stored = tool_config.encrypt_sensitive_fields({"api_key": "key \n", "custom_key": " custom"}, schema)
+    assert runtime_config.decrypt_sensitive_fields(stored, schema) == {"api_key": "key", "custom_key": "custom"}
