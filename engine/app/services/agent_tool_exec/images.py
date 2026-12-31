@@ -305,5 +305,5 @@ async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArgument
         )
     except Exception as e:
         err_msg = str(e) or type(e).__name__
-        logger.error(f"[GenerateImage] Error ({provider}): {err_msg}")
+        logger.error(f"[GenerateImage] Error ({provider}) for agent {agent_id}: {type(e).__name__}")
         return f"❌ Image generation failed ({provider}): {err_msg[:400]}"

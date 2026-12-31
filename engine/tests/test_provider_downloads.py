@@ -16,6 +16,7 @@ from app.services import agent_tools
 from app.services.agent_tool_exec import image_downloads, images, images_custom, images_providers
 from app.services.agent_tool_exec.workspace_temp import TOOL_MATERIALIZE_MAX_FILE_BYTES
 from channel_source_fixtures import Chunked, ExactStream, slices
+from im_token_cache_fakes import captured_app_log
 from provider_download_fixtures import dns_answers, download_wire, generation_api, ordinary_api, response_bytes
 from test_outbound_transport import RecordingBackend
 
@@ -320,6 +321,26 @@ async def test_an_error_reply_keeps_the_words_of_the_provider(
 
     with pytest.raises(ValueError, match=f"^{re.escape(f'{LABELS[provider]} (503): {said}')}$"):
         await generate(provider)
+
+
+@pytest.mark.parametrize("provider", EVERY_PROVIDER)
+async def test_a_refused_generation_logs_the_status_and_none_of_the_providers_words(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: Provider
+) -> None:
+    reply = httpx.Response(429, json={"error": {"message": "marker-42 is blocked"}})
+    ordinary_api(monkeypatch, lambda _: reply)
+    config = AsyncMock(return_value={"api_key": "key", "model": "model", "base_url": "https://api.x.ai/v1"})
+    monkeypatch.setattr(agent_tools, "_get_tool_config", config)
+    agent_id = uuid.uuid4()
+
+    with captured_app_log() as log:
+        said = await images._generate_image(agent_id, tmp_path, {"prompt": "draw"}, provider)
+
+    assert said == f"❌ Image generation failed ({provider}): {LABELS[provider]} (429): marker-42 is blocked"
+    status, failure = log
+    assert "HTTP 429" in status
+    assert f"({provider}) for agent {agent_id}: ValueError" in failure
+    assert "marker-42" not in status + failure
 
 
 @pytest.mark.parametrize(

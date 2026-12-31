@@ -11,6 +11,7 @@ from typing import Final, override
 import httpx
 
 from app.core.json_types import JsonObject, json_loads_value
+from app.core.logging import logger
 from app.core.outbound_transport import public_http_client
 from app.services.agent_tool_exec.workspace_temp import TOOL_MATERIALIZE_MAX_FILE_BYTES
 from app.services.channels.media_limits import MediaTooLargeError, read_capped
@@ -49,6 +50,8 @@ async def post_for_image(
     sent = httpx.Headers(headers)
     sent["Accept-Encoding"] = "identity"
     async with client.stream("POST", url, json=payload, headers=sent) as response:
+        if response.status_code >= 400:
+            logger.warning(f"[GenerateImage] The provider answered HTTP {response.status_code}")
         try:
             body = await read_capped(response, PROVIDER_REPLY_MAX_BYTES, any_status=True)
         except MediaTooLargeError as error:
