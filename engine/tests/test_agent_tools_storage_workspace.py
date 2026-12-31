@@ -786,6 +786,81 @@ async def test_temp_workspace_materializes_only_requested_paths(monkeypatch):
         temp_ws.cleanup()
 
 
+@pytest.mark.parametrize("named", ["enterprise_info/docs", "enterprise_info/docs/plan.md"])
+@pytest.mark.parametrize("change", ["none", "edit", "delete", "add"])
+async def test_a_named_company_path_is_copied_and_never_written_back(monkeypatch, named, change):
+    from app.services.agent_tool_exec import workspace_temp
+
+    # Given
+    agent_id = uuid.uuid4()
+    company = {"docs/plan.md": b"plan", "docs/deep/old.md": b"old", "other.md": b"not named"}
+    storage = MemoryStorageBackend(
+        {f"enterprise_info_tenant-a/{name}": data for name, data in company.items()}
+        | {f"{agent_id}/workspace/a.md": b"mine"}
+    )
+    before = dict(storage.files)
+    locked: list[list[str]] = []
+
+    @asynccontextmanager
+    async def record_locks(_agent_id, paths):
+        locked.append(list(paths))
+        yield
+
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: storage)
+    monkeypatch.setattr(workspace_temp, "workspace_locks", record_locks)
+    # When: a tool changes its copy of the company path and its own file
+    temp = await workspace_temp._prepare_temp_workspace(
+        agent_id, tenant_id="tenant-a", paths=[named, "workspace/a.md"], company_files=True
+    )
+    try:
+        shared = temp.root / "enterprise_info"
+        copied = {path.relative_to(shared).as_posix(): path.read_bytes() for path in shared.rglob("*.md")}
+        if change == "edit":
+            (shared / "docs/plan.md").write_bytes(b"changed")
+        elif change == "delete":
+            (shared / "docs/plan.md").unlink()
+        elif change == "add":
+            (shared / "docs/new.md").write_bytes(b"new")
+        (temp.root / "workspace/a.md").write_bytes(b"mine too")
+        result = await workspace_temp.flush_temp_workspace(temp)
+    finally:
+        temp.cleanup()
+    # Then
+    assert copied == {name: data for name, data in company.items() if f"enterprise_info/{name}".startswith(named)}
+    assert result == {"updated": ["workspace/a.md"], "deleted": [], "conflicted": [], "skipped": []}
+    assert storage.files == before | {f"{agent_id}/workspace/a.md": b"mine too"}
+    assert locked == [["workspace/a.md"]]
+
+
+@pytest.mark.parametrize(
+    ("tenant_id", "asked"), [(None, {"company_files": True}), ("", {"company_files": True}), ("tenant-a", {})]
+)
+async def test_a_company_path_is_neither_copied_nor_written_back_without_a_company_or_unasked(
+    monkeypatch, tenant_id, asked
+):
+    from app.services.agent_tool_exec import workspace_temp
+
+    agent_id = uuid.uuid4()
+    folders = ("enterprise_info", "enterprise_info_", "enterprise_info_tenant-a", f"{agent_id}/enterprise_info")
+    storage = MemoryStorageBackend({f"{folder}/a.md": b"not to be copied" for folder in folders})
+    before = dict(storage.files)
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: storage)
+
+    temp = await workspace_temp._prepare_temp_workspace(
+        agent_id, tenant_id=tenant_id, paths=["enterprise_info"], **asked
+    )
+    try:
+        copied = (temp.root / "enterprise_info").exists()
+        (temp.root / "enterprise_info").mkdir(exist_ok=True)
+        (temp.root / "enterprise_info/new.md").write_bytes(b"new")
+        _ = await workspace_temp.flush_temp_workspace(temp)
+    finally:
+        temp.cleanup()
+
+    assert not copied
+    assert storage.files == before
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_list_files_does_not_create_persistent_workspace(monkeypatch, tmp_path):
     agent_id = uuid.uuid4()

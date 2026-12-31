@@ -136,6 +136,41 @@ async def test_snapshot_workspace_preserves_file_rejection_and_aggregate_skip(
             temp.cleanup()
 
 
+@pytest.mark.parametrize(
+    ("sizes", "copied"),
+    [
+        ({"enterprise_info/a": 8, "memory/b": 3, "memory/c": 2}, ["enterprise_info/a", "memory/c"]),
+        ({"memory/a": 8, "enterprise_info/b": 3, "enterprise_info/c": 2}, ["enterprise_info/c", "memory/a"]),
+        ({"enterprise_info/a": 9}, None),
+    ],
+)
+async def test_named_company_files_share_the_limits_of_the_own_files(workspace_backend, monkeypatch, sizes, copied):
+    backend = workspace_backend
+    agent = uuid.uuid4()
+    for path, size in sizes.items():
+        folder, name = path.split("/")
+        prefix = "enterprise_info_tenant-a" if folder == "enterprise_info" else f"{agent}/{folder}"
+        await backend.write_bytes(f"{prefix}/{name}", b"x" * size)
+    monkeypatch.setattr(workspace_temp, "TOOL_MATERIALIZE_MAX_FILE_BYTES", 8)
+    monkeypatch.setattr(workspace_temp, "TOOL_MATERIALIZE_MAX_TOTAL_BYTES", 10)
+
+    if copied is None:
+        with pytest.raises(StorageReadLimitExceededError):
+            await workspace_temp._prepare_temp_workspace(
+                agent, tenant_id="tenant-a", paths=list(sizes), company_files=True
+            )
+        return
+    temp = await workspace_temp._prepare_temp_workspace(
+        agent, tenant_id="tenant-a", paths=list(sizes), company_files=True
+    )
+    try:
+        files = {path.relative_to(temp.root).as_posix(): path for path in temp.root.rglob("*") if path.is_file()}
+        assert sorted(files) == copied
+        assert {name: path.stat().st_size for name, path in files.items()} == {name: sizes[name] for name in copied}
+    finally:
+        temp.cleanup()
+
+
 @pytest.mark.parametrize("failure", ["provider", "cancel"])
 async def test_snapshot_preparation_failure_removes_temp_directory(workspace_backend, tmp_path, monkeypatch, failure):
     agent = uuid.uuid4()

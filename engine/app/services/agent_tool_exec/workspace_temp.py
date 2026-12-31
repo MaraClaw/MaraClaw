@@ -110,6 +110,7 @@ async def _prepare_temp_workspace(
     agent_id: uuid.UUID,
     tenant_id: str | None = None,
     paths: list[str] | None = None,
+    company_files: bool = False,
 ) -> TempWorkspace:
     tmp = tempfile.TemporaryDirectory(prefix=f"maraclaw-agent-{str(agent_id)[:8]}-")
     temp_ws = Path(tmp.name)
@@ -120,13 +121,18 @@ async def _prepare_temp_workspace(
 
     storage = get_storage_backend()
     budget = {"total": 0}
-    selected = TEMP_WORKSPACE_DEFAULT_PATHS if paths is None else [path for path in paths if path]
+    named = TEMP_WORKSPACE_DEFAULT_PATHS if paths is None else [path for path in paths if path]
+    selected: list[str] = []
     manifest: dict[str, TempWorkspaceManifestEntry] = {}
     try:
-        for rel_path in selected:
+        for rel_path in named:
             storage_key, normalized, is_enterprise = agent_tools._tool_storage_key(agent_id, rel_path, tenant_id)
             if is_enterprise:
+                # The write-back knows only `selected` and `manifest`, so it touches no company path, copied or not.
+                if company_files and tenant_id not in (None, ""):
+                    await _materialize_storage_path_with_budget(storage, storage_key, normalized, temp_ws, budget, {})
                 continue
+            selected.append(rel_path)
             await _materialize_storage_path_with_budget(storage, storage_key, normalized, temp_ws, budget, manifest)
     except BaseException:
         tmp.cleanup()
@@ -136,7 +142,7 @@ async def _prepare_temp_workspace(
         root=temp_ws,
         agent_id=agent_id,
         tenant_id=tenant_id,
-        selected_paths=list(selected),
+        selected_paths=selected,
         manifest=manifest,
     )
 

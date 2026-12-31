@@ -75,9 +75,16 @@ async def _run_with_temp_workspace(
     *,
     paths: list[str] | None = None,
     sync_back: bool = False,
+    company_files: bool = False,
 ) -> str:
-    """Materialize a temporary workspace for tools that require local files."""
-    temp_workspace = await _prepare_temp_workspace(agent_id, tenant_id=tenant_id, paths=paths)
+    """Materialize a temporary workspace for tools that require local files.
+
+    ``company_files`` is only for a tool whose result stays in the agent's workspace, never for one that sends a file
+    out of the company.
+    """
+    temp_workspace = await _prepare_temp_workspace(
+        agent_id, tenant_id=tenant_id, paths=paths, company_files=company_files
+    )
     try:
         result = await runner(temp_workspace.root)
         if sync_back:
