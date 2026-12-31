@@ -167,12 +167,7 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
             detail={"source_agent": source_agent_name, "source_file": rel_path, "delivered_file": target_rel_path},
         )
 
-        logger.info(
-            "[A2A-File] Injecting file delivery message: from=%s to=%s file=%s",
-            source_agent_name,
-            target_name,
-            delivered_name,
-        )
+        logger.info(f"[A2A-File] Injecting file delivery message: from={from_agent_id} to={target_id}")
         try:
             session_agent_id = min(from_agent_id, target_id, key=str)
             session_peer_id = max(from_agent_id, target_id, key=str)
@@ -212,11 +207,7 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
                 participant_id=src_part2.id if src_part2 else None,
             )
             _ = await chat_session_dao.update(db_obj=chat_session, obj_in={"last_message_at": ts})
-            logger.info(
-                "[A2A-File] Injected file delivery message into session %s for %s",
-                chat_session.id,
-                target_name,
-            )
+            logger.info(f"[A2A-File] Injected file delivery message into session {chat_session.id} for {target_id}")
         except Exception as error:
             logger.error(f"[A2A-File] FAILED to inject file delivery message: {error}")
 

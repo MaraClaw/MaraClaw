@@ -26,6 +26,7 @@ from app.services.storage_runtime.base import (
     content_hash_bytes,
 )
 from app.services.storage_runtime.local import LocalStorageBackend
+from im_token_cache_fakes import captured_app_log
 
 
 class MemoryStorage(StorageBackend):
@@ -324,6 +325,32 @@ async def test_delivery_audits_once_per_agent_when_central_dao_succeeds_or_fails
         (delivery.target.id, ActivityAction.FILE_WRITTEN),
     ]
     delivery.chat_message.assert_awaited_once()
+
+
+async def test_a_delivery_logs_ids_and_no_agent_or_file_name(
+    delivery: Delivery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two agents and a file whose names carry the marker.
+    delivery.source.name, delivery.target.name = "Sender marker-42", "Receiver marker-42"
+    delivery.storage.files[f"{delivery.source.id}/workspace/marker-42.bin"] = b"marker-42"
+    monkeypatch.setattr(a2a_send, "write_audit_log", AsyncMock())
+
+    # When the file is delivered.
+    with captured_app_log() as log:
+        result = await a2a_send._send_file_to_agent(
+            delivery.source.id,
+            {"agent_name": delivery.target.name, "file_path": "workspace/marker-42.bin", "message": "text marker-42"},
+        )
+
+    # Then the log leads to both agents and the session, and the answer and the message keep the names.
+    message = delivery.chat_message.await_args_list[0].kwargs
+    facts = [[delivery.source.id, delivery.target.id], [message["conversation_id"], delivery.target.id]]
+    assert "marker-42" not in "".join(log)
+    assert [fact for line, expected in zip(log, facts, strict=True) for fact in expected if str(fact) not in line] == []
+    assert result.startswith(
+        "✅ File sent to Receiver marker-42.\n- Delivered to: workspace/inbox/files/marker-42.bin\n"
+    )
+    assert "Sender marker-42 sent you a file: marker-42.bin" in message["content"]
 
 
 def test_file_delivery_depends_on_central_audit_writer_only() -> None:
