@@ -61,12 +61,13 @@ class FallbackStorageBackend(StorageBackend):
 
     @override
     async def list_dir(self, key: str) -> list[StorageEntry]:
-        entries_by_key: dict[str, StorageEntry] = {}
+        # One key can be a file on one side and a folder on the other; only the same kind is the same entry.
+        merged: dict[tuple[str, bool], StorageEntry] = {}
         for entry in await self.fallback.list_dir(key):
-            entries_by_key[entry.key] = replace(entry, legacy_only=True)
+            merged[entry.key, entry.is_dir] = replace(entry, legacy_only=True)
         for entry in await self.primary.list_dir(key):
-            entries_by_key[entry.key] = entry
-        return sorted(entries_by_key.values(), key=lambda entry: (not entry.is_dir, entry.name))
+            merged[entry.key, entry.is_dir] = entry
+        return sorted(merged.values(), key=lambda entry: (not entry.is_dir, entry.name))
 
     @override
     async def list_dir_page(self, key: str, *, limit: int, after: str = "") -> StoragePage:

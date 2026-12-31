@@ -558,6 +558,29 @@ async def test_fallback_page_reports_more_when_only_one_side_continues(tmp_path,
     assert page.has_more
 
 
+async def test_fallback_listing_keeps_a_file_and_a_folder_of_one_name_whichever_side_holds_them(tmp_path, monkeypatch):
+    # Given: "a" is a folder in the primary and a file in the legacy store, "b" the other way round
+    legacy_root = tmp_path / "legacy"
+    for relative in ("w/a", "w/b/old.txt", "w/c.txt"):
+        (legacy_root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (legacy_root / relative).write_bytes(b"x" * 3)
+    primary = s3_backend(PagedS3Client({"w/a/new.txt": 5, "w/b": 5, "w/c.txt": 5}), monkeypatch)
+    backend = FallbackStorageBackend(primary, LocalStorageBackend(str(legacy_root)))
+    # When
+    entries = await backend.list_dir("w")
+    walked = [entry.key async for entry in backend.walk("w")]
+    # Then: folders first, each group by name, and the primary wins only where both sides hold the same kind
+    assert [(entry.name, entry.is_dir, entry.legacy_only) for entry in entries] == [
+        ("a", True, False),
+        ("b", True, True),
+        ("a", False, True),
+        ("b", False, False),
+        ("c.txt", False, False),
+    ]
+    assert [entry.size for entry in entries if not entry.is_dir] == [3, 5, 5]
+    assert walked == ["w/a", "w/a", "w/a/new.txt", "w/b", "w/b", "w/b/old.txt", "w/c.txt"]
+
+
 def test_managed_s3_backend_inherits_the_native_page_without_an_override():
     assert "list_dir_page" not in vars(ManagedS3StorageBackend)
     assert ManagedS3StorageBackend.list_dir_page is S3StorageBackend.list_dir_page
