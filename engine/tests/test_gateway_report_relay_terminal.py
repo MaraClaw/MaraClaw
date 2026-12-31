@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import anyio
@@ -378,6 +379,20 @@ async def test_a_failed_delivery_is_logged_by_error_type_or_provider_code(
     # Then the line holds the provider's code or the error's type, never the text of a foreign error
     assert "credential-42" not in "".join(log)
     assert f"[GatewayReportRelay] {message.format(row.id)}\n" in "".join(log)
+
+
+async def test_a_delivery_task_that_breaks_is_logged_by_its_error_type(
+    store: RelayStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a delivery that raises past its own handling
+    row = store.intent("im")
+    monkeypatch.setattr(relay, "deliver_claim", AsyncMock(side_effect=_refused_with_its_url()))
+    # When
+    with captured_app_log() as log:
+        await relay.relay_batch(store.clock)
+    # Then
+    assert "credential-42" not in "".join(log)
+    assert f"[GatewayReportRelay] delivery task failed intent={row.id}: HTTPStatusError\n" in "".join(log)
 
 
 async def test_age_limit_marks_the_failing_delivery_failed(store: RelayStore) -> None:

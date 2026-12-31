@@ -384,7 +384,7 @@ async def _run_claim(
     try:
         await deliver_claim(claim, clock)
     except Exception as exc:
-        logger.warning("[GatewayReportRelay] delivery task failed intent={}: {}", claim.id, exc)
+        logger.warning("[GatewayReportRelay] delivery task failed intent={}: {}", claim.id, _failure_detail(exc))
     finally:
         slots.finish(claim)
         done()
