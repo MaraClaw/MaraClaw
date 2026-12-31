@@ -261,9 +261,9 @@ class WeComStreamManager:
 
                     # Debug: log full body to understand the data structure
                     logger.info(
-                        f"[WeCom Stream] Text from {sender_id}, "
+                        f"[WeCom Stream] Text for agent {agent_id}, "
                         f"chat_type={chat_type}, is_group={is_group_msg}, chat_id={chat_id or 'N/A'}, "
-                        f"body_keys={list(body.keys())}: {user_text[:80]}"
+                        f"body_keys={list(body.keys())}: {len(user_text)} characters"
                     )
 
                     # Process message and get reply
@@ -280,7 +280,7 @@ class WeComStreamManager:
                     # Reply via streaming
                     stream_id = generate_req_id("stream")
                     await reply_stream(frame, stream_id, reply_text)
-                    logger.info(f"[WeCom Stream] Replied to {sender_id}: {reply_text[:80]}")
+                    logger.info(f"[WeCom Stream] Replied for agent {agent_id}: {len(reply_text)} characters")
 
                 except Exception as e:
                     logger.error(f"[WeCom Stream] Error handling text message: {e}")
