@@ -11,7 +11,7 @@ from tests.channel_wire_fixtures import dingtalk as dingtalk_wire, failing, repl
 from tests.test_dingtalk_acceptance_ack import acknowledge, bot_message
 
 from app.api import dingtalk
-from app.services import dingtalk_stream as stream_service
+from app.services import dingtalk_reaction, dingtalk_stream as stream_service
 from im_token_cache_fakes import captured_app_log
 from stream_source_fixtures import connection_config
 
@@ -87,6 +87,28 @@ async def test_a_media_upload_is_logged_without_its_file_name_or_the_reply(monke
     (line,) = log
     assert [fact for fact in ("robot-ke...", *facts) if fact not in line] == []
     assert media_id == ("media-7" if "Uploaded file" in facts else None)
+
+
+@pytest.mark.parametrize(
+    ("answer", "fact"),
+    [
+        (reply(403, {"code": "Forbidden", "message": CANARY}), "HTTP 403 code=Forbidden"),
+        (lambda _request: httpx.Response(502, text=CANARY), "HTTP 502 code=None"),
+    ],
+    ids=["refused", "unreadable"],
+)
+async def test_a_refused_reaction_is_logged_by_status_and_code_without_the_reply(monkeypatch, answer, fact):
+    # Given
+    dingtalk_wire(monkeypatch, reply=answer)
+    monkeypatch.setattr(dingtalk_reaction.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
+    # When
+    with captured_app_log() as log:
+        added = await dingtalk_reaction.add_thinking_reaction("robot-key-1", "secret", "message-1", "conversation-1")
+    # Then
+    assert CANARY not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"[DingTalk Reaction] Add failed: {fact}\n")
+    assert added is False
 
 
 @pytest.mark.parametrize(
