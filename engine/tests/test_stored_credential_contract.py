@@ -185,3 +185,10 @@ async def test_smithery_import_persists_current_ciphertext(secret_settings, monk
         assert tool_config.decrypt_sensitive_fields(
             call.kwargs["config"], {"fields": [{"key": "smithery_api_key", "type": "password"}]}
         ) == {"smithery_api_key": "wire-key"}
+
+
+def test_a_model_key_pasted_with_spaces_around_it_is_read_without_them(secret_settings):
+    # An HTTP client refuses such a header, and its error quotes the key.
+    model_id = uuid.uuid4()
+    stored = seal_credential(" model-key \n", model_key_context(None, model_id))
+    assert utils.get_model_api_key(StoredModel(stored, model_id)) == "model-key"

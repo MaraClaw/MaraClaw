@@ -50,7 +50,10 @@ class _ClientModel(_EncryptedModel, Protocol):
 
 
 def get_model_api_key(model: _EncryptedModel) -> str:
-    """Decrypt a stored model API key; invalid ciphertext is rejected."""
+    """Decrypt a stored model API key; invalid ciphertext is rejected.
+
+    Spaces pasted around the key are dropped: an HTTP client refuses such a header, and its error quotes the key.
+    """
     raw = model.api_key_encrypted or ""
     if not raw:
         return ""
@@ -60,7 +63,7 @@ def get_model_api_key(model: _EncryptedModel) -> str:
     tenant_id = getattr(model, "tenant_id", None)
     if not isinstance(model_id, UUID) or (tenant_id is not None and not isinstance(tenant_id, UUID)):
         raise StoredCredentialError
-    return open_credential(raw, model_key_context(tenant_id, model_id))
+    return open_credential(raw, model_key_context(tenant_id, model_id)).strip()
 
 
 @overload
