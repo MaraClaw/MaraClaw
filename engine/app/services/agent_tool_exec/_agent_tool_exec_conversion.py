@@ -32,6 +32,10 @@ async def _run_convert(
         if (path := _path_argument(arguments, name)) is not None
     }
     named: ToolArguments = {**arguments, **settled}
+    target = settled.get("target_path", "")
+    # Without both paths the converter answers what is missing.
+    if target and settled.get("source_path", "") and (refusal := workspace.read_only_refusal(target)) is not None:
+        return refusal
 
     async def runner(temp_ws: Path) -> str:
         return await convert(agent_id, temp_ws, named)

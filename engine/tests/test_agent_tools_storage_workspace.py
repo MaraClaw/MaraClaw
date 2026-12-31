@@ -1734,6 +1734,42 @@ async def test_a_conversion_of_the_workspace_itself_deletes_nothing(media_agent,
 
 
 _CSV = b"name,count\nfox,one\n"
+_CONVERTERS = {
+    "convert_csv_to_xlsx": "❌ Missing 'source_path' or 'target_path'.",
+    "convert_html_to_pdf": "❌ Missing 'source_path' or 'target_path'.",
+    "convert_html_to_pptx": "❌ Missing paths.",
+    "convert_markdown_to_docx": "❌ Missing paths.",
+    "convert_markdown_to_pdf": "❌ Missing paths.",
+}
+
+
+@pytest.mark.parametrize("tool", _CONVERTERS)
+@pytest.mark.parametrize(
+    ("target", "refusal"),
+    [
+        ("enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("enterprise_info", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("workspace/../enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("../enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
+        ("workspace/../tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
+    ],
+)
+async def test_a_conversion_into_a_read_only_place_is_refused_before_any_copy(media_agent, tool, target, refusal):
+    agent_id, backend = media_agent
+
+    reply = await _registered_tool(tool, agent_id, {"source_path": "workspace/absent.md", "target_path": target})
+
+    assert reply == refusal
+    assert backend.calls == []
+
+
+@pytest.mark.parametrize(("tool", "missing"), _CONVERTERS.items())
+@pytest.mark.parametrize("target", ["enterprise_info/x.out", "tasks.json", "workspace/notes.md/x.out"])
+async def test_a_conversion_without_a_source_says_so_whatever_the_target_is(media_agent, tool, missing, target):
+    agent_id, _backend = media_agent
+
+    assert await _registered_tool(tool, agent_id, {"target_path": target}) == missing
 
 
 @pytest.fixture
@@ -1787,6 +1823,21 @@ async def test_a_conversion_reads_a_file_of_its_company_and_leaves_it_as_it_was(
     assert rows == [["name", "count"], ["fox", "one"]]
     assert after == before
     assert not (companies / str(agent_id) / "enterprise_info").exists()
+
+
+@pytest.mark.parametrize("tenant", ["tenant-a", None])
+@pytest.mark.parametrize("target", ["enterprise_info/salary.xlsx", "workspace/../enterprise_info/salary.xlsx"])
+async def test_a_conversion_into_the_company_folder_leaves_no_file_anywhere(companies, tenant, target):
+    agent_id = uuid.uuid4()
+    before = {f"{agent_id}/workspace/a.csv": _CSV, "enterprise_info_tenant-a/plan.md": b"plan"}
+    _put(companies, before)
+
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": "workspace/a.csv", "target_path": target}, tenant
+    )
+
+    assert reply == workspace._ENTERPRISE_INFO_READ_ONLY
+    assert _on_disk(companies) == before
 
 
 @pytest.mark.parametrize("tenant", ["tenant-b", None])
