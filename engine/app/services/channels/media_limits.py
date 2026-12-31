@@ -34,6 +34,7 @@ import httpx
 from app.config import get_settings
 from app.core.json_types import http_header
 from app.services.channels.media_spool import ChunkSink, media_spool
+from app.services.channels.outbound_errors import raise_for_status_without_url
 from app.services.document_parser import IMAGE_EXTENSIONS, IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 
 # One event may carry many files. Charge successful and aborted reads against the largest web upload allowance.
@@ -164,7 +165,8 @@ async def read_capped(
     With a ``budget`` the read is also abandoned with ``MediaDeadlineError`` once its deadline has passed, checked as each
     chunk arrives; a host that sends nothing is bounded by ``MediaBudget.window`` around the request instead.
 
-    HTTP errors (including 5xx), a 206 that no range was asked for and timeouts propagate unchanged. An unbuffered disk spool (``media_spool``) holds the body
+    HTTP errors (including 5xx; their text never names the URL, which can be a signed one), a 206 that no range was
+    asked for and timeouts propagate unchanged. An unbuffered disk spool (``media_spool``) holds the body
     until decoding finishes; all streaming generators are released before the single final allocation of at most ``limit``
     bytes. With C = min(64 KiB, (limit + 64 KiB) // 4), compressed transport yields must be at most C bytes.
     Identity yields may use min(64 KiB, 4C), since they have no decoder copies. Both bounds are checked before decoding.
@@ -197,7 +199,7 @@ def _admitted_content(
     ``any_status`` leaves the first two to the caller.
     """
     if not any_status:
-        _ = response.raise_for_status()
+        raise_for_status_without_url(response, "File host")
         if response.status_code == 206 and not partial:
             message = "Attachment host answered 206 Partial Content to a request for the whole file"
             raise httpx.HTTPStatusError(message, request=response.request, response=response)
