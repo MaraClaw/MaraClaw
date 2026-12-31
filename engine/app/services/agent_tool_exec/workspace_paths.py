@@ -121,13 +121,15 @@ def _tool_storage_key(
     is_enterprise_info_path: EnterpriseInfoPathCheck,
     normalize_storage_key_fn: NormalizeStorageKeyFn,
 ) -> tuple[str, str, bool]:
+    """The storage key of a path, the path normalized, and whether it is a company path, which tools only read.
+
+    Without a tenant id a company path lies in the agent's own folder, never in one that other companies reach.
+    """
     normalized = normalize_workspace_path_fn(normalize_tool_rel_path(rel_path))
-    if is_enterprise_info_path(normalized):
-        if tenant_id in (None, ""):
-            key = "enterprise_info/" + normalized.removeprefix("enterprise_info").lstrip("/")
-            return normalize_storage_key_fn(key), normalized, True
+    is_enterprise = is_enterprise_info_path(normalized)
+    if is_enterprise and tenant_id not in (None, ""):
         sub = normalized[len("enterprise_info") :].lstrip("/")
         key = f"enterprise_info_{tenant_id}/{sub}" if sub else f"enterprise_info_{tenant_id}"
         return normalize_storage_key_fn(key), normalized, True
     key = f"{agent_id}/{normalized}" if normalized else str(agent_id)
-    return normalize_storage_key_fn(key), normalized, False
+    return normalize_storage_key_fn(key), normalized, is_enterprise

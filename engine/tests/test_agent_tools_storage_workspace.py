@@ -388,6 +388,14 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
         agent_tools._resolve_tool_target_path(workspace, "workspace/../../escape.md")
 
 
+@pytest.mark.parametrize("tenant_id", [None, ""])
+@pytest.mark.parametrize("path", ["enterprise_info", "enterprise_info/docs/a.md"])
+def test_a_company_path_without_a_company_is_stored_in_the_own_folder_and_stays_read_only(tenant_id, path):
+    agent_id = uuid.uuid4()
+
+    assert agent_tools._tool_storage_key(agent_id, path, tenant_id) == (f"{agent_id}/{path}", path, True)
+
+
 @pytest.mark.asyncio
 async def test_storage_workspace_helpers_preserve_listing_read_search_and_find(monkeypatch):
     # Given
@@ -1628,6 +1636,67 @@ async def test_a_conversion_of_the_workspace_itself_deletes_nothing(media_agent,
 
     assert backend.files == before
     assert reply == "❌ Missing 'source_path' or 'target_path'."
+
+
+@pytest.fixture
+def companies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """The root of a real local storage that holds the folders of every agent and every company."""
+    from app.services.agent_tool_exec import workspace_temp
+
+    root = tmp_path / "companies"
+    backend = LocalStorageBackend(str(root))
+    for module in (workspace, workspace_temp):
+        monkeypatch.setattr(module, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", root)
+    return root
+
+
+def _put(root: Path, files: dict[str, bytes]) -> None:
+    for name, data in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        _ = (root / name).write_bytes(data)
+
+
+def _on_disk(root: Path) -> dict[str, bytes]:
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("lookup", ["no company", "failed"])
+@pytest.mark.parametrize(
+    ("tool", "arguments", "answer"),
+    [
+        ("list_files", {"path": "enterprise_info"}, "Directory not found: enterprise_info"),
+        ("list_files", {"path": ""}, "📂 root: 1 folder(s), 0 file(s)\n  📁 workspace/ (1 items)"),
+        ("read_file", {"path": "enterprise_info/left.md"}, "File not found: enterprise_info/left.md"),
+        ("find_files", {"path": "enterprise_info", "pattern": "*"}, "Directory not found: enterprise_info"),
+        ("find_files", {"pattern": "left*"}, "No files matching pattern: left*"),
+        ("search_files", {"path": "enterprise_info", "pattern": "salary"}, "Directory not found: enterprise_info"),
+        (
+            "write_file",
+            {"path": "enterprise_info/left.md", "content": "mine"},
+            "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it.",
+        ),
+    ],
+)
+async def test_an_agent_without_a_company_is_shown_no_file_another_company_left(
+    monkeypatch, companies, lookup, tool, arguments, answer
+):
+    # Given: a file in the folder that belongs to no company
+    agent_id = uuid.uuid4()
+    before = {"enterprise_info/left.md": b"salary", f"{agent_id}/workspace/a.md": b"notes"}
+    _put(companies, before)
+    agent = AsyncMock(
+        return_value=SimpleNamespace(tenant_id=None), side_effect=RuntimeError("down") if lookup == "failed" else None
+    )
+    monkeypatch.setattr(agent_dao, "get", agent)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: LocalStorageBackend(str(companies)))
+    handler = resolve(tool)
+    assert handler is not None
+    # When
+    reply = handler(arguments=arguments, agent_id=agent_id, user_id=agent_id, session_id="", on_output=None)
+    # Then
+    assert (reply if isinstance(reply, str) else await reply) == answer
+    assert _on_disk(companies) == before
 
 
 class _SearchStorage(MemoryStorageBackend):
