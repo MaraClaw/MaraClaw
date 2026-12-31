@@ -366,6 +366,27 @@ async def test_snapshot_workspace_ends_for_a_folder_with_an_empty_segment_in_a_k
         temp.cleanup()
 
 
+async def test_snapshot_workspace_takes_the_primary_when_a_legacy_name_is_of_the_other_kind(monkeypatch, tmp_path):
+    # Given: "a" was a file and is a folder now, "b" was a folder and is a file now, and "c" is both in S3
+    agent = uuid.uuid4()
+    legacy = LocalStorageBackend(str(tmp_path / "legacy"))
+    for name in ("a", "b/old.txt"):
+        await legacy.write_bytes(f"{agent}/workspace/{name}", b"legacy")
+    current = {f"{agent}/workspace/{name}": 3 for name in ("a/new.txt", "b", "c", "c/hidden.txt")}
+    backend = FallbackStorageBackend(s3_backend(DownloadS3Client(keys=current), monkeypatch), legacy)
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: backend)
+
+    temp = await workspace_temp._prepare_temp_workspace(agent, paths=["workspace"])
+    try:
+        assert {path: (temp.root / path).read_bytes() for path in temp.manifest} == {
+            "workspace/a/new.txt": b"xxx",
+            "workspace/b": b"xxx",
+            "workspace/c": b"xxx",
+        }
+    finally:
+        temp.cleanup()
+
+
 async def test_snapshot_workspace_downloads_eight_files_at_once_in_listing_order(workspace_backend, monkeypatch):
     agent = uuid.uuid4()
     await write_numbered(workspace_backend, agent, [1] * 20)

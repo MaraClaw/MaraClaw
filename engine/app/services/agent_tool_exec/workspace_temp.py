@@ -232,15 +232,19 @@ async def _list_folder(
         return
     folder.mkdir(parents=True, exist_ok=True)
     entries = await storage.list_dir(key)
-    file_keys = {entry.key for entry in entries if not entry.is_dir}
+    # One key can be a file and a folder at once, and on disk only one of them can have the name: the file, unless it is
+    # the legacy store's, whose disk has no such folder, so that the folder is the primary's.
+    folder_keys = {entry.key for entry in entries if entry.is_dir}
+    file_keys = {
+        entry.key for entry in entries if not entry.is_dir and not (entry.legacy_only and entry.key in folder_keys)
+    }
     for entry in entries:
         child_rel = f"{rel_path.rstrip('/')}/{entry.name}" if rel_path else entry.name
         if entry.is_dir:
-            # S3 can hold a file and a folder under one key; on disk only the file can have the name.
             if entry.key not in file_keys:
                 await _list_folder(storage, entry.key, child_rel, local_root, files)
             continue
-        target = _safe_local_target(local_root, child_rel)
+        target = _safe_local_target(local_root, child_rel) if entry.key in file_keys else None
         if target is not None:
             files.append(_ListedFile(entry.key, child_rel, target, entry.size))
 
