@@ -68,6 +68,15 @@ def settle_tool_path(raw: str) -> str:
     return path if stored else ""
 
 
+def read_only_refusal(path: str) -> str | None:
+    """The reply to a tool that would save a file where agents may only read, or None when the path is their own."""
+    if _is_tasks_snapshot(path):
+        return _TASKS_SNAPSHOT_READ_ONLY
+    if _is_enterprise_info_path(normalize_workspace_path(path)):
+        return _ENTERPRISE_INFO_READ_ONLY
+    return None
+
+
 async def _run_with_temp_workspace(
     agent_id: uuid.UUID,
     tenant_id: str | None,

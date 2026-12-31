@@ -10,17 +10,9 @@ from app.core.json_types import json_as_int, json_as_str_or, json_object_from_re
 from app.core.logging import logger
 from app.services import agent_tools
 from app.services.storage_runtime.local_create import write_contained_file
-from app.services.workspace_collaboration import normalize_workspace_path
 
 from .registry import ToolArguments, ToolArgumentValue
-from .workspace import (
-    _ENTERPRISE_INFO_READ_ONLY,
-    _TASKS_SNAPSHOT_READ_ONLY,
-    _is_tasks_snapshot,
-    climbs_out,
-    settle_tool_path,
-)
-from .workspace_temp import _is_enterprise_info_path
+from .workspace import climbs_out, read_only_refusal, settle_tool_path
 
 _OUTSIDE_WORKSPACE: Final = "❌ Access denied: save path is outside the workspace"
 _NAMES_NO_FILE: Final = "❌ 'save_path' must name a file with an extension, such as images/x.png"
@@ -158,10 +150,8 @@ def image_save_path(arguments: ToolArguments) -> str:
         raise ValueError(_OUTSIDE_WORKSPACE)
     if given.endswith("/") or not PurePosixPath(path).suffix:
         raise ValueError(_NAMES_NO_FILE)
-    if _is_tasks_snapshot(path):
-        raise ValueError(_TASKS_SNAPSHOT_READ_ONLY)
-    if _is_enterprise_info_path(normalize_workspace_path(path)):
-        raise ValueError(_ENTERPRISE_INFO_READ_ONLY)
+    if (refusal := read_only_refusal(path)) is not None:
+        raise ValueError(refusal)
     return path
 
 
