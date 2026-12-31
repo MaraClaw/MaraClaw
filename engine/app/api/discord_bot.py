@@ -119,7 +119,7 @@ async def configure_discord_channel(
             reg = await _register_slash_commands(application_id, bot_token)
             logger.info(f"[Discord] Slash command registration: {reg['status']}")
         except Exception as e:
-            logger.warning(f"[Discord] Could not register slash commands: {e}")
+            logger.warning(f"[Discord] Could not register slash commands: {type(e).__name__}")
 
     return channel_config_out(config)
 
