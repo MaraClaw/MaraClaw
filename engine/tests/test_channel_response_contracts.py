@@ -25,6 +25,7 @@ from app.schemas import channel_response_contracts as contracts
 from app.schemas.content_response_catalog import OkAcknowledgement
 from app.schemas.notification_responses import NotificationUnreadCountResponse
 from app.services.platform_service import platform_service
+from im_token_cache_fakes import captured_app_log
 
 SCHEDULE_RUN_ID = str(uuid.UUID(int=1))
 FIXED_CASES = [
@@ -241,6 +242,24 @@ async def test_whatsapp_verification_keeps_plain_transport(
     assert response.content == (b"12345" if valid else b"")
     if valid:
         assert response.headers["content-type"] == "text/plain; charset=utf-8"
+
+
+async def test_a_wrong_wecom_signature_is_logged_by_agent_and_never_with_the_right_one(
+    monkeypatch: pytest.MonkeyPatch, client: httpx.AsyncClient
+) -> None:
+    monkeypatch.setattr(wecom.channel_config_dao, "get_for_agent", AsyncMock(return_value=channel_config("wecom")))
+    expected = wecom._verify_signature("verification-token", "123", "nonce", "echo")
+
+    with captured_app_log() as log:
+        response = await client.get(
+            f"/api/channel/wecom/{AGENT_ID}/webhook",
+            params={"msg_signature": "forged", "timestamp": "123", "nonce": "nonce", "echostr": "echo"},
+        )
+
+    assert response.status_code == 403
+    assert expected not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"[WeCom] Signature mismatch for agent {AGENT_ID}\n")
 
 
 async def test_wecom_encrypted_xml_keeps_plain_ack(monkeypatch: pytest.MonkeyPatch, client: httpx.AsyncClient) -> None:

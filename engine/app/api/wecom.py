@@ -352,7 +352,7 @@ async def wecom_verify_webhook(
     # Verify signature
     expected_sig = _verify_signature(token, timestamp, nonce, echostr)
     if expected_sig != msg_signature:
-        logger.warning(f"[WeCom] Signature mismatch: expected={expected_sig}, got={msg_signature}")
+        logger.warning(f"[WeCom] Signature mismatch for agent {agent_id}")
         return Response(status_code=403)
 
     # Decrypt echostr and return plaintext
