@@ -167,6 +167,69 @@ async def test_a_refused_send_logs_the_member_and_the_code_and_no_recipient_or_r
     assert result == f"❌ {provider} send failed: marker-42 is blocked"
 
 
+async def _wecom_message() -> JsonObject:
+    return await wecom_service.send_wecom_message("corp", "secret", "marker-42", "text marker-42", "1000002")
+
+
+REFUSED: dict[str, object] = {"errcode": 40003, "errmsg": "marker-42 is blocked", "invaliduser": "marker-42"}
+
+
+@pytest.mark.parametrize(
+    ("send", "endpoint", "answer", "fact"),
+    [
+        (_wecom_message, "send", reply(200, {"errcode": 0, "msgid": "msg-7"}), "msgid=msg-7"),
+        (_wecom_message, "send", reply(200, REFUSED), "HTTP 200 errcode=40003"),
+    ],
+    ids=[
+        "wecom-sent",
+        "wecom-refused",
+    ],
+)
+async def test_a_provider_send_is_logged_by_status_and_code_without_recipient_or_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    send: Callable[[], Awaitable[JsonObject]],
+    endpoint: str,
+    answer: Route,
+    fact: str,
+) -> None:
+    # Given a recipient and a reply that carry a marker.
+    _ = dingtalk(monkeypatch, **{endpoint: answer})
+
+    # When the message is sent.
+    with captured_app_log() as log:
+        _ = await send()
+
+    # Then the one line holds what the provider answered, without the recipient or the provider's text.
+    output = "".join(log)
+    assert "marker-42" not in output
+    assert "transport failure" not in output
+    (line,) = log
+    assert fact in line
+
+
+@pytest.mark.parametrize(
+    "mint",
+    [wecom_service.get_wecom_access_token],
+    ids=["wecom"],
+)
+async def test_a_refused_token_is_logged_by_status_and_code_and_returned_with_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch, mint: Callable[[str, str], Awaitable[JsonObject]]
+) -> None:
+    # Given a provider that refuses the app credentials with a text that carries a marker.
+    refusal: dict[str, object] = {"errcode": 40013, "errmsg": "marker-42 is blocked"}
+    _ = dingtalk(monkeypatch, gettoken=reply(200, refusal))
+
+    # When a token is asked for.
+    with captured_app_log() as log:
+        result = await mint("app", "secret")
+
+    # Then the caller gets the provider's text, and the log only its codes.
+    assert result == refusal
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith("Failed to get access_token: HTTP 200 errcode=40013\n")
+
+
 # A name, because a logged traceback quotes the source lines of its frames.
 CREDENTIAL = "credential-42"
 SECRET_TOKEN = reply(200, {"errcode": 0, "access_token": CREDENTIAL, "expires_in": 7200})

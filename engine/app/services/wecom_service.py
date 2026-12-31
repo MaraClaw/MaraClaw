@@ -39,7 +39,9 @@ async def get_wecom_access_token(corp_id: str, secret: str, *, strict: bool = Fa
         if strict:
             raise_for_status_without_url(refused.response, "WeCom")
         data = json_object_from_response(refused.response)
-        logger.error(f"[WeCom] Failed to get access_token: {data}")
+        logger.error(
+            f"[WeCom] Failed to get access_token: HTTP {refused.response.status_code} errcode={data.get('errcode')}"
+        )
         return {"errcode": data.get("errcode"), "errmsg": data.get("errmsg")}
     return {"access_token": token, "expires_in": 7200}
 
@@ -102,9 +104,9 @@ async def send_wecom_message(
         if strict and data.get("errcode") is None:
             raise RuntimeError("WeCom did not acknowledge the message")
         if data.get("errcode") == 0:
-            logger.info(f"[WeCom] Message sent to {user_id}")
+            logger.info(f"[WeCom] Message sent: msgid={data.get('msgid')}")
             return data
         if data.get("errcode") in {40001, 40014, 42001}:
             await drop_rejected_im_token(ImTokenKey("wecom", corp_id, secret), access_token)
-        logger.error(f"[WeCom] Failed to send message: {data}")
+        logger.error(f"[WeCom] Failed to send message: HTTP {resp.status_code} errcode={data.get('errcode')}")
         return data
