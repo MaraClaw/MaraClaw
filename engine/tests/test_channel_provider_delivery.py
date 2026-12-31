@@ -25,7 +25,7 @@ from app.core.domain.okr import CollectionDeliveryStatus as Status
 from app.core.json_types import JsonObject
 from app.core.logging import logger
 from app.records.org import OrgMemberRecord
-from app.services import okr_collection_run, wecom_service
+from app.services import dingtalk_service, okr_collection_run, wecom_service
 from app.services.agent_tool_exec import channel_provider_chat, channel_provider_im
 from app.services.channels.outbound_errors import retry_at
 from im_token_cache_fakes import captured_app_log
@@ -144,6 +144,10 @@ CREDENTIAL = "credential-42"
 SECRET_TOKEN = reply(200, {"errcode": 0, "access_token": CREDENTIAL, "expires_in": 7200})
 
 
+async def _dingtalk_token() -> JsonObject:
+    return await dingtalk_service.get_dingtalk_access_token("app", CREDENTIAL, strict=True)
+
+
 async def _wecom_token() -> JsonObject:
     return await wecom_service.get_wecom_access_token("corp", CREDENTIAL, strict=True)
 
@@ -156,10 +160,11 @@ async def _strict_wecom_message() -> JsonObject:
 @pytest.mark.parametrize(
     ("call", "endpoint", "provider"),
     [
+        (_dingtalk_token, "gettoken", "DingTalk"),
         (_wecom_token, "gettoken", "WeCom"),
         (_strict_wecom_message, "send", "WeCom"),
     ],
-    ids=["wecom-token", "wecom-send"],
+    ids=["dingtalk-token", "wecom-token", "wecom-send"],
 )
 async def test_a_failed_strict_call_keeps_its_answer_and_never_names_the_credential_in_its_url(
     monkeypatch: pytest.MonkeyPatch,

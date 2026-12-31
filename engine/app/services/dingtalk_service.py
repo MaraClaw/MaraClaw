@@ -8,6 +8,7 @@ import httpx
 
 from app.core.json_types import JsonObject, JsonValue, json_as_int, json_as_str_or, json_object_from_response
 from app.core.logging import logger
+from app.services.channels.outbound_errors import raise_for_status_without_url
 from app.services.im_token_cache import ImTokenKey, ImTokenRefusedError, MintedToken, get_or_mint_im_token
 
 type BeforePost = Callable[[], Awaitable[None]]
@@ -39,7 +40,7 @@ async def get_dingtalk_access_token(app_id: str, app_secret: str, *, strict: boo
             token = await get_or_mint_im_token(ImTokenKey("dingtalk_oapi", app_id, app_secret), mint)
         except ImTokenRefusedError as refused:
             if strict:
-                _ = refused.response.raise_for_status()
+                raise_for_status_without_url(refused.response, "DingTalk")
             data = json_object_from_response(refused.response)
             logger.error(f"[DingTalk] Failed to get access_token: {data}")
             return {"errcode": data.get("errcode"), "errmsg": data.get("errmsg")}
