@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -14,6 +15,8 @@ from app.api import wecom
 from app.core.domain.channels import ChannelType
 from app.records.channel_config import ChannelConfigRecord
 from app.services import wecom_service
+from app.services.channels import wecom_kf
+from app.services.channels.outbound_errors import retry_at
 from im_token_cache_fakes import install_token_cache
 
 
@@ -120,6 +123,31 @@ async def test_kf_repeated_invalid_token_stops_after_one_retry(kf_callback):
     assert wire.token_requests == 1
     assert len(wire.sync_requests) == 2
     assert cache == {}
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_failed_kf_read_keeps_its_answer_and_never_names_the_access_token(monkeypatch, status):
+    # Given a sync endpoint that refuses a read whose URL carries the access token
+    tokens: list[str] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.url.params["access_token"])
+        return httpx.Response(status, headers={"Retry-After": "900"}, json={})
+
+    minted = AsyncMock(return_value={"access_token": "credential-42"})
+    monkeypatch.setattr(wecom_kf, "get_wecom_access_token", minted)
+    config = ChannelConfigRecord(uuid4(), uuid4(), app_id="corp", app_secret="secret")
+    deadline = wecom_kf.KFDeadline.from_entry(lambda: 0.0, 0.0, 5.0)
+    # When
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as client:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            _ = await wecom_kf.fetch_page(client, config, {"limit": 20}, deadline)
+    # Then
+    assert tokens == ["credential-42"]
+    assert str(failure.value) == f"WeCom answered HTTP {status}"
+    assert failure.value.response.status_code == status
+    now = datetime.now(UTC)
+    assert retry_at(failure.value, now) == now + timedelta(seconds=900)
 
 
 async def test_concurrent_token_misses_mint_once(kf_callback):

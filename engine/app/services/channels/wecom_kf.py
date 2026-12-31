@@ -34,7 +34,7 @@ from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.wecom_service import get_wecom_access_token
 
 from .media_limits import MediaBudget
-from .outbound_errors import provider_deadline
+from .outbound_errors import provider_deadline, raise_for_status_without_url
 from .submissions import ChannelEvent, ChannelEventInFlightError, accept_channel_event, claim_channel_event
 from .wecom_media import WeComMedia, accept_wecom_media
 
@@ -193,7 +193,7 @@ async def fetch_page(
                 now = datetime.now(UTC)
                 until = provider_deadline(response, now)
                 raise KFThrottledError(None if until is None else (until - now).total_seconds())
-            _ = response.raise_for_status()
+            raise_for_status_without_url(response, "WeCom")
             data = json_object_from_response(response)
             if data.get("errcode") == 0:
                 return KFPage.parse(data)
