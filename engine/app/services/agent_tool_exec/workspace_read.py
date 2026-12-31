@@ -9,6 +9,7 @@ import uuid
 from bisect import bisect_right
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
+from itertools import accumulate
 from pathlib import Path
 from typing import Final
 
@@ -22,7 +23,10 @@ from .workspace_search_scope import search_key_allowed, search_path_allowed
 READ_CHUNK_BYTES: Final = FILE_BYTES
 MAX_READ_CHUNK_BYTES: Final = 4 * FILE_BYTES
 LIST_ROWS: Final = 200
+# A page (its rows, its header and its last line) must stay below ``TOOL_RESULT_MAX_CHARS`` of ``llm/tool_result.py``.
+LIST_CHARS: Final = 50_000
 COUNTS_AT_ONCE: Final = 4
+_WIDEST_COUNT: Final = 999_999_999
 
 type StorageBackendFactory = Callable[[], StorageBackend]
 type ToolStorageKeyFn = Callable[[uuid.UUID, str, str | None], tuple[str, str, bool]]
@@ -63,7 +67,7 @@ async def _storage_list_dir(
         return f"📂 {rel_path or 'root'}: Empty directory (0 files, 0 folders)"
 
     start = bisect_right(visible, (not after.endswith("/"), after.removesuffix("/")), key=_row_order) if after else 0
-    page = visible[start : start + LIST_ROWS]
+    page = _fitting(visible[start : start + LIST_ROWS], display_size)
     child_counts = await _child_counts(storage, [entry for entry in page if entry.is_dir])
 
     items: list[str] = []
@@ -90,6 +94,15 @@ def _list_row(entry: StorageEntry, item_count: int, display_size: DisplaySizeFn)
     if entry.is_dir:
         return f"  📁 {entry.name}/ ({item_count} items)"
     return f"  📄 {entry.name} ({display_size(entry.size)})"
+
+
+def _fitting(entries: list[StorageEntry], display_size: DisplaySizeFn) -> list[StorageEntry]:
+    """The first entries whose rows have at most ``LIST_CHARS`` characters together, and at least one.
+
+    The items of a folder are counted only once it is on the page, so its row is measured with the widest count.
+    """
+    ends = accumulate(len(_list_row(entry, _WIDEST_COUNT, display_size)) + 1 for entry in entries)
+    return entries[: max(1, sum(end <= LIST_CHARS for end in ends))]
 
 
 async def _child_counts(storage: StorageBackend, folders: list[StorageEntry]) -> dict[str, int]:

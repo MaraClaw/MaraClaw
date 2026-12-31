@@ -35,7 +35,7 @@ from app.services.agent_tool_exec.registry import (
     use_execution_context,
 )
 from app.services.focus_service import SerializedFocusItem
-from app.services.llm.tool_result import clip_tool_result
+from app.services.llm.tool_result import TOOL_RESULT_MAX_CHARS, clip_tool_result
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     CopyRequest,
@@ -1272,6 +1272,56 @@ async def test_registered_list_files_pages_through_a_large_folder_without_gaps(s
     ]
     assert remaining == [203, 3]
     assert headers == ["📂 workspace: 3 folder(s), 400 file(s)"] * 3
+
+
+async def _list_pages(agent_id: uuid.UUID, path: str) -> list[str]:
+    """Every page of a folder, each asked for with the hint of the page before it."""
+    pages = [await _registered_list(agent_id, path=path)]
+    while more := _MORE_ENTRIES.fullmatch(pages[-1].rpartition("\n")[2]):
+        assert len(pages) < 20
+        pages.append(await _registered_list(agent_id, path=path, after=json.loads(more.group(2))))
+    return pages
+
+
+def _shown_rows(page: str) -> list[str]:
+    return [row for row in page.split("\n")[1:] if _MORE_ENTRIES.fullmatch(row) is None]
+
+
+async def test_list_files_ends_a_page_before_the_model_would_lose_rows(monkeypatch):
+    # Given: names of 1,000 characters, about the longest an S3 key has room for, and longer still in the hint
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    folders = [f"{index:03}" + '"' * 997 for index in range(110)]
+    files = [f"{index:03}" + "\x01" * 997 for index in range(110)]
+    backend = CountingStorageBackend(
+        {f"{root}/{name}": b"x" for name in (*(f"{folder}/summary.md" for folder in folders), *files)}
+    )
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    # When
+    pages = await _list_pages(agent_id, "workspace")
+    # Then: no page is cut in the middle, and none is shorter than it has to be
+    assert max(len(page) for page in pages) <= TOOL_RESULT_MAX_CHARS
+    assert len(pages) == 5
+    assert [row for page in pages for row in _shown_rows(page)] == [
+        *(f"  📁 {name}/ (1 items)" for name in folders),
+        *(f"  📄 {name} (1B)" for name in files),
+    ]
+    # Then: every page lists the folder itself, and counts only the folders it shows
+    assert sorted(backend.listed()) == sorted([root] * len(pages) + [f"{root}/{name}" for name in folders])
+
+
+@pytest.mark.parametrize("room", [1, 75])
+async def test_list_files_shows_a_row_on_every_page_and_never_more_than_fit(monkeypatch, room):
+    # Given: four rows without their item counts have 72 characters, and 76 with them
+    agent_id = uuid.uuid4()
+    files = {f"{agent_id}/workspace/d{folder}/{index}.md": b"x" for folder in range(5) for index in range(12)}
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: MemoryStorageBackend(files))
+    monkeypatch.setattr(workspace_read, "LIST_CHARS", room)
+    # When
+    pages = [_shown_rows(page) for page in await _list_pages(agent_id, "workspace")]
+    # Then
+    assert [row for page in pages for row in page] == [f"  📁 d{folder}/ (12 items)" for folder in range(5)]
+    assert all(len(page) == 1 or sum(len(row) + 1 for row in page) <= room for page in pages)
 
 
 async def test_list_files_continues_after_a_folder(monkeypatch):
