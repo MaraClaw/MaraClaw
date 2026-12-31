@@ -523,8 +523,7 @@ class FeishuService:
                 if text_resp.status_code != 200:
                     logger.error(
                         "[Feishu] Failed to send text accompany message: "
-                        f"status={text_resp.status_code}, body={text_resp.text}, "
-                        f"receive_id={receive_id}, receive_id_type={receive_id_type}"
+                        f"{_logged_refusal(text_resp)}, receive_id_type={receive_id_type}"
                     )
 
             # Send file message
@@ -536,9 +535,7 @@ class FeishuService:
             if resp.status_code != 200:
                 logger.error(
                     "[Feishu] Failed to send file message: "
-                    f"status={resp.status_code}, body={resp.text}, "
-                    f"receive_id={receive_id}, receive_id_type={receive_id_type}, "
-                    f"file_key={file_key}"
+                    f"{_logged_refusal(resp)}, receive_id_type={receive_id_type}, file_key={file_key}"
                 )
             return _response_json_object(resp)
 

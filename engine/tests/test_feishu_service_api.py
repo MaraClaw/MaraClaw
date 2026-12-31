@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import suppress
+from pathlib import Path
 
 import httpx
 import pytest
@@ -110,6 +112,41 @@ def test_a_refused_call_is_logged_by_codes_and_log_id_without_the_provider_text(
         assert fact in http_failure
         assert fact in business_failure
     assert "marker-42 is blocked" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("refused", "facts"),
+    [(httpx.Response(400, json=REFUSAL), REFUSAL_FACTS), (httpx.Response(502, text="marker-42"), ("http_status=502",))],
+    ids=["code", "no-json"],
+)
+async def test_a_refused_file_message_is_logged_without_recipient_file_name_or_reply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refused: httpx.Response, facts: tuple[str, ...]
+) -> None:
+    # Given an upload Feishu takes and two messages it refuses.
+    document = tmp_path / "marker-42.pdf"
+    _ = document.write_bytes(b"report")
+    original = httpx.AsyncClient
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return refused
+        return httpx.Response(200, json={"code": 0, "app_access_token": "tok", "data": {"file_key": "file-7"}})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: original(transport=httpx.MockTransport(answer)))
+
+    # When the file is sent with a text.
+    with captured_app_log() as log, suppress(ValueError):
+        _ = await feishu_service_module.feishu_service.upload_and_send_file(
+            "app", "secret", "marker-42", document, accompany_msg="text marker-42"
+        )
+
+    # Then each refusal has one line with the provider's codes.
+    assert "marker-42" not in "".join(log)
+    text_refused, file_refused = log
+    for fact in ("receive_id_type=open_id", *facts):
+        assert fact in text_refused
+        assert fact in file_refused
+    assert "file_key=file-7" in file_refused
 
 
 def _mock_feishu(monkeypatch: pytest.MonkeyPatch, token_body: JsonObject) -> list[httpx.Request]:
