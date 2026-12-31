@@ -38,5 +38,5 @@ Provider-specific LLM clients live here. They translate external protocols into 
 - Keep provider parsing and the decision to retry in the owning provider modules; the shared policy is `../retry_policy.py`. No sleeps or retry loops in `caller.py`, `failover.py` or `http_pool.py`.
 - Do not bypass the parent `finish` tool protocol or tool-call sanitization from provider code.
 - HTTP is acquired from `app.services.llm.http_pool`. Wrapper `close()` detaches only; do not `aclose()` the pooled transport.
-- Do not log API keys, request headers, raw credentials, or full prompt payloads in provider errors.
+- Do not log API keys, request headers, raw credentials, or full prompt payloads in any log record at any level, provider errors included. A debug line about a request holds the model, counts and sizes.
 - Do not require live provider credentials in unit tests. Use fake HTTP/stream clients and deterministic response fragments.
