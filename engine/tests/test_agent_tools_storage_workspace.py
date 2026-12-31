@@ -1744,6 +1744,56 @@ async def test_registered_search_long_line_spills_and_replays_without_file_sized
     assert replay.split("\nSearch page: ")[0] == replay_again.split("\nSearch page: ")[0]
 
 
+# One full search window: 4,096 numbered rows of 64 bytes, each of which matches "needle".
+NUMBERED_WINDOW = "".join(f"needle {number:05} ".ljust(63, "x") + "\n" for number in range(1, 4097)).encode()
+
+
+def _numbered_matches(result: str) -> list[int]:
+    """The line numbers a search of NUMBERED_WINDOW found, each checked against the number in the text of its row."""
+    rows = re.findall(r"^workspace/notes\.md:(\d+): needle (\d{5}) x{50}$", result, re.MULTILINE)
+    assert result.count(f"{NOTES}:") == len(rows)
+    assert all(int(line) == int(number) for line, number in rows)
+    return [int(line) for line, _number in rows]
+
+
+async def test_registered_search_cursor_stays_short_inside_a_large_file(search_backend):
+    agent_id = await _stored_notes(search_backend, NUMBERED_WINDOW)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace"}
+    first = await _registered_search(agent_id, arguments)
+    cursor = _search_metadata(first).next_cursor
+    assert cursor is not None
+    await search_backend[1].delete(f"{agent_id}/{NOTES}")
+    second = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    replay = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    following = _search_metadata(second).next_cursor
+
+    assert _numbered_matches(first) == list(range(1, 51))
+    assert len(cursor) <= 4096
+    assert _numbered_matches(second) == list(range(51, 101))
+    assert following is not None
+    assert len(following) <= 4096
+    assert _numbered_matches(replay) == list(range(51, 101))
+
+
+async def test_registered_search_still_accepts_a_long_inline_cursor(search_backend, monkeypatch):
+    from app.services.agent_tool_exec import workspace_search_cursor
+
+    agent_id = await _stored_notes(search_backend, NUMBERED_WINDOW)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace"}
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_search_cursor, "INLINE_CURSOR_LENGTH", workspace_search_cursor.MAX_CURSOR_LENGTH)
+        first = await _registered_search(agent_id, arguments)
+    cursor = _search_metadata(first).next_cursor
+    assert cursor is not None
+    assert len(cursor) > 100_000
+    second = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    following = _search_metadata(second).next_cursor
+
+    assert _numbered_matches(second) == list(range(51, 101))
+    assert following is not None
+    assert len(following) <= 4096
+
+
 @pytest.mark.parametrize("boundary", ["utf8", "crlf", "unicode", "invalid_utf8", "eof"])
 async def test_registered_search_window_boundaries_keep_decode_and_line_semantics(search_backend, boundary):
     from app.services.agent_tool_exec.workspace_search_cursor import FILE_BYTES
@@ -1785,8 +1835,8 @@ async def test_registered_search_deep_branched_tree_emits_consumable_cursors_thr
 ):
     from app.services.agent_tool_exec import workspace_search_cursor
 
-    maximum = workspace_search_cursor.MAX_CURSOR_LENGTH if cursor_limit is None else cursor_limit
-    monkeypatch.setattr(workspace_search_cursor, "MAX_CURSOR_LENGTH", maximum)
+    maximum = workspace_search_cursor.INLINE_CURSOR_LENGTH if cursor_limit is None else cursor_limit
+    monkeypatch.setattr(workspace_search_cursor, "INLINE_CURSOR_LENGTH", maximum)
 
     agent_id = uuid.uuid4()
     backend = _SearchStorage()
@@ -1848,7 +1898,7 @@ async def test_registered_search_spill_or_cursor_loss_fails_explicitly(
     from app.services.agent_tool_exec import workspace_search_cursor, workspace_search_spill
 
     if continuation_storage == "stored":
-        monkeypatch.setattr(workspace_search_cursor, "MAX_CURSOR_LENGTH", 512)
+        monkeypatch.setattr(workspace_search_cursor, "INLINE_CURSOR_LENGTH", 512)
     agent_id, backend = search_backend
     await backend.write_bytes(
         f"{agent_id}/workspace/long.md", b"x" * (workspace_search_cursor.CONTENT_BYTES + 1) + b"needle"

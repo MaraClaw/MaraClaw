@@ -20,7 +20,8 @@ FILE_BYTES: Final = 256 * 1024
 CONTENT_BYTES: Final = 1024 * 1024
 SCAN_STEPS: Final[int] = 128
 LINE_STEPS: Final = 10_000
-MAX_CURSOR_LENGTH: Final = 3 * 1024 * 1024
+MAX_CURSOR_LENGTH: Final = 3 * 1024 * 1024  # longest cursor accepted as input
+INLINE_CURSOR_LENGTH: Final = 4096  # longest position returned in the cursor itself; a longer one is stored
 CURSOR_TTL: Final = 3600
 
 
@@ -91,7 +92,7 @@ class SearchPosition(BaseModel):
         compact = self.model_copy(update={"directories": tuple(directories)})
         payload = compact.model_dump_json()
         cursor = _cipher().encrypt(payload.encode()).decode()
-        if len(cursor) > MAX_CURSOR_LENGTH:
+        if len(cursor) > INLINE_CURSOR_LENGTH:
             from .workspace_search_spill import append_fragment
 
             token = await append_fragment("", payload, self.started)
