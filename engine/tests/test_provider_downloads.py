@@ -3,13 +3,17 @@ import gzip
 import json
 import re
 import ssl
+import uuid
+from pathlib import Path
 from typing import Literal
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from app.core.outbound_policy import OutboundPolicyError
-from app.services.agent_tool_exec import image_downloads, images_custom, images_providers
+from app.services import agent_tools
+from app.services.agent_tool_exec import image_downloads, images, images_custom, images_providers
 from app.services.agent_tool_exec.workspace_temp import TOOL_MATERIALIZE_MAX_FILE_BYTES
 from channel_source_fixtures import Chunked, ExactStream, slices
 from provider_download_fixtures import dns_answers, download_wire, generation_api, ordinary_api, response_bytes
@@ -262,6 +266,28 @@ async def test_a_brotli_reply_is_refused_unread(monkeypatch: pytest.MonkeyPatch,
         await generate(provider)
 
     assert reply.consumed == 0
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(response_bytes(status=206), id="partial"),
+        pytest.param(response_bytes(gzip.compress(b"image")[:-4], headers="Content-Encoding: gzip\r\n"), id="cut off"),
+        pytest.param(response_bytes(gzip.compress(b"image") + b"!", headers="Content-Encoding: gzip\r\n"), id="more"),
+    ],
+)
+async def test_a_generated_image_that_cannot_be_read_is_not_called_an_attachment(
+    download_wire: RecordingBackend, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: bytes
+) -> None:
+    generation_api(monkeypatch, "https://images.example/result.png")
+    download_wire.responses = [answer]
+    config = AsyncMock(return_value={"api_key": "generation-key", "base_url": "https://images.example"})
+    monkeypatch.setattr(agent_tools, "_get_tool_config", config)
+
+    said = await images._generate_image(uuid.uuid4(), tmp_path, {"prompt": "draw"}, "openai")
+
+    assert said.startswith("❌ Image generation failed (openai): ")
+    assert "attachment" not in said.lower()
 
 
 LABELS: dict[Provider, str] = {

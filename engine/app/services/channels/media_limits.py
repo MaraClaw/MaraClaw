@@ -201,7 +201,7 @@ def _admitted_content(
     if not any_status:
         raise_for_status_without_url(response, "File host")
         if response.status_code == 206 and not partial:
-            message = "Attachment host answered 206 Partial Content to a request for the whole file"
+            message = "The host answered 206 Partial Content to a request for the whole file"
             raise httpx.HTTPStatusError(message, request=response.request, response=response)
     declared = http_header(response.headers, "content-length")
     if declared.isdecimal() and int(declared) > limit:
@@ -254,7 +254,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
                 continue
             received = received or bool(raw)
             if decoder.eof:
-                raise httpx.DecodingError("Trailing attachment compressed data", request=response.request)
+                raise httpx.DecodingError("Trailing compressed data", request=response.request)
             pending = raw
             while True:
                 try:
@@ -268,7 +268,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
                     continue
                 first_attempt = False
                 if decoder.unused_data:
-                    raise httpx.DecodingError("Trailing attachment compressed data", request=response.request)
+                    raise httpx.DecodingError("Trailing compressed data", request=response.request)
                 pending = decoder.unconsumed_tail
                 output_full = len(chunk) == chunk_size
                 yield chunk
@@ -277,7 +277,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
                     break
         if received and not decoder.eof:
             # Everything decodable was already yielded and measured; the bytes it holds are an unfinished prefix.
-            raise httpx.DecodingError("Truncated attachment compressed data", request=response.request)
+            raise httpx.DecodingError("Truncated compressed data", request=response.request)
 
 
 def limit_attachments[Descriptor](descriptors: Sequence[Descriptor]) -> tuple[tuple[Descriptor, ...], int]:
