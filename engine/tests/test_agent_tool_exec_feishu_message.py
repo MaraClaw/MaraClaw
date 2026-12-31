@@ -296,6 +296,93 @@ async def test_send_feishu_message_provider_nonzero_responses_keep_existing_stri
     assert named_result == "发送失败: permission denied (code 19002)"
 
 
+_REFUSED = FeishuAPIError(
+    stage="send", http_status=400, code=99991663, msg="marker-42 is not reachable", troubleshooter="ask marker-42"
+)
+
+
+@pytest.mark.parametrize(
+    ("recipient", "related", "external_id", "response", "facts", "answer"),
+    [
+        ("user_id", True, "marker-42", {"code": 0}, [["session"]], "✅ 消息已发送（user_id: marker-42）"),
+        (
+            "user_id",
+            True,
+            "marker-42",
+            _REFUSED,
+            [["agent", "member", "stage=send http_status=400 code=99991663"]],
+            "❌ 飞书发送失败：marker-42 is not reachable (code 99991663)\nask marker-42",
+        ),
+        (
+            "member_name",
+            True,
+            "marker-42",
+            {"code": 0},
+            [["agent", "member"], ["session"]],
+            "✅ Successfully sent message to marker-42",
+        ),
+        (
+            "member_name",
+            True,
+            "marker-42",
+            {"code": 19002, "msg": "marker-42 is blocked"},
+            [["agent", "member"], ["agent", "member", "code=19002"]],
+            "发送失败: marker-42 is blocked (code 19002)",
+        ),
+        (
+            "member_name",
+            True,
+            "marker-42",
+            _REFUSED,
+            [["agent", "member"], ["agent", "member", "stage=send http_status=400 code=99991663"]],
+            "❌ 飞书发送失败：marker-42 is not reachable (code 99991663)\nask marker-42",
+        ),
+        ("member_name", False, "marker-42", {}, [["agent"]], "❌ marker-42 不是我的关系"),
+        (
+            "member_name",
+            True,
+            None,
+            {},
+            [["agent", "member"], ["agent", "member"]],
+            "❌ marker-42 没有关联可用的飞书 user_id",
+        ),
+    ],
+    ids=["id-sent", "id-error", "name-sent", "name-refused", "name-error", "name-unknown", "name-unlinked"],
+)
+async def test_a_feishu_send_logs_ids_and_codes_and_no_recipient_or_text(
+    monkeypatch, recipient, related, external_id, response, facts, answer
+) -> None:
+    # Given a member whose name, address, phone and message, and a provider whose reply, all carry the marker.
+    member = _member(
+        name="marker-42",
+        external_id=external_id,
+        open_id="open-marker-42",
+        email="marker-42@example.test",
+        phone="phone-marker-42",
+    )
+    relationship = _relationship(member=member)
+    _, _, inserts = _patch_dependencies(
+        monkeypatch,
+        _message_module(),
+        config=_config(),
+        direct_relationship=relationship,
+        named_relationships=[relationship] if related else [],
+        sender=_FeishuSender([response]),
+    )
+    agent_id = uuid.uuid4()
+
+    # When the agent sends the message.
+    with captured_app_log() as log:
+        result = await agent_tools._send_feishu_message(agent_id, {recipient: "marker-42", "message": "text marker-42"})
+
+    # Then the log leads to the rows and holds the provider's code, and the answer keeps the texts.
+    values = {"agent": agent_id, "member": member.id, "session": inserts[0]["conversation_id"] if inserts else None}
+    assert "marker-42" not in "".join(log)
+    lines = zip(log, facts, strict=True)
+    assert [fact for line, expected in lines for fact in expected if str(values.get(fact, fact)) not in line] == []
+    assert result == answer
+
+
 async def test_send_feishu_registry_handler_uses_extracted_implementation(monkeypatch) -> None:
     from app.services.agent_tool_exec import registry
 
