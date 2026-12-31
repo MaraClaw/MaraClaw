@@ -12,7 +12,7 @@ from app.records.agent import AgentRecord
 from app.records.channel_config import ChannelConfigRecord
 from app.records.chat import ChatSessionRecord
 from app.services.channels import outbound
-from im_token_cache_fakes import install_token_cache
+from im_token_cache_fakes import captured_app_log, install_token_cache
 
 CHANNELS = ("feishu", "slack", "microsoft_teams", "google_chat", "wecom", "dingtalk", "whatsapp", "wechat", "discord")
 
@@ -221,6 +221,32 @@ async def test_default_remains_best_effort(configured, wire) -> None:
     wire(503, {"ok": False})
     agent, session = _session("slack")
     await outbound.deliver_session_reply(agent=agent, session=session, content="report")
+
+
+@pytest.mark.parametrize(
+    ("channel", "external", "status", "body", "fact"),
+    [
+        ("wecom", "wecom_p2p_marker-42", 200, {"errcode": 40003, "errmsg": "marker-42 is blocked"}, "errcode=40003"),
+        ("dingtalk", "dingtalk_p2p_marker-42", 403, {"code": "Forbidden", "message": "marker-42"}, "errcode=403"),
+        ("discord", "discord_dm_marker-42", 403, {"code": 50007, "message": "marker-42"}, "HTTP 403 code=50007"),
+        ("wechat", "wechat_marker-42", 200, {}, "context missing"),
+    ],
+)
+async def test_a_refused_reply_is_logged_by_agent_and_code_without_recipient_or_provider_text(
+    configured, wire, channel: str, external: str, status: int, body: JsonObject, fact: str
+) -> None:
+    # Given a conversation and a refusal that carry a marker.
+    wire(status, body)
+    agent, session = _session(channel, external)
+
+    # When the reply is delivered best effort.
+    with captured_app_log() as log:
+        await outbound.deliver_session_reply(agent=agent, session=session, content="text marker-42")
+
+    # Then the outbound line leads to the agent and holds the provider's code.
+    assert "marker-42" not in "".join(log)
+    assert str(agent.id) in log[-1]
+    assert fact in log[-1]
 
 
 @pytest.mark.parametrize("channel", CHANNELS)

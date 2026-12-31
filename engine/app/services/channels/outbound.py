@@ -173,7 +173,7 @@ async def _deliver_google_chat(agent: AgentRecord, external: str, content: str, 
     if not space_name:
         if strict:
             raise ValueError("Google Chat destination is missing")
-        logger.warning("[Outbound] cannot parse Google Chat conv %s", external)
+        logger.warning("[Outbound] cannot parse the Google Chat conversation of agent %s", agent.id)
         return
     _ = await send_google_chat_message(
         config, space_name=space_name, text=content, thread_name=thread_name, strict=strict
@@ -210,7 +210,7 @@ async def _deliver_wecom(agent: AgentRecord, external: str, content: str, *, str
     ):
         raise RuntimeError("WeCom rejected the message")
     if result.get("errcode") not in (0, None):
-        logger.warning("[Outbound] WeCom send failed: %s", result)
+        logger.warning("[Outbound] WeCom send failed for agent %s: errcode=%s", agent.id, result.get("errcode"))
 
 
 async def _deliver_dingtalk(agent: AgentRecord, external: str, content: str, *, strict: bool = False) -> None:
@@ -239,7 +239,7 @@ async def _deliver_dingtalk(agent: AgentRecord, external: str, content: str, *, 
     if strict and (result.get("errcode") != 0 or not bool(json_as_str(result.get("processQueryKey")))):
         raise RuntimeError("DingTalk did not acknowledge the message")
     if result.get("errcode") not in (0, None):
-        logger.warning("[Outbound] DingTalk send failed: %s", result)
+        logger.warning("[Outbound] DingTalk send failed for agent %s: errcode=%s", agent.id, result.get("errcode"))
 
 
 async def _deliver_whatsapp(agent: AgentRecord, external: str, content: str, *, strict: bool = False) -> None:
@@ -277,7 +277,7 @@ async def _deliver_wechat(agent: AgentRecord, external: str, content: str, *, st
     if not context_token:
         if strict:
             raise ValueError("WeChat destination context is missing")
-        logger.warning("[Outbound] WeChat context missing for %s", user_id)
+        logger.warning("[Outbound] WeChat context missing for a conversation of agent %s", agent.id)
         return
     await send_wechat_text_message(
         token=token,
@@ -292,6 +292,8 @@ async def _deliver_wechat(agent: AgentRecord, external: str, content: str, *, st
 
 async def _deliver_discord(agent: AgentRecord, external: str, content: str, *, strict: bool = False) -> None:
     import httpx
+
+    from app.services.channels.discord_media import _error_code
 
     config = await channel_config_dao.get_configured_for_agent(agent.id, channel_type=ChannelType.DISCORD)
     if config is None or not (config.app_secret or "").strip():
@@ -317,4 +319,9 @@ async def _deliver_discord(agent: AgentRecord, external: str, content: str, *, s
             if not bool(json_as_str(json_object_from_response(resp).get("id"))):
                 raise RuntimeError("Discord did not acknowledge the message")
         if resp.status_code >= 400:
-            logger.warning("[Outbound] Discord send failed %s: %s", resp.status_code, resp.text[:200])
+            logger.warning(
+                "[Outbound] Discord send failed for agent %s: HTTP %s code=%s",
+                agent.id,
+                resp.status_code,
+                _error_code(resp),
+            )
