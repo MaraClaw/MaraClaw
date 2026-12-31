@@ -165,8 +165,6 @@ async def _execute_code(
     if language not in ("python", "bash", "node"):
         return f"❌ Unsupported language: {language}. Use: python, bash, or node"
 
-    is_e2b_tool = tool_name == "execute_code_e2b"
-
     # Import here to avoid circular imports.
     from app.config import get_sandbox_config, get_settings
     from app.services.sandbox.config import SandboxConfig
@@ -259,16 +257,25 @@ async def _execute_code(
             raise
         return backend._format_result(result)
 
-    except ValueError as e:
-        if is_e2b_tool:
-            return f"❌ E2B sandbox configuration error: {str(e)[:300]}\nPlease check the API key in the tool settings."
-        return f"❌ Sandbox configuration error: {str(e)[:300]}"
+    except Exception as error:
+        return _failure_text(error, agent_id=agent_id, tool_name=tool_name)
 
-    except Exception as e:
-        logger.exception(f"[Sandbox] Execution failed for agent {agent_id} (tool={tool_name})")
+
+def _failure_text(error: Exception, *, agent_id: uuid.UUID | None, tool_name: str) -> str:
+    """The answer to a failed call. Call it while ``error`` is handled: the log entry carries its traceback."""
+    is_e2b_tool = tool_name == "execute_code_e2b"
+    if isinstance(error, ValueError):
         if is_e2b_tool:
-            return f"❌ E2B execution error: {str(e)[:200]}"
-        return f"❌ Execution error: {str(e)[:200]}"
+            return (
+                f"❌ E2B sandbox configuration error: {str(error)[:300]}\n"
+                "Please check the API key in the tool settings."
+            )
+        return f"❌ Sandbox configuration error: {str(error)[:300]}"
+
+    logger.exception(f"[Sandbox] Execution failed for agent {agent_id} (tool={tool_name})")
+    if is_e2b_tool:
+        return f"❌ E2B execution error: {str(error)[:200]}"
+    return f"❌ Execution error: {str(error)[:200]}"
 
 
 def _observe_execution(execution: asyncio.Task[ExecutionResult]) -> None:
