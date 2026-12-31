@@ -1410,6 +1410,15 @@ class _CopyStorage(CountingStorageBackend):
         return await super().write_bytes_if_match(key, data, condition=condition, content_type=content_type)
 
 
+_PAINTERS = {
+    "siliconflow": "_generate_image_siliconflow",
+    "openai": "_generate_image_openai",
+    "google": "_generate_image_google",
+    "grok": "_generate_image_grok",
+    "custom": "_generate_image_custom_api",
+}
+
+
 @pytest.fixture
 def media_agent(monkeypatch: pytest.MonkeyPatch) -> tuple[uuid.UUID, _CopyStorage]:
     """An agent with files in its default folders, a storage that records every call, and an image provider key."""
@@ -1424,6 +1433,150 @@ def media_agent(monkeypatch: pytest.MonkeyPatch) -> tuple[uuid.UUID, _CopyStorag
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
     monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key", "model": "model"}))
     return agent_id, backend
+
+
+@pytest.mark.parametrize("provider", _PAINTERS)
+async def test_an_image_touches_only_its_target_and_is_kept_outside_the_default_folders(
+    monkeypatch, media_agent, provider
+):
+    # Given
+    agent_id, backend = media_agent
+    monkeypatch.setattr(agent_tools, _PAINTERS[provider], AsyncMock(return_value=b"picture"))
+    # When
+    reply = await _registered_tool(
+        f"generate_image_{provider}", agent_id, {"prompt": "a fox", "save_path": "images/x.png"}
+    )
+    # Then
+    assert backend.files[f"{agent_id}/images/x.png"] == b"picture"
+    assert "✅ Image generated and saved to: images/x.png\n" in reply
+    assert f"(/api/agents/{agent_id}/files/download?path=images/x.png)" in reply
+    assert backend.listed() == []
+    assert {key for _operation, key in backend.calls} == {f"{agent_id}/images/x.png"}
+
+
+@pytest.mark.parametrize(
+    ("spelled", "stored"),
+    [
+        (".images/x.png", "images/x.png"),
+        ("images\\x.png", "images/x.png"),
+        ("drafts/../images/x.png", "images/x.png"),
+        # Resolving the dots leaves a space at an end of the path, which storage trims.
+        ("drafts/../ x.png", "x.png"),
+        ("images/x.png /.", "images/x.png"),
+        (unicodedata.normalize("NFD", "ảnh/Bức tranh.png"), "ảnh/Bức tranh.png"),
+    ],
+)
+async def test_an_image_is_stored_however_its_path_is_spelled(monkeypatch, media_agent, spelled, stored):
+    # Given
+    agent_id, backend = media_agent
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", AsyncMock(return_value=b"picture"))
+    # When
+    reply = await _registered_tool("generate_image_openai", agent_id, {"prompt": "a fox", "save_path": spelled})
+    # Then
+    assert reply.startswith("✅")
+    key = f"{agent_id}/{unicodedata.normalize('NFC', stored)}"
+    assert backend.files[key] == b"picture"
+    assert {used for _operation, used in backend.calls} == {key}
+
+
+@pytest.mark.parametrize(
+    "prompt", ["Paint a small fox", unicodedata.normalize("NFD", "숲에서 춤추는 작은 여우를 그려 주세요")]
+)
+@pytest.mark.parametrize("blank", [None, "", "  "])
+async def test_an_image_without_a_path_is_one_new_file_and_the_reply_names_it(monkeypatch, media_agent, prompt, blank):
+    # Given: a clock on which a second reading falls into the next second
+    from datetime import datetime, tzinfo
+    from itertools import count
+    from typing import Self
+
+    from app.services.agent_tool_exec import images
+
+    seconds = count(1_798_600_000)
+
+    class Clock(datetime):
+        @override
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(next(seconds), tz)
+
+    monkeypatch.setattr(images, "datetime", Clock)
+    agent_id, backend = media_agent
+    before = set(backend.files)
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", AsyncMock(return_value=b"picture"))
+    arguments: ToolArguments = {"prompt": prompt} if blank is None else {"prompt": prompt, "save_path": blank}
+    # When
+    reply = await _registered_tool("generate_image_openai", agent_id, arguments)
+    # Then
+    (key,) = set(backend.files) - before
+    assert backend.files[key] == b"picture"
+    path = key.removeprefix(f"{agent_id}/")
+    assert f"saved to: {path}\n" in reply
+    assert path.startswith("workspace/images/")
+    assert path == unicodedata.normalize("NFC", path)
+    assert backend.listed() == []
+    assert {used for _operation, used in backend.calls} == {key}
+
+
+async def test_an_image_never_replaces_a_picture_someone_else_changed_meanwhile(monkeypatch, media_agent):
+    # Given
+    agent_id, backend = media_agent
+    key = f"{agent_id}/images/x.png"
+    await backend.write_bytes(key, b"first")
+
+    async def paint(*_args, **_kwargs) -> bytes:
+        await backend.write_bytes(key, b"theirs")
+        return b"mine"
+
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", paint)
+    # When
+    reply = await _registered_tool("generate_image_openai", agent_id, {"prompt": "a fox", "save_path": "images/x.png"})
+    # Then
+    assert "Workspace sync conflict for: images/x.png" in reply
+    assert backend.files[key] == b"theirs"
+
+
+async def test_an_image_replaces_a_picture_nobody_else_changed(monkeypatch, media_agent):
+    agent_id, backend = media_agent
+    key = f"{agent_id}/images/x.png"
+    await backend.write_bytes(key, b"first")
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", AsyncMock(return_value=b"mine"))
+
+    reply = await _registered_tool("generate_image_openai", agent_id, {"prompt": "a fox", "save_path": "images/x.png"})
+
+    assert reply.startswith("✅")
+    assert backend.files[key] == b"mine"
+
+
+@pytest.mark.parametrize("provider", _PAINTERS)
+@pytest.mark.parametrize(
+    ("path", "refusal"),
+    [
+        ("../x.png", "outside the workspace"),
+        ("workspace/../../x.png", "outside the workspace"),
+        # Settling drops the first folder, and only then does the path climb.
+        (". /a/../../x.png", "outside the workspace"),
+        ("/x.png", "outside the workspace"),
+        ("workspace/..", "must name a file with an extension"),
+        ("workspace", "must name a file with an extension"),
+        ("workspace/images", "must name a file with an extension"),
+        ("workspace/images/", "must name a file with an extension"),
+        ("tasks.json", "legacy read-only snapshot"),
+        ("enterprise_info/x.png", "enterprise_info is shared company context and is read-only"),
+    ],
+)
+async def test_an_image_path_that_is_not_allowed_is_refused_before_any_copy_or_payment(
+    monkeypatch, media_agent, provider, path, refusal
+):
+    agent_id, backend = media_agent
+    paint = AsyncMock(return_value=b"picture")
+    monkeypatch.setattr(agent_tools, _PAINTERS[provider], paint)
+
+    reply = await _registered_tool(f"generate_image_{provider}", agent_id, {"prompt": "a fox", "save_path": path})
+
+    assert reply.startswith("❌")
+    assert refusal in reply
+    assert backend.calls == []
+    paint.assert_not_awaited()
 
 
 async def test_an_image_upload_by_url_reads_no_storage(monkeypatch, media_agent):

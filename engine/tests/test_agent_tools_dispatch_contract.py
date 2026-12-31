@@ -913,23 +913,22 @@ async def test_normal_image_dispatch_routes_registered_tools_through_workspace(m
         ("generate_image_grok", "grok"),
         ("generate_image_custom", "custom"),
     ):
-        assert (
-            await agent_tools.execute_tool(tool_name, {"prompt": "draw"}, agent_id, user_id) == f"generated {provider}"
-        )
+        arguments: ToolParameters = {"prompt": "draw", "save_path": "images/x.png"}
+        assert await agent_tools.execute_tool(tool_name, arguments, agent_id, user_id) == f"generated {provider}"
 
     assert calls == [
         ("workspace", {"paths": ["workspace/photo.png"]}),
         ("upload", agent_id, tmp_path, {"file_path": "workspace/photo.png"}),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "siliconflow"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "openai"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "google"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "grok"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "custom"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "siliconflow"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "openai"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "google"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "grok"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "custom"),
     ]
 
 

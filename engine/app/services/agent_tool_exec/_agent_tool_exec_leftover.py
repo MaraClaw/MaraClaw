@@ -202,12 +202,19 @@ def _register_generate_image(name: str, provider: str) -> None:
     ) -> str:
         del user_id, session_id, on_output
         from app.services import agent_tools as tools
+        from app.services.agent_tool_exec.images import image_save_path
 
+        try:
+            save_path = image_save_path(arguments)
+        except ValueError as error:
+            return str(error)
+        named: ToolArguments = {**arguments, "save_path": save_path}
         tenant_id = await tools._get_agent_tenant_id(agent_id)
         return await tools._run_with_temp_workspace(
             agent_id,
             tenant_id,
-            lambda temp_ws: tools._generate_image(agent_id, temp_ws, arguments, provider),
+            lambda temp_ws: tools._generate_image(agent_id, temp_ws, named, provider),
+            paths=[save_path],
             sync_back=True,
         )
 
