@@ -8,8 +8,11 @@ import pytest
 
 from app.records.identity import AuthProviderType
 from app.services.auth_provider import (
+    BaseAuthProvider,
     DingTalkAuthProvider,
     FeishuAuthProvider,
+    GitHubAuthProvider,
+    GoogleAuthProvider,
     WeComAuthProvider,
 )
 from app.services.auth_registry import AuthProviderRegistry
@@ -235,6 +238,50 @@ async def test_a_wecom_login_logs_what_became_of_each_step_and_nothing_about_the
     assert "marker-42" not in "".join(log)
     assert len(log) == 2
     assert [line for line in log[0 if ticket else 1 :] if any(fact not in line for fact in facts)] == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "reply", "facts"),
+    [
+        (
+            WeComAuthProvider(config={"corp_id": "corp", "secret": "secret"}),
+            200,
+            {"errcode": 40029, "errmsg": "invalid code", "access_token": "token", "openid": "marker-42"},
+            ("40029",),
+        ),
+        (
+            DingTalkAuthProvider(config={"app_key": "key", "app_secret": "secret"}),
+            400,
+            {"code": "invalidCode", "message": "the code expired", "requestid": "marker-42"},
+            ("invalidCode", "the code expired"),
+        ),
+        (
+            GoogleAuthProvider(config={"client_id": "id", "client_secret": "secret"}),
+            400,
+            {"error": "invalid_grant", "error_description": "Bad Request", "login_hint": "marker-42"},
+            ("400", "invalid_grant", "Bad Request"),
+        ),
+        (
+            GitHubAuthProvider(config={"client_id": "id", "client_secret": "secret"}),
+            404,
+            {"message": "Not Found", "login": "marker-42"},
+            ("404", "Not Found"),
+        ),
+    ],
+    ids=["wecom", "dingtalk", "google", "github"],
+)
+async def test_a_refused_login_code_is_logged_by_its_code_and_not_by_the_whole_reply(
+    provider: BaseAuthProvider, status: int, reply: dict[str, object], facts: tuple[str, ...]
+):
+    client = _answered_by(lambda _request: httpx.Response(status, json=reply))
+
+    with patch("app.services.auth_provider.httpx.AsyncClient", client), captured_app_log() as log:
+        token = await provider.exchange_code_for_token("code")
+
+    assert token == {}
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert [fact for fact in facts if fact not in line] == []
 
 
 async def test_a_refused_wecom_login_token_is_logged_by_status_and_code():

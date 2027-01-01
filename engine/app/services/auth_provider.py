@@ -403,7 +403,10 @@ class DingTalkAuthProvider(BaseAuthProvider):
             )
             resp_data = _payload_from_response(resp)
             if resp.status_code != 200:
-                logger.error(f"DingTalk token exchange failed (HTTP {resp.status_code}): {resp_data}")
+                logger.error(
+                    f"DingTalk token exchange failed (HTTP {resp.status_code}): "
+                    f"code={resp_data.get('code')} message={resp_data.get('message')}"
+                )
                 return {}
 
             # New DingTalk OAuth2 returns flat JSON with camelCase fields
@@ -539,7 +542,7 @@ class WeComAuthProvider(BaseAuthProvider):
             user_ticket_raw = info_data.get("user_ticket", "")
             user_ticket = user_ticket_raw if isinstance(user_ticket_raw, str) else ""
             if not userid:
-                logger.error(f"[WeCom SSO] getuserinfo missing userid: {info_data}")
+                logger.error(f"[WeCom SSO] getuserinfo missing userid: errcode={info_data.get('errcode')}")
                 return {}
 
             # Step 3a: Fetch sensitive profile fields using user_ticket.
@@ -789,7 +792,10 @@ class GoogleAuthProvider(BaseAuthProvider):
             )
             data = _payload_from_response(resp)
             if resp.status_code != 200:
-                logger.error(f"Google token exchange failed (HTTP {resp.status_code}): {data}")
+                logger.error(
+                    f"Google token exchange failed (HTTP {resp.status_code}): "
+                    f"error={data.get('error')} error_description={data.get('error_description')}"
+                )
                 return {}
             return data
 
@@ -860,7 +866,10 @@ class GitHubAuthProvider(BaseAuthProvider):
             )
             data = _payload_from_response(resp)
             if resp.status_code != 200:
-                logger.error(f"GitHub token exchange failed (HTTP {resp.status_code}): {data}")
+                logger.error(
+                    f"GitHub token exchange failed (HTTP {resp.status_code}): "
+                    f"error={data.get('error')} message={data.get('error_description') or data.get('message')}"
+                )
                 return {}
             return data
 
