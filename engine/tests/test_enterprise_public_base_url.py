@@ -10,6 +10,7 @@ from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 from app.services import platform_service as platform_module
 from app.services.sso_service import sso_service
+from im_token_cache_fakes import captured_app_log
 
 
 @pytest.mark.asyncio
@@ -72,10 +73,14 @@ async def test_sso_enablement_checks_conflicts_for_configured_ip(monkeypatch, ha
     tenant = TenantRecord(id=uuid4(), name="Acme", slug="acme", tier=OrganizationPlanId.PRO)
     monkeypatch.setattr(platform_module, "get_settings", lambda: Settings(PUBLIC_BASE_URL="http://192.0.2.1"))
     monkeypatch.setattr(enterprise.tenant_dao, "get", AsyncMock(return_value=tenant))
-    conflicts = AsyncMock(return_value=[SimpleNamespace(tenant_id=uuid4())] if has_conflict else [])
+    others = [SimpleNamespace(tenant_id=uuid4())] if has_conflict else []
+    conflicts = AsyncMock(return_value=others)
     monkeypatch.setattr(enterprise.identity_provider_dao, "list_active_sso_excluding_tenant", conflicts)
 
-    allowed = await sso_service.validate_sso_enablement(tenant.id)
+    with captured_app_log() as log:
+        allowed = await sso_service.validate_sso_enablement(tenant.id)
 
     assert allowed is (not has_conflict)
     conflicts.assert_awaited_once_with(tenant.id)
+    assert "Acme" not in "".join(log)
+    assert [other.tenant_id for other in others if str(other.tenant_id) not in "".join(log)] == []
