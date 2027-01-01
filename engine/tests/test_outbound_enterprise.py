@@ -77,6 +77,43 @@ async def test_enterprise_transport_sends_one_exact_chunk_and_requires_ack(
             raise AssertionError(provider)
 
 
+async def _send_answered(monkeypatch, provider: OutboundProvider, status: int, body: dict[str, object]) -> None:
+    """Send one chunk that the provider answers with ``status`` and ``body``."""
+    _ = install_token_cache(monkeypatch)
+    outbound = configured(provider)
+    outbound.config.extra_config[WECHAT_CONTEXT_CACHE_KEY] = {"destination": {"context_token": "live-context"}}
+    outbound = replace(outbound, target=outbound.target.model_copy(update={"endpoint": "https://ilink.example.test"}))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if "oauth2" in request.url.path or "gettoken" in request.url.path:
+            return httpx.Response(200, json={"errcode": 0, "access_token": "fresh-token", "expires_in": 3600})
+        return httpx.Response(status, json=body)
+
+    transport(monkeypatch, respond)
+    _ = await send_chunk(outbound, OutboundChunk(text="report", key=uuid4()))
+
+
+@pytest.mark.parametrize(
+    ("provider", "body"),
+    [
+        ("wecom", {"errcode": 40003}),
+        ("wecom", {"errcode": 0, "invaliduser": "destination"}),
+        ("dingtalk", {"processQueryKey": "query", "invalidStaffIdList": ["destination"]}),
+        ("dingtalk", {"processQueryKey": "query", "flowControlledStaffIdList": ["destination"]}),
+        ("wechat", {"ret": 1}),
+    ],
+)
+async def test_an_enterprise_answer_that_refuses_the_message_is_not_an_acknowledgement(monkeypatch, provider, body):
+    with pytest.raises(ProviderDeliveryError):
+        await _send_answered(monkeypatch, provider, 200, body)
+
+
+@pytest.mark.parametrize(("provider", "body"), [("dingtalk", {"processQueryKey": "query"}), ("wechat", {"ret": 0})])
+async def test_an_enterprise_http_error_is_raised_whatever_its_body_says(monkeypatch, provider, body):
+    with pytest.raises(httpx.HTTPStatusError):
+        await _send_answered(monkeypatch, provider, 503, body)
+
+
 @pytest.mark.parametrize("status", [401, 500])
 async def test_a_refused_wecom_chunk_keeps_its_answer_and_never_names_the_access_token(monkeypatch, status):
     # Given WeCom refusing a message whose URL carries the access token
