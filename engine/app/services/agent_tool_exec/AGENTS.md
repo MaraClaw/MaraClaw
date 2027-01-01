@@ -96,7 +96,7 @@ Tool execution dispatch helpers live here. This package is the split-out registr
 - `web_read.py` - `read_webpage` only.
 - `_read_webpage` finishes the download first (address and redirect checks, 2,000,000 bytes). `_parse_page` then does all HTML work, the first import of trafilatura included, on `WEB_READ_LANE` (2 threads, 16 waiting pages, metric `lane="web-read-lane"`): never on the event loop, with `asyncio.to_thread` or on another lane. It returns plain strings. Title, description and links share one BeautifulSoup document; `_fallback_extract_visible_text` parses its own, because it deletes `nav` and other tags whose links the reply lists. A full or closed lane answers `❌ Too many webpages are being read right now. Try again in a few seconds.` before any parsing. Plain text, JSON and XML pages that do not look like HTML take no slot. A cancelled call leaves at once and its thread keeps the slot until it returns.
 - `x_search.py` - `search_x` via xAI Responses API `x_search` (posts/users/threads). Not a web search engine.
-- `xai_credentials.py` - shared `XAI_API_KEY` fallback and `api.x.ai` base-url allowlist for Search X and Grok Imagine.
+- `xai_credentials.py` - shared `XAI_API_KEY` fallback, both keys read with `header_safe_key` (`../../core/AGENTS.md`, Security), and `api.x.ai` base-url allowlist for Search X and Grok Imagine.
 - Register those names in `_agent_tool_exec_search.py`. Do not re-add Google/Bing/Tavily-style search-engine tools.
 - Web search/fetch for OpenClaw agents are guest image-bundled Tavily skills; engine configuration keys are in `app/services/tavily_runtime.py`.
 - Tests: `tests/test_search_web_tools.py`, `tests/test_x_search.py`, `tests/test_tavily_search_skill.py`. Update dispatch-name freeze if tool names change.

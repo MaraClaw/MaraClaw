@@ -124,7 +124,7 @@ async def test_search_x_posts_responses_payload_and_formats_citations(monkeypatc
     from app.services import agent_tools
 
     clear_xai_env(monkeypatch)
-    config = AsyncMock(return_value={"api_key": "xai-key", "model": "grok-4.8", "base_url": "https://api.x.ai/v1/"})
+    config = AsyncMock(return_value={"api_key": " xai-\nkey", "model": "grok-4.8", "base_url": "https://api.x.ai/v1/"})
     monkeypatch.setattr(agent_tools, "_get_tool_config", config)
     agent_id = uuid.uuid4()
 
@@ -212,7 +212,7 @@ async def test_search_x_uses_env_key_and_default_model(monkeypatch):
     from app.services import agent_tools
 
     fake_httpx = install_fake_httpx(monkeypatch, [FakeResponse(200, {"output_text": "ok"})])
-    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(XAI_API_KEY="env-key"))
+    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(XAI_API_KEY=" env-\nkey\n"))
     monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={}))
 
     result = await x_search._search_x(uuid.uuid4(), {"query": "xAI", "excluded_x_handles": ["openai"]})
