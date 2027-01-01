@@ -283,10 +283,7 @@ class WeComStreamManager:
                     logger.info(f"[WeCom Stream] Replied for agent {agent_id}: {len(reply_text)} characters")
 
                 except Exception as e:
-                    logger.error(f"[WeCom Stream] Error handling text message: {e}")
-                    import traceback
-
-                    traceback.print_exc()
+                    logger.exception(f"[WeCom Stream] Error handling text message for agent {agent_id}")
                     try:
                         stream_id = generate_req_id("stream")
                         await reply_stream(
@@ -295,7 +292,9 @@ class WeComStreamManager:
                             f"Processing error: {str(e)[:100]}",
                         )
                     except Exception as reply_error:
-                        logger.warning(f"[WeCom Stream] Could not send error reply for {agent_id}: {reply_error}")
+                        logger.opt(exception=reply_error).warning(
+                            f"[WeCom Stream] Could not send error reply for {agent_id}"
+                        )
 
             async def on_media(frame: _WeComFrame) -> None:
                 body = _json_object(getattr(frame, "body", None))
@@ -336,8 +335,8 @@ class WeComStreamManager:
                     await authorize_stream_source(source)
                     await _reply_welcome(stream_client, frame, welcome_message)
                     logger.info(f"[WeCom Stream] Sent welcome message for agent {agent_id}")
-                except Exception as e:
-                    logger.error(f"[WeCom Stream] Error sending welcome: {e}")
+                except Exception:
+                    logger.exception(f"[WeCom Stream] Error sending welcome for agent {agent_id}")
 
             # Register event handlers
             def business(
