@@ -137,7 +137,8 @@ async def _stored_chunks(stream: StorageReadStream, key: str, size: int) -> Asyn
             sent += len(chunk)
             yield chunk
     except StorageReadChangedError:
-        logger.warning("Download of {} stopped at byte {} of {}: the file changed", key, sent, size)
+        owner = key.partition("/")[0]
+        logger.warning("Download of a file of {} stopped at byte {} of {}: the file changed", owner, sent, size)
         raise
 
 
