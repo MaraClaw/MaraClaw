@@ -72,7 +72,7 @@ async def test_a_company_key_pasted_with_spaces_around_it_is_read_without_them(
 ) -> None:
     # An HTTP client refuses such a header, and the answer of the search and of the install quotes its error.
     connection = AsyncMock()
-    connection.fetchone.return_value = {"value": {"token": " key \n"}}
+    connection.fetchone.return_value = {"value": {"token": " k\ney \n"}}
     monkeypatch.setattr(_skills(), "connection_ctx", lambda: nullcontext(connection))
 
     assert await getattr(_skills(), read)(str(uuid.uuid4())) == "key"
