@@ -15,7 +15,7 @@ from uuid import UUID
 from app.config import get_settings
 from app.core.json_types import json_as_str, json_as_str_or, json_loads_object
 from app.core.logging import logger
-from app.core.security import decrypt_data
+from app.core.security import decrypt_data, header_safe_key
 from app.core.stored_credentials import StoredCredentialError, open_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.chat import ChatMessageRecord
@@ -52,7 +52,8 @@ class _ClientModel(_EncryptedModel, Protocol):
 def get_model_api_key(model: _EncryptedModel) -> str:
     """Decrypt a stored model API key; invalid ciphertext is rejected.
 
-    Spaces pasted around the key are dropped: an HTTP client refuses such a header, and its error quotes the key.
+    A saved key is read with ``header_safe_key``: an HTTP client refuses a header with a line break in the key, and its
+    error quotes the key.
     """
     raw = model.api_key_encrypted or ""
     if not raw:
@@ -63,7 +64,7 @@ def get_model_api_key(model: _EncryptedModel) -> str:
     tenant_id = getattr(model, "tenant_id", None)
     if not isinstance(model_id, UUID) or (tenant_id is not None and not isinstance(tenant_id, UUID)):
         raise StoredCredentialError
-    return open_credential(raw, model_key_context(tenant_id, model_id)).strip()
+    return header_safe_key(open_credential(raw, model_key_context(tenant_id, model_id)))
 
 
 @overload

@@ -190,7 +190,7 @@ async def test_smithery_import_persists_current_ciphertext(secret_settings, monk
 def test_a_model_key_pasted_with_spaces_around_it_is_read_without_them(secret_settings):
     # An HTTP client refuses such a header, and its error quotes the key.
     model_id = uuid.uuid4()
-    stored = seal_credential(" model-key \n", model_key_context(None, model_id))
+    stored = seal_credential(" model-\nkey\u200b \n", model_key_context(None, model_id))
     assert utils.get_model_api_key(StoredModel(stored, model_id)) == "model-key"
 
 

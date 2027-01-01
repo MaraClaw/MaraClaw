@@ -16,7 +16,11 @@ import pytest
 from app.config import get_settings
 from app.core import security
 from app.core.security import encrypt_data
+from app.core.stored_credentials import seal_credential
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
+from app.dao.credential_contexts import model_key_context
+from app.records.llm import LLMModelRecord
+from app.services import company_transfer_cleanup
 from app.services.agent_tool_exec import images, x_search
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
 from app.services.tool_runtime import tool_config
@@ -138,3 +142,21 @@ async def relay(wire: HeaderWire, monkeypatch: pytest.MonkeyPatch) -> AsyncGener
     reset_outbound_client()
     yield wire
     await shutdown_outbound_client()
+
+
+async def test_a_transfer_finds_a_key_with_a_line_break_as_it_was_saved_and_as_it_was_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: a company whose model key was saved with a line break inside.
+    halves = ["sk-proj-Qm4xT9vLz2Rk7HcW", "b8NfYp3JsD6gUaE1tXoVi5Kr"]
+    saved, sent = "\n".join(halves), "".join(halves)
+    tenant_id, model_id = uuid4(), uuid4()
+    sealed = seal_credential(saved, model_key_context(tenant_id, model_id))
+    model = LLMModelRecord(model_id, "openai", "m", sealed, "Model", tenant_id)
+    readable = AsyncMock(return_value=[model])
+    monkeypatch.setattr(company_transfer_cleanup.llm_model_dao, "list_readable", readable)
+    # When: its secrets are looked for in what a guest wrote.
+    secrets = await company_transfer_cleanup._company_secrets(tenant_id)
+    kept = [secrets.without(text.encode()).decode() for text in (saved, sent, json.dumps({"apiKey": saved}))]
+    # Then: neither form is left.
+    assert [half for half in halves for text in kept if half in text] == []
