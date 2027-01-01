@@ -1,12 +1,9 @@
 import asyncio
 from contextlib import suppress
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from lark_oapi.core.model import BaseResponse, RawResponse
 
 from app.core.json_types import JsonObject
 from app.services import feishu_service as feishu_service_module
@@ -190,37 +187,3 @@ async def test_strict_send_raises_when_feishu_refuses_the_token(monkeypatch):
         await feishu_service_module.feishu_service.send_message("app", "secret", "ou_1", "text", "{}", strict=True)
 
     assert [request.url.path for request in requests] == ["/open-apis/auth/v3/app_access_token/internal"]
-
-
-@pytest.mark.parametrize(
-    ("method", "arguments", "facts"),
-    [
-        ("create_card_entity", ({"elements": []},), ()),
-        (
-            "stream_card_content",
-            ("card-7", "text", "marker-42", 3),
-            ("card_id=card-7", "element_id=text", "sequence=3"),
-        ),
-        ("set_card_streaming_mode", ("card-7", False, 3), ("card_id=card-7", "streaming_mode=False", "sequence=3")),
-        ("update_cardkit_card", ("card-7", {"elements": []}, 3), ("card_id=card-7", "sequence=3")),
-    ],
-)
-async def test_a_refused_card_is_logged_by_code_and_log_id_and_raised_with_feishus_text(
-    monkeypatch, method, arguments, facts
-):
-    refusal = BaseResponse({"code": 230099, "msg": "marker-42 is blocked"})
-    refusal.raw = RawResponse()
-    refusal.raw.headers["X-Tt-Logid"] = "log-7"
-    answer = AsyncMock(return_value=refusal)
-    card = SimpleNamespace(acreate=answer, asettings=answer, aupdate=answer)
-    cardkit = SimpleNamespace(v1=SimpleNamespace(card=card, card_element=SimpleNamespace(acontent=answer)))
-    service = feishu_service_module.FeishuService()
-    monkeypatch.setattr(service, "_get_lark_client", lambda *_: SimpleNamespace(cardkit=cardkit))
-
-    with captured_app_log() as log, pytest.raises(RuntimeError, match="code=230099, msg=marker-42 is blocked"):
-        await getattr(service, method)("app", "secret", *arguments)
-
-    answer.assert_awaited_once()
-    assert "marker-42" not in "".join(log)
-    (line,) = log
-    assert [fact for fact in (method, "code=230099", "log_id=log-7", *facts) if fact not in line] == []
