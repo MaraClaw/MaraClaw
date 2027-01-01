@@ -156,6 +156,16 @@ def decrypt_data(ciphertext: str, key: str) -> str:
         raise ValueError(f"Decryption failed: {e}") from e
 
 
+def header_safe_key(key: str) -> str:
+    """``key`` as a request header can carry it: without the characters nobody can see, and without spaces at its ends.
+
+    A terminal or a chat puts line breaks, indents and zero-width spaces into a key that is copied from it. An HTTP
+    client refuses such a header, and its error quotes the key. A space within a line stays, as in ``Basic <base64>``.
+    """
+    unwrapped = "".join(line.strip() for line in key.splitlines())
+    return "".join(filter(str.isprintable, unwrapped)).strip()
+
+
 async def create_access_token(
     user_id: str, role: str, expires_delta: timedelta | None = None, *, identity_id: uuid.UUID | None = None
 ) -> str:
