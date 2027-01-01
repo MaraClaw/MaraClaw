@@ -1578,17 +1578,7 @@ async def delete_enterprise_file(
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="No tenant associated")
 
-    storage = get_storage_backend()
-    storage_key = _enterprise_storage_key(str(current_user.tenant_id), path)
-    storage_exists = await storage.exists(storage_key)
-    storage_is_dir = await storage.is_dir(storage_key)
-    if not storage_exists and not storage_is_dir:
-        raise HTTPException(status_code=404, detail="File not found")
-    await _recheck_enterprise_admin(current_user, "Only admins can delete enterprise knowledge base files")
-    if storage_is_dir:
-        await storage.delete_tree(storage_key)
-    else:
-        await storage.delete(storage_key)
+    await _delete_company_path(current_user, _enterprise_storage_key(str(current_user.tenant_id), path), path)
     return {"status": "ok", "path": path}
 
 

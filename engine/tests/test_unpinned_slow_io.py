@@ -73,8 +73,9 @@ class FakeStorage:
         await self._probe.external("storage")
         return SimpleNamespace(ok=True, conflict=False)
 
-    async def delete(self, *_args: object, **_kwargs: object) -> None:
+    async def delete_if_match(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
         await self._probe.external("storage")
+        return SimpleNamespace(ok=True, conflict=False)
 
     async def exists(self, *_args: object, **_kwargs: object) -> bool:
         return True
