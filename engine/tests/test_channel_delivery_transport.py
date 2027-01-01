@@ -192,6 +192,29 @@ async def test_whatsapp_acknowledgement_requires_every_provider_message_id(monke
     assert len(requests) == 1
 
 
+async def test_whatsapp_http_error_is_raised_although_its_body_names_a_message(monkeypatch):
+    monkeypatch.setattr(
+        channel_event_receipt_dao, "latest_eligible_timestamp", AsyncMock(return_value=datetime.now(UTC))
+    )
+    transport(monkeypatch, lambda _request: httpx.Response(503, json={"messages": [{"id": "accepted"}]}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await outbound_transport.send_chunk(
+            configured(OutboundProvider.WHATSAPP), OutboundChunk(text="reply", key=uuid4())
+        )
+
+
+@pytest.mark.parametrize("provider", ["discord", "google_chat"])
+async def test_an_answer_that_names_no_message_is_not_an_acknowledgement(monkeypatch, provider):
+    monkeypatch.setattr(google_chat, "_service_account_access_token", AsyncMock(return_value="fresh-google-token"))
+    transport(monkeypatch, lambda _request: httpx.Response(200, json={}))
+
+    with pytest.raises(ProviderDeliveryError) as failure:
+        await outbound_transport.send_chunk(configured(provider), OutboundChunk(text="reply", key=uuid4()))
+
+    assert failure.value.code == "missing_ack"
+
+
 @pytest.mark.parametrize("kind", ["seconds", "http_date", "discord_body"])
 async def test_provider_deadline_longer_than_local_cap_is_preserved(monkeypatch, kind):
     store = RelayStore()
