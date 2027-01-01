@@ -22,6 +22,7 @@ from app.core.domain.agents import (
     AgentAccessDecision,
     AgentAccessReason,
     AgentSharingMode,
+    AgentStatus,
     PermissionAccessLevel,
     PermissionGrantScope,
 )
@@ -41,6 +42,7 @@ from app.records.notification import NotificationRecord
 from app.records.okr import OKRKeyResultRecord, OKRObjectiveRecord, OKRSettingsRecord
 from app.records.org import OrgMemberRecord
 from app.records.organization_plan import OrganizationPlanId
+from app.records.task import TaskRecord
 from app.records.template import AgentTemplateRecord
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
@@ -59,10 +61,11 @@ from app.schemas.collaboration_response_okr import (
     OkrGapPreviewOut,
 )
 from app.schemas.schemas import AgentOut, AgentUpdate
-from app.services import okr_audience, okr_daily_collection, onboarding
+from app.services import collaboration, okr_audience, okr_daily_collection, onboarding
 from app.services.agent_manager import agent_manager
 from app.services.autonomy_service import autonomy_service
 from app.services.guest_limits import GuestLimits
+from im_token_cache_fakes import captured_app_log
 from openclaw_update_gate_fixtures import open_guest_write_gate
 
 ROUTES = tuple(
@@ -753,6 +756,28 @@ async def test_collaboration_and_handover_reuse_service_shapes(
     assert delegated.json() == {"detail": "unavailable"}
     assert message.json() == {"status": "sent", "type": "consult"}
     assert handover.json() == {"status": "transferred", "agent_name": agent.name, "new_creator": "Next"}
+
+
+async def test_a_delegated_task_is_logged_by_ids_and_never_by_names_or_title(
+    client: AsyncClient, agent: AgentRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two agents and a task whose names carry a marker
+    agent.name = "source marker-42"
+    peer = AgentRecord(uuid4(), "peer marker-42", uuid4(), status=AgentStatus.RUNNING)
+    task = TaskRecord(uuid4(), peer.id, "title marker-42", agent.creator_id)
+    monkeypatch.setattr(collaboration.agent_dao, "get", AsyncMock(side_effect={agent.id: agent, peer.id: peer}.get))
+    monkeypatch.setattr(collaboration.task_dao, "create", AsyncMock(return_value=task))
+    monkeypatch.setattr(collaboration, "write_audit_log", AsyncMock())
+    # When one gives the task to the other
+    with captured_app_log() as log:
+        answer = await client.post(
+            f"/api/agents/{agent.id}/collaborate/delegate",
+            json={"to_agent_id": str(peer.id), "task_title": "title marker-42"},
+        )
+    # Then the answer has the names, and the log leads to both agents and the task
+    assert (answer.status_code, answer.json()["to_agent"]) == (200, "peer marker-42")
+    assert "marker-42" not in "".join(log)
+    assert [record.id for record in (agent, peer, task) if str(record.id) not in "".join(log)] == []
 
 
 async def test_template_catalog_keeps_capabilities_bootstrap_and_open_policy(

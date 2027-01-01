@@ -78,7 +78,7 @@ class CollaborationService:
             agent_id=from_agent_id,
         )
 
-        logger.info(f"Agent {from_agent.name} delegated task to {to_agent.name}: {task_title}")
+        logger.info(f"Agent {from_agent.id} delegated task {task.id} to agent {to_agent.id}")
         return {
             "task_id": str(task.id),
             "from_agent": from_agent.name,
