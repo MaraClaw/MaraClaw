@@ -723,7 +723,8 @@ async def _persist_office_sidecar(
         )
         if written.ok:
             return rel
-    logger.info(f"[Files] Skip sidecar for {filename}: same-stem markdown already exists")
+    owner = (make_key(office_rel) or "").partition("/")[0]
+    logger.info(f"[Files] Skip sidecar of a document of {owner}: same-stem markdown already exists")
     return None
 
 
@@ -765,7 +766,9 @@ async def _sidecar_or_queue_ocr(
             return None, None
         return None, "capacity" if admission == DocumentOcrAdmission.CAPACITY else "queued"
     except Exception as error:
-        logger.error(f"[Files] Stored {office_rel} without its text: {type(error).__name__}: {error}")
+        logger.error(
+            f"[Files] Stored a document without its text, agent={agent_id} tenant={tenant_id}: {type(error).__name__}"
+        )
         return None, None
 
 

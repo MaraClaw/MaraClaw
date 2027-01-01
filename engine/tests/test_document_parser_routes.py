@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import importlib
 import json
@@ -48,6 +49,7 @@ from app.services.storage_runtime.upload_source import UploadSource
 from broadcast_email_persistence_fixtures import PersistenceDB, broadcast_db
 from document_input_fixtures import CountingParseLane, HeldParseLane
 from document_ocr_fixtures import FakeOCR, FakeSection, new_job, owner
+from im_token_cache_fakes import captured_app_log
 from materialize_fixtures import temp_files, temp_root
 from openclaw_update_gate_fixtures import open_guest_write_gate
 
@@ -521,6 +523,41 @@ async def test_upload_when_only_its_text_cannot_be_saved_then_reports_the_stored
     assert (result["status"], result["extracted_text_path"], result["ocr_status"]) == ("ok", None, None)
     assert original.read_bytes() == data
     assert [path.name for path in original.parent.iterdir()] == ["brief.docx"]
+
+
+@pytest.mark.parametrize("through", ["agent", "enterprise"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        AsyncMock(side_effect=OSError(errno.ENOSPC, "No space left", "marker-42.md")),
+        AsyncMock(return_value=ConditionalWriteResult(ok=False, conflict=True)),
+    ],
+    ids=["storage-down", "name-taken"],
+)
+async def test_an_upload_without_its_text_is_logged_by_its_owner_and_never_by_its_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, through: str, outcome: AsyncMock
+) -> None:
+    # Given a document whose name carries a marker, and storage that does not take its text
+    user = make_user(role="org_admin")
+    agent = make_agent(user.id, tenant_id=user.tenant_id)
+    storage = LocalStorageBackend(str(tmp_path))
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(files_api, "check_agent_access", AsyncMock(return_value=(agent, "manage")))
+    monkeypatch.setattr(files_api, "_extract_office_markdown", AsyncMock(return_value="text"))
+    monkeypatch.setattr(storage, "create_bytes_if_absent", outcome)
+    upload: Any = MemoryUpload("marker-42.docx", b"docx")
+    # When it is uploaded
+    with captured_app_log() as log:
+        if through == "agent":
+            result = await files_api.upload_file_to_workspace(
+                agent_id=agent.id, file=upload, path="workspace", current_user=user
+            )
+        else:
+            result = await files_api.upload_enterprise_kb_file(file=upload, sub_path="", current_user=user)
+    # Then the log leads to the agent or the company
+    assert result["extracted_text_path"] is None
+    assert "marker-42" not in "".join(log)
+    assert str(agent.id if through == "agent" else user.tenant_id) in "".join(log)
 
 
 async def test_agent_upload_when_scanned_pdf_then_queues_ocr_and_writes_no_sidecar(
