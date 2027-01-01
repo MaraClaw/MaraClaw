@@ -14,9 +14,11 @@ from uuid import uuid4
 
 import httpcore
 import httpx
+import psycopg
 import pytest
 import requests
 from fastapi import APIRouter, FastAPI, Response, WebSocket
+from psycopg.pq import DiagnosticField
 from starlette.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 
@@ -33,6 +35,7 @@ from app.core.logging import (
 from app.core.logging.levels import DEBUG, INFO
 from app.core.logging.service import DROP_REPORT_INTERVAL, LoggingService
 from app.core.middleware import TraceIdMiddleware
+from app.db.errors import map_psycopg_error
 
 
 class ListSink:
@@ -147,6 +150,39 @@ def test_a_refused_header_is_logged_without_the_value_its_client_quotes(
     assert "KEY" not in sink.text
     assert sink.text.count("header value") >= 3
     assert "Traceback" in sink.text
+
+
+def _refused_row() -> Exception:
+    """The error of a database layer whose statement PostgreSQL refused, as psycopg reports it."""
+    primary = 'null value in column "role" of relation "messages" violates not-null constraint'
+    detail = "Failing row contains (7, jane@example.test, first line\nsecond line of a chat, null)."
+    context = 'JSON data, line 1: {"content": "third line of a chat...'
+    refused = psycopg.errors.NotNullViolation(
+        f"{primary}\nDETAIL:  {detail}\nHINT:  Give it a role.\nCONTEXT:  {context}",
+        info={
+            DiagnosticField.MESSAGE_PRIMARY: primary.encode(),
+            DiagnosticField.MESSAGE_DETAIL: detail.encode(),
+            DiagnosticField.CONTEXT: context.encode(),
+        },
+    )
+    mapped = map_psycopg_error(refused)
+    mapped.__cause__ = refused
+    return mapped
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("grouped", [False, True], ids=["alone", "in-a-group"])
+def test_a_refused_row_is_logged_without_what_postgresql_quotes_of_it(fmt: str, grouped: bool) -> None:
+    # Given: an error of the database that quotes the row it refused.
+    sink = _capture(fmt=fmt)
+    refused = _refused_row()
+    # When: it is logged by its text and with its traceback.
+    logger.opt(exception=ExceptionGroup("tasks", [refused]) if grouped else refused).error(f"Save failed: {refused}")
+    # Then: the record says what was wrong and holds nothing of the row.
+    assert not [part for part in ("jane", "first line", "second line", "third line") if part in sink.text]
+    assert sink.text.count("violates not-null constraint") >= 3
+    assert "NotNullViolation" in sink.text
+    assert "HINT:  Give it a role." in sink.text
 
 
 def test_named_logger_uses_bound_name() -> None:

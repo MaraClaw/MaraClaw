@@ -176,5 +176,6 @@ def map_psycopg_error(exc: BaseException) -> DbError:
     if isinstance(exc, pg_errors.CheckViolation):
         return CheckViolationError(constraint=_constraint_name(exc), orig=exc)
     if isinstance(exc, pg_errors.Error):
-        return DbError(str(exc) or exc.__class__.__name__, orig=exc)
+        # The whole text goes on with a detail that quotes the refused row, and this one is logged and shown.
+        return DbError(exc.diag.message_primary or str(exc) or exc.__class__.__name__, orig=exc)
     return DbError(str(exc) or exc.__class__.__name__, orig=exc)

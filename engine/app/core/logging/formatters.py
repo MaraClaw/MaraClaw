@@ -6,8 +6,9 @@ import json
 import re
 import time
 import traceback
-from typing import ClassVar, Final, Protocol
+from typing import ClassVar, Final, Protocol, cast
 
+from app.core.json_types import object_attr
 from app.core.logging.levels import CRITICAL, DEBUG, ERROR, INFO, SUCCESS, TRACE, WARNING
 from app.core.logging.record import LogRecord
 
@@ -43,8 +44,32 @@ def _without_header_values(text: str) -> str:
     return _QUOTED_HEADER_VALUE.sub(r"\1(withheld)", text) if "header value" in text else text
 
 
+# A traceback of an exception group indents every line of the errors in it.
+_LINE_BREAK: Final = r"(?:\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])[ |]*"
+
+
+def _without_refused_rows(text: str, exc: BaseException) -> str:
+    """``text`` without the detail and the context of a PostgreSQL error, which quote the row or JSON it refused."""
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        error = pending.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        pending += [error.__cause__, error.__context__]
+        diag = object_attr(error, "diag")
+        for quoted in (object_attr(diag, "message_detail"), object_attr(diag, "context")):
+            if isinstance(quoted, str) and (lines := quoted.strip().splitlines()):
+                text = re.sub(_LINE_BREAK.join(map(re.escape, lines)), "(withheld)", text)
+        if isinstance(error, BaseExceptionGroup):
+            pending += cast("BaseExceptionGroup[BaseException]", error).exceptions
+    return text
+
+
 def _exception_text(exc: BaseException) -> str:
-    return _without_header_values("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    return _without_header_values(_without_refused_rows(text, exc))
 
 
 class TextFormatter:
