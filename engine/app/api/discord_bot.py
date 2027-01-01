@@ -35,8 +35,6 @@ from app.services.channels.redact import channel_config_out
 
 router = APIRouter(tags=["discord"])
 
-DISCORD_MSG_LIMIT = 2000  # Discord message char limit
-
 
 class DiscordChannelPayload(TypedDict, total=False):
     connection_mode: str
@@ -220,28 +218,6 @@ def _verify_discord_signature(public_key: str, body: bytes, headers: Mapping[str
         return True
     except BadSignatureError, ValueError:
         return False
-
-
-async def _send_discord_followup(application_id: str, bot_token: str, interaction_token: str, text: str) -> None:
-    """Send follow-up message(s) to Discord Interactions, chunked at 2000 chars."""
-    import httpx
-
-    chunks = [text[i : i + DISCORD_MSG_LIMIT] for i in range(0, len(text), DISCORD_MSG_LIMIT)]
-    proxy = os.environ.get("DISCORD_PROXY") or os.environ.get("HTTPS_PROXY") or None
-    async with httpx.AsyncClient(timeout=10, proxy=proxy) as client:
-        for i, chunk in enumerate(chunks):
-            if i == 0:
-                _ = await client.patch(
-                    f"https://discord.com/api/v10/webhooks/{application_id}/{interaction_token}/messages/@original",
-                    headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
-                    json={"content": chunk},
-                )
-            else:
-                _ = await client.post(
-                    f"https://discord.com/api/v10/webhooks/{application_id}/{interaction_token}",
-                    headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
-                    json={"content": chunk},
-                )
 
 
 @router.post("/channel/discord/{agent_id}/webhook", response_model=None)
