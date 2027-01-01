@@ -788,6 +788,22 @@ async def test_login_invalid_credentials_wrong_password(monkeypatch):
     assert exc.value.status_code == 401
 
 
+async def test_a_failed_login_is_logged_by_identity_and_never_by_what_was_typed(monkeypatch):
+    # Given an account whose address carries a marker.
+    identity = _make_identity(email="marker-42@example.com")
+    monkeypatch.setattr(auth_api.identity_dao, "get_by_login_identifier", AsyncMock(return_value=identity))
+    data = _make_login_data(login_identifier="marker-42@example.com", password="wrong marker-42")
+
+    # When someone signs in to it with a wrong password.
+    with captured_app_log() as log, pytest.raises(HTTPException) as refused:
+        await auth_api.login(data, AsyncMock(), _dummy_request())
+
+    # Then the log leads to the identity.
+    assert refused.value.status_code == 401
+    assert "marker-42" not in "".join(log)
+    assert str(identity.id) in "".join(log)
+
+
 @pytest.mark.asyncio
 async def test_login_disabled_account(monkeypatch):
     """Login with a disabled account returns 403."""

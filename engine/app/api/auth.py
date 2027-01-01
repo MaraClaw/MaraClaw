@@ -447,9 +447,7 @@ async def login_flow(
         or identity.password_hash in (None, "")
         or not await verify_password_async(data.password, identity.password_hash)
     ):
-        logger.warning(
-            f"[LOGIN] Invalid credentials for {data.login_identifier} identity_id={identity.id if identity else 'None'}"
-        )
+        logger.warning(f"[LOGIN] Invalid credentials, identity_id={identity.id if identity else 'None'}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     all_users: Sequence[UserRecord] | None = None
