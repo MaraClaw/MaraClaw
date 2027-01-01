@@ -199,6 +199,16 @@ class S3StorageBackend(S3CopyBackend):
                 if raw and raw != object_prefix and not raw.endswith("/"):
                     yield self._file_entry(item, _strip_prefix(raw, self.prefix))
 
+    @override
+    async def list_tree_files(self, key: str) -> list[StorageEntry]:
+        """Every object under ``key``, with each one that is a folder: some clients make one whose key ends in a slash."""
+        return [
+            self._file_entry(item, _strip_prefix(raw, self.prefix))
+            async for page in self._list_pages({"Bucket": self.bucket, "Prefix": self._listing_prefix(key)})
+            for item in mapping_items(page.get("Contents"))
+            if (raw := str(item.get("Key", "")))
+        ]
+
     async def _list_page(self, arguments: S3ListArguments) -> Mapping[str, object]:
         client = self._read_client_or_raise()
         return await self.lane.run(partial(client.list_objects_v2, **arguments), abandon_on_cancel=True)

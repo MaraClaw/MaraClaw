@@ -88,6 +88,13 @@ class FallbackStorageBackend(StorageBackend):
         return self.primary.list_files_flat(prefix)
 
     @override
+    async def list_tree_files(self, key: str) -> list[StorageEntry]:
+        legacy = await self.fallback.list_tree_files(key)
+        merged = {entry.key: replace(entry, legacy_only=True) for entry in legacy}
+        merged.update({entry.key: entry for entry in await self.primary.list_tree_files(key)})
+        return [merged[name] for name in sorted(merged)]
+
+    @override
     async def read_bytes(self, key: str) -> bytes:
         if not self.promote:
             try:
