@@ -198,7 +198,9 @@ async def evaluate_trigger(trigger: AgentTriggerRecord, now: datetime, *, agent_
                 return True
             return False
         except Exception as e:
-            logger.warning(f"Invalid cron expr '{expr}' for trigger {trigger.id} of agent {trigger.agent_id}: {e}")
+            logger.warning(
+                f"Invalid cron expr for trigger {trigger.id} of agent {trigger.agent_id}: {type(e).__name__}"
+            )
             return False
 
     if t == "once":

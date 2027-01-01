@@ -107,7 +107,7 @@ def _scheduled_at(trigger: AgentTriggerRecord, agent_timezone: str) -> datetime 
             try:
                 return cron_next_run(expr, base, zone).astimezone(UTC)
             except Exception as error:
-                logger.warning(f"Invalid cron expr '{expr}' for trigger {trigger.name}: {error}")
+                logger.warning(f"Invalid cron expr for trigger {trigger.id}: {type(error).__name__}")
                 return None
         case "once":
             at = cfg.get("at")

@@ -546,6 +546,19 @@ def test_a_trigger_that_can_never_be_due_has_no_schedule(trigger: AgentTriggerRe
     assert next_due_at(trigger, "UTC") is None
 
 
+def test_an_unreadable_cron_expression_is_logged_by_the_id_of_its_trigger() -> None:
+    # Given a trigger whose name and expression carry a marker, which the error of the reader quotes
+    trigger = replace(_scheduled("cron", {"expr": "marker-42 * * * *"}), name="marker-42")
+    # When its next run is asked for
+    with captured_app_log() as log:
+        due = next_due_at(trigger, "UTC")
+    # Then
+    assert due is None
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert str(trigger.id) in line
+
+
 def test_expiry_makes_a_trigger_due_so_the_daemon_disables_it() -> None:
     trigger = _scheduled("interval", {"minutes": 600}, last_fired_at=NOW, expires_at=NOW + timedelta(minutes=5))
     assert next_due_at(trigger, "UTC") == NOW + timedelta(minutes=5)
@@ -650,7 +663,7 @@ async def test_other_triggers_enqueue_without_conditions_and_report_creation(mon
     ("expr", "words"),
     [
         ("0 9 * * *", "Skipped trigger {} on non-workday 2026-11-05"),
-        ("not a cron", "Invalid cron expr 'not a cron' for trigger {}"),
+        ("marker-42 * * * *", "Invalid cron expr for trigger {}"),
     ],
 )
 async def test_a_cron_trigger_that_does_not_run_is_logged_by_ids(
