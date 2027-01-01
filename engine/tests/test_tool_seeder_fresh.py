@@ -13,7 +13,7 @@ import pytest
 
 from app.config import get_settings
 from app.core.json_types import JsonObject
-from app.core.security import encrypt_data
+from app.core.security import decrypt_data, encrypt_data
 from app.dao.tool_dao import ManagedMCPCatalog, tool_dao
 from app.db.connection import DbConnection
 from app.db.errors import DbError
@@ -201,6 +201,45 @@ def rovo(store: SeedStore, monkeypatch: pytest.MonkeyPatch) -> FakeMCPServer:
     for method in ("get", "get_by_name", "lock_by_name", "list_by_names", "list_managed_mcp", "create", "update"):
         monkeypatch.setattr(tool_dao, method, getattr(store, method))
     return server
+
+
+def encrypted_key(row: ToolRecord) -> str:
+    """The key ``row`` holds encrypted; a key in plain text fails here."""
+    stored = row.config["api_key"]
+    assert isinstance(stored, str)
+    return decrypt_data(stored, get_settings().SECRET_KEY)
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        None,
+        {"region": "eu"},
+        {"api_key": "", "region": "eu"},
+        {"api_key": "env-key", "region": "eu"},
+        {"api_key": "env-\nkey", "region": "eu"},
+    ],
+    ids=["no-row", "no-key", "empty-key", "same-key-in-plain-text", "same-key-in-plain-text-with-a-line-break"],
+)
+async def test_the_env_rovo_key_is_stored_encrypted_once(
+    store: SeedStore, rovo: FakeMCPServer, monkeypatch: pytest.MonkeyPatch, before: JsonObject | None
+) -> None:
+    # Given: a key in the environment, and a config row without it or with it in plain text.
+    if before is not None:
+        await tool_seeder.seed_atlassian_rovo_config()
+        store.tools[ROVO].config = dict(before)
+    monkeypatch.setenv("ATLASSIAN_API_KEY", " env-\nkey\n")
+    # When: startup seeds the row.
+    await tool_seeder.seed_atlassian_rovo_config()
+    # Then: the row holds the key encrypted and keeps its other values, and readers get the key itself.
+    row = store.tools[ROVO]
+    assert encrypted_key(row) == "env-key"
+    assert row.config == {**(before or {}), "api_key": row.config["api_key"]}
+    assert await tool_seeder.get_atlassian_api_key() == "env-key"
+    # And: the next start writes nothing.
+    store.updated.clear()
+    await tool_seeder.seed_atlassian_rovo_config()
+    assert store.updated == []
 
 
 @pytest.mark.parametrize(

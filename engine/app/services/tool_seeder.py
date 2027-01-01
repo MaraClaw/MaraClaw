@@ -7,7 +7,7 @@ from typing import TypedDict, TypeIs
 from app.config import get_settings
 from app.core.json_types import JsonObject, is_json_object, object_attr
 from app.core.logging import logger
-from app.core.security import decrypt_data, header_safe_key
+from app.core.security import decrypt_data, encrypt_data, header_safe_key
 from app.core.tool_types import ToolConfigSchema, ToolParameterSchema
 from app.dao import agent_tool_dao, tool_dao
 from app.dao.tool_dao import ManagedMCPCatalog
@@ -210,10 +210,11 @@ ATLASSIAN_ROVO_CONFIG_TOOL: AtlassianRovoConfigTool = {
 async def seed_atlassian_rovo_config():
     """Ensure the Atlassian Rovo platform config tool exists in the database.
 
-    If the env var ATLASSIAN_API_KEY is set, it will be written into the tool config
-    so the platform is immediately ready without manual UI setup.
+    If the env var ATLASSIAN_API_KEY is set, it will be written encrypted into the tool config
+    so the platform is immediately ready without manual UI setup. Another stored key stays.
     """
-    env_key = os.environ.get("ATLASSIAN_API_KEY", "").strip()
+    env_key = _env_atlassian_key()
+    encrypted_env_key = encrypt_data(env_key, get_settings().SECRET_KEY)
 
     async with connection_ctx():
         t = ATLASSIAN_ROVO_CONFIG_TOOL
@@ -224,7 +225,7 @@ async def seed_atlassian_rovo_config():
         if not existing:
             initial_config: JsonObject = dict(t["config"])
             if env_key:
-                initial_config["api_key"] = env_key
+                initial_config["api_key"] = encrypted_env_key
             _ = await tool_dao.create(
                 obj_in={
                     "name": t["name"],
@@ -250,8 +251,10 @@ async def seed_atlassian_rovo_config():
             updates["config_schema"] = config_schema
         if existing.mcp_server_url != ATLASSIAN_ROVO_MCP_URL:
             updates["mcp_server_url"] = ATLASSIAN_ROVO_MCP_URL
-        if env_key and not ((api_key := (existing.config or {}).get("api_key")) is not None and api_key):
-            updates["config"] = {**(existing.config or {}), "api_key": env_key}
+        # Who reads the row decrypts it, and cannot read this key in plain text.
+        stored = str((existing.config or {}).get("api_key") or "")
+        if env_key and header_safe_key(stored) in ("", env_key):
+            updates["config"] = {**(existing.config or {}), "api_key": encrypted_env_key}
         if updates:
             _ = await tool_dao.update(db_obj=existing, obj_in=updates)
             logger.info("[ToolSeeder] Updated Atlassian Rovo config tool")
