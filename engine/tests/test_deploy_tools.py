@@ -243,6 +243,36 @@ async def test_vercel_deploy_publishes_no_folder_outside_the_agents_own_files(
     assert deployed == {}
 
 
+@pytest.mark.parametrize(
+    "source_dir",
+    [
+        "enterprise_info",
+        "/enterprise_info/",
+        "enterprise_info/brand",
+        "Enterprise_Info",
+        "workspace/../enterprise_info",
+        "workspace/brand",
+    ],
+)
+async def test_vercel_deploy_publishes_no_company_information(
+    deployed: dict[str, bytes], agent_folder: Path, source_dir: str
+):
+    # Given company information in the agent's folder, and a link to it that the guest planted
+    (agent_folder / "enterprise_info/brand").mkdir(parents=True)
+    _ = (agent_folder / "enterprise_info/brand/profile.json").write_text("for the company only")
+    (agent_folder / "workspace/brand").symlink_to("../enterprise_info/brand", target_is_directory=True)
+    # A disk that ignores letter case has this folder already.
+    (agent_folder / "Enterprise_Info").mkdir(exist_ok=True)
+
+    result = await _vercel_deploy(uuid.uuid4(), agent_folder, {"project_name": "site", "source_dir": source_dir})
+
+    assert result == (
+        f"❌ '{source_dir}' is shared company information, which cannot be published. "
+        "Name the project's folder, e.g. 'workspace/my-app'."
+    )
+    assert deployed == {}
+
+
 async def test_vercel_deploy_publishes_nothing_when_a_file_is_too_large(
     deployed: dict[str, bytes], agent_folder: Path, monkeypatch: pytest.MonkeyPatch
 ):
