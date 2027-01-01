@@ -24,6 +24,7 @@ from app.core.json_types import (
     json_object_from_response,
 )
 from app.core.logging import logger
+from app.core.security import header_safe_key
 from app.dao.channel_config_dao import channel_config_dao
 from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState, WeChatRejectionReason
 from app.runtime.tasks import jittered_backoff
@@ -64,7 +65,7 @@ def build_wechat_headers(token: str, route_tag: str | None = None) -> dict[str, 
     headers = {
         "Content-Type": "application/json",
         "AuthorizationType": "ilink_bot_token",
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {header_safe_key(token)}",
         "X-WECHAT-UIN": random_wechat_uin(),
     }
     if route_tag not in (None, ""):

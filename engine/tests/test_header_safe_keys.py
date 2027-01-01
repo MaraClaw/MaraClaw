@@ -16,16 +16,21 @@ import pytest
 from app.api import atlassian
 from app.config import get_sandbox_config, get_settings
 from app.core import security
+from app.core.domain.channels import ChannelType
 from app.core.outbound_policy import validate_public_url
 from app.core.security import encrypt_data
 from app.core.stored_credentials import seal_credential
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.credential_contexts import model_key_context
+from app.records.channel_config import ChannelConfigRecord
 from app.records.llm import LLMModelRecord
+from app.records.outbound_plan import OutboundChunk, OutboundProvider, OutboundTarget
 from app.records.tool import AgentToolRecord
 from app.services import company_transfer_cleanup, mcp_client, mcp_installation, resource_discovery, smithery_http
 from app.services.agent_tool_exec import images, mcp_smithery, x_search
+from app.services.channels import outbound_transport
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
+from app.services.channels.outbound_plan import ConfiguredOutbound
 from app.services.mcp_client import MCPClient, MCPSessionPool
 from app.services.tool_runtime import tool_config
 from test_mcp_recovery import TOOL_RESULT, URL, FakeMCPServer
@@ -229,6 +234,28 @@ async def relay(wire: HeaderWire, monkeypatch: pytest.MonkeyPatch) -> AsyncGener
     reset_outbound_client()
     yield wire
     await shutdown_outbound_client()
+
+
+def _channel(provider: str) -> ConfiguredOutbound:
+    """A channel whose saved token was broken where it was copied from."""
+    config = ChannelConfigRecord(
+        id=uuid4(), agent_id=uuid4(), channel_type=ChannelType(provider), app_id="app", app_secret=BROKEN_KEY
+    )
+    target = OutboundTarget(
+        provider=OutboundProvider(provider),
+        config_id=config.id,
+        account=("app",),
+        destination="42",
+        endpoint="https://ilink.example" if provider == "wechat" else "v23.0",
+    )
+    return ConfiguredOutbound(target, config)
+
+
+@pytest.mark.parametrize("provider", ["slack", "discord", "whatsapp", "wechat"])
+async def test_a_reply_to_a_member_is_sent_with_a_broken_channel_token_joined(relay: HeaderWire, provider: str) -> None:
+    _ = await outbound_transport.send_chunk(_channel(provider), OutboundChunk(text="hello", key=uuid4()))
+
+    assert relay.keys == [f"{'Bot' if provider == 'discord' else 'Bearer'} {SENT_KEY}"]
 
 
 async def test_a_transfer_finds_a_key_with_a_line_break_as_it_was_saved_and_as_it_was_sent(
