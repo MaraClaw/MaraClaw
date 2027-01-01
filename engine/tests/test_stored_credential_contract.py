@@ -196,13 +196,13 @@ def test_a_model_key_pasted_with_spaces_around_it_is_read_without_them(secret_se
 
 def test_a_tool_key_pasted_with_spaces_around_it_is_read_without_them(secret_settings):
     schema = {"fields": [{"key": "custom_key", "type": "password"}]}
-    stored = tool_config.encrypt_sensitive_fields({"api_key": "key \n", "custom_key": " custom"}, schema)
+    stored = tool_config.encrypt_sensitive_fields({"api_key": "k\ney \n", "custom_key": " cus\u200btom"}, schema)
     assert runtime_config.decrypt_sensitive_fields(stored, schema) == {"api_key": "key", "custom_key": "custom"}
 
 
 async def test_a_company_key_pasted_with_spaces_around_it_reaches_the_tool_without_them(secret_settings, monkeypatch):
     schema = {"fields": [{"key": "custom_key", "type": "password"}]}
-    pasted = {"api_key": "key \n", "custom_key": " custom", "ordinary": " kept "}
+    pasted = {"api_key": "k\ney \n", "custom_key": " cus\u200btom", "ordinary": " ke\npt "}
     connection = AsyncMock()
     connection.fetchone.return_value = {"value": {"config": tool_config.encrypt_sensitive_fields(pasted, schema)}}
     monkeypatch.setattr(tool_config, "connection_ctx", lambda: nullcontext(connection))
@@ -218,7 +218,7 @@ async def test_a_company_key_pasted_with_spaces_around_it_reaches_the_tool_witho
         set_cached_tool_config=lambda _agent_id, _name, _config: None,
     )
     config = await runtime_config.get_tool_config(uuid.uuid4(), "configured", dependencies=dependencies)
-    assert config == {"api_key": "key", "custom_key": "custom", "ordinary": " kept "}
+    assert config == {"api_key": "key", "custom_key": "custom", "ordinary": " ke\npt "}
 
 
 @pytest.mark.parametrize(

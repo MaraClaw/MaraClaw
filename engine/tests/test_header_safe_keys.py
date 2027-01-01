@@ -3,17 +3,28 @@ refuses."""
 
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import h11
 import httpx
 import pytest
 
+from app.config import get_settings
 from app.core import security
+from app.core.security import encrypt_data
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
+from app.services.agent_tool_exec import images, x_search
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
+from app.services.tool_runtime import tool_config
 from test_mcp_recovery import TOOL_RESULT, FakeMCPServer
 
+# As a terminal wraps a key when it is copied.
+BROKEN_KEY = " kq7-\nzx9 \n"
+SENT_KEY = "kq7-zx9"
+PIECES = ("kq7", "zx9")
 IMAGE = "iVBORw0KGgo="
 ANSWER = {
     "output_text": "found",
@@ -23,6 +34,11 @@ ANSWER = {
     "jsonrpc": "2.0",
     "result": TOOL_RESULT,
 }
+
+
+def quoted(answer: object) -> list[str]:
+    """The pieces of the key that ``answer`` shows."""
+    return [piece for piece in PIECES if piece in str(answer)]
 
 
 class HeaderWire:
@@ -72,6 +88,30 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> HeaderWire:
 )
 def test_a_key_loses_the_characters_nobody_can_see_and_the_spaces_at_its_ends(key: str, sent: str) -> None:
     assert security.header_safe_key(key) == sent
+
+
+@pytest.mark.parametrize("provider", ["search_x", "siliconflow", "openai", "google", "grok"])
+async def test_a_saved_tool_key_with_a_line_break_inside_is_sent_joined_and_never_quoted(
+    wire: HeaderWire, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str
+) -> None:
+    # Given: a tool whose saved key was broken where it was copied from.
+    saved = {
+        "api_key": encrypt_data(BROKEN_KEY, get_settings().SECRET_KEY),
+    }
+    tool = {"name": provider, "source": "builtin", "config": {}, "config_schema": {}}
+    assigned = AsyncMock(return_value=(SimpleNamespace(config=saved), tool))
+    monkeypatch.setattr(tool_config.agent_dao, "get", AsyncMock(return_value=SimpleNamespace(tenant_id=uuid4())))
+    monkeypatch.setattr(tool_config.agent_tool_dao, "get_assignment_with_tool_by_name", assigned)
+    monkeypatch.setattr(tool_config, "get_tenant_tool_config", AsyncMock(return_value={}))
+    # When: the tool runs.
+    if provider == "search_x":
+        answer = await x_search._search_x(uuid4(), {"query": "news"})
+    else:
+        answer = await images._generate_image(uuid4(), tmp_path, {"prompt": "a cat"}, provider)
+    # Then: the answer holds none of the key, and the provider got it in one piece.
+    assert quoted(answer) == []
+    assert [key.removeprefix("Bearer ") for key in wire.keys] == [SENT_KEY]
+    assert not answer.startswith("❌")
 
 
 @pytest.fixture
