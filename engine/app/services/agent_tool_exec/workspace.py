@@ -157,10 +157,8 @@ async def _execute_workspace_mutation(
             return "❌ Missing required argument 'content' for write_file"
         if is_focus_file_path(path):
             return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
-        if _is_tasks_snapshot(path):
-            return _TASKS_SNAPSHOT_READ_ONLY
-        if _is_enterprise_info_path(path):
-            return _ENTERPRISE_INFO_READ_ONLY
+        if (refusal := read_only_refusal(path)) is not None:
+            return refusal
         write_result = await write_workspace_file(
             agent_id=agent_id,
             path=path,
@@ -186,8 +184,11 @@ async def _execute_workspace_mutation(
             return "❌ Missing required argument 'destination_path' for move_file"
         if is_focus_file_path(source_path) or is_focus_file_path(destination_path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
-        if _is_enterprise_info_path(source_path) or _is_enterprise_info_path(destination_path):
+        source, destination = normalize_workspace_path(source_path), normalize_workspace_path(destination_path)
+        if _is_enterprise_info_path(source):
             return _ENTERPRISE_INFO_READ_ONLY
+        if (refusal := read_only_refusal(destination)) is not None:
+            return refusal
         move_result = await move_workspace_path(
             agent_id=agent_id,
             source_path=source_path,
@@ -204,7 +205,7 @@ async def _execute_workspace_mutation(
         path = _string_argument(arguments, "path")
         if is_focus_file_path(path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
-        if _is_enterprise_info_path(path):
+        if _is_enterprise_info_path(normalize_workspace_path(path)):
             return _ENTERPRISE_INFO_READ_ONLY
         delete_result = await delete_workspace_file(
             agent_id=agent_id,
@@ -226,14 +227,10 @@ async def _execute_workspace_mutation(
             return "❌ Missing required argument 'old_string' for edit_file"
         if "new_string" not in arguments:
             return "❌ Missing required argument 'new_string' for edit_file"
-        if is_focus_file_path(path):
-            return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
-        if _is_tasks_snapshot(path):
-            return _TASKS_SNAPSHOT_READ_ONLY
 
         replace_all = arguments.get("replace_all") is True
         storage = get_storage_backend()
-        storage_key, normalized_path, is_enterprise = _tool_storage_key(
+        storage_key, normalized_path, _ = _tool_storage_key(
             agent_id,
             path,
             None,
@@ -242,8 +239,11 @@ async def _execute_workspace_mutation(
             is_enterprise_info_path=_is_enterprise_info_path,
             normalize_storage_key_fn=normalize_storage_key,
         )
-        if is_enterprise:
-            return _ENTERPRISE_INFO_READ_ONLY
+        # The path drops leading dots, so ``.focus.md`` is an edit of ``focus.md``: the file that would change is checked.
+        if is_focus_file_path(normalized_path):
+            return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
+        if (refusal := read_only_refusal(normalized_path)) is not None:
+            return refusal
         if not await storage.is_file(storage_key):
             return f"File not found: {path}"
 

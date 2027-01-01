@@ -13,6 +13,7 @@ from app.core.domain.focus import FocusKind, FocusStatus
 from app.core.json_types import JsonObject
 from app.dao.focus_dao import agent_focus_item_dao
 from app.records.focus import AgentFocusItemRecord
+from app.services.storage_runtime.utils import normalize_storage_key
 
 
 class SerializedFocusItem(TypedDict):
@@ -78,8 +79,8 @@ def _scoped_key(key: str, kind: FocusKind) -> str:
 
 
 def is_focus_file_path(path: str | None) -> bool:
-    normalized = (path or "").strip().replace("\\", "/").strip("/")
-    return normalized.lower() in {"focus.md", "agenda.md"}
+    """Whether a path below an agent's root names a retired Focus file, by the file it reaches: ``x/../focus.md`` does."""
+    return normalize_storage_key(path or "").lower() in {"focus.md", "agenda.md"}
 
 
 def _serialize_focus_item(item: AgentFocusItemRecord) -> SerializedFocusItem:

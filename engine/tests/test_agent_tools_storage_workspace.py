@@ -3997,6 +3997,71 @@ async def test_agent_write_and_edit_file_refuse_the_tasks_json_snapshot(agent_fi
     assert captured_revisions == []
 
 
+def _changes(path: str) -> dict[str, tuple[str, ToolArguments]]:
+    """Every way a tool changes the file at ``path``: the argument that carries it, with the tool and its arguments."""
+    return {
+        "write": ("write_file", {"path": path, "content": "mine"}),
+        "edit": ("edit_file", {"path": path, "old_string": "kept", "new_string": "mine"}),
+        "delete": ("delete_file", {"path": path}),
+        "move from": ("move_file", {"source_path": path, "destination_path": "workspace/moved.md"}),
+        "move to": ("move_file", {"source_path": "workspace/a.md", "destination_path": path, "overwrite": True}),
+    }
+
+
+@pytest.mark.parametrize("change", _changes(""))
+@pytest.mark.parametrize(
+    ("path", "file", "refusal"),
+    [
+        ("workspace/../enterprise_info/x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("enterprise_info/a/../x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("workspace/../focus.md", "focus.md", "❌ Focus is no longer stored in focus.md."),
+        ("workspace/../AGENDA.md", "AGENDA.md", "❌ Focus is no longer stored in focus.md."),
+    ],
+)
+async def test_an_agent_changes_no_file_it_may_only_read_through_a_detour(
+    agent_files, captured_revisions, change, path, file, refusal
+):
+    key = f"{agent_files.agent_id}/{file}"
+    await agent_files.backend.write_bytes(key, b"kept")
+
+    result = await agent_files.run(*_changes(path)[change])
+
+    assert result.startswith(refusal)
+    assert await agent_files.backend.read_bytes_bounded(key, EDIT_LIMIT) == b"kept"
+    assert await agent_files.stored() == WORKSPACE_SEED
+    assert captured_revisions == []
+
+
+@pytest.mark.parametrize("path", ["tasks.json", "./tasks.json", "workspace/../tasks.json"])
+async def test_an_agent_moves_nothing_over_the_tasks_json_snapshot(agent_files, captured_revisions, path):
+    result = await agent_files.run(*_changes(path)["move to"])
+
+    assert result == workspace._TASKS_SNAPSHOT_READ_ONLY
+    assert await agent_files.stored() == WORKSPACE_SEED
+    assert captured_revisions == []
+
+
+@pytest.mark.parametrize(
+    ("path", "file", "refusal"),
+    [
+        (".tasks.json", "tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
+        (".focus.md", "focus.md", "❌ Focus is no longer stored in focus.md."),
+    ],
+)
+async def test_an_edit_is_refused_by_the_file_it_would_change_not_by_the_one_it_names(
+    agent_files, captured_revisions, path, file, refusal
+):
+    # Given: edit_file drops the leading dot of a path
+    key = f"{agent_files.agent_id}/{file}"
+    await agent_files.backend.write_bytes(key, b"kept")
+
+    result = await agent_files.run(*_changes(path)["edit"])
+
+    assert result.startswith(refusal)
+    assert await agent_files.backend.read_bytes_bounded(key, EDIT_LIMIT) == b"kept"
+    assert captured_revisions == []
+
+
 @pytest.mark.parametrize("path", ["soul.md", "/soul.md"])
 async def test_agent_write_and_edit_file_still_change_soul_md(agent_files, path):
     written = await agent_files.run("write_file", {"path": path, "content": "# new soul"})
