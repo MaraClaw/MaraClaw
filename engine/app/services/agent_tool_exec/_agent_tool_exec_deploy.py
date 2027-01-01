@@ -70,6 +70,14 @@ def _named(paths: list[str]) -> str:
     return ", ".join(paths[:_MAX_NAMED_FILES]) + more
 
 
+def _not_taken(refused: dict[str, int]) -> str:
+    """The reply's line about the files whose upload Vercel refused, by path and HTTP status; empty without one."""
+    if not refused:
+        return ""
+    statuses = ", ".join(map(str, sorted(set(refused.values()))))
+    return f"- **Not taken by Vercel** (HTTP {statuses}): {_named(list(refused))}\n"
+
+
 def _read_project_file(agent_root: Path, path: Path) -> tuple[bytes, str]:
     """A file's bytes and SHA-1, read through no link the guest planted; blocking."""
     with open_regular_file(agent_root, path.relative_to(agent_root).as_posix()) as stream:
@@ -135,6 +143,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
             dep_id = None
             dep_url = None
             left_out: list[str] = []
+            refused: dict[str, int] = {}
             if deploy_method == "github":
                 if not github_repo:
                     return "❌ Argument 'github_repo' (format 'owner/repo') is required when deploy_method='github'."
@@ -187,6 +196,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                         logger.error(
                             f"[Vercel] Failed to upload a file for agent {agent_id}: HTTP {upload_res.status_code}"
                         )
+                        refused[str(rel_path)] = upload_res.status_code
                     files_payload.append({"file": str(rel_path), "sha": sha1, "size": file_size})
 
                 deploy_payload = {"name": project_name, "files": files_payload}
@@ -198,7 +208,8 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                     "https://api.vercel.com/v13/deployments", headers=headers, json=deploy_payload
                 )
                 if dep_res.status_code not in (200, 201):
-                    return f"❌ Failed to trigger upload deployment: {dep_res.text}"
+                    failure = f"❌ Failed to trigger upload deployment: {dep_res.text}"
+                    return f"{failure}\n{_not_taken(refused)}" if refused else failure
                 dep_data = _response_mapping(dep_res)
                 dep_id = json_as_str(dep_data.get("id"))
                 dep_url = json_as_str(dep_data.get("url"))
@@ -217,6 +228,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
 
             quota_summary = await agent_tools._get_vercel_quota_summary(token)
             missing = f"- **Left out** (a link, or not readable): {_named(left_out)}\n" if left_out else ""
+            missing += _not_taken(refused)
             if status == "READY":
                 return (
                     "✅ **Deployment triggered successfully!**\n\n"

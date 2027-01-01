@@ -2,6 +2,7 @@ import importlib
 import json
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -208,7 +209,74 @@ async def test_vercel_deploy_uploads_the_project_and_follows_no_link_in_it(
 
     assert result.startswith("✅")
     assert "- **Left out** (a link, or not readable): leak.md\n" in result
+    assert "Not taken by Vercel" not in result
     assert deployed == {"css/a.css": b"agent/workspace/site/css/a.css"}
+
+
+def _answer_as_vercel(monkeypatch: pytest.MonkeyPatch, vercel: Callable[[httpx.Request], httpx.Response]) -> None:
+    monkeypatch.setattr(agent_tools, "_get_vercel_token", AsyncMock(return_value="fake-token"))
+    monkeypatch.setattr(agent_tools, "_get_vercel_quota_summary", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        deploy_mod, "_httpx_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(vercel))
+    )
+
+
+@pytest.mark.parametrize(
+    ("created", "state", "start"),
+    [(200, "READY", "✅"), (200, "ERROR", "⚠️"), (400, "", "❌ Failed to trigger upload deployment: missing_files\n")],
+    ids=["ready", "failed-build", "refused-deployment"],
+)
+async def test_vercel_deploy_names_the_files_vercel_did_not_take_and_still_lists_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, created: int, state: str, start: str
+):
+    # Given a project of which Vercel refuses two files, each with another status.
+    answers = {"index.html": 200, "big.js": 413, "css/a.css": 503}
+    (tmp_path / "workspace/site/css").mkdir(parents=True)
+    for name in answers:
+        _ = (tmp_path / "workspace/site" / name).write_text(name)
+    listed: list[str] = []
+
+    def vercel(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/files":
+            return httpx.Response(answers[request.content.decode()])
+        if request.url.path == "/v13/deployments":
+            listed.extend(file["file"] for file in json.loads(request.content)["files"])
+            return (
+                httpx.Response(200, json={"id": "dep_123"})
+                if created == 200
+                else httpx.Response(created, text="missing_files")
+            )
+        return httpx.Response(200, json={"readyState": state, "url": "site.vercel.app"})
+
+    _answer_as_vercel(monkeypatch, vercel)
+
+    # When it is deployed.
+    result = await _vercel_deploy(uuid.uuid4(), tmp_path, {"project_name": "site", "source_dir": "workspace/site"})
+
+    # Then the answer names both files and statuses, whatever became of the deployment that lists all three.
+    assert result.startswith(start)
+    assert "- **Not taken by Vercel** (HTTP 413, 503): big.js, css/a.css\n" in result
+    assert sorted(listed) == sorted(answers)
+
+
+async def test_vercel_deploy_names_at_most_twenty_files_vercel_did_not_take(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    (tmp_path / "workspace/site").mkdir(parents=True)
+    for number in range(22):
+        _ = (tmp_path / f"workspace/site/{number}.css").write_text("body {}")
+    _answer_as_vercel(
+        monkeypatch,
+        lambda request: httpx.Response(
+            500 if request.url.path == "/v2/files" else 200, json={"id": "dep_123", "readyState": "READY"}
+        ),
+    )
+
+    result = await _vercel_deploy(uuid.uuid4(), tmp_path, {"project_name": "site", "source_dir": "workspace/site"})
+
+    (line,) = [line for line in result.splitlines() if line.startswith("- **Not taken by Vercel** (HTTP 500): ")]
+    assert line.count(".css") == 20
+    assert line.endswith(" and 2 more")
 
 
 @pytest.mark.parametrize("swapped", ["site", "css"])
