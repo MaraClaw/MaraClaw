@@ -8,7 +8,6 @@ from app.records.channel_config import ChannelConfigRecord
 from app.records.channel_event_receipt import ChannelEventReceiptRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.clawbook import ClawbookCommentRecord, ClawbookLikeRecord, ClawbookPostRecord
-from app.records.enterprise_info import EnterpriseInfoRecord
 from app.records.focus import AgentFocusItemRecord
 from app.records.gogcli_credential import GogcliCredentialStateRecord
 from app.records.identity import IdentityProviderRecord, IdentityRecord
@@ -48,7 +47,6 @@ __all__ = [
     "ClawbookCommentRecord",
     "ClawbookLikeRecord",
     "ClawbookPostRecord",
-    "EnterpriseInfoRecord",
     "GogcliCredentialStateRecord",
     "IdentityProviderRecord",
     "IdentityRecord",
