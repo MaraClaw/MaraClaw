@@ -42,4 +42,4 @@ async def log_activity(
             }
         )
     except Exception as e:
-        logger.error(f"[ActivityLog] Failed to log {action_type}: {e}")
+        logger.error(f"[ActivityLog] Failed to log {action_type}: {type(e).__name__}")

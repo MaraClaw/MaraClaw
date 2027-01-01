@@ -6,7 +6,9 @@ import pytest
 
 from app.core.domain.activity import ActivityAction
 from app.core.json_types import JsonObject
+from app.db.errors import DbError
 from app.services import activity_logger
+from im_token_cache_fakes import captured_app_log
 
 
 @pytest.mark.parametrize(
@@ -63,3 +65,15 @@ async def test_activity_database_failure_remains_non_raising(monkeypatch: pytest
     await activity_logger.log_activity(uuid4(), ActivityAction.TOOL_CALL, "exec")
 
     error.assert_called_once()
+
+
+async def test_an_activity_the_database_refuses_is_logged_without_its_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    refusal = DbError("null value in column; DETAIL: Failing row contains (marker-42)")
+    monkeypatch.setattr(activity_logger.agent_activity_log_dao, "create", AsyncMock(side_effect=refusal))
+
+    with captured_app_log() as log:
+        await activity_logger.log_activity(uuid4(), ActivityAction.TOOL_CALL, "marker-42")
+
+    (line,) = log
+    assert "marker-42" not in line
+    assert [fact for fact in (ActivityAction.TOOL_CALL, "DbError") if fact not in line] == []
