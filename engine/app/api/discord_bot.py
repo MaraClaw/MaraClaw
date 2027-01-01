@@ -24,7 +24,7 @@ from app.core.json_types import (
 from app.core.logging import logger
 from app.core.permissions import check_agent_access, is_agent_creator
 from app.core.request_body import CHANNEL_WEBHOOK_MAX_BODY_SIZE, read_bounded_body
-from app.core.security import get_current_user
+from app.core.security import get_current_user, header_safe_key
 from app.dao.channel_config_dao import channel_config_dao
 from app.process_roles import parse_process_roles, role_enabled
 from app.records.user import UserRecord
@@ -189,7 +189,7 @@ async def _register_slash_commands(application_id: str, bot_token: str) -> Disco
     async with httpx.AsyncClient(timeout=15, proxy=proxy) as client:
         resp = await client.put(
             url,
-            headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bot {header_safe_key(bot_token)}", "Content-Type": "application/json"},
             json=[command],
         )
         return {"status": resp.status_code, "body": resp.text}

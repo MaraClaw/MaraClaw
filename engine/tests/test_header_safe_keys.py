@@ -14,7 +14,7 @@ import h11
 import httpx
 import pytest
 
-from app.api import atlassian
+from app.api import atlassian, discord_bot
 from app.config import get_sandbox_config, get_settings
 from app.core import security
 from app.core.domain.channels import ChannelType
@@ -297,6 +297,13 @@ async def test_a_bot_is_identified_with_a_broken_channel_token_joined(relay: Hea
     _ = await preflight_outbound(_channel(provider))
 
     assert relay.keys == [f"{'Bot' if provider == 'discord' else 'Bearer'} {SENT_KEY}"]
+
+
+async def test_the_command_of_a_discord_bot_is_registered_with_a_broken_token_joined(relay: HeaderWire) -> None:
+    registered = await discord_bot._register_slash_commands("app", BROKEN_KEY)
+
+    assert registered["status"] == 200
+    assert relay.keys == [f"Bot {SENT_KEY}"]
 
 
 async def _slack_file(config: ChannelConfigRecord) -> None:
