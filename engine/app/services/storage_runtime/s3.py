@@ -403,16 +403,24 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def get_version(self, key: str) -> StorageVersion:
+        return await self._head_version(self._object_key(key), normalize_storage_key(key))
+
+    async def listed_version_now(self, key: str) -> StorageVersion:
+        """The version now at a ``key`` a listing gave, which ``get_version`` would normalize."""
+        if normalize_storage_key(key) == key:
+            return await self.get_version(key)
+        return await self._head_version(self._listed_object_key(key), key)
+
+    async def _head_version(self, object_key: str, key: str) -> StorageVersion:
         client = self._client_or_raise()
-        object_key = self._object_key(key)
         try:
             response = await self.lane.run(partial(client.head_object, Bucket=self.bucket, Key=object_key))
         except ClientError as exc:
             if client_error_response(exc).get("Error", {}).get("Code") in _MISSING_OBJECT_CODES:
-                return StorageVersion(key=normalize_storage_key(key), exists=False, is_dir=False)
+                return StorageVersion(key=key, exists=False, is_dir=False)
             raise
         return StorageVersion(
-            key=normalize_storage_key(key),
+            key=key,
             exists=True,
             is_dir=False,
             size=json_as_int(response.get("ContentLength")),
