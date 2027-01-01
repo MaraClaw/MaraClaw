@@ -1227,6 +1227,24 @@ async def test_an_admin_who_may_not_delete_a_company_file_deletes_none(
     assert [await storage.exists(key) for key in (COMPANY_KEY, own)] == [True, True]
 
 
+async def test_the_knowledge_base_saves_a_file_only_over_the_version_its_editor_names(
+    monkeypatch: pytest.MonkeyPatch, skills_backend: SkillsBackend
+):
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"opened")
+    opened = (await storage.get_version(COMPANY_KEY)).token
+    await storage.write_bytes(COMPANY_KEY, b"saved meanwhile")
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_enterprise_file(
+            "handbook/hours.md", files.FileWrite(content="mine", expected_version_token=opened), admin
+        )
+
+    assert refused.value.status_code == 409
+    assert await storage.read_bytes(COMPANY_KEY) == b"saved meanwhile"
+
+
 class FailingCheck(PrefixOnlyStorage):
     def __init__(self, objects: dict[str, bytes], failing: str) -> None:
         super().__init__(objects)

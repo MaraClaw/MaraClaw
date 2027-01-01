@@ -1563,9 +1563,7 @@ async def write_enterprise_file(
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="No tenant associated")
 
-    storage = get_storage_backend()
-    await _recheck_enterprise_admin(current_user, "Only admins can edit enterprise knowledge base")
-    await storage.write_text(_enterprise_storage_key(str(current_user.tenant_id), path), data.content, encoding="utf-8")
+    await _write_company_file(current_user, _enterprise_storage_key(str(current_user.tenant_id), path), path, data)
     return {"status": "ok", "path": path}
 
 
