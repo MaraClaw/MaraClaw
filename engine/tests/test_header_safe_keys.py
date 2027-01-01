@@ -2,10 +2,11 @@
 refuses."""
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from app.api import atlassian
 from app.config import get_sandbox_config, get_settings
 from app.core import security
 from app.core.domain.channels import ChannelType
+from app.core.json_types import JsonObject
 from app.core.outbound_policy import validate_public_url
 from app.core.security import encrypt_data
 from app.core.stored_credentials import seal_credential
@@ -28,10 +30,11 @@ from app.records.outbound_plan import OutboundChunk, OutboundProvider, OutboundT
 from app.records.tool import AgentToolRecord
 from app.services import company_transfer_cleanup, mcp_client, mcp_installation, resource_discovery, smithery_http
 from app.services.agent_tool_exec import images, mcp_smithery, x_search
-from app.services.channels import outbound_transport
+from app.services.channels import outbound_transport, slack_submissions, whatsapp_cloud_media
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
 from app.services.channels.outbound_identity import preflight_outbound
 from app.services.channels.outbound_plan import ConfiguredOutbound
+from app.services.channels.submissions import ChannelEvent
 from app.services.mcp_client import MCPClient, MCPSessionPool
 from app.services.tool_runtime import tool_config
 from test_mcp_recovery import TOOL_RESULT, URL, FakeMCPServer
@@ -264,6 +267,42 @@ async def test_a_bot_is_identified_with_a_broken_channel_token_joined(relay: Hea
     _ = await preflight_outbound(_channel(provider))
 
     assert relay.keys == [f"{'Bot' if provider == 'discord' else 'Bearer'} {SENT_KEY}"]
+
+
+async def _slack_file(config: ChannelConfigRecord) -> None:
+    file: JsonObject = {"id": "F1", "name": "a.txt", "url_private_download": "https://files.slack.com/a.txt"}
+    _ = await slack_submissions._fetch_files(config, [file], "caption")
+
+
+async def _whatsapp_file(config: ChannelConfigRecord) -> None:
+    event = ChannelEvent(config.id, config.agent_id, "whatsapp", "native", "42", "direct", "caption", "document")
+    _ = await whatsapp_cloud_media.enrich_media(config, event, {"id": "M1", "filename": "a.txt"})
+
+
+@pytest.mark.parametrize(
+    ("provider", "module", "fetch", "requests"),
+    [("slack", slack_submissions, _slack_file, 1), ("whatsapp", whatsapp_cloud_media, _whatsapp_file, 2)],
+)
+async def test_a_file_from_a_member_is_fetched_with_a_broken_channel_token_joined(
+    wire: HeaderWire,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    module: ModuleType,
+    fetch: Callable[[ChannelConfigRecord], Awaitable[None]],
+    requests: int,
+) -> None:
+    @asynccontextmanager
+    async def client(**_kwargs: object) -> AsyncGenerator[httpx.AsyncClient]:
+        async with httpx.AsyncClient() as http:
+            yield http
+
+    monkeypatch.setattr(module, "public_http_client", client)
+    monkeypatch.setattr(module, "store_agent_upload_source", AsyncMock(return_value=("key", "workspace/a.txt", 1)))
+    wire.reply = httpx.Response(200, json={"url": "https://lookaside.fbsbx.com/a.txt"})
+
+    await fetch(_channel(provider).config)
+
+    assert wire.keys == [f"Bearer {SENT_KEY}"] * requests
 
 
 async def test_a_transfer_finds_a_key_with_a_line_break_as_it_was_saved_and_as_it_was_sent(

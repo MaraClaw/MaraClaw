@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from app.core.json_types import JsonObject, json_as_str_or, json_loads_object
 from app.core.outbound_policy import OutboundPolicyError
 from app.core.outbound_transport import public_http_client
+from app.core.security import header_safe_key
 from app.records.channel_config import ChannelConfigRecord
 from app.records.chat_attachment import ChatAttachment
 from app.services.channels.media_limits import (
@@ -43,7 +44,7 @@ async def enrich_media(config: ChannelConfigRecord, event: ChannelEvent, media: 
     version = json_as_str_or((config.extra_config or {}).get("api_version"), "v23.0")
     if re.fullmatch(r"v[0-9]+\.[0-9]+", version) is None:
         raise HTTPException(503, "WhatsApp API version is invalid")
-    headers = {"Authorization": f"Bearer {config.app_secret or ''}"}
+    headers = {"Authorization": f"Bearer {header_safe_key(config.app_secret or '')}"}
     budget = MediaBudget.for_acknowledgement()
     with media_spool() as spool:
         try:
