@@ -9,6 +9,7 @@ import anyio
 import pytest
 from lark_oapi.ws import client as lark_ws_client
 from lark_oapi.ws.client import Client
+from lark_oapi.ws.exception import ServerException
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
 from app.api import feishu
@@ -386,3 +387,32 @@ async def test_a_refused_connection_address_is_logged_by_neither_the_engine_nor_
     lines = [line for line in log if reason in line]
     assert [f"Initial connect failed for agent {agent_id}" in line for line in lines] == [True, False]
     assert f"connect failed, err: {reason}" in lines[1]
+
+
+async def test_a_connection_feishu_refuses_is_logged_by_its_code_and_not_by_its_text(monkeypatch):
+    # Given the real SDK client, and a Feishu that refuses to give it an address before it accepts.
+    refused, accepted = asyncio.Event(), asyncio.Event()
+
+    async def connect(_client):
+        if refused.is_set():
+            accepted.set()
+            return
+        refused.set()
+        raise ServerException(1000040346, "marker-42 is no app")
+
+    monkeypatch.setattr(Client, "_connect", connect)
+    monkeypatch.setattr(lark_ws_client, "loop", lark_ws_client.loop)
+    monkeypatch.setattr(feishu_ws, "_initial_connect_delay", lambda _attempt: 0.0)
+    manager, agent_id = FeishuWSManager(), uuid4()
+    connection_config(monkeypatch, agent_id, "feishu")
+    # When it connects.
+    with captured_app_log() as log:
+        await manager.start_client(agent_id, "app", "secret")
+        try:
+            await asyncio.wait_for(accepted.wait(), 5)
+        finally:
+            await manager.stop_all()
+    # Then the log has the agent and the code.
+    assert "marker-42" not in "".join(log)
+    (line,) = [line for line in log if f"Initial connect failed for agent {agent_id}" in line]
+    assert "ServerException code=1000040346" in line

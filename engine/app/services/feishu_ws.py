@@ -325,9 +325,12 @@ class FeishuWSManager:
                     except Exception as e:
                         delay = _initial_connect_delay(attempt)
                         attempt += 1
+                        # A refusal of Feishu has a code, and its text is Feishu's.
+                        code = getattr(e, "code", None)
+                        reason = e if code is None else f"{type(e).__name__} code={code}"
                         logger.warning(
                             f"[Feishu WS] Initial connect failed for agent {agent_id} "
-                            f"(attempt {attempt}, retry in {delay:.1f}s): {e}"
+                            f"(attempt {attempt}, retry in {delay:.1f}s): {reason}"
                         )
                     try:
                         await client._disconnect()
