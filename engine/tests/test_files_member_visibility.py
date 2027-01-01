@@ -320,6 +320,14 @@ async def test_hidden_path_is_not_found_on_every_member_surface(api: Api, surfac
     api.publish.assert_not_awaited()
 
 
+@pytest.mark.parametrize("path", ["workspace/a\0b.md", "enterprise_info/a\0b.md"])
+@pytest.mark.parametrize("surface", FILE_SURFACES)
+async def test_a_path_with_a_nul_character_is_not_found_on_any_member_surface(
+    api: Api, surface: str, path: str
+) -> None:
+    assert_not_found(await FILE_SURFACES[surface](api, path))
+
+
 @pytest.mark.parametrize("path", [path for path in HIDDEN if ".." not in path])
 @pytest.mark.parametrize("surface", PREVIEW_SURFACES)
 async def test_hidden_path_is_not_found_on_the_preview_routes(api: Api, surface: str, path: str) -> None:
@@ -519,7 +527,8 @@ async def test_upload_refuses_a_name_that_is_not_a_file_name(api: Api, filename:
     assert not (api.guest_root / str(api.agent_id) / "workspace" / "knowledge_base").exists()
 
 
-async def _upload_to_knowledge_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str) -> httpx.Response:
+@asynccontextmanager
+async def _knowledge_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[httpx.AsyncClient]:
     admin = UserRecord(
         id=uuid.uuid4(), display_name="Admin", role=UserRole.ORG_ADMIN, tenant_id=uuid.uuid4(), is_active=True
     )
@@ -528,10 +537,25 @@ async def _upload_to_knowledge_base(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     app = FastAPI()
     app.include_router(files_api.enterprise_kb_router, prefix="/api")
     app.dependency_overrides[get_current_user] = lambda: admin
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        return await client.post(
-            "/api/enterprise/knowledge-base/upload", files={"file": (filename, b"x")}, headers=AUTH
-        )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test/api/enterprise/knowledge-base", headers=AUTH
+    ) as client:
+        yield client
+
+
+async def _upload_to_knowledge_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str) -> httpx.Response:
+    async with _knowledge_base(tmp_path, monkeypatch) as client:
+        return await client.post("/upload", files={"file": (filename, b"x")})
+
+
+@pytest.mark.parametrize(
+    ("method", "route"), [("GET", "/files"), *((verb, "/content") for verb in ("GET", "PUT", "DELETE"))]
+)
+async def test_a_knowledge_base_path_with_a_nul_character_is_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, route: str
+) -> None:
+    async with _knowledge_base(tmp_path, monkeypatch) as client:
+        assert_not_found(await client.request(method, route, params={"path": "a\0b.md"}, json={"content": "x"}))
 
 
 @pytest.mark.parametrize("filename", BAD_UPLOAD_NAMES)

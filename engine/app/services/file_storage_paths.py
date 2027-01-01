@@ -36,6 +36,8 @@ def agent_storage_key(agent_id: uuid.UUID, rel_path: str = "") -> str:
 
 
 def enterprise_storage_key(tenant_id: str, rel_path: str = "") -> str:
+    if "\0" in rel_path:
+        raise HTTPException(status_code=404, detail="Path not found")
     prefix = f"enterprise_info_{tenant_id}"
     rel = normalize_storage_key(rel_path)
     return f"{prefix}/{rel}" if rel else prefix
@@ -52,9 +54,12 @@ def member_path(rel_path: str) -> str:
 
 
 def is_member_visible_path(rel_path: str) -> bool:
-    """Whether a member may reach this agent-relative path; the first segment is checked after normalizing."""
+    """Whether a member may reach this agent-relative path; the first segment is checked after normalizing.
+
+    Nothing is stored under a name with a NUL character: a disk, an object store and PostgreSQL all refuse it.
+    """
     first_segment = member_path(rel_path).partition("/")[0]
-    return not first_segment or first_segment in MEMBER_VISIBLE_ROOT_ENTRIES
+    return "\0" not in rel_path and (not first_segment or first_segment in MEMBER_VISIBLE_ROOT_ENTRIES)
 
 
 def _crosses_symlink(agent_id: uuid.UUID, normalized: str) -> bool:
