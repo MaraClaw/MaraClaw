@@ -133,7 +133,8 @@ async def test_deadline_warns_and_makes_the_trigger_eligible_again(monkeypatch: 
     await settle_tasks()
     # Then it logged a warning per timeout and was evaluated again
     assert attempts == 2
-    assert [message for message in warnings if "hung" in message and "abandoned" in message] == warnings
+    assert [message for message in warnings if str(hung.id) in message and "abandoned" in message] == warnings
+    assert [message for message in warnings if "hung" in message] == []
     assert len(warnings) == 2
 
 
@@ -442,9 +443,13 @@ async def test_the_hourly_limit_disables_only_the_trigger_that_hit_it(monkeypatc
     patch_evaluate(monkeypatch, evaluate)
     monkeypatch.setattr(trigger_daemon, "enqueue_due_trigger", enqueue)
     # When the daemon processes it
-    await trigger_daemon._process_trigger(trigger, DUE_AT, None)
-    # Then it is disabled, through the update that settles its pending executions
+    with captured_app_log() as log:
+        await trigger_daemon._process_trigger(trigger, DUE_AT, None)
+    # Then it is disabled, through the update that settles its pending executions, and the log names it by id
     assert disables.updates == [(trigger.id, {"is_enabled": False})]
+    (line,) = log
+    assert "chatty" not in line
+    assert [fact for fact in (trigger.id, trigger.agent_id) if str(fact) not in line] == []
 
 
 async def test_any_other_enqueue_failure_leaves_the_trigger_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
