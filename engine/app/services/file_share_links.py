@@ -113,7 +113,7 @@ async def create_link(agent: AgentRecord, raw_path: str) -> FileShareLinkRespons
     except FileShareStoreUnavailableError as exc:
         raise coded_error(503, "file_share_unavailable", "File sharing is temporarily unavailable") from exc
     filename = _filename(rel)
-    logger.info("[FileShare] link issued agent={} path={} size={} ttl={}", agent.id, rel, size, ttl)
+    logger.info("[FileShare] link issued agent={} size={} ttl={}", agent.id, size, ttl)
     return FileShareLinkResponse(
         url=f"{base}/f/{token}/{quote(filename, safe='')}",
         expires_at=expires_at,

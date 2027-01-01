@@ -291,7 +291,7 @@ async def test_durable_store_mode_without_a_public_base_url_syncs_nothing(
     durable.assert_not_awaited()
 
 
-async def test_audit_line_names_the_agent_and_file_but_never_the_token_or_url(env: Env, app_log: list[str]) -> None:
+async def test_audit_line_names_the_agent_but_never_the_file_the_token_or_the_url(env: Env, app_log: list[str]) -> None:
     _ = write(env, "workspace/report.pdf", b"12345")
 
     response = await post_link("workspace/report.pdf")
@@ -299,6 +299,7 @@ async def test_audit_line_names_the_agent_and_file_but_never_the_token_or_url(en
     url = response.json()["url"]
     token = url.split("/")[-2]
     output = "\n".join(line for line in "".join(app_log).splitlines() if " | app." in line)
-    assert f"[FileShare] link issued agent={env.agent.id} path=workspace/report.pdf size=5 ttl=" in output
+    assert f"[FileShare] link issued agent={env.agent.id} size=5 ttl=" in output
+    assert "report.pdf" not in output
     assert token not in output
     assert url not in output
