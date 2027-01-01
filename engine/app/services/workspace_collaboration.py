@@ -713,7 +713,10 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
     destination_is_dir = await storage.is_dir(move.destination_key)
     if (destination_exists or destination_is_dir) and not move.overwrite:
         return _destination_exists(move.destination)
-    versions = await _collect_tree_versions(storage, move.source_key)
+    # An object whose key ends with a slash is a folder, and only files are copied. The answer says when it is all there is.
+    versions = [
+        version for version in await _collect_tree_versions(storage, move.source_key) if not version.key.endswith("/")
+    ]
     replaced, replaced_text = TreeOutcome([], []), None
     if destination_is_dir:
         replaced = await _delete_files(
@@ -962,10 +965,13 @@ async def _move_storage_tree(
     """Move the source folder's listed files: a server-side copy of up to 1000 files, then a delete.
 
     A file is deleted from the source only once its copy landed, and only while it still has its listed version, so a
-    file edited after the listing is never lost; it stays at the source and is reported as rejected.
+    file edited after the listing is never lost; it stays at the source and is reported as rejected. So does an object
+    whose key is not in normal form: its path at the destination could be another file's, or lie outside the folder.
     """
     source_prefix = move.source_key.rstrip("/") + "/"
-    outcome = TreeOutcome([], [])
+    unnamed = [version.key for version in versions if normalize_storage_key(version.key) != version.key]
+    versions = [version for version in versions if normalize_storage_key(version.key) == version.key]
+    outcome = TreeOutcome([], unnamed)
     for start in range(0, len(versions), BATCH_KEY_LIMIT):
         chunk = versions[start : start + BATCH_KEY_LIMIT]
         if _lock_lost():
