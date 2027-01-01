@@ -317,7 +317,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.warning(f"Failed to persist tool call for trigger session: {e}")
+                logger.warning(f"Failed to persist tool call for trigger session: {type(e).__name__}")
 
         from_agent_name: str | None = None
         for t in triggers:
@@ -390,7 +390,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.warning(f"[A2A] Failed to save reply to A2A session {a2a_sid}: {e}")
+                logger.warning(f"[A2A] Failed to save reply to A2A session {a2a_sid}: {type(e).__name__}")
             break
 
         hold.ensure_held()
@@ -446,7 +446,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.error(f"Failed to persist trigger delivery: {e}")
+                logger.error(f"Failed to persist trigger delivery: {type(e).__name__}")
                 notification = None
                 notify_session_id = None
                 notify_owner_user_id = None
@@ -473,7 +473,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.error(f"Failed to push trigger result to WebSocket: {e}")
+                logger.error(f"Failed to push trigger result to WebSocket: {type(e).__name__}")
 
         hold.ensure_held()
         await write_audit_log(
