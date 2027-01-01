@@ -285,7 +285,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source CSV file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source CSV file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output Excel file (.xlsx)"},
             },
             "required": ["source_path", "target_path"],
@@ -303,7 +306,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source HTML file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source HTML file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output PDF file (.pdf)"},
                 "design_width": {
                     "type": "number",
@@ -346,7 +352,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source HTML file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source HTML file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output PowerPoint file (.pptx)"},
                 "design_width": {
                     "type": "number",
@@ -381,7 +390,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source Markdown file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source Markdown file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output Word file (.docx)"},
             },
             "required": ["source_path", "target_path"],
@@ -399,7 +411,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source Markdown file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source Markdown file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output PDF file (.pdf)"},
             },
             "required": ["source_path", "target_path"],
