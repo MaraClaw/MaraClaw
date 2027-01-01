@@ -11,6 +11,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.participant_dao import participant_dao
 from app.services.audit_logger import write_audit_log
+from app.services.file_storage_paths import is_company_information
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.storage_runtime.base import StorageReadChangedError, StorageReadLimitExceededError
 from app.services.storage_runtime.facade import get_storage_backend
@@ -35,6 +36,9 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
     source_key = _published_page_storage_key(from_agent_id, rel_path)
     if source_key is None:
         return "❌ Access denied: path is outside the workspace"
+    # In the receiver's workspace it would look like any other file, which the receiver can send out of the company.
+    if is_company_information(source_key.partition("/")[2]):
+        return f"❌ {rel_path} is shared company information, which cannot be sent"
     storage = get_storage_backend()
     if not await storage.is_file(source_key):
         return f"❌ Source file not found: {rel_path}"

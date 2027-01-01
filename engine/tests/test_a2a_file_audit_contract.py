@@ -147,6 +147,21 @@ async def test_delivery_rejects_unsafe_source_before_storage(
     assert result.startswith("❌")
 
 
+@pytest.mark.parametrize("path", ["enterprise_info/profile.json", "Enterprise_Info/profile.json"])
+async def test_delivery_refuses_company_information_which_the_receiver_could_send_on(
+    delivery: Delivery, path: str
+) -> None:
+    # Given company information that an earlier release put into the sender's own folder
+    delivery.storage.files[f"{delivery.source.id}/{path}"] = b"for the company only"
+    before = dict(delivery.storage.files)
+    # When the sender names it
+    result = await a2a_send._send_file_to_agent(delivery.source.id, {"agent_name": "Receiver", "file_path": path})
+    # Then the receiver gets nothing
+    assert result == f"❌ {path} is shared company information, which cannot be sent"
+    assert delivery.storage.files == before
+    delivery.activity.assert_not_awaited()
+
+
 async def test_delivery_refuses_a_file_that_grows_while_it_is_read(
     delivery: Delivery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
