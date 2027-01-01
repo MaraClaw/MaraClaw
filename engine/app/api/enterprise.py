@@ -23,7 +23,7 @@ from app.core.json_types import (
     object_mapping_from,
 )
 from app.core.logging import logger
-from app.core.security import get_current_admin, get_current_user
+from app.core.security import get_current_admin, get_current_user, header_safe_key
 from app.core.stored_credentials import StoredCredentialError
 from app.dao.agent_dao import agent_dao
 from app.dao.approval_dao import approval_request_dao
@@ -248,7 +248,8 @@ async def probe_llm_model(
                 existing = await ensure_chatgpt_token(existing, actor=current_user)
             else:
                 existing = await ensure_fresh_access_token(existing, actor=current_user)
-    api_key = data.api_key.strip() if data.api_key not in (None, "") and not data.api_key.startswith("****") else None
+    typed_key = header_safe_key(data.api_key or "")
+    api_key = None if typed_key.startswith("****") else typed_key
     if api_key in (None, "") and existing is not None:
         api_key = get_model_api_key(existing)
     if api_key in (None, ""):

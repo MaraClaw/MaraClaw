@@ -227,7 +227,7 @@ async def test_probe_drops_spaces_pasted_around_the_typed_key_as_a_saved_key_is_
         return SimpleNamespace(complete=AsyncMock(return_value=SimpleNamespace(content="ok")))
 
     monkeypatch.setattr(enterprise, "create_llm_client", client)
-    request = enterprise.LLMTestRequest(provider="openai", model="model", api_key=" typed-key \n")
+    request = enterprise.LLMTestRequest(provider="openai", model="model", api_key=" typed-\nkey \n")
     result = await enterprise.probe_llm_model(request, user)
     assert (result["success"], keys) == (True, ["typed-key"])
 
