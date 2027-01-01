@@ -424,7 +424,7 @@ class ConnectionManager:
             text = encode_event_text(serialize_chat_server_event(payload))
         except Exception as error:
             report_exception(error, source="websocket", operation="pubsub-delivery")
-            logger.warning(f"[WS] Failed to encode message for connected clients: {error}")
+            logger.warning(f"[WS] Failed to encode message for connected clients: {type(error).__name__}")
             return
         acl_version = await read_delivery_acl_version(agent_id, targets)
         send_timeout = (
