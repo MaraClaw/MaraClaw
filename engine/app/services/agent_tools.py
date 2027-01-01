@@ -430,38 +430,29 @@ def _collapse_filename_for_match(name: str) -> str:
     return workspace_paths._collapse_filename_for_match(name)
 
 
-def _allowed_root_for_tool_path(ws: Path, rel_path: str, tenant_id: str | None = None) -> tuple[Path, str]:
+def _allowed_root_for_tool_path(ws: Path, rel_path: str) -> tuple[Path, str]:
     from app.services.agent_tool_exec import workspace_paths
 
-    return workspace_paths._allowed_root_for_tool_path(
-        ws,
-        rel_path,
-        tenant_id=tenant_id,
-        workspace_root=WORKSPACE_ROOT,
-        normalize_tool_rel_path=_normalize_tool_rel_path,
-        is_enterprise_info_path=_is_enterprise_info_path,
-    )
+    return workspace_paths._allowed_root_for_tool_path(ws, rel_path, normalize_tool_rel_path=_normalize_tool_rel_path)
 
 
-def _resolve_tool_source_path(ws: Path, rel_path: str, tenant_id: str | None = None) -> Path:
+def _resolve_tool_source_path(ws: Path, rel_path: str) -> Path:
     from app.services.agent_tool_exec import workspace_paths
 
     return workspace_paths._resolve_tool_source_path(
         ws,
         rel_path,
-        tenant_id=tenant_id,
         allowed_root_for_tool_path=_allowed_root_for_tool_path,
         collapse_filename_for_match=_collapse_filename_for_match,
     )
 
 
-def _resolve_tool_target_path(ws: Path, rel_path: str, tenant_id: str | None = None) -> Path:
+def _resolve_tool_target_path(ws: Path, rel_path: str) -> Path:
     from app.services.agent_tool_exec import workspace_paths
 
     return workspace_paths._resolve_tool_target_path(
         ws,
         rel_path,
-        tenant_id=tenant_id,
         allowed_root_for_tool_path=_allowed_root_for_tool_path,
     )
 

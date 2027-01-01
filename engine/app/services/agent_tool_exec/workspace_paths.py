@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 type NormalizeRelPathFn = Callable[[str], str]
-type AllowedRootFn = Callable[..., tuple[Path, str]]
+type AllowedRootFn = Callable[[Path, str], tuple[Path, str]]
 type CollapseFilenameFn = Callable[[str], str]
 type NormalizeStorageKeyFn = Callable[[str], str]
 type EnterpriseInfoPathCheck = Callable[[str], bool]
@@ -48,31 +48,20 @@ def _collapse_filename_for_match(name: str) -> str:
 
 
 def _allowed_root_for_tool_path(
-    ws: Path,
-    rel_path: str,
-    tenant_id: str | None = None,
-    *,
-    workspace_root: Path,
-    normalize_tool_rel_path: NormalizeRelPathFn,
-    is_enterprise_info_path: EnterpriseInfoPathCheck,
+    ws: Path, rel_path: str, *, normalize_tool_rel_path: NormalizeRelPathFn
 ) -> tuple[Path, str]:
-    """The folder a tool path must stay in and the path below it; without a tenant id that is always the workspace."""
-    normalized = normalize_tool_rel_path(rel_path)
-    if tenant_id not in (None, "") and is_enterprise_info_path(normalized):
-        sub = normalized[len("enterprise_info") :].lstrip("/")
-        return (workspace_root / f"enterprise_info_{tenant_id}").resolve(), sub
-    return ws.resolve(), normalized
+    """The folder a tool path must stay in, always the workspace, and the path below it."""
+    return ws.resolve(), normalize_tool_rel_path(rel_path)
 
 
 def _resolve_tool_source_path(
     ws: Path,
     rel_path: str,
-    tenant_id: str | None = None,
     *,
     allowed_root_for_tool_path: AllowedRootFn,
     collapse_filename_for_match: CollapseFilenameFn,
 ) -> Path:
-    root, normalized = allowed_root_for_tool_path(ws, rel_path, tenant_id=tenant_id)
+    root, normalized = allowed_root_for_tool_path(ws, rel_path)
     candidate = (root / normalized).resolve() if normalized else root
     if not candidate.is_relative_to(root):
         raise ValueError("Access denied for this path")
@@ -97,11 +86,10 @@ def _resolve_tool_source_path(
 def _resolve_tool_target_path(
     ws: Path,
     rel_path: str,
-    tenant_id: str | None = None,
     *,
     allowed_root_for_tool_path: AllowedRootFn,
 ) -> Path:
-    root, normalized = allowed_root_for_tool_path(ws, rel_path, tenant_id=tenant_id)
+    root, normalized = allowed_root_for_tool_path(ws, rel_path)
     candidate = (root / normalized).resolve() if normalized else root
     if not candidate.is_relative_to(root):
         raise ValueError("❌ Access denied.")

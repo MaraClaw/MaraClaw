@@ -357,11 +357,7 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
     monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", tmp_path)
 
     # When
-    enterprise_root, enterprise_subpath = agent_tools._allowed_root_for_tool_path(
-        workspace,
-        "enterprise_info/catalog.md",
-        tenant_id="tenant-a",
-    )
+    allowed = agent_tools._allowed_root_for_tool_path(workspace, "enterprise_info/catalog.md")
     source = agent_tools._resolve_tool_source_path(workspace, "workspace/report .md")
     agent_key = agent_tools._tool_storage_key(agent_id, " .//workspace\\notes.md ")
     enterprise_key = agent_tools._tool_storage_key(agent_id, "enterprise_info/catalog.md", tenant_id="tenant-a")
@@ -370,8 +366,7 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
     assert agent_tools._agent_workspace_root(agent_id) == workspace
     assert agent_tools._normalize_tool_rel_path(" .//workspace\\notes.md ") == "workspace/notes.md"
     assert agent_tools._collapse_filename_for_match("Re\u0301 port .md") == "réport.md"
-    assert enterprise_root == tmp_path / "enterprise_info_tenant-a"
-    assert enterprise_subpath == "catalog.md"
+    assert allowed == (workspace, "enterprise_info/catalog.md")
     assert source == report
     assert agent_key == (f"{agent_id}/workspace/notes.md", "workspace/notes.md", False)
     assert enterprise_key == ("enterprise_info_tenant-a/catalog.md", "enterprise_info/catalog.md", True)
@@ -382,23 +377,16 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
 
 
 @pytest.mark.parametrize(
-    ("tenant_id", "path", "root", "rest"),
-    [
-        ("tenant-a", "enterprise_info", "enterprise_info_tenant-a", ""),
-        ("tenant-a", "enterprise_info_2026/a.md", "agent", "enterprise_info_2026/a.md"),
-        ("tenant-a", "enterprise_information.md", "agent", "enterprise_information.md"),
-        (None, "enterprise_info/a.md", "agent", "enterprise_info/a.md"),
-        ("", "enterprise_info", "agent", "enterprise_info"),
-    ],
+    ("path", "in_company_folder"),
+    [("enterprise_info", True), ("enterprise_info_2026/a.md", False), ("enterprise_information.md", False)],
 )
-def test_only_a_caller_with_a_company_reaches_exactly_its_company_folder(
-    monkeypatch, tmp_path, tenant_id, path, root, rest
-):
-    monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", tmp_path)
+def test_a_caller_with_a_company_reaches_exactly_its_company_folder(path, in_company_folder):
+    agent_id = uuid.uuid4()
 
-    allowed = agent_tools._allowed_root_for_tool_path(tmp_path / "agent", path, tenant_id=tenant_id)
+    key, _, read_only = agent_tools._tool_storage_key(agent_id, path, "tenant-a")
 
-    assert allowed == ((tmp_path / root).resolve(), rest)
+    assert key == ("enterprise_info_tenant-a" if in_company_folder else f"{agent_id}/{path}")
+    assert read_only is in_company_folder
 
 
 @pytest.mark.parametrize("tenant_id", [None, ""])
