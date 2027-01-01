@@ -295,8 +295,8 @@ async def poll_check(trigger: AgentTriggerRecord) -> PollObservation | None:
         rule_met = cfg.get("fire_on", "change") != "match" or current_str == str(cfg.get("match_value", ""))
         fire = previous is not None and rule_met
         return PollObservation(value=current_str, expected_seq=poll_sequence(cfg), fire=fire)
-    except OutboundPolicyError as exc:
-        logger.warning("Poll blocked by outbound policy for trigger {}: {}", trigger.id, exc)
+    except OutboundPolicyError:
+        logger.warning("Poll blocked by outbound policy for trigger {}", trigger.id)
         return None
     except Exception as e:
         # Only the status text is free of the request: a refused header is quoted with its value.
