@@ -21,11 +21,12 @@ from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.records.tool import AgentToolRecord
-from app.services import company_transfer_cleanup, resource_discovery, smithery_http
+from app.services import company_transfer_cleanup, mcp_client, resource_discovery, smithery_http
 from app.services.agent_tool_exec import images, mcp_smithery, x_search
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
+from app.services.mcp_client import MCPClient, MCPSessionPool
 from app.services.tool_runtime import tool_config
-from test_mcp_recovery import TOOL_RESULT, FakeMCPServer
+from test_mcp_recovery import TOOL_RESULT, URL, FakeMCPServer
 
 # As a terminal wraps a key when it is copied.
 BROKEN_KEY = " kq7-\nzx9 \n"
@@ -76,6 +77,15 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> HeaderWire:
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     return network
+
+
+@pytest.fixture
+def mcp_wire(wire: HeaderWire, monkeypatch: pytest.MonkeyPatch) -> HeaderWire:
+    """An MCP server behind that network."""
+    wire.server = FakeMCPServer()
+    monkeypatch.setattr(wire.server, "handle", wire.handle)
+    monkeypatch.setattr(mcp_client, "public_http_client", wire.server.factory)
+    return wire
 
 
 @pytest.mark.parametrize(
@@ -156,6 +166,23 @@ async def test_a_saved_smithery_key_with_a_line_break_inside_is_sent_joined_and_
     assert quoted(answer) == quoted(connection) == []
     assert answer == TOOL_RESULT
     assert set(wire.keys) == {f"Bearer {SENT_KEY}"}
+
+
+async def test_a_typed_mcp_key_with_a_line_break_inside_is_sent_joined_and_never_quoted(mcp_wire: HeaderWire) -> None:
+    # Given: a key as an administrator types it into a form, and as an address can carry it.
+    pool = MCPSessionPool()
+    # When: each way to call a server is used.
+    answers = [
+        await MCPClient(URL, api_key=BROKEN_KEY).call_tool("lookup", {}),
+        await MCPClient(f"{URL}?apiKey=kq7-%0Azx9").call_tool("lookup", {}),
+        await MCPClient(f"{URL}?apiKey={SENT_KEY}", api_key=" \n").call_tool("lookup", {}),
+        await pool.call_tool(agent_id=uuid4(), server_url=URL, api_key=BROKEN_KEY, tool_name="lookup", arguments={}),
+    ]
+    await pool.shutdown()
+    # Then: no answer holds any of the key, and the server got it in one piece.
+    assert quoted(answers) == []
+    assert answers == [TOOL_RESULT] * 4
+    assert set(mcp_wire.keys) == {f"Bearer {SENT_KEY}"}
 
 
 @pytest.fixture
