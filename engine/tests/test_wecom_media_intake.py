@@ -285,7 +285,8 @@ async def test_a_callback_message_is_logged_by_agent_and_message_id_without_send
     output = "".join(log)
     assert response.status_code == 200
     assert "marker-42" not in output
-    assert f"Message for agent {config.agent_id}: type=text, msg_id=native-1, chat_id=group-7" in output
+    assert "group-7" not in output
+    assert f"Message for agent {config.agent_id}: type=text, msg_id=native-1, is_group=True" in output
 
 
 def kf_text(msg_id, sender="customer"):

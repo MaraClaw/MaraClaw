@@ -418,7 +418,7 @@ async def wecom_event_webhook(
     # Group chat ID - present when message comes from a WeCom group
     chat_id = msg_root.findtext("ChatId", "")
 
-    logger.info(f"[WeCom] Message for agent {agent_id}: type={msg_type}, msg_id={msg_id}, chat_id={chat_id or 'N/A'}")
+    logger.info(f"[WeCom] Message for agent {agent_id}: type={msg_type}, msg_id={msg_id}, is_group={bool(chat_id)}")
 
     if msg_type == "text":
         user_text = msg_root.findtext("Content", "").strip()

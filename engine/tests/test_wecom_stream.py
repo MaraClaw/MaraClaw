@@ -658,11 +658,11 @@ async def test_a_text_message_and_its_reply_are_logged_by_agent_and_length_witho
         f"agent {agent_id}",
         "chat_type=group",
         "is_group=True",
-        "chat_id=group-7",
         f"{list(body)}",
         "14 characters",
     )
     assert [fact for fact in facts if fact not in received] == []
+    assert "group-7" not in received
     assert f"agent {agent_id}: 15 characters" in replied
 
 

@@ -262,7 +262,7 @@ class WeComStreamManager:
                     # Debug: log full body to understand the data structure
                     logger.info(
                         f"[WeCom Stream] Text for agent {agent_id}, "
-                        f"chat_type={chat_type}, is_group={is_group_msg}, chat_id={chat_id or 'N/A'}, "
+                        f"chat_type={chat_type}, is_group={is_group_msg}, "
                         f"body_keys={list(body.keys())}: {len(user_text)} characters"
                     )
 
