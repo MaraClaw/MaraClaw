@@ -222,9 +222,7 @@ async def _storage_search_files(
         return "Access denied for this path"
     storage = get_storage_backend()
     rel_path = "" if path in ("", ".") else path
-    base_key, normalized, enterprise = tool_storage_key(agent_id, rel_path, tenant_id)
-    if enterprise and tenant_id in (None, ""):
-        return f"Directory not found: {path}"
+    base_key, normalized, _ = tool_storage_key(agent_id, rel_path, tenant_id)
     query = SearchQuery(
         agent=str(agent_id),
         tenant=tenant_id,

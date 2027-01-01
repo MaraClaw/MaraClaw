@@ -2600,6 +2600,30 @@ async def test_registered_search_shared_scope_uses_context_tenant_and_rejects_mi
     assert missing == "Directory not found: enterprise_info"
 
 
+async def test_registered_search_without_a_company_searches_only_the_agents_own_folder_of_that_name(search_backend):
+    # Given: an own folder of the shared name, beside the folder of no company and the one of another
+    agent_id, backend = search_backend
+    await backend.write_bytes(f"{agent_id}/enterprise_info/own.md", b"needle mine\nneedle mine too\n")
+    await backend.write_bytes(f"{agent_id}/enterprise_info/notes/deep.md", b"needle deep\n")
+    await backend.write_bytes("enterprise_info/own.md", b"needle LEGACY")
+    await backend.write_bytes("enterprise_info_tenant-a/own.md", b"needle FOREIGN")
+    arguments: ToolArguments = {"pattern": "needle", "path": "enterprise_info", "limit": 1}
+    # When: the search goes on from page to page
+    pages = [await _registered_search(agent_id, arguments, None)]
+    while (cursor := _search_metadata(pages[-1]).next_cursor) is not None:
+        pages.append(await _registered_search(agent_id, {**arguments, "cursor": cursor}, None))
+    missing = await _registered_search(agent_id, {"pattern": "needle", "path": "enterprise_info/absent"}, None)
+    # Then
+    found = [line for page in pages for line in page.splitlines() if line.startswith("enterprise_info/")]
+    assert sorted(found) == [
+        "enterprise_info/notes/deep.md:1: needle deep",
+        "enterprise_info/own.md:1: needle mine",
+        "enterprise_info/own.md:2: needle mine too",
+    ]
+    assert _search_metadata(pages[-1]).complete
+    assert missing == "Directory not found: enterprise_info/absent"
+
+
 async def test_registered_search_rejects_unknown_cursor_version(search_backend):
     from app.services.agent_tool_exec.workspace_search_cursor import SearchQuery, _cipher
 
