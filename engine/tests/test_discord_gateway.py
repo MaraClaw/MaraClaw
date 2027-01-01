@@ -54,13 +54,15 @@ class FakeClient:
         self.events: list[EventHandler] = []
         self.closed = False
         self.started = asyncio.Event()
+        self.token = ""
         self.instances.append(self)
 
     def event(self, callback: EventHandler) -> EventHandler:
         self.events.append(callback)
         return callback
 
-    async def start(self, _token: str, *, reconnect: bool) -> None:
+    async def start(self, token: str, *, reconnect: bool) -> None:
+        self.token = token
         self.started.set()
         await asyncio.Event().wait()
 
@@ -117,13 +119,15 @@ async def test_on_ready_handles_absent_and_present_client_users(
     monkeypatch.setattr(gateway, "logger", test_logger)
 
     absent_agent_id = uuid.uuid4()
-    connection_config(monkeypatch, absent_agent_id, "discord", credential="token")
+    token = "to\nken"  # as a terminal wraps a token when it is copied
+    connection_config(monkeypatch, absent_agent_id, "discord", credential=token)
     FakeClient.initial_user = None
     absent_manager = gateway.DiscordGatewayManager()
-    await absent_manager.start_client(absent_agent_id, "token")
+    await absent_manager.start_client(absent_agent_id, token)
     absent_client = FakeClient.instances[-1]
     assert absent_client.intents.message_content is True
     await absent_client.started.wait()
+    assert absent_client.token == "token"
     absent_on_ready = absent_client.events[0]
     absent_log_count = len(test_logger.messages)
 

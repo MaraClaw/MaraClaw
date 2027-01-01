@@ -22,6 +22,7 @@ import httpx
 
 from app.core.domain.channels import ChannelType
 from app.core.logging import logger
+from app.core.security import header_safe_key
 from app.records.channel_config import ChannelConfigRecord
 from app.runtime.callbacks import CallbackAdmission, CallbackRefusedError
 from app.runtime.tasks import cancel_tasks
@@ -245,7 +246,7 @@ class DiscordGatewayManager:
         async def _run_bot():
             try:
                 # discord.py supports proxy via the `proxy` kwarg on Client.start
-                await client.start(bot_token, reconnect=True)
+                await client.start(header_safe_key(bot_token), reconnect=True)
             except asyncio.CancelledError:
                 logger.info(f"[Discord GW] Bot task cancelled for agent {agent_id}")
             except Exception as exc:
