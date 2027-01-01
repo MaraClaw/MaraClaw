@@ -9,16 +9,21 @@ from copy import deepcopy
 from dataclasses import asdict
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 
+from app.api import tools
 from app.config import get_settings
+from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
 from app.core.security import decrypt_data, encrypt_data
 from app.dao.tool_dao import ManagedMCPCatalog, tool_dao
 from app.db.connection import DbConnection
 from app.db.errors import DbError
 from app.records.tool import ToolRecord
+from app.records.user import UserRecord
 from app.services import mcp_client, resource_discovery, tool_seeder
+from app.services.agent_tool_exec import mcp_tools
 from catalog_seed_fixtures import (
     CatalogDb,
     add_agent,
@@ -27,7 +32,7 @@ from catalog_seed_fixtures import (
     recorded_statements,
     row_versions,
 )
-from test_mcp_recovery import FakeMCPServer
+from test_mcp_recovery import TOOL_RESULT, FakeMCPServer, rovo_listing
 
 __all__ = ["catalog_db"]
 
@@ -189,6 +194,7 @@ async def test_seed_preserves_explicit_image_model(store: SeedStore, name: str, 
 ROVO = "atlassian_rovo"
 # A key saved while the engine had another SECRET_KEY: it does not decrypt any more.
 FOREIGN_KEY = encrypt_data("db-key", "another-secret")
+ADMIN = UserRecord(id=uuid4(), role=UserRole.PLATFORM_ADMIN)
 
 
 @pytest.fixture
@@ -201,6 +207,11 @@ def rovo(store: SeedStore, monkeypatch: pytest.MonkeyPatch) -> FakeMCPServer:
     for method in ("get", "get_by_name", "lock_by_name", "list_by_names", "list_managed_mcp", "create", "update"):
         monkeypatch.setattr(tool_dao, method, getattr(store, method))
     return server
+
+
+async def save_rovo_key(store: SeedStore, key: str) -> None:
+    """Save the platform key as an admin does."""
+    _ = await tools.update_tool(store.tools[ROVO].id, tools.ToolUpdate(config={"api_key": key}), ADMIN)
 
 
 def encrypted_key(row: ToolRecord) -> str:
@@ -263,6 +274,92 @@ async def test_a_stored_rovo_key_wins_over_the_env_key_and_is_never_read_as_miss
     # Then: the row is untouched, and its key is read decrypted, or as stored when it does not decrypt.
     assert store.tools[ROVO].config == {"api_key": stored}
     assert await tool_seeder.get_atlassian_api_key() == read
+
+
+async def test_a_rovo_key_an_admin_saves_lists_and_runs_the_platform_tools_and_is_shown_masked(
+    store: SeedStore, rovo: FakeMCPServer
+) -> None:
+    # Given: the platform key an admin saved.
+    await tool_seeder.seed_atlassian_rovo_config()
+    await save_rovo_key(store, "key-one")
+    sent: list[str | None] = []
+    rovo.queue("tools/list", rovo_listing("getJiraIssue", keys=sent))
+
+    async def run(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("authorization"))
+        return rovo.default(request)
+
+    rovo.queue("tools/call", run)
+    # When: a refresh publishes the inventory and one of its tools runs.
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    answer = await mcp_tools._execute_mcp_tool("atlassian_rovo_getJiraIssue", {})
+    # Then: both requests carried the key itself, and the published row holds it encrypted.
+    assert answer == TOOL_RESULT
+    assert sent == ["Bearer key-one", "Bearer key-one"]
+    assert encrypted_key(store.tools["atlassian_rovo_getJiraIssue"]) == "key-one"
+    # And: the admin tool list shows only its last characters.
+    listed = await tools._catalog_responses(ADMIN, None, list(store.tools.values()))
+    assert {tool["name"]: tool["config"] for tool in listed} == {
+        ROVO: {"api_key": "****-one"},
+        "atlassian_rovo_getJiraIssue": {"api_key": "****-one"},
+    }
+
+
+async def test_a_rovo_refresh_rewrites_only_rows_that_do_not_hold_the_current_key_encrypted(
+    store: SeedStore, rovo: FakeMCPServer
+) -> None:
+    async def refresh(description: str = "") -> list[str]:
+        """The rows a refresh of the same two tools rewrites."""
+        store.updated.clear()
+        rovo.queue("tools/list", rovo_listing("getPage", "getJiraIssue", description=description))
+        await resource_discovery.refresh_atlassian_rovo_tools()
+        return store.updated
+
+    # Given: an inventory published under the platform key.
+    await tool_seeder.seed_atlassian_rovo_config()
+    await save_rovo_key(store, "key-one")
+    _ = await refresh()
+    page, issue = store.tools["atlassian_rovo_getPage"], store.tools["atlassian_rovo_getJiraIssue"]
+    published = [dict(page.config), dict(issue.config)]
+    # When / Then: the same listing writes nothing, also after the same key was saved again.
+    assert await refresh() == []
+    await save_rovo_key(store, "key-one")
+    assert await refresh() == []
+    # When / Then: a new description rewrites the row and keeps its stored key.
+    assert await refresh(" v2") == [page.name, issue.name]
+    assert [page.config, issue.config] == published
+    # When / Then: a row that holds the key in plain text gets it encrypted, once.
+    page.config = {"api_key": "key-one"}
+    assert await refresh(" v2") == [page.name]
+    assert encrypted_key(page) == "key-one"
+    assert await refresh(" v2") == []
+    # When / Then: a row that holds more than the key gets a config of the key alone.
+    page.config = {**page.config, "region": "eu"}
+    assert await refresh(" v2") == [page.name]
+    assert (list(page.config), encrypted_key(page)) == (["api_key"], "key-one")
+    # When / Then: another platform key reaches every row.
+    await save_rovo_key(store, "key-two")
+    assert await refresh(" v2") == [page.name, issue.name]
+    assert [encrypted_key(page), encrypted_key(issue)] == ["key-two", "key-two"]
+
+
+@pytest.mark.parametrize(("saved_meanwhile", "published"), [("key-two", False), ("key-one", True)])
+async def test_a_rovo_listing_is_published_only_while_the_key_that_listed_it_is_current(
+    store: SeedStore, rovo: FakeMCPServer, saved_meanwhile: str, published: bool
+) -> None:
+    # Given: a saved platform key, and an admin who saves a key while the listing is in flight.
+    await tool_seeder.seed_atlassian_rovo_config()
+    await save_rovo_key(store, "key-one")
+
+    async def save_then_list(request: httpx.Request) -> httpx.Response:
+        await save_rovo_key(store, saved_meanwhile)
+        return await rovo_listing("getJiraIssue")(request)
+
+    rovo.queue("tools/list", save_then_list)
+    # When: the listing answers.
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    # Then: another key discards it; the same key, although encrypted anew, does not.
+    assert ("atlassian_rovo_getJiraIssue" in store.tools) is published
 
 
 def test_seeder_import_does_not_require_legacy_tenant_config_migration(monkeypatch: pytest.MonkeyPatch) -> None:

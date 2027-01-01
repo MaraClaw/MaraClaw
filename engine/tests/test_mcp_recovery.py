@@ -15,7 +15,9 @@ import pytest
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 
+from app.config import get_settings
 from app.core.json_types import JsonObject, JsonValue, is_json_object, json_loads_value, json_object_from
+from app.core.security import decrypt_data
 from app.db.session import get_connection
 from app.services import (
     agent_tools as agent_tools_module,
@@ -36,6 +38,7 @@ from app.services.mcp_client import (
     MCPSessionPool,
     _StreamableUnsupportedError,
 )
+from app.services.tool_config import encrypt_sensitive_fields
 from loop_clock_fixtures import LoopClock, freeze_loop_clock
 from test_mcp_installation_postgres import installation_db
 
@@ -1762,6 +1765,13 @@ class RovoRow:
     description: str
     config: object
 
+    @property
+    def key(self) -> str:
+        """The key the row holds encrypted; a key in plain text fails here."""
+        stored = json_object_from(self.config).get("api_key")
+        assert isinstance(stored, str)
+        return decrypt_data(stored, get_settings().SECRET_KEY)
+
 
 @dataclass
 class RovoWorld:
@@ -1782,7 +1792,7 @@ class RovoWorld:
         """Save or clear the platform key on its config row, as the admin tool configuration does."""
         _ = await self.db.execute(
             "UPDATE tools SET config = %s::json, updated_at = now() WHERE name = %s",
-            (json.dumps({} if key is None else {"api_key": key}), ROVO_CONFIG_TOOL),
+            (json.dumps({} if key is None else encrypt_sensitive_fields({"api_key": key})), ROVO_CONFIG_TOOL),
         )
 
     async def rows(self) -> dict[str, RovoRow]:
@@ -1881,7 +1891,7 @@ async def test_an_unchanged_rovo_refresh_writes_nothing_and_a_changed_one_writes
         "atlassian_rovo_lookupCompass",
         "atlassian_rovo_searchConfluence",
     ]
-    assert all(row.config == {"api_key": "key-one"} for row in published.values())
+    assert all(row.key == "key-one" for row in published.values())
 
     # When: the next refresh lists exactly the same inventory.
     rovo.lists(("getJiraIssue", "getPage"), ("lookupCompass", "searchConfluence"))
@@ -1912,8 +1922,38 @@ async def test_an_unchanged_rovo_refresh_writes_nothing_and_a_changed_one_writes
     assert changed.version != before.version
     assert after["atlassian_rovo_searchConfluence"] == published["atlassian_rovo_searchConfluence"]
     assert after["atlassian_rovo_lookupCompass"] == published["atlassian_rovo_lookupCompass"]
-    assert after["atlassian_rovo_createJiraIssue"].config == {"api_key": "key-one"}
+    assert after["atlassian_rovo_createJiraIssue"].key == "key-one"
     assert rovo.keys == ["Bearer key-one"] * 6
+
+
+async def test_a_rovo_key_stored_in_plain_text_still_lists_and_its_published_rows_get_it_encrypted_once(
+    rovo: RovoWorld,
+) -> None:
+    # Given: a config row and a published row that hold the current key in plain text.
+    await rovo.set_key("key-one")
+    rovo.lists(("getJiraIssue", "getPage"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    published = await rovo.rows()
+    _ = await rovo.db.execute(
+        "UPDATE tools SET config = %s::json WHERE name IN (%s, 'atlassian_rovo_getPage')",
+        (json.dumps({"api_key": "key-one"}), ROVO_CONFIG_TOOL),
+    )
+
+    # When: the next refresh lists the same inventory.
+    rovo.lists(("getJiraIssue", "getPage"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+
+    # Then: it listed with that key and rewrote only the row that held it in plain text, in place.
+    rows = await rovo.rows()
+    assert rovo.keys == ["Bearer key-one"] * 2
+    assert rows["atlassian_rovo_getJiraIssue"] == published["atlassian_rovo_getJiraIssue"]
+    assert rows["atlassian_rovo_getPage"].id == published["atlassian_rovo_getPage"].id
+    assert rows["atlassian_rovo_getPage"].key == "key-one"
+
+    # And: another refresh writes nothing.
+    rovo.lists(("getJiraIssue", "getPage"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    assert await rovo.rows() == rows
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "partial", "empty"])
@@ -2027,7 +2067,7 @@ async def test_a_refresh_whose_key_is_rotated_mid_listing_never_publishes(rovo: 
     rows = await rovo.rows()
     assert rovo.keys == ["Bearer key-one", "Bearer key-one", "Bearer key-two"]
     assert sorted(rows) == ["atlassian_rovo_createJiraIssue", "atlassian_rovo_getJiraIssue"]
-    assert all(row.config == {"api_key": "key-two"} for row in rows.values())
+    assert all(row.key == "key-two" for row in rows.values())
     assert rows["atlassian_rovo_getJiraIssue"].id == published["atlassian_rovo_getJiraIssue"].id
 
 
@@ -2080,5 +2120,5 @@ async def test_the_stored_rovo_key_wins_over_the_env_fallback_and_agent_channels
 
     # Then: the stored key was used while it was set and the env fallback only after; the agent keeps its own key.
     assert rovo.keys == ["Bearer db-key", "Bearer env-key"]
-    assert (await rovo.rows())["atlassian_rovo_getJiraIssue"].config == {"api_key": "env-key"}
+    assert (await rovo.rows())["atlassian_rovo_getJiraIssue"].key == "env-key"
     assert await rovo.assignment_config("atlassian_rovo_getJiraIssue") == {"api_key": "agent-key"}
