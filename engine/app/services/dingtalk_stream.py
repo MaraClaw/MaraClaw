@@ -5,20 +5,16 @@ Uses the dingtalk-stream SDK to receive bot messages via persistent connections.
 """
 
 import asyncio
-import json
 import threading
 import uuid
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from random import random as system_random
 from time import monotonic
 from typing import Final, cast, override
 from weakref import WeakValueDictionary
 
-import httpx
-
 from app.core.domain.channels import ChannelType
-from app.core.json_types import json_as_str, json_loads_value, json_object_from, json_object_from_response
+from app.core.json_types import json_loads_value, json_object_from
 from app.core.logging import logger
 from app.records.channel_config import ChannelConfigRecord
 from app.runtime.callbacks import CallbackAdmission, CallbackRefusedError
@@ -30,7 +26,6 @@ from app.services.channels.dingtalk_stream_transport import DingTalkTransport
 from app.services.channels.stream_reconcile import StreamReconciler
 from app.services.channels.stream_source import StreamSource, acquire_stream_source, connection_credentials
 from app.services.channels.submissions import ChannelEvent
-from app.services.dingtalk_token import dingtalk_token_manager
 from app.services.im_sdk_types import dingtalk_chatbot_message, is_object_dict
 
 DINGTALK_RECONNECT_BASE_SECONDS: Final = 2.0
@@ -40,166 +35,6 @@ _random_source: Callable[[], float] = system_random
 _clock: Callable[[], float] = monotonic
 # The answer to DingTalk when an acceptance fails. The failure itself stays out of it: it can carry identifiers.
 _ACCEPTANCE_FAILED: Final = "DingTalk acceptance failed"
-
-
-# ─── DingTalk Media Upload & Send ───────────────────────
-
-
-async def _upload_dingtalk_media(
-    app_key: str,
-    app_secret: str,
-    file_path: str,
-    media_type: str = "file",
-) -> str | None:
-    """Upload a media file to DingTalk and return the mediaId.
-
-    Args:
-        app_key: DingTalk app key (robotCode).
-        app_secret: DingTalk app secret.
-        file_path: Local file path to upload.
-        media_type: One of 'image', 'voice', 'video', 'file'.
-
-    Returns:
-        mediaId string on success, None on failure.
-    """
-    access_token = await dingtalk_token_manager.get_token(app_key, app_secret)
-    if access_token in (None, ""):
-        return None
-
-    file_p = Path(file_path)
-    if not await asyncio.to_thread(file_p.exists):
-        logger.error(f"[DingTalk] Upload failed: file not found (AppKey: {app_key[:8]}...)")
-        return None
-
-    try:
-        file_bytes = await asyncio.to_thread(file_p.read_bytes)
-        async with httpx.AsyncClient(timeout=60) as client:
-            # Use the legacy oapi endpoint which is more reliable and widely supported.
-            upload_url = f"https://oapi.dingtalk.com/media/upload?access_token={access_token}&type={media_type}"
-            resp = await client.post(
-                upload_url,
-                files={"media": (file_p.name, file_bytes)},
-            )
-            data = json_object_from_response(resp)
-            # Legacy API returns media_id (snake_case), new API returns mediaId
-            media_id = json_as_str(data.get("media_id")) or json_as_str(data.get("mediaId"))
-            if media_id not in (None, "") and data.get("errcode", 0) == 0:
-                logger.info(
-                    f"[DingTalk] Uploaded {media_type} -> mediaId={media_id[:20]}... (AppKey: {app_key[:8]}...)"
-                )
-                return media_id
-            logger.error(
-                f"[DingTalk] Upload failed: HTTP {resp.status_code} errcode={data.get('errcode')} "
-                f"(AppKey: {app_key[:8]}...)"
-            )
-            return None
-    except Exception as e:
-        logger.error(f"[DingTalk] Upload error: {type(e).__name__} (AppKey: {app_key[:8]}...)")
-        return None
-
-
-async def _send_dingtalk_media_message(
-    app_key: str,
-    app_secret: str,
-    target_id: str,
-    media_id: str,
-    media_type: str,
-    conversation_type: str,
-    filename: str | None = None,
-) -> bool:
-    """Send a media message via DingTalk proactive message API.
-
-    Args:
-        app_key: DingTalk app key (robotCode).
-        app_secret: DingTalk app secret.
-        target_id: For P2P: sender_staff_id; For group: openConversationId.
-        media_id: The mediaId from upload.
-        media_type: One of 'image', 'voice', 'video', 'file'.
-        conversation_type: '1' for P2P, '2' for group.
-        filename: Original filename (used for file/video types).
-
-    Returns:
-        True on success, False on failure.
-    """
-    access_token = await dingtalk_token_manager.get_token(app_key, app_secret)
-    if access_token in (None, ""):
-        return False
-
-    headers = {"x-acs-dingtalk-access-token": access_token}
-
-    # Build msgKey and msgParam based on media_type
-    if media_type == "image":
-        msg_key = "sampleImageMsg"
-        msg_param = json.dumps({"photoURL": media_id})
-    elif media_type == "voice":
-        msg_key = "sampleAudio"
-        msg_param = json.dumps({"mediaId": media_id, "duration": "3000"})
-    elif media_type == "video":
-        safe_name = filename or "video.mp4"
-        ext = Path(safe_name).suffix.lstrip(".") or "mp4"
-        msg_key = "sampleFile"
-        msg_param = json.dumps(
-            {
-                "mediaId": media_id,
-                "fileName": safe_name,
-                "fileType": ext,
-            }
-        )
-    else:
-        # file
-        safe_name = filename or "file"
-        ext = Path(safe_name).suffix.lstrip(".") or "bin"
-        msg_key = "sampleFile"
-        msg_param = json.dumps(
-            {
-                "mediaId": media_id,
-                "fileName": safe_name,
-                "fileType": ext,
-            }
-        )
-
-    try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            if conversation_type == "2":
-                # Group chat
-                resp = await client.post(
-                    "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
-                    headers=headers,
-                    json={
-                        "robotCode": app_key,
-                        "openConversationId": target_id,
-                        "msgKey": msg_key,
-                        "msgParam": msg_param,
-                    },
-                )
-            else:
-                # P2P chat
-                resp = await client.post(
-                    "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend",
-                    headers=headers,
-                    json={
-                        "robotCode": app_key,
-                        "userIds": [target_id],
-                        "msgKey": msg_key,
-                        "msgParam": msg_param,
-                    },
-                )
-
-            data = json_object_from_response(resp)
-            if resp.status_code >= 400 or ((errcode := data.get("errcode")) is not None and errcode):
-                logger.error(
-                    f"[DingTalk] Send media failed: HTTP {resp.status_code} code={data.get('code') or data.get('errcode')} "
-                    f"(AppKey: {app_key[:8]}...)"
-                )
-                return False
-
-            logger.info(
-                f"[DingTalk] Sent {media_type} message (conv_type={conversation_type}, AppKey: {app_key[:8]}...)"
-            )
-            return True
-    except Exception as e:
-        logger.error(f"[DingTalk] Send media error: {type(e).__name__} (AppKey: {app_key[:8]}...)")
-        return False
 
 
 # ─── Stream Manager ─────────────────────────────────────

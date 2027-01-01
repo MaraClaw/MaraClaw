@@ -7,11 +7,11 @@ from uuid import uuid4
 import dingtalk_stream
 import httpx
 import pytest
-from tests.channel_wire_fixtures import dingtalk as dingtalk_wire, failing, reply
+from tests.channel_wire_fixtures import dingtalk as dingtalk_wire, reply
 from tests.test_dingtalk_acceptance_ack import acknowledge, bot_message
 
 from app.api import dingtalk
-from app.services import dingtalk_reaction, dingtalk_stream as stream_service, dingtalk_token
+from app.services import dingtalk_reaction, dingtalk_token
 from im_token_cache_fakes import captured_app_log, install_token_cache
 from stream_source_fixtures import connection_config
 
@@ -61,35 +61,6 @@ async def test_a_received_text_is_logged_by_agent_and_length_without_sender_or_t
 
 
 @pytest.mark.parametrize(
-    ("answer", "facts"),
-    [
-        (reply(200, {"errcode": 0, "media_id": "media-7"}), ["Uploaded file", "mediaId=media-7"]),
-        (reply(200, {"errcode": 40004, "errmsg": CANARY}), ["HTTP 200 errcode=40004"]),
-        (failing(httpx.ConnectError), ["ConnectError"]),
-        (None, ["file not found"]),
-    ],
-    ids=["uploaded", "refused", "unsent", "missing"],
-)
-async def test_a_media_upload_is_logged_without_its_file_name_or_the_reply(monkeypatch, tmp_path, answer, facts):
-    # Given: a file named after an identifier
-    document = tmp_path / f"{CANARY}.pdf"
-    if answer is not None:
-        document.write_bytes(b"report")
-        dingtalk_wire(monkeypatch, upload=answer)
-    monkeypatch.setattr(stream_service.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
-    # When
-    with captured_app_log() as log:
-        media_id = await stream_service._upload_dingtalk_media("robot-key-1", "secret", str(document))
-    # Then
-    output = "".join(log)
-    assert CANARY not in output
-    assert "transport failure" not in output
-    (line,) = log
-    assert [fact for fact in ("robot-ke...", *facts) if fact not in line] == []
-    assert media_id == ("media-7" if "Uploaded file" in facts else None)
-
-
-@pytest.mark.parametrize(
     ("answer", "fact"),
     [
         (reply(403, {"code": "Forbidden", "message": CANARY}), "HTTP 403 code=Forbidden"),
@@ -109,34 +80,6 @@ async def test_a_refused_reaction_is_logged_by_status_and_code_without_the_reply
     (line,) = log
     assert line.endswith(f"[DingTalk Reaction] Add failed: {fact}\n")
     assert added is False
-
-
-@pytest.mark.parametrize(
-    ("answer", "facts"),
-    [
-        (reply(200, {"processQueryKey": "query"}), ["Sent file message", "conv_type=1"]),
-        (reply(403, {"code": "Forbidden", "message": CANARY}), ["HTTP 403 code=Forbidden"]),
-        (reply(200, {"errcode": 40004, "errmsg": CANARY}), ["HTTP 200 code=40004"]),
-        (failing(httpx.ConnectError), ["ConnectError"]),
-    ],
-    ids=["sent", "refused", "refused-with-200", "unsent"],
-)
-async def test_a_media_send_is_logged_without_its_recipient_or_the_reply(monkeypatch, answer, facts):
-    # Given
-    dingtalk_wire(monkeypatch, batchSend=answer)
-    monkeypatch.setattr(stream_service.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
-    # When
-    with captured_app_log() as log:
-        sent = await stream_service._send_dingtalk_media_message(
-            "robot-key-1", "secret", CANARY, "media-7", "file", "1", filename=f"{CANARY}.pdf"
-        )
-    # Then
-    output = "".join(log)
-    assert CANARY[:16] not in output
-    assert "transport failure" not in output
-    (line,) = log
-    assert [fact for fact in ("robot-ke...", *facts) if fact not in line] == []
-    assert sent is ("Sent file message" in facts)
 
 
 async def test_a_token_reply_without_a_token_is_logged_by_status_and_code(monkeypatch):
