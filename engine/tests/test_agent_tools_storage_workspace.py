@@ -1911,6 +1911,22 @@ async def test_a_conversion_names_the_path_no_disk_can_hold_before_any_copy(medi
     assert backend.calls == []
 
 
+async def test_a_conversion_into_a_folder_named_like_a_file_and_a_space_is_stored(media_agent):
+    # Given: the file workspace/notes.md, whose key is what storage makes of the folder "workspace/notes.md "
+    agent_id, backend = media_agent
+    await backend.write_bytes(f"{agent_id}/workspace/a.csv", _CSV)
+    target = "workspace/notes.md /a.xlsx"
+    # When
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": "workspace/a.csv", "target_path": target}
+    )
+    # Then: the folder is not taken for that file, and storage is not asked about it
+    assert reply == f"✅ Successfully converted CSV to Excel: {target}"
+    assert backend.files[f"{agent_id}/{target}"].startswith(b"PK")
+    asked = {key.rstrip() for operation, key in backend.calls if operation == "is_file"}
+    assert f"{agent_id}/workspace/notes.md" not in asked
+
+
 @pytest.mark.parametrize(("tool", "missing"), _CONVERTERS.items())
 @pytest.mark.parametrize("target", ["enterprise_info/x.out", "tasks.json", "workspace/notes.md/x.out"])
 async def test_a_conversion_without_a_source_says_so_whatever_the_target_is(media_agent, tool, missing, target):

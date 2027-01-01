@@ -94,11 +94,13 @@ def name_refusal(argument: str, path: str, *, existing: bool = False) -> str | N
 async def file_in_the_way(agent_id: uuid.UUID, path: str) -> str | None:
     """The first parent of a settled path, from the workspace root down, that is stored as a file, or None.
 
-    No disk keeps anything below a file, while S3 would take the object. Each parent folder is probed once.
+    No disk keeps anything below a file, while S3 would take the object. Each parent folder is probed once, but for one
+    whose key names another file: the key of the folder ``a/notes `` read again is ``a/notes``.
     """
     storage = get_storage_backend()
     for parent in reversed(PurePosixPath(normalize_workspace_path(path)).parents[:-1]):
-        if await storage.is_file(normalize_storage_key(f"{agent_id}/{parent}")):
+        key = f"{agent_id}/{parent}"
+        if normalize_storage_key(key) == key and await storage.is_file(key):
             return str(parent)
     return None
 
