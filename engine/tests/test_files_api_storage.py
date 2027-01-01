@@ -1245,6 +1245,24 @@ async def test_the_knowledge_base_saves_a_file_only_over_the_version_its_editor_
     assert await storage.read_bytes(COMPANY_KEY) == b"saved meanwhile"
 
 
+@pytest.mark.parametrize("path", ["", "/", "handbook/.."])
+async def test_the_knowledge_base_neither_deletes_nor_overwrites_the_whole_folder_of_the_company(
+    monkeypatch: pytest.MonkeyPatch, skills_backend: SkillsBackend, path: str
+):
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"text")
+
+    with pytest.raises(HTTPException) as deleted:
+        _ = await files.delete_enterprise_file(path, admin)
+    with pytest.raises(HTTPException) as saved:
+        _ = await files.write_enterprise_file(path, files.FileWrite(content="mine"), admin)
+
+    assert (deleted.value.status_code, saved.value.status_code) == (400, 400)
+    assert await storage.read_bytes(COMPANY_KEY) == b"text"
+    assert not await storage.is_file(f"enterprise_info_{TENANT_ID}")
+
+
 class FailingCheck(PrefixOnlyStorage):
     def __init__(self, objects: dict[str, bytes], failing: str) -> None:
         super().__init__(objects)

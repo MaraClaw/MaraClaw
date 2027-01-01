@@ -1562,6 +1562,8 @@ async def write_enterprise_file(
         raise HTTPException(status_code=403, detail="Only admins can edit enterprise knowledge base")
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="No tenant associated")
+    if not normalize_storage_key(path):
+        raise HTTPException(status_code=400, detail="Cannot overwrite the knowledge base root")
 
     await _write_company_file(current_user, _enterprise_storage_key(str(current_user.tenant_id), path), path, data)
     return {"status": "ok", "path": path}
@@ -1577,6 +1579,8 @@ async def delete_enterprise_file(
         raise HTTPException(status_code=403, detail="Only admins can delete enterprise knowledge base files")
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="No tenant associated")
+    if not normalize_storage_key(path):
+        raise HTTPException(status_code=400, detail="Cannot delete the knowledge base root")
 
     await _delete_company_path(current_user, _enterprise_storage_key(str(current_user.tenant_id), path), path)
     return {"status": "ok", "path": path}
