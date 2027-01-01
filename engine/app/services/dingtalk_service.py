@@ -74,7 +74,6 @@ async def send_dingtalk_v1_robot_oto_message(
     msg_type: str = "text",
     robot_code: str | None = None,
     *,
-    strict: bool = False,
     before_post: BeforePost | None = None,
 ) -> JsonObject:
     """Send single chat messages via Robot using modern v1.0 API (RECOMMENDED).
@@ -87,7 +86,7 @@ async def send_dingtalk_v1_robot_oto_message(
     acknowledge the message) raises, so it is never taken for a refusal and sent again. ``before_post`` runs after the
     token is minted, right before the request goes out.
     """
-    token_result = await get_dingtalk_access_token(app_id, app_secret, strict=strict)
+    token_result = await get_dingtalk_access_token(app_id, app_secret)
     access_token = token_result.get("access_token")
     if not isinstance(access_token, str) or not access_token:
         return token_result
@@ -116,10 +115,10 @@ async def send_dingtalk_v1_robot_oto_message(
     async with httpx.AsyncClient(timeout=30) as client:
         try:
             resp = await client.post(url, headers=headers, json=payload)
-            if strict or resp.status_code >= 500:
+            if resp.status_code >= 500:
                 _ = resp.raise_for_status()
             data = json_object_from_response(resp)
-            if (strict or resp.status_code == 200) and not _acknowledged(data):
+            if resp.status_code == 200 and not _acknowledged(data):
                 raise RuntimeError("DingTalk did not acknowledge the message")
             if resp.status_code == 200:
                 logger.info(
@@ -130,8 +129,6 @@ async def send_dingtalk_v1_robot_oto_message(
             logger.error(f"[DingTalk] Failed to send v1.0 OTO message: HTTP {resp.status_code} code={data.get('code')}")
             return {"errcode": resp.status_code, "errmsg": str(data)}
         except _NEVER_SENT as e:
-            if strict:
-                raise
             logger.error(f"[DingTalk] Network error sending v1.0 OTO message: {type(e).__name__}")
             return {"errcode": -1, "errmsg": str(e)}
 
@@ -185,7 +182,6 @@ async def send_dingtalk_message(
     use_robot: bool = True,
     msg_type: str = "text",
     *,
-    strict: bool = False,
     before_post: BeforePost | None = None,
 ) -> JsonObject:
     """Unified message sending method.
@@ -200,7 +196,6 @@ async def send_dingtalk_message(
             user_ids=[user_id],
             message=message,
             msg_type=msg_type,
-            strict=strict,
             before_post=before_post,
         )
     # Use Work Notification
