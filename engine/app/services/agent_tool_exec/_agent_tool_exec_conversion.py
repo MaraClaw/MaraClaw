@@ -37,6 +37,9 @@ async def _run_convert(
     if target and settled.get("source_path", ""):
         if (refusal := workspace.read_only_refusal(target)) is not None:
             return refusal
+        for name, path in settled.items():
+            if (refusal := workspace.name_refusal(name, path)) is not None:
+                return refusal
         if (parent := await workspace.file_in_the_way(agent_id, target)) is not None:
             return workspace.below_a_file(parent)
 

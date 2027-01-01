@@ -1867,6 +1867,17 @@ async def test_a_conversion_below_a_file_is_refused_before_any_copy(media_agent,
     assert backend.calls == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/notes.md")]
 
 
+_UNSPEAKABLE_NAMES = {"nul": "a\0", "half a surrogate pair": "a\ud800"}
+_UNSTORABLE_NAMES = {**_UNSPEAKABLE_NAMES, "too long": "x" * 256}
+
+
+def _cannot_be_stored(argument: str) -> str:
+    return (
+        f"❌ '{argument}' cannot be stored: a folder or file name can have at most 255 bytes of UTF-8 "
+        "and no NUL character"
+    )
+
+
 @pytest.mark.parametrize("path", [f"workspace/{'x' * 256}.md", f"workspace/{'é' * 128}/a.md"], ids=["file", "folder"])
 async def test_a_tool_that_works_on_a_copy_leaves_out_a_file_whose_name_only_an_object_store_took(media_agent, path):
     # Given: an object that no disk can hold beside one that it can
@@ -1885,6 +1896,19 @@ async def test_a_tool_that_works_on_a_copy_leaves_out_a_file_whose_name_only_an_
     assert copied == "True"
     assert (backend.files[key], backend.files[f"{agent_id}/workspace/new.md"]) == (b"kept", b"new")
     assert sent == f"Error: File not found: {path}"
+
+
+@pytest.mark.parametrize("tool", _CONVERTERS)
+@pytest.mark.parametrize("argument", ["source_path", "target_path"])
+@pytest.mark.parametrize("name", _UNSTORABLE_NAMES)
+async def test_a_conversion_names_the_path_no_disk_can_hold_before_any_copy(media_agent, tool, argument, name):
+    agent_id, backend = media_agent
+    paths: ToolArguments = {"source_path": "workspace/notes.md", "target_path": "workspace/x.out"}
+
+    reply = await _registered_tool(tool, agent_id, {**paths, argument: f"workspace/{_UNSTORABLE_NAMES[name]}/b.out"})
+
+    assert reply == _cannot_be_stored(argument)
+    assert backend.calls == []
 
 
 @pytest.mark.parametrize(("tool", "missing"), _CONVERTERS.items())
