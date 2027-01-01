@@ -263,7 +263,7 @@ async def _set_user_org(user: UserRecord, tenant: TenantRecord, *, role: UserRol
             await registration_service.bind_org_member(attached)
             return attached
     except UniqueViolationError as exc:
-        logger.info("Refusing second organization for identity: %s", exc)
+        logger.info("Refusing second organization for identity %s: constraint=%s", user.identity_id, exc.constraint)
         raise AlreadyInOrgError("User already belongs to an organization") from exc
 
 
