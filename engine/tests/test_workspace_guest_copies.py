@@ -648,6 +648,30 @@ async def test_a_folder_s3_keeps_as_an_object_is_not_said_to_have_moved(
     assert (result.ok, "cannot be moved" in result.message, key in wire.state.objects) == (False, True, True)
 
 
+def store_beside(world: World, wire: S3Server, folder: str, *names: str) -> list[str]:
+    """Put an object into ``folder`` for each of ``names``, all with the same bytes. Their keys."""
+    keys = [f"{world.agent_id}/{folder}/{name}" for name in names]
+    wire.state.objects.update(dict.fromkeys(keys, b"words"))
+    return keys
+
+
+@pytest.mark.usefixtures("effects")
+async def test_a_file_whose_name_is_too_long_for_the_guests_disk_can_be_moved_and_deleted_in_s3(
+    build: Callable[..., Awaitable[World]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wire: S3Server
+):
+    world = await build(f"{FOLDER}/x.md")
+    _ = store_in_s3(world, wire, monkeypatch, tmp_path, stored=False)
+    names = [f"{letter * 300}.md" for letter in "ab"]
+    keys = store_beside(world, wire, FOLDER, *names)
+
+    moved = await world.move(f"{FOLDER}/{names[0]}", f"{FOLDER}/short.md")
+    deleted = await world.delete(f"{FOLDER}/{names[1]}", "service")
+
+    assert (moved.ok, deleted.ok) == (True, True)
+    assert not set(keys) & set(wire.state.objects)
+    assert wire.state.objects[f"{world.agent_id}/{FOLDER}/short.md"] == b"words"
+
+
 @pytest.mark.usefixtures("effects")
 async def test_a_file_that_appears_in_a_folder_without_files_stays_there(guest: World, monkeypatch: pytest.MonkeyPatch):
     late = guest.guest / FOLDER / "late.md"

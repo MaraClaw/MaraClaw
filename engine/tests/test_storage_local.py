@@ -738,7 +738,14 @@ MISSING_ANSWERS: dict[str, object] = {
 }
 
 
-@pytest.mark.parametrize("key", ["A/nowhere.txt", "A/nowhere/deeper.txt"])
+TOO_LONG = "x" * 256
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["A/nowhere.txt", "A/nowhere/deeper.txt", f"A/{TOO_LONG}", f"A/{TOO_LONG}/deeper.txt"],
+    ids=["file", "folder", "file-with-a-name-no-disk-takes", "folder-with-such-a-name"],
+)
 @pytest.mark.parametrize(
     "operation",
     [

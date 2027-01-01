@@ -28,6 +28,7 @@ from app.services.storage_runtime.utils import normalize_storage_key
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _ENTRY = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 HASH_CHUNK_BYTES: Final = 1024 * 1024
+NAME_MAX_BYTES: Final = 255  # of a file or a folder on Linux
 MAX_DEPTH = 64  # a walk holds one descriptor open per level, and the guest chooses how deep its folders go
 
 
@@ -70,7 +71,8 @@ def open_directory(directory: int, name: str, *, create: bool = False) -> int:
 def contained_parent(root: Path, relative: str, *, create: bool = False) -> Generator[tuple[int, str]]:
     """Yield a descriptor of the directory holding `relative` and its last name (`"."` for the root itself).
 
-    `root` must be resolved. With `create`, the root and every missing parent are made on the way down.
+    `root` must be resolved. With `create`, the root and every missing parent are made on the way down. Without it, a
+    name that is too long for the disk is missing: an object store took it, or a caller made it up.
     """
     path = PurePosixPath(relative)
     with ExitStack() as stack:
@@ -78,9 +80,17 @@ def contained_parent(root: Path, relative: str, *, create: bool = False) -> Gene
             root.mkdir(parents=True, exist_ok=True)
         directory = os.open(root, _DIRECTORY)
         stack.callback(os.close, directory)
-        for part in path.parts[:-1]:
-            directory = open_directory(directory, part, create=create)
-            stack.callback(os.close, directory)
+        try:
+            for part in path.parts[:-1]:
+                directory = open_directory(directory, part, create=create)
+                stack.callback(os.close, directory)
+            if not create and len(os.fsencode(path.name)) > NAME_MAX_BYTES:
+                with suppress(FileNotFoundError):  # macOS counts characters, so the disk is asked
+                    _ = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        except OSError as error:
+            if create or error.errno != errno.ENAMETOOLONG:
+                raise
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), relative) from error
         yield directory, path.name or "."
 
 
