@@ -284,6 +284,24 @@ async def test_a_refused_login_code_is_logged_by_its_code_and_not_by_the_whole_r
     assert [fact for fact in facts if fact not in line] == []
 
 
+@pytest.mark.parametrize("message", ["no permission", None])
+async def test_a_refused_dingtalk_profile_is_told_by_its_code_and_not_by_the_whole_reply(message: str | None):
+    reply = {"code": "Forbidden.AccessDenied", "message": message, "requestid": "marker-42"}
+    client = _answered_by(lambda _request: httpx.Response(403, json=reply))
+    provider = DingTalkAuthProvider(config={"app_key": "key", "app_secret": "secret"})
+
+    with (
+        patch("app.services.auth_provider.httpx.AsyncClient", client),
+        captured_app_log() as log,
+        pytest.raises(httpx.HTTPStatusError, match=message or "Forbidden.AccessDenied") as refusal,
+    ):
+        await provider.get_user_info("token")
+
+    (line,) = log
+    assert "marker-42" not in f"{line}{refusal.value}"
+    assert [fact for fact in ("403", "Forbidden.AccessDenied", str(message)) if fact not in line] == []
+
+
 async def test_a_refused_wecom_login_token_is_logged_by_status_and_code():
     client = _DummyAsyncClient([httpx.Response(200, json={"errcode": 40013, "errmsg": "marker-42 is blocked"})])
     provider = WeComAuthProvider(config={"corp_id": "corp", "secret": "secret"})

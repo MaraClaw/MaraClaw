@@ -426,14 +426,14 @@ class DingTalkAuthProvider(BaseAuthProvider):
                 # Common error: errCode=403 means Contact.User.Read scope not granted.
                 # Ensure 'Contact.User.Read' is included in the OAuth scope AND
                 # that the app has been authorized by the employee in the login flow.
-                err_msg = info_data.get("message") or info_data.get("errmsg") or str(info_data)
+                refusal = f"code={info_data.get('code')} message={info_data.get('message') or info_data.get('errmsg')}"
                 logger.error(
-                    f"DingTalk user info fetch failed (HTTP {info_resp.status_code}): {info_data}. "
+                    f"DingTalk user info fetch failed (HTTP {info_resp.status_code}): {refusal}. "
                     "This usually means the 'Contact.User.Read' OAuth scope is missing from "
                     "the authorization URL, or the app lacks the corresponding permission."
                 )
                 raise httpx.HTTPStatusError(
-                    f"Failed to fetch user info: {err_msg}", request=info_resp.request, response=info_resp
+                    f"Failed to fetch user info: {refusal}", request=info_resp.request, response=info_resp
                 )
 
             # DingTalk new OAuth2 returns openId, unionId, nick, avatarUrl, mobile, email
