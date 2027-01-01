@@ -1076,10 +1076,9 @@ async def _record_each_file(
         else:
             fitting.append((uuid.uuid4(), normalized, operation))
     if left_out:
-        first = left_out[0].encode(errors="backslashreplace").decode()
         logger.warning(
             f"{len(left_out)} revision(s) of agent {agent_id} were left out: a path has over "
-            f"{MAX_REVISION_PATH_CHARS} characters or is no UTF-8 text, the first is {first}"
+            f"{MAX_REVISION_PATH_CHARS} characters or is no UTF-8 text"
         )
     if not fitting:
         return None
