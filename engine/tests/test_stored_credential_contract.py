@@ -234,13 +234,13 @@ async def test_a_company_key_pasted_with_spaces_around_it_reaches_the_tool_witho
 async def test_a_registry_key_pasted_with_spaces_around_it_is_read_without_them(
     secret_settings, monkeypatch, field, saved_for
 ):
-    stored = {field: encrypt_data(" key \n", secret_settings.SECRET_KEY)}
+    stored = {field: encrypt_data(" k\ney \n", secret_settings.SECRET_KEY)}
     tenant_id = None if saved_for == "platform" else uuid.uuid4()
     own = [SimpleNamespace(config=stored)] if saved_for == "agent" else []
     tool = SimpleNamespace(
         name="discover_resources", config=stored if saved_for == "platform" else {}, config_schema={}
     )
-    company = {field: " key \n"} if saved_for == "company" else {}
+    company = {field: " k\ney \n"} if saved_for == "company" else {}
     agent = SimpleNamespace(tenant_id=tenant_id)
     monkeypatch.setattr(resource_discovery.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(resource_discovery.agent_tool_dao, "list_for_agent", AsyncMock(return_value=own))

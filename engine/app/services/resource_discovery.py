@@ -16,6 +16,7 @@ from app.core.json_types import (
     json_object_from_response,
 )
 from app.core.logging import logger
+from app.core.security import header_safe_key
 from app.dao.agent_dao import agent_dao
 from app.dao.tool_dao import ManagedMCPCatalog, agent_tool_dao, tool_dao
 from app.db.session import connection_ctx
@@ -110,7 +111,7 @@ async def _get_smithery_api_key(agent_id: uuid.UUID | None = None) -> str:
         decrypted = decrypt_sensitive_fields({"value": raw}, {"fields": [{"key": "value", "type": "password"}]}).get(
             "value"
         )
-        return decrypted.strip() if isinstance(decrypted, str) else ""
+        return header_safe_key(decrypted) if isinstance(decrypted, str) else ""
 
     try:
         agent_tenant_id = None
@@ -130,7 +131,7 @@ async def _get_smithery_api_key(agent_id: uuid.UUID | None = None) -> str:
             tenant_config = await get_tenant_tool_config(agent_tenant_id, tool.name, tool.config_schema)
             tenant_value: object = tenant_config.get("smithery_api_key")
             if isinstance(tenant_value, str) and tenant_value:
-                return tenant_value.strip()
+                return header_safe_key(tenant_value)
             stored: object = tool.config.get("smithery_api_key") if tool.config and not agent_tenant_id else None
             if isinstance(stored, str) and stored:
                 return _decrypt(stored)
@@ -180,14 +181,14 @@ async def _get_modelscope_api_token(agent_id: uuid.UUID | None = None) -> str:
             tenant_config = await get_tenant_tool_config(agent_tenant_id, tool.name, tool.config_schema)
             tenant_value: object = tenant_config.get("modelscope_api_token")
             if isinstance(tenant_value, str) and tenant_value:
-                return tenant_value.strip()
+                return header_safe_key(tenant_value)
             stored: object = tool.config.get("modelscope_api_token") if tool.config and not agent_tenant_id else None
             if isinstance(stored, str) and stored:
                 decrypted = decrypt_sensitive_fields(
                     {"modelscope_api_token": stored},
                     {"fields": [{"key": "modelscope_api_token", "type": "password"}]},
                 ).get("modelscope_api_token")
-                return decrypted.strip() if isinstance(decrypted, str) else ""
+                return header_safe_key(decrypted) if isinstance(decrypted, str) else ""
     except Exception:
         logger.warning("Unable to read ModelScope API token configuration")
     return ""

@@ -20,8 +20,9 @@ from app.core.stored_credentials import seal_credential
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
-from app.services import company_transfer_cleanup
-from app.services.agent_tool_exec import images, x_search
+from app.records.tool import AgentToolRecord
+from app.services import company_transfer_cleanup, resource_discovery, smithery_http
+from app.services.agent_tool_exec import images, mcp_smithery, x_search
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
 from app.services.tool_runtime import tool_config
 from test_mcp_recovery import TOOL_RESULT, FakeMCPServer
@@ -124,6 +125,37 @@ async def test_a_saved_tool_key_with_a_line_break_inside_is_sent_joined_and_neve
     assert quoted(answer) == []
     assert [key.removeprefix("Bearer ") for key in wire.keys] == [SENT_KEY]
     assert not answer.startswith("❌")
+
+
+async def test_a_saved_smithery_key_with_a_line_break_inside_is_sent_joined_and_never_quoted(
+    wire: HeaderWire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: an agent whose saved Smithery key was broken where it was copied from.
+    saved = AgentToolRecord(
+        id=uuid4(),
+        agent_id=uuid4(),
+        tool_id=uuid4(),
+        config={"smithery_api_key": encrypt_data(BROKEN_KEY, get_settings().SECRET_KEY)},
+    )
+    monkeypatch.setattr(resource_discovery.agent_dao, "get", AsyncMock(return_value=SimpleNamespace(tenant_id=uuid4())))
+    monkeypatch.setattr(resource_discovery.agent_tool_dao, "list_for_agent", AsyncMock(return_value=[saved]))
+    smithery_http.reset_smithery_http()
+    # When: a tool of a Smithery server runs, and a connection to one is made.
+    answer = await mcp_smithery._execute_via_smithery_connect(
+        "https://server.run.tools",
+        "lookup",
+        {},
+        {"smithery_namespace": "ns", "smithery_connection_id": "conn"},
+        saved.agent_id,
+    )
+    connection = await resource_discovery._ensure_smithery_connection(
+        await resource_discovery._get_smithery_api_key(saved.agent_id), "https://server.run.tools", "Server"
+    )
+    await smithery_http.shutdown_smithery_http()
+    # Then: neither answer holds any of the key, and every request carried it in one piece.
+    assert quoted(answer) == quoted(connection) == []
+    assert answer == TOOL_RESULT
+    assert set(wire.keys) == {f"Bearer {SENT_KEY}"}
 
 
 @pytest.fixture
