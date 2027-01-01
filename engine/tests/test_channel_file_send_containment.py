@@ -51,11 +51,15 @@ async def test_channel_send_does_not_retry_an_unchecked_workspace_root_path(
 
 
 @pytest.mark.parametrize("recipient", ["", "Lan"])
+@pytest.mark.parametrize("named", ["enterprise_info/plan.txt", "Enterprise_Info/plan.txt"])
 async def test_channel_send_neither_links_nor_sends_a_file_of_its_company(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recipient: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recipient: str, named: str
 ):
+    # Given a company file, also in the agent's own folder, where an earlier release put a copy
+    agent_id = uuid.uuid4()
     backend = LocalStorageBackend(str(tmp_path))
     await backend.write_bytes("enterprise_info_tenant-a/plan.txt", b"plan")
+    await backend.write_bytes(f"{agent_id}/enterprise_info/plan.txt", b"plan")
     sent: list[Path] = []
 
     async def tenant(_agent_id: uuid.UUID) -> str:
@@ -71,15 +75,15 @@ async def test_channel_send_neither_links_nor_sends_a_file_of_its_company(
     monkeypatch.setattr(channel_files, "_send_file_to_recipient", send)
 
     reply = _agent_tool_exec_leftover.send_channel_file(
-        arguments={"file_path": "enterprise_info/plan.txt", "member_name": recipient},
-        agent_id=uuid.uuid4(),
+        arguments={"file_path": named, "member_name": recipient},
+        agent_id=agent_id,
         user_id=uuid.uuid4(),
         session_id="session",
         on_output=None,
     )
     result = reply if isinstance(reply, str) else await reply
 
-    assert result == "Error: File not found: enterprise_info/plan.txt"
+    assert result == f"Error: {named} is shared company information, which cannot be sent"
     assert sent == []
 
 

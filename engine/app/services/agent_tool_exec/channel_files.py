@@ -21,6 +21,7 @@ from app.core.json_types import (
 from app.records.channel_config import ChannelConfigRecord
 from app.services import agent_tools
 from app.services.agent_tool_exec.registry import ToolArguments
+from app.services.file_storage_paths import is_company_information
 
 
 def _httpx_module():
@@ -60,6 +61,8 @@ async def _send_channel_file(agent_id: uuid.UUID, ws: Path, arguments: ToolArgum
     ws_resolved = await _resolve_path(ws)
     if not file_path.is_relative_to(ws_resolved):
         return "Access denied for this path"
+    if is_company_information(file_path.relative_to(ws_resolved).as_posix()):
+        return f"Error: {rel_path} is shared company information, which cannot be sent"
     if not await _run_path_call(file_path.exists):
         return f"Error: File not found: {rel_path}"
 
