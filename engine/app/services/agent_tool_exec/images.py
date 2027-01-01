@@ -12,15 +12,10 @@ from app.services import agent_tools
 from app.services.storage_runtime.local_create import write_contained_file
 
 from .registry import ToolArguments, ToolArgumentValue
-from .workspace import climbs_out, read_only_refusal, settle_tool_path
+from .workspace import climbs_out, name_refusal, read_only_refusal, settle_tool_path
 
 _OUTSIDE_WORKSPACE: Final = "❌ Access denied: save path is outside the workspace"
 _NAMES_NO_FILE: Final = "❌ 'save_path' must name a file with an extension, such as images/x.png"
-_NAME_MAX_BYTES: Final = 255
-_UNSTORABLE_NAME: Final = (
-    f"❌ 'save_path' cannot be stored: a folder or file name can have at most {_NAME_MAX_BYTES} bytes of UTF-8 "
-    "and no NUL character"
-)
 
 
 def _string_value(value: ToolArgumentValue | None, default: str = "") -> str:
@@ -155,19 +150,9 @@ def image_save_path(arguments: ToolArguments) -> str:
         raise ValueError(_OUTSIDE_WORKSPACE)
     if given.endswith("/") or not PurePosixPath(path).suffix:
         raise ValueError(_NAMES_NO_FILE)
-    if (refusal := read_only_refusal(path)) is not None:
+    if (refusal := read_only_refusal(path) or name_refusal("save_path", path)) is not None:
         raise ValueError(refusal)
-    if not _names_fit_a_disk(path):
-        raise ValueError(_UNSTORABLE_NAME)
     return path
-
-
-def _names_fit_a_disk(path: str) -> bool:
-    try:
-        names = [name.encode() for name in path.split("/")]
-    except UnicodeEncodeError:  # half of a surrogate pair, which JSON arguments can carry
-        return False
-    return all(len(name) <= _NAME_MAX_BYTES and b"\0" not in name for name in names)
 
 
 async def _generate_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments, provider: str) -> str:

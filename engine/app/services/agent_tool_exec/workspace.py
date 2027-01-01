@@ -16,6 +16,7 @@ from app.services.agent_tool_exec.workspace_temp import (
 from app.services.focus_service import is_focus_file_path
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.local_contained import NAME_MAX_BYTES, names_fit_a_disk
 from app.services.workspace_collaboration import (
     TASKS_SNAPSHOT_FILE,
     delete_workspace_file,
@@ -75,6 +76,19 @@ def read_only_refusal(path: str) -> str | None:
     if _is_enterprise_info_path(normalize_workspace_path(path)):
         return _ENTERPRISE_INFO_READ_ONLY
     return None
+
+
+def name_refusal(argument: str, path: str, *, existing: bool = False) -> str | None:
+    """The reply to a tool whose ``argument`` is a path no disk can hold, or None. An object store would take it.
+
+    An ``existing`` file may have a longer name: one that such a store took can still be edited, renamed and deleted.
+    """
+    if names_fit_a_disk(path, None if existing else NAME_MAX_BYTES):
+        return None
+    return (
+        f"❌ '{argument}' cannot be stored: a folder or file name can have at most {NAME_MAX_BYTES} bytes of UTF-8 "
+        "and no NUL character"
+    )
 
 
 async def file_in_the_way(agent_id: uuid.UUID, path: str) -> str | None:
