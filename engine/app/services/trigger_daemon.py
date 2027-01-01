@@ -439,11 +439,8 @@ async def start_trigger_daemon():
         while True:
             try:
                 await _tick()
-            except Exception as e:
-                logger.error(f"Trigger Daemon error: {e}")
-                import traceback
-
-                traceback.print_exc()
+            except Exception:
+                logger.exception("Trigger Daemon error")
             else:
                 progress.beat()
 

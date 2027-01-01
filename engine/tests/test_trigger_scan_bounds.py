@@ -499,6 +499,34 @@ async def test_the_scan_journal_is_pruned_every_fourth_tick(monkeypatch: pytest.
     assert ticks_before_prune == [4]
 
 
+async def test_a_failed_tick_is_logged_with_its_traceback_and_nowhere_else(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Given a loop whose first tick fails
+    parked = asyncio.Event()
+    outcomes = iter((RuntimeError("pool closed"), None))
+
+    async def tick() -> None:
+        if (outcome := next(outcomes)) is not None:
+            raise outcome
+        parked.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(trigger_daemon, "_tick", tick)
+    monkeypatch.setattr(trigger_daemon, "TICK_INTERVAL", 0)
+    # When it runs
+    with captured_app_log() as log:
+        loop = asyncio.create_task(trigger_daemon.start_trigger_daemon())
+        await asyncio.wait_for(parked.wait(), 1)
+        loop.cancel()
+        _ = await asyncio.gather(loop, return_exceptions=True)
+    # Then it goes on, and the log alone holds the cause
+    (line,) = [line for line in log if "Trigger Daemon error" in line]
+    assert "Traceback" in line
+    assert "RuntimeError: pool closed" in line
+    assert capsys.readouterr().err == ""
+
+
 async def test_a_failed_evaluation_is_logged_by_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     # Given a trigger whose name carries a marker and whose evaluation fails
     trigger = make_trigger("marker-42")
