@@ -204,11 +204,10 @@ async def _adopt_existing_genesis(existing: UserRecord) -> UserRecord:
     actual = ((existing.identity.email if existing.identity is not None else None) or "").strip().lower()
     if env_email and actual and env_email != actual:
         logger.warning(
-            "[startup] PLATFORM_ADMIN_EMAIL=%s does not match genesis platform admin %s; "
+            "[startup] PLATFORM_ADMIN_EMAIL does not match genesis platform admin (id=%s); "
             "env seed skipped because the database already has usable credentials. "
-            "Sign in with the genesis email (admin console).",
-            env_email,
-            actual,
+            "Sign in with the email of that user (admin console).",
+            existing.id,
         )
     else:
         logger.info(
@@ -289,9 +288,7 @@ async def ensure_platform_admin() -> UserRecord:
             )
             user = await _ensure_platform_user(identity)
             logger.info(
-                "[startup] Elevated existing identity %s to platform admin (id=%s); "
-                "password change required on next login",
-                email,
+                "[startup] Elevated existing identity to platform admin (id=%s); password change required on next login",
                 user.id,
             )
             return user
@@ -306,8 +303,7 @@ async def ensure_platform_admin() -> UserRecord:
         )
         user = await _ensure_platform_user(identity)
         logger.info(
-            "[startup] Seeded genesis platform admin %s (id=%s); password change required on first login",
-            email,
+            "[startup] Seeded genesis platform admin (id=%s); password change required on first login",
             user.id,
         )
         return user

@@ -633,6 +633,8 @@ async def test_ensure_platform_admin_skips_when_admin_exists(monkeypatch):
     get_by_email.assert_not_awaited()
     assert warned
     assert "does not match genesis platform admin" in warned[0][0]
+    assert str(admin.id) in str(warned)
+    assert [address for address in ("x@y.com", str(identity.email)) if address in str(warned)] == []
 
 
 @pytest.mark.asyncio
