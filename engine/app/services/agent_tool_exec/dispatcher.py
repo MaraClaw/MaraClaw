@@ -17,6 +17,7 @@ from app.services.agent_tool_exec.registry import (
     use_execution_context,
 )
 from app.services.agent_tool_exec.tool_categories import FAILURE_PREFIXES, tool_category
+from app.services.agent_tool_exec.workspace import name_refusal
 from app.services.llm.finish import FINISH_TOOL_NAME
 
 _TOOL_AUTONOMY_MAP: Final = {
@@ -29,6 +30,17 @@ _TOOL_AUTONOMY_MAP: Final = {
     "execute_code": "execute_code",
     "execute_code_e2b": "execute_code",
 }
+# The arguments that name a file or a folder of the workspace, or a list of them.
+_PATH_ARGUMENTS: Final = (
+    "path",
+    "source_path",
+    "destination_path",
+    "target_path",
+    "save_path",
+    "file_path",
+    "source_dir",
+    "attachments",
+)
 
 
 class _McpToolsModule(Protocol):
@@ -50,6 +62,16 @@ def _mcp_tools_module() -> _McpToolsModule:
     if not _is_mcp_tools_module(module):
         raise TypeError("mcp_tools module is missing required handlers")
     return module
+
+
+def _impossible_path(arguments: ToolArguments) -> str | None:
+    """The reply to a call with a path that no file or folder can have, or None. A longer name is left to the tool."""
+    for argument in _PATH_ARGUMENTS:
+        value = arguments.get(argument)
+        for path in value if isinstance(value, list) else (value,):
+            if isinstance(path, str) and (refusal := name_refusal(argument, path, existing=True)) is not None:
+                return refusal
+    return None
 
 
 async def _execute_tool_direct(
@@ -125,6 +147,10 @@ async def execute_tool(
         content = arguments.get("content", "")
         return content if isinstance(content, str) else str(content)
 
+    registered_handler = agent_tools.resolve_tool_handler(tool_name)
+    if registered_handler is not None and (refusal := _impossible_path(arguments)) is not None:
+        return refusal
+
     agent_tenant_id = await agent_tools._get_agent_tenant_id(agent_id)
     workspace_root = agent_tools._agent_workspace_root(agent_id)
 
@@ -156,7 +182,6 @@ async def execute_tool(
             logger.exception(f"[Autonomy] Check failed: {error}")
             return f"⚠️ Autonomy check failed ({error}). Operation blocked for safety. Please retry or contact admin."
     try:
-        registered_handler = agent_tools.resolve_tool_handler(tool_name)
         with tool_run(tool_category(tool_name, registered=registered_handler is not None)) as timing:
             if registered_handler is not None:
                 execution = ToolExecutionContext(tenant_id=agent_tenant_id, workspace_root=workspace_root)

@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import Any, Final
 from unittest.mock import AsyncMock
 
-from app.core.json_types import JsonObject
+import pytest
+
+from app.core.json_types import JsonObject, json_object_from
 from app.services import activity_logger, agent_tools, agent_tools_definitions
 from app.services.agent_tool_exec import registry, workspace
 from app.services.agent_tool_exec.workspace import WorkspaceScope
 from app.services.agent_tools import ToolParameters
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.tool_definitions import BUILTIN_TOOLS, DEPLOY_BUILTIN_TOOLS
 
 AGENT_TOOLS_PATH: Final = Path("app/services/agent_tool_exec/dispatcher.py")
 
@@ -1303,3 +1306,48 @@ async def test_search_storage_callbacks_use_direct_owners_with_facade_dependenci
             },
         ),
     ]
+
+
+def _path_arguments() -> list[tuple[str, str]]:
+    """Each argument of a built-in tool that names a file or a folder of the workspace."""
+    return [
+        (tool["name"], argument)
+        for tool in (*BUILTIN_TOOLS, *DEPLOY_BUILTIN_TOOLS)
+        for argument in json_object_from(tool["parameters_schema"].get("properties"))
+        if argument.endswith("path") or argument in ("source_dir", "attachments")
+    ]
+
+
+@pytest.mark.parametrize("path", ["workspace/a\0.md", "workspace/a\ud800.md"], ids=["nul", "half-a-surrogate-pair"])
+async def test_a_tool_names_the_path_no_file_can_have_before_anything_is_looked_up(monkeypatch, path):
+    looked_up = AsyncMock(return_value=None)
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", looked_up)
+    agent_id = uuid.uuid4()
+
+    def call(argument: str) -> registry.ToolArguments:
+        return {argument: ["workspace/fine.md", path] if argument == "attachments" else path}
+
+    replies = {
+        (tool, argument): await agent_tools.execute_tool(tool, call(argument), agent_id, agent_id)
+        for tool, argument in _path_arguments()
+    }
+
+    assert {
+        ("read_file", "path"),
+        ("send_file_to_agent", "file_path"),
+        ("vercel_deploy", "source_dir"),
+        ("send_email", "attachments"),
+    } <= set(replies)
+    assert replies == {(tool, argument): workspace.name_refusal(argument, path) for tool, argument in replies}
+    looked_up.assert_not_awaited()
+
+
+async def test_a_path_of_an_mcp_tool_is_left_to_its_server(monkeypatch):
+    called = AsyncMock(return_value="done")
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.services.agent_tool_exec.mcp_tools._execute_mcp_tool", called)
+    monkeypatch.setattr(activity_logger, "log_activity", AsyncMock())
+    agent_id = uuid.uuid4()
+
+    assert await agent_tools.execute_tool("drive_read", {"path": "a\0"}, agent_id, agent_id) == "done"
+    called.assert_awaited_once_with("drive_read", {"path": "a\0"}, agent_id=agent_id)
