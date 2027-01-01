@@ -218,7 +218,7 @@ async def record_token_usage(
                 estimated_tokens=usage.estimated_tokens,
             )
         logger.debug(
-            f"Recorded {usage.total_tokens:,} tokens for agent {agent.name} (cache_read={usage.cache_read_tokens:,})"
+            f"Recorded {usage.total_tokens:,} tokens for agent {agent.id} (cache_read={usage.cache_read_tokens:,})"
         )
     except Exception as e:
         logger.warning(f"Failed to record token usage for agent {agent_id}: {e}")
