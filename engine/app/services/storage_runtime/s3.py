@@ -64,14 +64,13 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def exists(self, key: str) -> bool:
-        return await self._object_exists(key)
+        return await self._object_exists(self._object_key(key))
 
     @override
     async def is_file(self, key: str) -> bool:
-        return await self._object_exists(key)
+        return await self._object_exists(self._object_key(key))
 
-    async def _object_exists(self, key: str) -> bool:
-        object_key = self._object_key(key)
+    async def _object_exists(self, object_key: str) -> bool:
         if not object_key:
             return False
         client = self._read_client_or_raise()

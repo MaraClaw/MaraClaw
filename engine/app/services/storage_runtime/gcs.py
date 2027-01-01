@@ -113,9 +113,8 @@ class GCSStorageBackend(S3StorageBackend):
         return self._gcs_client()
 
     @override
-    async def _object_exists(self, key: str) -> bool:
+    async def _object_exists(self, object_key: str) -> bool:
         """Answered by a listing, not a HEAD: the GCS client retries listings but sends ``head_object`` once."""
-        object_key = self._object_key(key)
         client = self._read_client_or_raise()
         response = await self.lane.run(
             partial(client.list_objects_v2, Bucket=self.bucket, Prefix=object_key, MaxKeys=1)
