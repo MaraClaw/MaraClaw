@@ -82,7 +82,6 @@ TENANT_DELETE_CLEANUP_SQL: tuple[str, ...] = (
     "DELETE FROM identity_providers WHERE tenant_id = %(tid)s",
     "DELETE FROM invitation_codes WHERE tenant_id = %(tid)s OR created_by IN (" + _USERS + ")",
     "UPDATE agent_templates SET created_by = NULL WHERE created_by IN (" + _USERS + ")",
-    "UPDATE enterprise_info SET updated_by = NULL WHERE updated_by IN (" + _USERS + ")",
     "DELETE FROM users WHERE tenant_id = %(tid)s",
     "DELETE FROM tenants WHERE id = %(tid)s",
 )

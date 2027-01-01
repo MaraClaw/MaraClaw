@@ -119,10 +119,10 @@ async def test_delete_clears_only_departing_author_links_and_tombstones_orphans(
     await tenants.delete_tenant(deletion_pg.tenant_id, replace(deletion_pg.actor, role="platform_admin"))
     # Then
     after = await deletion_pg.snapshot()
-    for table, author in (("agent_templates", "created_by"), ("enterprise_info", "updated_by")):
-        assert after[table] == [
-            {**row, author: None} if row[author] == deletion_pg.actor.id else row for row in before[table]
-        ]
+    assert after["agent_templates"] == [
+        {**row, "created_by": None} if row["created_by"] == deletion_pg.actor.id else row
+        for row in before["agent_templates"]
+    ]
     orphan = next(row for row in after["identities"] if row["id"] == deletion_pg.actor.identity_id)
     assert {key: orphan[key] for key in ("email", "phone", "password_hash")} == {
         "email": None,

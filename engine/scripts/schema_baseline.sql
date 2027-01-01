@@ -549,20 +549,6 @@ CREATE TABLE IF NOT EXISTS agent_templates (
 	FOREIGN KEY(created_by) REFERENCES users (id)
 );
 
-CREATE TABLE IF NOT EXISTS enterprise_info (
-	id UUID NOT NULL, 
-	info_type VARCHAR(50) NOT NULL, 
-	content JSON NOT NULL, 
-	version INTEGER NOT NULL, 
-	visible_roles JSON NOT NULL, 
-	updated_by UUID, 
-	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	PRIMARY KEY (id), 
-	UNIQUE (info_type), 
-	FOREIGN KEY(updated_by) REFERENCES users (id)
-);
-
 CREATE TABLE IF NOT EXISTS invitation_codes (
 	id UUID NOT NULL, 
 	code VARCHAR(32) NOT NULL, 
@@ -4559,11 +4545,15 @@ BEGIN
 END $$;
 
 -- Retired indexes: other indexes of their tables serve the same lookups. DROP INDEX locks the whole table until this
--- run commits, so these calls stay the last statements of the file.
+-- run commits, so these calls and the table drop below stay the last statements of the file.
 SELECT pg_temp.baseline_drop_index('ix_chat_messages_conversation_id');
 SELECT pg_temp.baseline_drop_index('ix_chat_messages_agent_id');
 SELECT pg_temp.baseline_drop_index('ix_chat_sessions_agent_id');
 SELECT pg_temp.baseline_drop_index('ix_chat_sessions_is_primary');
 SELECT pg_temp.baseline_drop_index('ix_whatsapp_personal_agent');
+
+-- Retired table: its entries named no company, so every company shared them. The drop also locks users, which the table
+-- refers to, until this run commits. Once the table is gone this finds nothing and takes no lock.
+DROP TABLE IF EXISTS enterprise_info;
 
 COMMIT;

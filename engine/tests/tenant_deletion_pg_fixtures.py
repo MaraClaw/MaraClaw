@@ -58,7 +58,6 @@ class DeletionPostgres:
             "skills",
             "skill_files",
             "agent_templates",
-            "enterprise_info",
             "admin_audit_logs",
             "participants",
             "clawbook_posts",
@@ -226,11 +225,6 @@ async def deletion_pg(
                             "INSERT INTO agent_templates (id, name, description, icon, category, soul_template, "
                             "default_skills, default_mcp_servers, capability_bullets, is_builtin, created_by) "
                             "VALUES (%s, %s, 'description', 'icon', 'custom', 'soul', '[]', '[]', '[]', false, %s)",
-                            (uuid4(), name, uid),
-                        )
-                        await db.execute(
-                            "INSERT INTO enterprise_info (id, info_type, content, version, visible_roles, updated_by) "
-                            "VALUES (%s, %s, '{}', 1, '[]', %s)",
                             (uuid4(), name, uid),
                         )
                     for tid, name in ((tenant_id, "Target"), (other_tenant_id, "Unrelated"), (None, "Global")):
