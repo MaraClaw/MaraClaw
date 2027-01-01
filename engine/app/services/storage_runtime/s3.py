@@ -328,7 +328,9 @@ class S3StorageBackend(S3CopyBackend):
         unconfirmed: list[str] = []
         codes: frozenset[str] = frozenset()
         for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
-            sendable = {self._object_key(version.key): version for version in chunk if self._can_carry(version.etag)}
+            sendable = {
+                self._listed_object_key(version.key): version for version in chunk if self._can_carry(version.etag)
+            }
             results.update(
                 {
                     version.key: kept_result(version.key, exists=False)

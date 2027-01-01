@@ -1210,6 +1210,21 @@ async def test_s3_batch_delete_reports_a_key_that_is_already_gone_as_absent(wire
     )
 
 
+@pytest.mark.parametrize("prefix", ["", "tenant"])
+async def test_s3_batch_delete_names_each_object_by_the_key_it_was_listed_with(wire: S3Server, prefix: str):
+    # Given: objects whose keys read again name another object, which holds other bytes
+    backend, root = wire_backend(wire), f"{prefix}/" if prefix else ""
+    backend.prefix = prefix
+    alone = ["d//x.txt", "d/../x.txt", "d/deep//y.txt", "d/x.txt "]
+    wire.state.objects.update({f"{root}{key}": key.encode() for key in [*alone, "d/x.txt", "x.txt", "d/deep/y.txt"]})
+    versions = {entry.key: entry.version() async for entry in backend.list_files_flat("d")}
+    # When
+    results = await backend.delete_batch_if_match([versions[key] for key in alone])
+    # Then
+    assert {key: result.ok for key, result in results.items()} == dict.fromkeys(alone, True)
+    assert sorted(wire.state.objects) == [f"{root}d/deep/y.txt", f"{root}d/x.txt", f"{root}x.txt"]
+
+
 async def test_s3_batch_delete_raises_when_the_provider_does_not_answer_for_a_key(wire: S3Server):
     backend = wire_backend(wire)
     wire.state.objects["d/a"] = b"x"

@@ -143,6 +143,10 @@ class S3Connection(StorageBackend):
         normalized = normalize_storage_key(key)
         return f"{self.prefix}/{normalized}" if self.prefix else normalized
 
+    def _listed_object_key(self, key: str) -> str:
+        """The object a listing named ``key``: normalized, a key such as ``w//x.txt`` would name another one."""
+        return f"{self.prefix}/{key}" if self.prefix else key
+
     def _is_gcs(self) -> bool:
         if self.endpoint_url in (None, ""):
             return False
