@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import override
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import httpx
@@ -1160,6 +1160,71 @@ async def test_a_company_file_is_not_saved_by_an_admin_who_lost_the_role_meanwhi
     assert (refused.value.status_code, denials) == (403, ["Only admins can edit enterprise knowledge base"])
     assert await skills_backend.storage.read_bytes(COMPANY_KEY) == b"as it was"
     assert saved_on(engine_disk) == []
+
+
+@pytest.mark.parametrize("path", [COMPANY_FILE, "enterprise_info/handbook"], ids=["file", "folder"])
+async def test_a_company_path_deleted_through_an_agent_leaves_the_folder_of_the_company(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, path: str
+):
+    # Given: the company's file, another one beside its folder, and a file of the agent at the same path
+    storage, own = skills_backend.storage, f"{agent_id}/{COMPANY_FILE}"
+    beside = f"enterprise_info_{TENANT_ID}/policy.md"
+    use_storage(monkeypatch, storage)
+    for key in (COMPANY_KEY, beside, own):
+        await storage.write_bytes(key, b"text")
+    # When
+    deleted = await files.delete_file(agent_id, path, current_user=make_company_admin())
+    # Then
+    assert deleted == {"status": "ok", "path": path}
+    assert [await storage.exists(key) for key in (COMPANY_KEY, beside, own)] == [False, True, True]
+    with pytest.raises(HTTPException) as missing:
+        _ = await files.delete_file(agent_id, path, current_user=make_company_admin())
+    assert (missing.value.status_code, missing.value.detail) == (404, "File not found")
+
+
+async def test_a_company_file_is_deleted_only_in_the_version_the_admin_opened(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend
+):
+    # Given: a file another admin saved after this one opened it
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"opened")
+    opened = (await files.read_file(agent_id, COMPANY_FILE, current_user=admin)).version_token
+    await storage.write_bytes(COMPANY_KEY, b"saved meanwhile")
+    # When
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.delete_file(agent_id, COMPANY_FILE, expected_version_token=opened, current_user=admin)
+    # Then
+    assert (refused.value.status_code, refused.value.detail) == (
+        409,
+        f"Conflict detected while deleting {COMPANY_FILE}",
+    )
+    assert await storage.read_bytes(COMPANY_KEY) == b"saved meanwhile"
+
+
+@pytest.mark.parametrize(
+    ("lost", "tenant_id", "status"), [(True, TENANT_ID, 403), (False, None, 400)], ids=["lost-role", "no-company"]
+)
+async def test_an_admin_who_may_not_delete_a_company_file_deletes_none(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_id: uuid.UUID,
+    skills_backend: SkillsBackend,
+    lost: bool,
+    tenant_id: uuid.UUID | None,
+    status: int,
+):
+    storage, own = skills_backend.storage, f"{agent_id}/{COMPANY_FILE}"
+    use_storage(monkeypatch, storage)
+    for key in (COMPANY_KEY, own):
+        await storage.write_bytes(key, b"text")
+    if lost:
+        monkeypatch.setattr(files, "_recheck_enterprise_admin", AsyncMock(side_effect=HTTPException(403, "lost")))
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.delete_file(agent_id, COMPANY_FILE, current_user=make_company_admin(tenant_id))
+
+    assert refused.value.status_code == status
+    assert [await storage.exists(key) for key in (COMPANY_KEY, own)] == [True, True]
 
 
 class FailingCheck(PrefixOnlyStorage):

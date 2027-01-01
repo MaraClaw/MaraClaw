@@ -1214,10 +1214,14 @@ async def delete_file(
     if not path:
         raise HTTPException(status_code=400, detail="Cannot delete the workspace root")
     require_member_visible_path(agent_id, path)
-    if is_enterprise_visible_path(path) and current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
-        raise HTTPException(status_code=403, detail="Only admins can delete enterprise knowledge base files")
-    if path == "enterprise_info":
-        raise HTTPException(status_code=400, detail="Cannot delete enterprise_info root")
+    if is_enterprise_visible_path(path):
+        if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
+            raise HTTPException(status_code=403, detail="Only admins can delete enterprise knowledge base files")
+        if path == "enterprise_info":
+            raise HTTPException(status_code=400, detail="Cannot delete enterprise_info root")
+        key, _ = _visible_storage_key(agent_id, path, current_user.tenant_id)
+        await _delete_company_path(current_user, key, path, expected_version_token)
+        return {"status": "ok", "path": path}
     result = await _delete_workspace_file(
         current_user,
         agent,
@@ -1430,9 +1434,19 @@ async def _write_company_file(current_user: UserRecord, key: str, path: str, dat
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Conflict detected while writing {path}")
 
 
-def _enterprise_info_dir(tenant_id: str) -> Path:
-    local_root = settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR
-    return Path(local_root) / f"enterprise_info_{tenant_id}"
+async def _delete_company_path(current_user: UserRecord, key: str, path: str, token: str | None = None) -> None:
+    """Delete the company file or folder at the storage ``key``; 409 for a file that is not the version of ``token``."""
+    storage = get_storage_backend()
+    is_dir = await storage.is_dir(key)
+    if not is_dir and not await storage.exists(key):
+        raise HTTPException(status_code=404, detail="File not found")
+    await _recheck_enterprise_admin(current_user, "Only admins can delete enterprise knowledge base files")
+    if is_dir:
+        await storage.delete_tree(key)
+        return
+    condition = WriteCondition(version_token=token) if token is not None else None
+    if not (await storage.delete_if_match(key, condition=condition)).ok:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Conflict detected while deleting {path}")
 
 
 @enterprise_kb_router.get("/files", response_model=list[dict[str, object]])
