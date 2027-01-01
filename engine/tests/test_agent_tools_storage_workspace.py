@@ -1843,6 +1843,7 @@ _CONVERTERS = {
         ("enterprise_info", workspace._ENTERPRISE_INFO_READ_ONLY),
         ("workspace/../enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
         ("../enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("Enterprise_Info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
         ("tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
         ("workspace/../tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
     ],
@@ -4014,6 +4015,8 @@ def _changes(path: str) -> dict[str, tuple[str, ToolArguments]]:
     [
         ("workspace/../enterprise_info/x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
         ("enterprise_info/a/../x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
+        # A disk that ignores letter case opens the same file.
+        ("Enterprise_Info/x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
         ("workspace/../focus.md", "focus.md", "❌ Focus is no longer stored in focus.md."),
         ("workspace/../AGENDA.md", "AGENDA.md", "❌ Focus is no longer stored in focus.md."),
     ],

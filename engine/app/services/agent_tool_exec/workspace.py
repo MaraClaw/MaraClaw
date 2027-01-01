@@ -13,6 +13,7 @@ from app.services.agent_tool_exec.workspace_temp import (
     _prepare_temp_workspace,
     flush_temp_workspace,
 )
+from app.services.file_storage_paths import is_company_information
 from app.services.focus_service import is_focus_file_path
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageReadLimitExceededError
@@ -73,7 +74,7 @@ def read_only_refusal(path: str) -> str | None:
     """The reply to a tool that would save a file where agents may only read, or None when the path is their own."""
     if _is_tasks_snapshot(path):
         return _TASKS_SNAPSHOT_READ_ONLY
-    if _is_enterprise_info_path(normalize_workspace_path(path)):
+    if is_company_information(normalize_workspace_path(path)):
         return _ENTERPRISE_INFO_READ_ONLY
     return None
 
@@ -185,7 +186,7 @@ async def _execute_workspace_mutation(
         if is_focus_file_path(source_path) or is_focus_file_path(destination_path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
         source, destination = normalize_workspace_path(source_path), normalize_workspace_path(destination_path)
-        if _is_enterprise_info_path(source):
+        if is_company_information(source):
             return _ENTERPRISE_INFO_READ_ONLY
         refusal = (
             read_only_refusal(destination)
@@ -210,7 +211,7 @@ async def _execute_workspace_mutation(
         path = _string_argument(arguments, "path")
         if is_focus_file_path(path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
-        if _is_enterprise_info_path(normalize_workspace_path(path)):
+        if is_company_information(normalize_workspace_path(path)):
             return _ENTERPRISE_INFO_READ_ONLY
         if (refusal := name_refusal("path", normalize_workspace_path(path), existing=True)) is not None:
             return refusal
