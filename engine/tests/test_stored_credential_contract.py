@@ -178,7 +178,7 @@ async def test_smithery_import_persists_current_ciphertext(secret_settings, monk
         raise ValueError("external HTTP unavailable")
 
     monkeypatch.setattr(resource_discovery.httpx, "AsyncClient", unavailable_http)
-    await resource_discovery.import_mcp_from_smithery("example", agent_id, {"smithery_api_key": "wire-key"})
+    await resource_discovery.import_mcp_from_smithery("example", agent_id, {"smithery_api_key": " wire-\nkey"})
     assert saved.await_count == 2
     for call in saved.await_args_list:
         assert call.kwargs["config"]["smithery_api_key"] != "wire-key"
