@@ -26,10 +26,11 @@ from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.credential_contexts import model_key_context
 from app.records.channel_config import ChannelConfigRecord
 from app.records.llm import LLMModelRecord
+from app.records.org import OrgMemberRecord
 from app.records.outbound_plan import OutboundChunk, OutboundProvider, OutboundTarget
 from app.records.tool import AgentToolRecord
 from app.services import company_transfer_cleanup, mcp_client, mcp_installation, resource_discovery, smithery_http
-from app.services.agent_tool_exec import images, mcp_smithery, x_search
+from app.services.agent_tool_exec import channel_files, channel_provider_chat, images, mcp_smithery, x_search
 from app.services.channels import outbound_transport, slack_submissions, whatsapp_cloud_media
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
 from app.services.channels.outbound_identity import preflight_outbound
@@ -220,6 +221,35 @@ async def test_a_saved_atlassian_key_of_an_agent_is_read_without_invisible_chara
     config = SimpleNamespace(is_configured=True, app_secret=stored)
     monkeypatch.setattr(atlassian.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
     assert await atlassian.get_atlassian_api_key_for_agent(uuid4()) == SENT_KEY
+
+
+@pytest.mark.parametrize("send", ["slack-message", "slack-file", "wechat-message"])
+async def test_a_channel_token_with_a_line_break_inside_is_sent_joined_and_never_quoted(
+    wire: HeaderWire, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, send: str
+) -> None:
+    # Given: a channel whose saved token was broken where it was copied from, and a provider that sends nothing.
+    config = ChannelConfigRecord(
+        id=uuid4(), agent_id=uuid4(), app_secret=BROKEN_KEY, extra_config={"bot_token": BROKEN_KEY}
+    )
+    monkeypatch.setattr(
+        channel_provider_chat.channel_config_dao, "get_configured_for_agent", AsyncMock(return_value=config)
+    )
+    monkeypatch.setattr(
+        "app.services.wechat_channel.get_wechat_context_entry", lambda *_args, **_kwargs: {"context_token": "context"}
+    )
+    wire.reply = httpx.Response(500 if send == "wechat-message" else 200, json={"ok": False, "error": "no"})
+    member = OrgMemberRecord(id=uuid4(), name="Ann", external_id="U1")
+    # When
+    match send:
+        case "slack-message":
+            answer = await channel_provider_chat._send_slack_message(uuid4(), "Ann", "hello", member)
+        case "slack-file":
+            answer = await channel_files._send_file_via_slack(uuid4(), config, tmp_path / "file.txt", "Ann", "")
+        case _:
+            answer = await channel_provider_chat._send_wechat_channel_message(uuid4(), "Ann", "hello", member)
+    # Then
+    assert quoted(answer) == []
+    assert wire.keys == [f"Bearer {SENT_KEY}"]
 
 
 @pytest.fixture

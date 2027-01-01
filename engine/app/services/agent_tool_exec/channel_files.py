@@ -18,6 +18,7 @@ from app.core.json_types import (
     json_object_from_response,
     object_list_from_row,
 )
+from app.core.security import header_safe_key
 from app.records.channel_config import ChannelConfigRecord
 from app.services import agent_tools
 from app.services.agent_tool_exec.registry import ToolArguments
@@ -198,7 +199,7 @@ async def _send_file_via_slack(
 ) -> str | None:
     """Send file to a person via Slack DM. Returns result string or None."""
     del agent_id
-    bot_token = config.app_secret or ""
+    bot_token = header_safe_key(config.app_secret or "")
     if not bot_token:
         return None
 
