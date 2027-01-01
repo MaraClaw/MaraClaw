@@ -616,28 +616,12 @@ class ApprovalDecisionRequest(BaseModel):
     action: ApprovalDecision
 
 
-# ─── Enterprise Info ────────────────────────────────────
+# ─── Member Invitations ─────────────────────────────────
 
 
 class UserInviteRequest(BaseModel):
     emails: list[EmailStr] = Field(..., max_length=100, description="List of emails to invite")
     ttl_hours: int = Field(default=336, ge=1, le=336, description="Hours until the invitations expire")
-
-
-class EnterpriseInfoUpdate(BaseModel):
-    content: JsonObject
-    visible_roles: list[str] = []
-
-
-class EnterpriseInfoOut(BaseModel):
-    id: uuid.UUID
-    info_type: str
-    content: JsonObject
-    version: int
-    visible_roles: list[str]
-    updated_at: datetime
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(from_attributes=True)
 
 
 # ─── Chat ───────────────────────────────────────────────

@@ -470,12 +470,10 @@ Every company model change (create of an enabled model, whether or not it fills 
 
 **`LLMModelCreate`:** `provider`, `model`, `api_key`, `base_url?`, `label`, `temperature?` (0–2), `max_tokens_per_day?`, `enabled`, `supports_vision`, `max_output_tokens?`, `request_timeout?`. For an OpenAI-compatible provider `base_url` now also reaches the OpenClaw guest (see [guest-containers.md](guest-containers.md#ports-and-durable-failures) for the providers that do and do not get it); the engine still stores it verbatim and no validator was added.
 
-#### Enterprise info, approvals, audit, stats
+#### Approvals, audit, stats
 
 | Method | Path | Roles | Request | Response / notes |
 |--------|------|-------|---------|------------------|
-| `GET` | `/api/enterprise/info` | auth | - | `EnterpriseInfoOut[]` |
-| `PUT` | `/api/enterprise/info/{info_type}` | admin | `{ content: object, visible_roles: string[] }` | Upsert + sync to agents |
 | `GET` | `/api/enterprise/approvals` | auth | Query: `tenant_id?`, `status_filter?` | Platform broader; others creator-scoped |
 | `GET` | `/api/enterprise/approvals/page` | auth | Same filters, `limit?`, `cursor?`; a non-platform caller naming another company gets 403 | `ApprovalRequestPageOut`; names only for the returned agents |
 | `POST` | `/api/enterprise/approvals/{approval_id}/resolve` | auth | `{ action: "approve" \| "reject" }` | `ApprovalRequestOut` |
