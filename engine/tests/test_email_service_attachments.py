@@ -337,6 +337,38 @@ async def test_an_attachment_outside_the_agents_tree_refuses_the_whole_send(
     assert outbox.server.opened == []
 
 
+@pytest.mark.parametrize(
+    "named",
+    [
+        "enterprise_info/profile.json",
+        "/enterprise_info/profile.json",
+        "workspace/../enterprise_info/profile.json",
+        "Enterprise_Info/profile.json",
+        "enterpri\u017fe_info/profile.json",
+    ],
+)
+async def test_company_information_in_the_agents_folder_is_not_sent(outbox: Outbox, named: str) -> None:
+    # Given company information that an earlier release put into the agent's own folder
+    _ = await outbox.seed("workspace/mine.txt", b"mine")
+    _ = await outbox.seed("enterprise_info/profile.json", b"for the company only")
+
+    # When the agent asks to attach it next to its own file
+    result = await outbox.send(["workspace/mine.txt", named])
+
+    # Then nothing is sent, and the refusal says why
+    assert result == (
+        f"\u274c Attachment {named} is shared company information, which cannot be sent. Nothing was sent."
+    )
+    assert outbox.server.opened == []
+
+
+async def test_a_file_whose_folder_only_resembles_the_company_folder_is_sent(outbox: Outbox) -> None:
+    _ = await outbox.seed("workspace/enterprise_info/notes.txt", b"mine")
+
+    assert (await outbox.send(["workspace/enterprise_info/notes.txt"])).startswith("\u2705")
+    assert attachments_of(outbox.delivered()) == [("notes.txt", b"mine")]
+
+
 async def test_the_first_refused_attachment_in_list_order_is_the_one_named(outbox: Outbox) -> None:
     result = await outbox.send(["workspace/gone.txt", "../../outside.txt"])
 

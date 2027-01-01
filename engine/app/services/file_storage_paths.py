@@ -48,6 +48,14 @@ def is_enterprise_visible_path(rel_path: str) -> bool:
     return normalized == "enterprise_info" or normalized.startswith("enterprise_info/")
 
 
+def is_company_information(rel_path: str) -> bool:
+    """Whether an agent-relative path is company information, which no tool changes, sends or publishes.
+
+    Letter case does not count: a disk that ignores it (macOS, also behind a Docker bind mount) opens the same file.
+    """
+    return is_enterprise_visible_path(rel_path.casefold())
+
+
 def member_path(rel_path: str) -> str:
     """The agent-relative path a member route acts on: stripped, with `.` and `..` collapsed like storage keys."""
     return normalize_storage_key(rel_path)

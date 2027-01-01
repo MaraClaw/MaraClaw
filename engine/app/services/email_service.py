@@ -32,6 +32,7 @@ from app.core.email import force_ipv4, send_smtp_email, send_smtp_stream
 from app.core.json_types import json_as_bool, json_as_str_or
 from app.core.logging import logger
 from app.core.thread_lanes import ThreadLane
+from app.services.file_storage_paths import is_company_information
 from app.services.storage_runtime.base import (
     StorageBackend,
     StorageReadChangedError,
@@ -314,8 +315,9 @@ async def _write_message(msg: MIMEMultipart, agent_prefix: str, attachments: lis
 
     The email package lays out the whole message (headers, boundaries, RFC 2231 filenames) around a one-line stand-in
     for every attachment body; each stand-in is replaced by the file's base64 as the file is read, so memory is a few
-    chunks however large the files are. A missing, unreadable, out-of-workspace, changed or over-budget file raises
-    `AttachmentRefusedError` for the first such file in list order; nothing has been sent by then.
+    chunks however large the files are. A missing, unreadable, out-of-workspace, changed or over-budget file, or one of
+    the company's (`enterprise_info/`), raises `AttachmentRefusedError` for the first such file in list order; nothing
+    has been sent by then.
     """
     from app.services.storage import get_storage_backend
 
@@ -339,6 +341,11 @@ async def _write_message(msg: MIMEMultipart, agent_prefix: str, attachments: lis
         if storage_key is None:
             raise AttachmentRefusedError(
                 f"❌ Attachment {rel_path} is not a file inside the workspace. Nothing was sent."
+            )
+        # An email leaves the company, and the agent's own folder can hold company information an earlier release put there.
+        if is_company_information(storage_key.removeprefix(f"{agent_prefix}/")):
+            raise AttachmentRefusedError(
+                f"❌ Attachment {rel_path} is shared company information, which cannot be sent. Nothing was sent."
             )
         try:
             remaining -= await _copy_attachment(storage, storage_key, remaining, out)
@@ -380,8 +387,8 @@ async def send_email(
         body: Email body text
         cc: CC recipients, comma-separated
         attachments: List of workspace-relative file paths to attach. Every file is read from storage; a missing,
-            unreadable or out-of-workspace file, a file that changes while it is read, or a total past
-            ``EMAIL_ATTACHMENTS_MAX_BYTES`` refuses the send
+            unreadable or out-of-workspace file, a company file (``enterprise_info/``), a file that changes while it
+            is read, or a total past ``EMAIL_ATTACHMENTS_MAX_BYTES`` refuses the send
         workspace_path: Agent workspace directory; its name is the storage prefix when ``agent_id`` is not given
         agent_id: Optional UUID of the agent whose storage prefix the attachments are read from
     """
