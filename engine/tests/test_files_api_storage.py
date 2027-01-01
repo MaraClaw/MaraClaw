@@ -1059,6 +1059,109 @@ async def test_the_knowledge_base_lists_a_stored_folder(monkeypatch: pytest.Monk
     ]
 
 
+COMPANY_FILE = "enterprise_info/handbook/hours.md"
+COMPANY_KEY = f"enterprise_info_{TENANT_ID}/handbook/hours.md"
+
+
+def make_company_admin(tenant_id: uuid.UUID | None = TENANT_ID) -> UserRecord:
+    return UserRecord(
+        id=uuid.uuid4(), display_name="Admin", role=UserRole.ORG_ADMIN, tenant_id=tenant_id, is_active=True
+    )
+
+
+@pytest.fixture
+def engine_disk(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The folder the engine keeps agent files in, which is not where the storage backend of the test is."""
+    disk = tmp_path_factory.mktemp("engine")
+    monkeypatch.setattr(files.settings, "AGENT_DATA_DIR", str(disk))
+    monkeypatch.setattr(files.settings, "STORAGE_LOCAL_ROOT", "")
+    return disk
+
+
+def saved_on(disk: Path) -> list[str]:
+    return sorted(str(path.relative_to(disk)) for path in disk.rglob("*"))
+
+
+async def test_a_company_file_saved_through_an_agent_reads_back_from_storage(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, engine_disk: Path
+):
+    use_storage(monkeypatch, skills_backend.storage)
+    admin = make_company_admin()
+    # When
+    saved = await files.write_file(agent_id, COMPANY_FILE, files.FileWrite(content="# Giờ làm việc\n"), admin)
+    answer = await files.read_file(agent_id, COMPANY_FILE, current_user=admin)
+    # Then
+    assert saved == {"status": "ok", "path": COMPANY_FILE, "revision_id": None}
+    assert answer.content == "# Giờ làm việc\n"
+    assert await skills_backend.storage.read_bytes(COMPANY_KEY) == "# Giờ làm việc\n".encode()
+    if skills_backend.wire is not None:
+        assert skills_backend.wire.content_types == {COMPANY_KEY: "text/plain; charset=utf-8"}
+    assert saved_on(engine_disk) == []
+
+
+async def test_an_admin_without_a_company_saves_a_company_file_nowhere(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_id: uuid.UUID,
+    skills_backend: SkillsBackend,
+    engine_disk: Path,
+    tmp_path: Path,
+):
+    use_storage(monkeypatch, skills_backend.storage)
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_file(agent_id, COMPANY_FILE, files.FileWrite(content="x"), make_company_admin(None))
+
+    assert (refused.value.status_code, refused.value.detail) == (400, "No tenant associated")
+    assert saved_on(engine_disk) + saved_on(tmp_path) == []
+    assert skills_backend.wire is None or skills_backend.wire.objects == {}
+
+
+async def test_a_company_file_is_saved_only_over_the_version_the_admin_opened(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, engine_disk: Path
+):
+    # Given: a file another admin saved after this one opened it
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"opened")
+    opened = (await files.read_file(agent_id, COMPANY_FILE, current_user=admin)).version_token
+    await storage.write_bytes(COMPANY_KEY, b"saved meanwhile")
+    # When
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_file(
+            agent_id, COMPANY_FILE, files.FileWrite(content="mine", expected_version_token=opened), admin
+        )
+    kept = await storage.read_bytes(COMPANY_KEY)
+    current = (await files.read_file(agent_id, COMPANY_FILE, current_user=admin)).version_token
+    _ = await files.write_file(
+        agent_id, COMPANY_FILE, files.FileWrite(content="mine", expected_version_token=current), admin
+    )
+    # Then
+    assert (refused.value.status_code, refused.value.detail) == (409, f"Conflict detected while writing {COMPANY_FILE}")
+    assert (kept, await storage.read_bytes(COMPANY_KEY)) == (b"saved meanwhile", b"mine")
+    assert saved_on(engine_disk) == []
+
+
+async def test_a_company_file_is_not_saved_by_an_admin_who_lost_the_role_meanwhile(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, engine_disk: Path
+):
+    use_storage(monkeypatch, skills_backend.storage)
+    await skills_backend.storage.write_bytes(COMPANY_KEY, b"as it was")
+    denials: list[str] = []
+
+    async def lost_the_role(_user: UserRecord, denied: str) -> None:
+        denials.append(denied)
+        raise HTTPException(status_code=403, detail=denied)
+
+    monkeypatch.setattr(files, "_recheck_enterprise_admin", lost_the_role)
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_file(agent_id, COMPANY_FILE, files.FileWrite(content="x"), make_company_admin())
+
+    assert (refused.value.status_code, denials) == (403, ["Only admins can edit enterprise knowledge base"])
+    assert await skills_backend.storage.read_bytes(COMPANY_KEY) == b"as it was"
+    assert saved_on(engine_disk) == []
+
+
 class FailingCheck(PrefixOnlyStorage):
     def __init__(self, objects: dict[str, bytes], failing: str) -> None:
         super().__init__(objects)

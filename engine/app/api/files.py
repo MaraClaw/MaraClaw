@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from pathlib import Path
 
-import aiofiles
 from fastapi import (
     APIRouter,
     Depends,
@@ -116,7 +115,6 @@ from app.services.workspace_collaboration import (
     list_revisions,
     release_edit_lock,
 )
-from app.services.workspace_paths import WorkspacePathError, resolve_agent_visible_path
 
 settings = get_settings()
 router = APIRouter(prefix="/agents/{agent_id}/files", tags=["files"])
@@ -214,6 +212,18 @@ def _forget_workspace_context(agent_id: uuid.UUID, path: str) -> None:
     schedule_background_task(invalidate_for_workspace_paths(agent_id, path), "invalidate workspace context")
 
 
+async def _write_text_if_match(storage: StorageBackend, key: str, data: FileWrite) -> bool:
+    """Write the editor's text; False when the file is no longer the version ``expected_version_token`` names."""
+    token = data.expected_version_token
+    written = await storage.write_bytes_if_match(
+        key,
+        data.content.encode("utf-8"),
+        condition=WriteCondition(version_token=token) if token is not None else None,
+        content_type="text/plain; charset=utf-8",
+    )
+    return written.ok
+
+
 async def _write_workspace_file(
     current_user: UserRecord,
     agent: AgentRecord,
@@ -233,14 +243,7 @@ async def _write_workspace_file(
         if await storage.exists(storage_key)
         else workspace.RevisionText()
     )
-    token = data.expected_version_token
-    write_result = await storage.write_bytes_if_match(
-        storage_key,
-        data.content.encode("utf-8"),
-        condition=WriteCondition(version_token=token) if token is not None else None,
-        content_type="text/plain; charset=utf-8",
-    )
-    if not write_result.ok:
+    if not await _write_text_if_match(storage, storage_key, data):
         return workspace.WorkspaceWriteResult(False, normalized, f"Conflict detected while writing {normalized}")
     revision = await _persist_workspace_revision(
         current_user,
@@ -406,29 +409,6 @@ TEXT_PREVIEW_FILENAMES = {
 def _agent_base_dir(agent_id: uuid.UUID) -> Path:
     local_root = settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR
     return Path(local_root) / str(agent_id)
-
-
-def _safe_path(agent_id: uuid.UUID, rel_path: str) -> Path:
-    """Ensure the path is within the agent's directory (no path traversal)."""
-    base = _agent_base_dir(agent_id)
-    full = (base / rel_path).resolve()
-    if not str(full).startswith(str(base.resolve())):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Path traversal not allowed")
-    return full
-
-
-def _visible_path(agent_id: uuid.UUID, rel_path: str, tenant_id: uuid.UUID | None) -> tuple[Path, Path, bool]:
-    """Resolve an agent-visible path, including virtual enterprise_info/."""
-    try:
-        resolved = resolve_agent_visible_path(
-            _agent_base_dir(agent_id),
-            rel_path,
-            workspace_root=Path(settings.AGENT_DATA_DIR),
-            tenant_id=str(tenant_id) if tenant_id else None,
-        )
-    except WorkspacePathError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-    return resolved.path, resolved.relative_root, resolved.is_enterprise
 
 
 async def _require_agent_file_delete_access(
@@ -1096,10 +1076,8 @@ async def write_file(
             raise HTTPException(status_code=403, detail="Only admins can edit enterprise knowledge base")
         if path == "enterprise_info":
             raise HTTPException(status_code=400, detail="Cannot overwrite enterprise_info root")
-        target, _, _ = _visible_path(agent_id, path, current_user.tenant_id)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        async with aiofiles.open(target, "w", encoding="utf-8") as f:
-            _ = await f.write(data.content)
+        key, _ = _visible_storage_key(agent_id, path, current_user.tenant_id)
+        await _write_company_file(current_user, key, path, data)
         return {"status": "ok", "path": path, "revision_id": None}
 
     result = await _write_workspace_file(
@@ -1445,9 +1423,11 @@ async def _recheck_enterprise_admin(current_user: UserRecord, denied: str) -> No
                 raise HTTPException(status_code=403, detail=denied)
 
 
-def _enterprise_kb_dir(tenant_id: str) -> Path:
-    local_root = settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR
-    return Path(local_root) / f"enterprise_info_{tenant_id}" / "knowledge_base"
+async def _write_company_file(current_user: UserRecord, key: str, path: str, data: FileWrite) -> None:
+    """Save the company file at the storage ``key``; 409 when it is no longer the version the editor opened."""
+    await _recheck_enterprise_admin(current_user, "Only admins can edit enterprise knowledge base")
+    if not await _write_text_if_match(get_storage_backend(), key, data):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Conflict detected while writing {path}")
 
 
 def _enterprise_info_dir(tenant_id: str) -> Path:
