@@ -57,7 +57,7 @@ async def _send_slack_message(
             return f"❌ Slack DM channel unavailable for {member_name}"
 
         try:
-            await _send_slack_messages(bot_token, channel_id, message_text, strict=True, before_post=ensure_lease_held)
+            await _send_slack_messages(bot_token, channel_id, message_text, before_post=ensure_lease_held)
         except SlackRejectedError as rejected:
             return f"❌ Slack send failed: {rejected.error}"
         try:
