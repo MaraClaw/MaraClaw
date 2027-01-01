@@ -1,5 +1,6 @@
 """MaraClaw Backend - HTTP application and unconditional router mounts."""
 
+import errno
 import shutil
 import subprocess
 from pathlib import Path
@@ -31,6 +32,7 @@ from app.services.company_capacity import CompanyAccountLimitReachedError
 from app.services.docker_capacity import DockerBusyError
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
 from app.services.platform_service import PublicBaseUrlNotConfiguredError
+from app.services.storage_runtime.local_contained import NAME_MAX_BYTES
 from app.services.storage_runtime.quota_errors import StorageQuotaError
 
 settings = get_settings()
@@ -87,6 +89,16 @@ async def storage_busy(_request: Request, exc: SlotsBusyError) -> JSONResponse:
 @app.exception_handler(StorageQuotaError)
 async def storage_quota(_request: Request, exc: StorageQuotaError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(OSError)
+async def file_name_too_long(_request: Request, exc: OSError) -> JSONResponse:
+    if exc.errno != errno.ENAMETOOLONG:
+        # Hand any other failure to the catch-all, so it is reported and answered with the usual 500.
+        raise exc
+    return JSONResponse(
+        status_code=400, content={"detail": f"A file or folder name can have at most {NAME_MAX_BYTES} bytes"}
+    )
 
 
 @app.exception_handler(WorkspaceDiskQuotaExceeded)

@@ -19,6 +19,7 @@ from app.api import file_previews, files as files_api, pages as pages_api
 from app.config import get_settings
 from app.core.domain.users import UserRole
 from app.core.security import get_current_user
+from app.main import app as engine
 from app.records.user import UserRecord
 from app.records.workspace import WorkspaceFileRevisionRecord
 from app.services import file_download_tickets, file_storage_paths
@@ -206,6 +207,7 @@ async def api(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytes
     ):
         app.include_router(router, prefix="/api")
     app.dependency_overrides[get_current_user] = lambda: user
+    app.exception_handlers.update(engine.exception_handlers)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield Api(client, agent_id, tenant_id, storage, tmp_path / "guest", write, delete, revision_lookup, publish)
@@ -525,6 +527,20 @@ async def test_upload_refuses_a_name_that_is_not_a_file_name(api: Api, filename:
     # Then
     assert (response.status_code, response.json()) == (400, {"detail": "Invalid file name"})
     assert not (api.guest_root / str(api.agent_id) / "workspace" / "knowledge_base").exists()
+
+
+TOO_LONG = {"detail": "A file or folder name can have at most 255 bytes"}
+
+
+async def test_an_upload_whose_name_is_too_long_for_the_disk_says_so(api: Api) -> None:
+    response = await api.client.post(f"{api.url}/upload", files={"file": ("é" * 300, b"x")}, headers=AUTH)
+    assert (response.status_code, response.json()) == (400, TOO_LONG)
+
+
+async def test_another_failure_of_the_disk_is_still_reported_as_one(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(type(api.storage), "write_source_if_match", AsyncMock(side_effect=PermissionError("denied")))
+    with pytest.raises(PermissionError, match="denied"):
+        _ = await _upload(api, "workspace")
 
 
 @asynccontextmanager
