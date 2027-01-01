@@ -11,11 +11,14 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.config import get_settings
 from app.core.json_types import JsonObject
+from app.core.security import encrypt_data
+from app.dao.tool_dao import ManagedMCPCatalog, tool_dao
 from app.db.connection import DbConnection
 from app.db.errors import DbError
 from app.records.tool import ToolRecord
-from app.services import tool_seeder
+from app.services import mcp_client, resource_discovery, tool_seeder
 from catalog_seed_fixtures import (
     CatalogDb,
     add_agent,
@@ -24,6 +27,7 @@ from catalog_seed_fixtures import (
     recorded_statements,
     row_versions,
 )
+from test_mcp_recovery import FakeMCPServer
 
 __all__ = ["catalog_db"]
 
@@ -41,6 +45,18 @@ class SeedStore:
 
     async def lock_builtin_seed(self, names: Sequence[str]) -> list[ToolRecord]:
         return await self.list_by_names(names)
+
+    async def get(self, tool_id: UUID) -> ToolRecord | None:
+        return next((row for row in self.tools.values() if row.id == tool_id), None)
+
+    async def get_by_name(self, name: str) -> ToolRecord | None:
+        return self.tools.get(name)
+
+    async def lock_by_name(self, name: str) -> None:
+        assert name in self.tools
+
+    async def list_managed_mcp(self, catalog: ManagedMCPCatalog) -> list[ToolRecord]:
+        return [row for row in self.tools.values() if row.name.startswith(catalog.name_prefix)]
 
     async def create(self, *, obj_in: Mapping[str, object]) -> ToolRecord:
         row = ToolRecord.from_row(
@@ -168,6 +184,46 @@ async def test_seed_preserves_explicit_image_model(store: SeedStore, name: str, 
     await tool_seeder.seed_builtin_tools()
     # Then: model preferences are not treated as an upgrade marker.
     assert store.tools[name].config == config
+
+
+ROVO = "atlassian_rovo"
+# A key saved while the engine had another SECRET_KEY: it does not decrypt any more.
+FOREIGN_KEY = encrypt_data("db-key", "another-secret")
+
+
+@pytest.fixture
+def rovo(store: SeedStore, monkeypatch: pytest.MonkeyPatch) -> FakeMCPServer:
+    """A fake Rovo server, with ``store`` behind the refresh, the admin tool routes and the tool runner too."""
+    monkeypatch.delenv("ATLASSIAN_API_KEY", raising=False)
+    server = FakeMCPServer()
+    monkeypatch.setattr(mcp_client, "public_http_client", server.factory)
+    monkeypatch.setattr(resource_discovery, "connection_ctx", tool_seeder.connection_ctx)
+    for method in ("get", "get_by_name", "lock_by_name", "list_by_names", "list_managed_mcp", "create", "update"):
+        monkeypatch.setattr(tool_dao, method, getattr(store, method))
+    return server
+
+
+@pytest.mark.parametrize(
+    ("stored", "read"),
+    [
+        (encrypt_data(" db-key\n", get_settings().SECRET_KEY), "db-key"),
+        ("db-key", "db-key"),
+        (FOREIGN_KEY, FOREIGN_KEY),
+    ],
+    ids=["encrypted", "plain-text", "encrypted-under-another-secret"],
+)
+async def test_a_stored_rovo_key_wins_over_the_env_key_and_is_never_read_as_missing(
+    store: SeedStore, rovo: FakeMCPServer, monkeypatch: pytest.MonkeyPatch, stored: str, read: str
+) -> None:
+    # Given: a stored platform key and another one in the environment.
+    await tool_seeder.seed_atlassian_rovo_config()
+    store.tools[ROVO].config = {"api_key": stored}
+    monkeypatch.setenv("ATLASSIAN_API_KEY", "env-key")
+    # When: startup seeds the row.
+    await tool_seeder.seed_atlassian_rovo_config()
+    # Then: the row is untouched, and its key is read decrypted, or as stored when it does not decrypt.
+    assert store.tools[ROVO].config == {"api_key": stored}
+    assert await tool_seeder.get_atlassian_api_key() == read
 
 
 def test_seeder_import_does_not_require_legacy_tenant_config_migration(monkeypatch: pytest.MonkeyPatch) -> None:

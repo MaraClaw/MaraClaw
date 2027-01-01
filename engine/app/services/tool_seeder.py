@@ -4,8 +4,10 @@ import os
 from collections.abc import Sequence
 from typing import TypedDict, TypeIs
 
+from app.config import get_settings
 from app.core.json_types import JsonObject, is_json_object, object_attr
 from app.core.logging import logger
+from app.core.security import decrypt_data, header_safe_key
 from app.core.tool_types import ToolConfigSchema, ToolParameterSchema
 from app.dao import agent_tool_dao, tool_dao
 from app.dao.tool_dao import ManagedMCPCatalog
@@ -256,7 +258,22 @@ async def seed_atlassian_rovo_config():
 
 
 async def get_atlassian_api_key() -> str:
-    """The platform Rovo key: the config tool's stored key, else the ATLASSIAN_API_KEY env fallback."""
+    """The platform Rovo key as a request can send it: the config tool's stored key, else the ATLASSIAN_API_KEY one.
+
+    A stored value that does not decrypt is returned as it is, never as no key: without one, the orphan sweep deletes
+    the published inventory.
+    """
     tool = await tool_dao.get_by_name(ATLASSIAN_ROVO_CONFIG_TOOL["name"])
     stored = tool.config.get("api_key") if tool else None
-    return stored if isinstance(stored, str) and stored else os.environ.get("ATLASSIAN_API_KEY", "").strip()
+    return (_readable_key(stored) if isinstance(stored, str) else "") or _env_atlassian_key()
+
+
+def _env_atlassian_key() -> str:
+    return header_safe_key(os.environ.get("ATLASSIAN_API_KEY", ""))
+
+
+def _readable_key(stored: str) -> str:
+    try:
+        return header_safe_key(decrypt_data(stored, get_settings().SECRET_KEY))
+    except ValueError:  # written in plain text, or under another SECRET_KEY
+        return header_safe_key(stored)
