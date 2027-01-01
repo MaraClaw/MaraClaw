@@ -36,7 +36,6 @@ from app.services.document_parser.service import (
     convert_document_path,
     decode_text_bytes,
     document_type,
-    extract_document_text,
     extract_xlsx_sheets,
     format_parse_failure,
     is_plain_text_document,
@@ -46,7 +45,6 @@ from app.services.document_parser.service import (
     prepare_document_input_from_path,
     preview_kind,
     read_bytes_limited,
-    save_extracted_markdown,
     sheets_preview_text,
     unsupported_read_document_message,
 )
@@ -80,7 +78,6 @@ __all__ = [
     "convert_document_path",
     "decode_text_bytes",
     "document_type",
-    "extract_document_text",
     "extract_xlsx_sheets",
     "extract_xlsx_sheets_input_async",
     "extract_xlsx_sheets_isolated",
@@ -95,7 +92,6 @@ __all__ = [
     "prepare_document_input_from_path",
     "preview_kind",
     "read_bytes_limited",
-    "save_extracted_markdown",
     "sheets_preview_text",
     "unsupported_read_document_message",
 ]
