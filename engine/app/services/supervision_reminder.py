@@ -287,7 +287,7 @@ async def _send_supervision_reminder(task: TaskRecord, agent_name: str):
                         f"{len(reply)} characters"
                     )
             except Exception as e:
-                logger.warning(f"Target agent reply failed: {e}")
+                logger.opt(exception=e).warning(f"Target agent reply failed: {type(e).__name__}")
         else:
             target_member = await org_member_dao.find_related_to_agent_by_name(task.agent_id, target_name)
             if target_member:
@@ -374,7 +374,7 @@ async def _supervision_tick():
                     await _send_supervision_reminder(task, agent_name)
 
             except Exception as e:
-                logger.error(f"Error checking supervision task {task.id}: {e}")
+                logger.exception(f"Error checking supervision task {task.id}: {type(e).__name__}")
 
     except Exception as e:
         logger.exception(f"Supervision tick error: {e}")
