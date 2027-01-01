@@ -399,9 +399,7 @@ async def import_mcp_direct(
     except OutboundPolicyError:
         return "MCP import blocked: server destination is not allowed."
 
-    client = MCPClient(mcp_url)
-    if api_key not in (None, ""):
-        client.api_key = api_key
+    client = MCPClient(mcp_url, api_key=api_key)
 
     display_name = server_name or mcp_url.split("//")[-1].split("/")[0].split(":")[0]
     safe_name = display_name.replace(".", "_").replace("/", "_").replace(":", "_").replace("-", "_")

@@ -15,13 +15,14 @@ import pytest
 
 from app.config import get_settings
 from app.core import security
+from app.core.outbound_policy import validate_public_url
 from app.core.security import encrypt_data
 from app.core.stored_credentials import seal_credential
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.records.tool import AgentToolRecord
-from app.services import company_transfer_cleanup, mcp_client, resource_discovery, smithery_http
+from app.services import company_transfer_cleanup, mcp_client, mcp_installation, resource_discovery, smithery_http
 from app.services.agent_tool_exec import images, mcp_smithery, x_search
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
 from app.services.mcp_client import MCPClient, MCPSessionPool
@@ -183,6 +184,23 @@ async def test_a_typed_mcp_key_with_a_line_break_inside_is_sent_joined_and_never
     assert quoted(answers) == []
     assert answers == [TOOL_RESULT] * 4
     assert set(mcp_wire.keys) == {f"Bearer {SENT_KEY}"}
+
+
+async def test_an_agent_imports_a_server_with_a_broken_key_and_the_key_is_saved_in_one_piece(
+    mcp_wire: HeaderWire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: an agent that passes on a key as a member sent it in a chat.
+    installed = AsyncMock(return_value=["tool"])
+    monkeypatch.setattr(mcp_installation, "persist_mcp_installation", installed)
+    monkeypatch.setattr(resource_discovery, "persist_mcp_installation", installed)
+    monkeypatch.setattr("app.core.outbound_policy.validate_public_url", AsyncMock(spec=validate_public_url))
+    # When
+    answer = await resource_discovery.import_mcp_direct(URL, uuid4(), "Example", BROKEN_KEY)
+    # Then
+    assert set(mcp_wire.keys) == {f"Bearer {SENT_KEY}"}
+    assert installed.await_args is not None
+    assert installed.await_args.args[1].config == {"api_key": SENT_KEY}
+    assert quoted(answer) == []
 
 
 @pytest.fixture
