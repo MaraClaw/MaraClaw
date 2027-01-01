@@ -305,6 +305,25 @@ async def test_a_rovo_key_an_admin_saves_lists_and_runs_the_platform_tools_and_i
     }
 
 
+@pytest.mark.parametrize("stored", ["plain-key", FOREIGN_KEY], ids=["plain-text", "encrypted-under-another-secret"])
+async def test_the_admin_list_shows_a_key_it_cannot_decrypt_masked_beside_the_other_tools(
+    store: SeedStore, rovo: FakeMCPServer, stored: str
+) -> None:
+    # Given: a tool whose stored key does not decrypt, and one whose key does.
+    await tool_seeder.seed_atlassian_rovo_config()
+    await save_rovo_key(store, "key-one")
+    rovo.queue("tools/list", rovo_listing("getJiraIssue"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    store.tools["atlassian_rovo_getJiraIssue"].config = {"api_key": stored}
+    # When: an admin lists the tools.
+    listed = await tools._catalog_responses(ADMIN, None, list(store.tools.values()))
+    # Then: both are there, and neither shows its key.
+    assert {tool["name"]: tool["config"] for tool in listed} == {
+        ROVO: {"api_key": "****-one"},
+        "atlassian_rovo_getJiraIssue": {"api_key": f"****{stored[-4:]}"},
+    }
+
+
 async def test_a_rovo_refresh_rewrites_only_rows_that_do_not_hold_the_current_key_encrypted(
     store: SeedStore, rovo: FakeMCPServer
 ) -> None:
