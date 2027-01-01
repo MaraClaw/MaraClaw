@@ -65,4 +65,4 @@ async def write_admin_audit(
                 }
             )
     except Exception as exc:
-        logger.error("[admin_audit] failed to write {}: {}", action, exc)
+        logger.error("[admin_audit] failed to write {}: {}", action, type(exc).__name__)

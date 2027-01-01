@@ -189,4 +189,4 @@ async def _write_log(
         )
     except Exception as e:
         # Never let audit logging break the caller
-        logger.error(f"[audit_logger] WARNING: failed to write audit log: {e}")
+        logger.error(f"[audit_logger] WARNING: failed to write audit log: {type(e).__name__}")
