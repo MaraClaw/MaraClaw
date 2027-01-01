@@ -151,6 +151,8 @@ async def test_on_ready_handles_absent_and_present_client_users(
     await present_on_ready()
 
     assert len(test_logger.messages) == present_log_count + 1
+    assert "Mara" not in test_logger.messages[-1]
+    assert f"{present_agent_id}: 42" in test_logger.messages[-1]
     present_task = present_manager._tasks[present_agent_id]
     await present_manager.stop_client(present_agent_id)
     await present_task

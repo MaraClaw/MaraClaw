@@ -188,9 +188,7 @@ class DiscordGatewayManager:
             user = client.user
             if user is None:
                 return
-            logger.info(
-                f"[Discord GW] Bot connected for agent {agent_id}: {user.name}#{user.discriminator} ({user.id})"
-            )
+            logger.info(f"[Discord GW] Bot connected for agent {agent_id}: {user.id}")
 
         @client.event
         @callbacks.wrap
