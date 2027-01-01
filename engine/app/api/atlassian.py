@@ -148,10 +148,10 @@ def _serialize(config: ChannelConfigRecord) -> AtlassianChannelResponse:
 async def get_atlassian_api_key_for_agent(agent_id: uuid.UUID) -> str | None:
     """Return the configured Atlassian API key for the given agent, or None."""
     from app.config import get_settings
-    from app.core.security import decrypt_data
+    from app.core.security import decrypt_data, header_safe_key
 
     config = await channel_config_dao.get_for_agent(agent_id=agent_id, channel_type=ChannelType.ATLASSIAN)
     if not config or not config.is_configured or config.app_secret in (None, ""):
         return None
 
-    return decrypt_data(config.app_secret, get_settings().SECRET_KEY)
+    return header_safe_key(decrypt_data(config.app_secret, get_settings().SECRET_KEY))

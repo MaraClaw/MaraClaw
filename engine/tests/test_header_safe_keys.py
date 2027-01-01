@@ -13,6 +13,7 @@ import h11
 import httpx
 import pytest
 
+from app.api import atlassian
 from app.config import get_settings
 from app.core import security
 from app.core.outbound_policy import validate_public_url
@@ -201,6 +202,15 @@ async def test_an_agent_imports_a_server_with_a_broken_key_and_the_key_is_saved_
     assert installed.await_args is not None
     assert installed.await_args.args[1].config == {"api_key": SENT_KEY}
     assert quoted(answer) == []
+
+
+async def test_a_saved_atlassian_key_of_an_agent_is_read_without_invisible_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored = encrypt_data(BROKEN_KEY, get_settings().SECRET_KEY)
+    config = SimpleNamespace(is_configured=True, app_secret=stored)
+    monkeypatch.setattr(atlassian.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
+    assert await atlassian.get_atlassian_api_key_for_agent(uuid4()) == SENT_KEY
 
 
 @pytest.fixture
