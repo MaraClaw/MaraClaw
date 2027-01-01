@@ -856,12 +856,16 @@ class FolderMove:
 
 
 def _delete_entries(agent_id: uuid.UUID, tree: TreeOutcome) -> list[tuple[str, str]]:
-    """The (path, operation) of each file a delete removed, and of each it may have removed."""
+    """The (path, operation) of each file a delete removed, and of each it may have removed.
+
+    An object whose key is not in normal form has none: its path would be that of another file, which may still exist.
+    """
     prefix = f"{agent_id}/"
     return [
         (key.removeprefix(prefix), operation)
         for keys, operation in ((tree.done, "delete"), (tree.unconfirmed, "delete_unconfirmed"))
         for key in keys
+        if normalize_storage_key(key) == key
     ]
 
 
@@ -1098,14 +1102,8 @@ def _lock_lost() -> bool:
 
 
 async def _collect_tree_versions(storage: StorageBackend, root_key: str) -> list[StorageVersion]:
-    """Every file under ``root_key`` with the version its directory listing reported, one listing per folder."""
-    versions: list[StorageVersion] = []
-    for entry in await storage.list_dir(root_key):
-        if entry.is_dir:
-            versions.extend(await _collect_tree_versions(storage, entry.key))
-        else:
-            versions.append(entry.version())
-    return versions
+    """Every file under ``root_key`` with the version its listing reported."""
+    return [entry.version() for entry in await storage.list_tree_files(root_key)]
 
 
 async def read_revision_text(storage: StorageBackend, key: str, *, stored_as: str | None = None) -> RevisionText:

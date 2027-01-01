@@ -655,6 +655,58 @@ def store_beside(world: World, wire: S3Server, folder: str, *names: str) -> list
     return keys
 
 
+@pytest.mark.parametrize(
+    ("through", "recorded"), [("service", [f"{FOLDER}/deep/ /z.md", f"{FOLDER}/x.md"]), ("http", [FOLDER])]
+)
+@pytest.mark.parametrize("named", [True, False], ids=["beside a file", "alone"])
+async def test_a_deleted_folder_takes_the_objects_that_no_path_names(
+    build: Callable[..., Awaitable[World]],
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wire: S3Server,
+    through: str,
+    recorded: list[str],
+    named: bool,
+):
+    """The keys ``dir//x.md`` and ``dir/x.md `` read again are the key of ``dir/x.md``, another file.
+
+    The history is by path, so it says nothing of them: a row for ``dir/../y.md`` would be of a file that stays. Nor of
+    a folder that some S3 clients make by an object whose key ends with a slash.
+    """
+    world = await build(f"{FOLDER}/x.md")
+    _ = store_in_s3(world, wire, monkeypatch, tmp_path, stored=False)
+    unnamed = ["/x.md", "/deep/y.md", "x.md ", "../y.md", "", "empty/", "deep/"]
+    _ = store_beside(world, wire, FOLDER, *unnamed, "deep/ /z.md", *(["x.md"] if named else []))
+    beside = set(store_beside(world, wire, "workspace", "/dir/x.md", "dir.md", "deep/y.md", "y.md"))
+
+    result = await world.delete(FOLDER, through)
+
+    assert (result.ok, (world.guest / FOLDER).exists()) == (True, False)
+    assert {key for key in wire.state.objects if f"{NOTES}." not in key} == beside
+    assert sorted(effects.operations) == [(path, "delete") for path in recorded]
+
+
+@pytest.mark.usefixtures("effects")
+@pytest.mark.parametrize("marker", ["", "deep/"])
+@pytest.mark.parametrize("through", ["service", "http"])
+async def test_a_folder_s3_keeps_as_an_object_is_deleted(
+    build: Callable[..., Awaitable[World]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wire: S3Server,
+    marker: str,
+    through: str,
+):
+    world = await build()
+    _ = store_in_s3(world, wire, monkeypatch, tmp_path, stored=False)
+    [key] = store_beside(world, wire, FOLDER, marker)
+
+    result = await world.delete(FOLDER, through)
+
+    assert (result.ok, key in wire.state.objects) == (True, False)
+
+
 @pytest.mark.usefixtures("effects")
 async def test_a_file_whose_name_is_too_long_for_the_guests_disk_can_be_moved_and_deleted_in_s3(
     build: Callable[..., Awaitable[World]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wire: S3Server
@@ -670,6 +722,45 @@ async def test_a_file_whose_name_is_too_long_for_the_guests_disk_can_be_moved_an
     assert (moved.ok, deleted.ok) == (True, True)
     assert not set(keys) & set(wire.state.objects)
     assert wire.state.objects[f"{world.agent_id}/{FOLDER}/short.md"] == b"words"
+
+
+async def test_a_folder_move_says_which_objects_it_left_because_no_path_names_them(
+    build: Callable[..., Awaitable[World]],
+    effects: Effects,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wire: S3Server,
+):
+    """At the destination ``dir//x.md`` would take the place of ``dir/x.md``, and ``dir/../x.md`` would be outside.
+
+    An object that is a folder stays as well, but no file is left behind with it, so it is not named.
+    """
+    world = await build()
+    _ = store_in_s3(world, wire, monkeypatch, tmp_path, stored=False)
+    _, *stay = store_beside(world, wire, FOLDER, "x.md", "../x.md", "/x.md", "deep/")
+
+    result = await world.move(FOLDER, ELSEWHERE)
+
+    assert (result.ok, result.rejected_paths) == (False, [f"{FOLDER}/../x.md", f"{FOLDER}//x.md"])
+    assert "were left in place" in result.message
+    held = {key for key in wire.state.objects if f"{NOTES}." not in key}
+    assert held == {f"{world.agent_id}/{ELSEWHERE}/x.md", *stay}
+    assert effects.operations == [(f"{FOLDER}/x.md", "move_source"), (f"{ELSEWHERE}/x.md", "move_destination")]
+
+
+@pytest.mark.usefixtures("effects")
+async def test_a_folder_that_replaces_another_takes_away_the_objects_that_no_path_names(
+    build: Callable[..., Awaitable[World]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wire: S3Server
+):
+    world = await build()
+    _ = store_in_s3(world, wire, monkeypatch, tmp_path, stored=False)
+    _ = store_beside(world, wire, "reports/dir", "new.md")
+    _ = store_beside(world, wire, FOLDER, "old.md", "/old.md")
+
+    result = await world.move("reports/dir", "workspace", overwrite=True)
+
+    held = [key for key in wire.state.objects if f"{NOTES}." not in key]
+    assert (result.ok, held) == (True, [f"{world.agent_id}/{FOLDER}/new.md"])
 
 
 @pytest.mark.usefixtures("effects")
