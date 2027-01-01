@@ -11,6 +11,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.published_page_dao import published_page_dao
 from app.records.published_page import PublishedPageRecord
 from app.services.agent_tool_exec.registry import ToolArguments
+from app.services.file_storage_paths import is_company_information
 from app.services.platform_service import PublicBaseUrlNotConfiguredError, platform_service
 from app.services.storage_runtime import StorageReadLimitExceededError, get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.text_head import read_text_head
@@ -47,6 +48,9 @@ async def publish_workspace_page(agent_id: uuid.UUID, user_id: uuid.UUID, path: 
     storage_key = _published_page_storage_key(agent_id, path)
     if storage_key is None:
         return f"Invalid path: {path}"
+    # A page is public, and the agent's own folder can hold company information that an earlier release put there.
+    if is_company_information(storage_key.partition("/")[2]):
+        return f"{path} is shared company information, which cannot be published"
 
     storage = get_storage_backend()
     if not await storage.is_file(storage_key):
