@@ -345,7 +345,7 @@ class FeishuAuthProvider(BaseAuthProvider):
         async with httpx.AsyncClient() as client:
             info_resp = await client.get(self.FEISHU_USER_INFO_URL, headers={"Authorization": f"Bearer {access_token}"})
             info_data = _as_payload(_payload_from_response(info_resp).get("data", {}))
-            logger.info("Feishu user info received union_id={}", info_data.get("union_id"))
+            logger.info("Feishu user info received has_union_id={}", bool(info_data.get("union_id")))
 
             return ExternalUserInfo(
                 provider_type=self.provider_type,
