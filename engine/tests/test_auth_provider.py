@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
@@ -192,6 +193,48 @@ async def test_a_feishu_login_logs_nothing_about_the_person():
 
     assert (info.name, info.provider_union_id) == ("marker-42", "marker-42")
     assert "marker-42" not in "".join(log)
+
+
+def _answered_by(answer: Callable[[httpx.Request], httpx.Response]) -> Callable[..., httpx.AsyncClient]:
+    """Stand in for ``httpx.AsyncClient``: a client whose requests are answered by ``answer``."""
+    connect = httpx.AsyncClient
+    return lambda **options: connect(transport=httpx.MockTransport(answer), **options)
+
+
+@pytest.mark.parametrize(
+    ("profile", "facts"),
+    [
+        ({"errcode": 0, "name": "marker-42", "email": "marker-42@example.com", "mobile": "marker-42"}, ()),
+        ({"errcode": 60011, "errmsg": "no privilege", "mobile": "marker-42"}, ("60011", "no privilege")),
+        (httpx.ConnectError("marker-42 cannot be reached"), ("ConnectError",)),
+    ],
+    ids=["accepted", "refused", "raised"],
+)
+@pytest.mark.parametrize("ticket", [{"user_ticket": "ticket marker-42"}, {}], ids=["ticket", "no-ticket"])
+async def test_a_wecom_login_logs_what_became_of_each_step_and_nothing_about_the_person(
+    profile: dict[str, object] | httpx.HTTPError, facts: tuple[str, ...], ticket: dict[str, str]
+):
+    # Given a person whose user id, ticket and profile carry a marker, and two profile calls that end alike
+    def answer(request: httpx.Request) -> httpx.Response:
+        match request.url.path.rpartition("/")[2]:
+            case "gettoken":
+                return httpx.Response(200, json={"errcode": 0, "access_token": "token"})
+            case "getuserinfo":
+                return httpx.Response(200, json={"errcode": 0, "userid": "marker-42", **ticket})
+            case _ if isinstance(profile, httpx.HTTPError):
+                raise profile
+            case _:
+                return httpx.Response(200, json=profile)
+
+    provider = WeComAuthProvider(config={"corp_id": "corp", "secret": "secret"})
+    # When the person signs in
+    with patch("app.services.auth_provider.httpx.AsyncClient", _answered_by(answer)), captured_app_log() as log:
+        token = await provider.exchange_code_for_token("code")
+    # Then the login goes on, with one line for each step
+    assert (await provider.get_user_info(str(token["access_token"]))).provider_user_id == "marker-42"
+    assert "marker-42" not in "".join(log)
+    assert len(log) == 2
+    assert [line for line in log[0 if ticket else 1 :] if any(fact not in line for fact in facts)] == []
 
 
 async def test_a_refused_wecom_login_token_is_logged_by_status_and_code():

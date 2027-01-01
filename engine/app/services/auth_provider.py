@@ -557,14 +557,17 @@ class WeComAuthProvider(BaseAuthProvider):
                     detail_json = _payload_from_response(detail_resp)
                     if detail_json.get("errcode") == 0:
                         sensitive_data = detail_json
-                        logger.info(f"[WeCom SSO] getuserdetail succeeded for {userid}")
+                        logger.info("[WeCom SSO] getuserdetail succeeded")
                     else:
-                        logger.warning(f"[WeCom SSO] getuserdetail failed: {detail_json}")
+                        logger.warning(
+                            "[WeCom SSO] getuserdetail failed: "
+                            f"errcode={detail_json.get('errcode')} errmsg={detail_json.get('errmsg')}"
+                        )
                 except Exception as e:
-                    logger.warning(f"[WeCom SSO] getuserdetail error: {e}")
+                    logger.warning(f"[WeCom SSO] getuserdetail error: {type(e).__name__}")
             else:
                 logger.info(
-                    f"[WeCom SSO] No user_ticket for {userid}; "
+                    "[WeCom SSO] No user_ticket; "
                     "sensitive fields (avatar/email/mobile) will be unavailable. "
                     "Ensure the WeCom app has 'snsapi_privateinfo' scope."
                 )
@@ -581,11 +584,13 @@ class WeComAuthProvider(BaseAuthProvider):
                 get_json = _payload_from_response(get_resp)
                 if get_json.get("errcode") == 0:
                     basic_data = get_json
-                    logger.info(f"[WeCom SSO] user/get succeeded for {userid}")
+                    logger.info("[WeCom SSO] user/get succeeded")
                 else:
-                    logger.warning(f"[WeCom SSO] user/get failed: {get_json}")
+                    logger.warning(
+                        f"[WeCom SSO] user/get failed: errcode={get_json.get('errcode')} errmsg={get_json.get('errmsg')}"
+                    )
             except Exception as e:
-                logger.warning(f"[WeCom SSO] user/get error: {e}")
+                logger.warning(f"[WeCom SSO] user/get error: {type(e).__name__}")
 
             # Pack all data for get_user_info() to consume
             packed_token = json.dumps(
