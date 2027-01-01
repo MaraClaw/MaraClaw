@@ -493,7 +493,7 @@ class AgentManager:
                     logger.warning(
                         "[OpenClaw] skipping {} env for {}; value is not an xAI console key",
                         key_name,
-                        getattr(row, "label", None) or getattr(row, "id", provider),
+                        getattr(row, "id", provider),
                     )
                 continue
             keys[key_name] = (row, secret)
@@ -1620,7 +1620,7 @@ class AgentManager:
             agent.container_id = None
             if found:
                 agent.container_port = None
-            logger.info(f"Removed container for agent {agent.name}")
+            logger.info(f"Removed container for agent {agent.id}")
             return True
         except NoSuchContainer:
             agent.container_id = None
