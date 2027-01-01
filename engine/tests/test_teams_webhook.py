@@ -153,6 +153,7 @@ async def test_teams_authenticates_before_persist_dedup_or_dispatch(monkeypatch,
         assert update.call_args.kwargs["obj_in"]["extra_config"]["service_url"] == SERVICE_URL
         dispatch.assert_awaited_once()
         assert "private-message" not in repr(logs.mock_calls)
+        assert SERVICE_URL not in repr(logs.mock_calls)
     else:
         assert response.status_code == 401
         assert not update.called

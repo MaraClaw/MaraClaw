@@ -496,7 +496,7 @@ async def teams_event_webhook(agent_id: uuid.UUID, request: Request) -> Response
                 )
                 or config
             )
-            logger.info(f"Teams: Updated service_url for agent {agent_id} to {service_url}")
+            logger.info(f"Teams: Updated service_url for agent {agent_id}")
 
         activity_id = activity.get("id")
         if activity.get("type") != "message":
