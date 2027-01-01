@@ -13,7 +13,7 @@ from tests.im_webhook_fixtures import AGENT_ID, channel_config, webhook_client
 from app.api import whatsapp
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.db.session import transaction
-from app.services.channels import submissions
+from app.services.channels import outbound_transport, submissions
 
 BODY = b'{"entry":[{"changes":[{"value":{"messages":[{"id":"wa-event","type":"reaction"}]}}]}]}'
 
@@ -131,7 +131,7 @@ async def test_signed_batch_continues_after_failure_and_redelivery_replays_commi
     config = fixture.config
     monkeypatch.setattr(whatsapp.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
     send = AsyncMock(side_effect=AssertionError("acceptance must not send an apology"))
-    monkeypatch.setattr(whatsapp, "_send_whatsapp_messages", send)
+    monkeypatch.setattr(outbound_transport, "send_chunk", send)
     original_accept, original_prepare = submissions.accept_channel_event, submissions.prepare_shared_openclaw_message
     prepare_calls: list[str] = []
     fail_once = True
