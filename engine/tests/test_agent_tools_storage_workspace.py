@@ -58,8 +58,8 @@ from app.services.workspace_locking import (
 from storage_walk_fixtures import PagedS3Client, s3_backend
 
 
-@pytest.mark.parametrize("source", ["local", "storage", "enterprise"])
-async def test_read_document_cancel_reaches_owned_parser(monkeypatch, tmp_path, source):
+@pytest.mark.parametrize("source", ["storage", "enterprise"])
+async def test_read_document_cancel_reaches_owned_parser(monkeypatch, source):
     # Given
     from app.services.agent_tool_exec import document_reading, documents
 
@@ -68,9 +68,6 @@ async def test_read_document_cancel_reaches_owned_parser(monkeypatch, tmp_path, 
     rel = "enterprise_info/report.docx" if source == "enterprise" else "workspace/report.docx"
     key = f"enterprise_info_{tenant_id}/report.docx" if source == "enterprise" else f"{agent_id}/{rel}"
     backend = MemoryStorageBackend({key: b"document"})
-    target = tmp_path / "workspace/report.docx"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"document")
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -83,12 +80,7 @@ async def test_read_document_cancel_reaches_owned_parser(monkeypatch, tmp_path, 
 
     monkeypatch.setattr(document_reading, "convert_document_input_async", parse)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: backend)
-    operation = (
-        documents._read_document(tmp_path, rel)
-        if source == "local"
-        else documents._read_document_from_storage(agent_id, rel, tenant_id=tenant_id)
-    )
-    task = asyncio.create_task(operation)
+    task = asyncio.create_task(documents._read_document_from_storage(agent_id, rel, tenant_id=tenant_id))
     # When
     try:
         await asyncio.wait_for(started.wait(), 1)

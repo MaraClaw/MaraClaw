@@ -14,7 +14,6 @@ The agent reads/writes these files directly. No per-concept tools needed.
 from __future__ import annotations
 
 import importlib
-import multiprocessing as mp
 import uuid
 from collections.abc import AsyncGenerator, Awaitable
 from datetime import date
@@ -575,32 +574,6 @@ async def _storage_find_files(
         relative_storage_display=_relative_storage_display,
         display_size=_display_size,
     )
-
-
-def _read_document_sync(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    from app.services.agent_tool_exec.document_reading import _read_document_sync as read_document_sync
-
-    return read_document_sync(ws, rel_path, max_chars=max_chars, tenant_id=tenant_id)
-
-
-def _read_document_worker(
-    out_queue: mp.Queue[tuple[str, str]], ws_str: str, rel_path: str, max_chars: int, tenant_id: str | None
-) -> None:
-    from app.services.agent_tool_exec.documents import _read_document_worker as read_document_worker
-
-    read_document_worker(out_queue, ws_str, rel_path, max_chars, tenant_id)
-
-
-def _read_document_with_timeout(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    from app.services.agent_tool_exec.documents import _read_document_with_timeout as read_document_with_timeout
-
-    return read_document_with_timeout(ws, rel_path, max_chars=max_chars, tenant_id=tenant_id)
-
-
-async def _read_document(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    from app.services.agent_tool_exec.documents import _read_document as read_document
-
-    return await read_document(ws, rel_path, max_chars=max_chars, tenant_id=tenant_id)
 
 
 async def _read_document_from_storage(

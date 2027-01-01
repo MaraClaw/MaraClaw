@@ -753,66 +753,6 @@ async def test_preview_when_the_stored_copy_cannot_be_released_then_the_owned_in
     assert temp_files(temp_root) == []
 
 
-def test_read_document_when_supported_office_then_uses_docling(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    source = tmp_path / "report.docx"
-    source.write_bytes(_fixture("supported.docx"))
-    monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
-
-    result = document_reading._read_document_sync(tmp_path, "report.docx", max_chars=20000)
-    assert "Quarterly Report" in result
-    assert len(result) <= 20000 + 80
-
-
-def test_read_document_when_malformed_then_returns_typed_message(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = tmp_path / "broken.docx"
-    source.write_bytes(_fixture("malformed.docx"))
-    monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
-    assert document_reading._read_document_sync(tmp_path, "broken.docx") == (
-        "Document is malformed and could not be converted."
-    )
-
-
-def test_read_document_when_encrypted_then_returns_typed_message(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = tmp_path / "secret.odt"
-    source.write_bytes(_fixture("encrypted.odt"))
-    monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
-    assert (
-        document_reading._read_document_sync(tmp_path, "secret.odt") == "Document is encrypted or password-protected."
-    )
-
-
-def test_read_document_when_resource_limited_then_returns_typed_message(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = tmp_path / "bomb.ods"
-    source.write_bytes(_fixture("resource_limited.ods"))
-    monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
-    result = document_reading._read_document_sync(tmp_path, "bomb.ods")
-    assert result.startswith("Document exceeded a parser safety limit")
-
-
-def test_read_document_when_scanned_pdf_then_returns_ocr_message(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = tmp_path / "scan.pdf"
-    source.write_bytes(_fixture("scanned.pdf"))
-    monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
-    assert document_reading._read_document_sync(tmp_path, "scan.pdf") == (
-        "This PDF has no text layer (scanned or image-only); its text is read by background OCR."
-    )
-
-
-def test_read_document_when_text_then_stays_local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    source = tmp_path / "notes.csv"
-    source.write_text("a,b\n1,2\n", encoding="utf-8")
-    monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
-    assert document_reading._read_document_sync(tmp_path, "notes.csv") == "a,b\n1,2\n"
-
-
 async def test_read_document_handler_when_storage_backed_then_uses_bridge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1018,6 +958,27 @@ async def test_storage_document_retains_typed_parser_errors(tmp_path, monkeypatc
     result = await documents._read_document_from_storage(agent_id, f"workspace/{fixture}")
 
     assert message in result
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "reply"),
+    [
+        ("notes.csv", b"a,b\n1,2\n", "a,b\n1,2\n"),
+        ("notes.bin", b"data", "Unsupported file format: .bin. Supported: PDF, DOCX, XLSX, PPTX, TXT, MD, CSV"),
+    ],
+)
+async def test_storage_document_that_is_no_office_file_is_answered_without_the_parser(
+    tmp_path, monkeypatch, name, content, reply
+):
+    agent_id = uuid.uuid4()
+    storage = LocalStorageBackend(str(tmp_path))
+    await storage.write_bytes(f"{agent_id}/workspace/{name}", content)
+    monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
+    parse = AsyncMock()
+    monkeypatch.setattr(document_reading, "convert_document_input_async", parse)
+
+    assert await documents._read_document_from_storage(agent_id, f"workspace/{name}") == reply
+    parse.assert_not_awaited()
 
 
 async def _scan_in_storage(
@@ -1358,15 +1319,15 @@ async def test_read_document_when_scanned_then_the_callback_captures_the_digest_
     data = b"the stored original " * 1000
     await storage.write_bytes(f"{agent_id}/workspace/scan.pdf", data)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
-    callbacks: list[tuple[Callable[[int], Awaitable[str]] | None, Callable[[int], Awaitable[str | None]] | None]] = []
+    callbacks: list[tuple[Callable[[int], Awaitable[str]], Callable[[int], Awaitable[str | None]]]] = []
 
     async def record(
         _source: object,
         _filename: str,
         _max_chars: int,
         *,
-        on_scanned: Callable[[int], Awaitable[str]] | None = None,
-        before_parse: Callable[[int], Awaitable[str | None]] | None = None,
+        on_scanned: Callable[[int], Awaitable[str]],
+        before_parse: Callable[[int], Awaitable[str | None]],
     ) -> str:
         callbacks.append((on_scanned, before_parse))
         return "answer"

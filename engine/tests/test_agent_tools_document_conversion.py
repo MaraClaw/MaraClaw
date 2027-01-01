@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import importlib
 import io
-import pickle
 import sys
 import tempfile
 import threading
@@ -26,7 +25,6 @@ from app.services.agent_tool_exec import (
     _agent_tool_exec_conversion as conversion,
     _agent_tool_exec_storage as storage,
     document_convert,
-    document_reading,
     documents,
     workspace,
 )
@@ -177,42 +175,6 @@ async def test_conversion_handler_when_no_path_is_given_then_copies_nothing(
     assert copied == [[]]
 
 
-def test_document_reader_when_text_exceeds_limit_then_clamps_and_truncates(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = tmp_path / "notes.txt"
-    source.write_text("abcdef", encoding="utf-8")
-    monkeypatch.setattr(agent_tools, "_resolve_tool_source_path", lambda *_args, **_kwargs: source)
-
-    result = document_reading._read_document_sync(tmp_path, "notes.txt", max_chars=3)
-
-    assert result == "abc\n\n...[truncated, 6 chars total]"
-
-
-def test_document_reader_when_unsupported_then_returns_legacy_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = tmp_path / "notes.bin"
-    source.write_bytes(b"data")
-    monkeypatch.setattr(agent_tools, "_resolve_tool_source_path", lambda *_args, **_kwargs: source)
-
-    assert document_reading._read_document_sync(tmp_path, "notes.bin") == (
-        "Unsupported file format: .bin. Supported: PDF, DOCX, XLSX, PPTX, TXT, MD, CSV"
-    )
-
-
-def test_document_workers_when_spawned_then_are_module_pickleable_and_report_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(documents.document_reading, "_read_document_sync", lambda *_args, **_kwargs: "content")
-
-    out_queue = documents.mp.Queue()
-    documents._read_document_worker(out_queue, "/workspace", "doc.txt", 8, None)
-
-    assert pickle.dumps(documents._read_document_worker)
-    assert out_queue.get(timeout=1) == ("ok", "content")
-
-
 def test_csv_core_when_delimited_rows_then_detects_delimiter_and_strips_blank_cells(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -323,51 +285,12 @@ async def test_markdown_adapter_when_core_fails_then_returns_legacy_failure(
     assert result == "❌ Conversion failed: renderer unavailable"
 
 
-def test_reader_facades_when_called_then_forward_exact_arguments(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
-    out_queue = documents.mp.Queue()
-
-    def read_sync(ws: Path, rel_path: str, max_chars: int, tenant_id: str | None) -> str:
-        calls.append(("read_sync", (ws, rel_path), {"max_chars": max_chars, "tenant_id": tenant_id}))
-        return "read result"
-
-    def read_worker(queue_value: object, ws_str: str, rel_path: str, max_chars: int, tenant_id: str | None) -> None:
-        calls.append(("read_worker", (queue_value, ws_str, rel_path, max_chars, tenant_id), {}))
-
-    def read_timeout(ws: Path, rel_path: str, max_chars: int, tenant_id: str | None) -> str:
-        calls.append(("read_timeout", (ws, rel_path), {"max_chars": max_chars, "tenant_id": tenant_id}))
-        return "read timeout result"
-
-    monkeypatch.setattr(document_reading, "_read_document_sync", read_sync)
-    monkeypatch.setattr(documents, "_read_document_worker", read_worker)
-    monkeypatch.setattr(documents, "_read_document_with_timeout", read_timeout)
-
-    assert agent_tools._read_document_sync(tmp_path, "input.txt", max_chars=9, tenant_id="tenant") == "read result"
-    assert agent_tools._read_document_worker(out_queue, "/workspace", "input.txt", 9, "tenant") is None
-    assert (
-        agent_tools._read_document_with_timeout(tmp_path, "input.txt", max_chars=9, tenant_id="tenant")
-        == "read timeout result"
-    )
-
-    assert calls == [
-        ("read_sync", (tmp_path, "input.txt"), {"max_chars": 9, "tenant_id": "tenant"}),
-        ("read_worker", (out_queue, "/workspace", "input.txt", 9, "tenant"), {}),
-        ("read_timeout", (tmp_path, "input.txt"), {"max_chars": 9, "tenant_id": "tenant"}),
-    ]
-
-
 async def test_async_facades_when_called_then_forward_exact_arguments(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     calls: list[tuple[str, tuple[object, ...]]] = []
     agent_id = uuid.uuid4()
     arguments: ToolParameters = {"source_path": "source.md", "target_path": "target.pdf"}
-
-    async def read_document(ws: Path, rel_path: str, max_chars: int, tenant_id: str | None) -> str:
-        calls.append(("read", (ws, rel_path, max_chars, tenant_id)))
-        return "read result"
 
     async def read_from_storage(
         received_agent_id: uuid.UUID, rel_path: str, max_chars: int, tenant_id: str | None
@@ -395,7 +318,6 @@ async def test_async_facades_when_called_then_forward_exact_arguments(
         calls.append(("markdown_pdf", (received_agent_id, ws, received_arguments)))
         return "markdown pdf result"
 
-    monkeypatch.setattr(documents, "_read_document", read_document)
     monkeypatch.setattr(documents, "_read_document_from_storage", read_from_storage)
     monkeypatch.setattr(document_convert, "_convert_csv_to_xlsx", csv_convert)
     monkeypatch.setattr(document_convert, "_convert_html_to_pdf", html_pdf)
@@ -403,7 +325,6 @@ async def test_async_facades_when_called_then_forward_exact_arguments(
     monkeypatch.setattr(document_convert, "_convert_markdown_to_docx", markdown_docx)
     monkeypatch.setattr(document_convert, "_convert_markdown_to_pdf", markdown_pdf)
 
-    assert await agent_tools._read_document(tmp_path, "input.txt", max_chars=9, tenant_id="tenant") == "read result"
     assert (
         await agent_tools._read_document_from_storage(agent_id, "input.txt", max_chars=9, tenant_id="tenant")
         == "storage result"
@@ -415,7 +336,6 @@ async def test_async_facades_when_called_then_forward_exact_arguments(
     assert await agent_tools._convert_markdown_to_pdf(agent_id, tmp_path, arguments) == "markdown pdf result"
 
     assert calls == [
-        ("read", (tmp_path, "input.txt", 9, "tenant")),
         ("storage", (agent_id, "input.txt", 9, "tenant")),
         ("csv", (agent_id, tmp_path, arguments)),
         ("html_pdf", (agent_id, tmp_path, arguments)),
@@ -486,33 +406,6 @@ async def test_markdown_pdf_adapter_when_core_succeeds_or_fails_then_preserves_l
         "❌ Conversion failed: renderer unavailable"
     )
     assert logger.messages == ["Convert MD to PDF failed: renderer unavailable"]
-
-
-def test_document_reader_when_file_exceeds_size_limit_then_rejects_before_parsing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = tmp_path / "oversized.pdf"
-    source.write_bytes(b"placeholder")
-
-    class OversizedPath:
-        suffix = ".pdf"
-        name = "oversized.pdf"
-
-        def exists(self) -> bool:
-            return True
-
-        def is_dir(self) -> bool:
-            return False
-
-        def stat(self) -> SimpleNamespace:
-            return SimpleNamespace(st_size=51 * 1024 * 1024)
-
-    monkeypatch.setattr(agent_tools, "_resolve_tool_source_path", lambda *_args, **_kwargs: OversizedPath())
-
-    assert document_reading._read_document_sync(tmp_path, "oversized.pdf") == (
-        "Document is too large to read safely (51.0 MB). "
-        "Please split or convert it to a smaller text/Markdown excerpt first."
-    )
 
 
 class Probe:
