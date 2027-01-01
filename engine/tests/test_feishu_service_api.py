@@ -178,12 +178,3 @@ async def test_concurrent_calls_for_one_app_mint_a_single_token(monkeypatch):
     assert {request.headers["Authorization"] for request in requests if "app_access_token" not in request.url.path} == {
         "Bearer tok"
     }
-
-
-async def test_strict_send_raises_when_feishu_refuses_the_token(monkeypatch):
-    requests = _mock_feishu(monkeypatch, {"code": 10003, "msg": "invalid param"})
-
-    with pytest.raises(FeishuAPIError):
-        await feishu_service_module.feishu_service.send_message("app", "secret", "ou_1", "text", "{}", strict=True)
-
-    assert [request.url.path for request in requests] == ["/open-apis/auth/v3/app_access_token/internal"]

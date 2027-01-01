@@ -204,8 +204,6 @@ class FeishuService:
         content: str,
         receive_id_type: str = "open_id",
         stage: str = "send_message",
-        *,
-        strict: bool = False,
     ) -> JsonObject:
         """Send a message via a specific Feishu bot (per-agent credentials).
 
@@ -226,10 +224,6 @@ class FeishuService:
                 raise FeishuAPIError(stage="app_access_token", msg="Could not obtain a token") from refused
             if not isinstance(refused, ImTokenRefusedError):
                 raise
-            if strict:
-                _ = refused.response.raise_for_status()
-                _ = self._parse_api_response(refused.response, stage="app_access_token")
-                raise RuntimeError("Feishu returned no app access token") from refused
             app_token = ""
         async with httpx.AsyncClient() as client:
             typed_client: httpx.AsyncClient = client
@@ -245,7 +239,7 @@ class FeishuService:
             )
             if fenced and resp.is_client_error and resp.status_code != 408:
                 raise FeishuAPIError(stage=stage, http_status=resp.status_code, msg="Feishu refused the request")
-            if strict or fenced:
+            if fenced:
                 _ = resp.raise_for_status()
             result = self._parse_api_response(resp, stage=stage)
             if fenced and _json_int(result.get("code")) is None:
