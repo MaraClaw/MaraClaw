@@ -191,7 +191,7 @@ async def _answer_text(record: ChatSideQuestionRecord, agent: AgentRecord, answe
     if answer.code is None:
         guard = await response_guard(agent, None)
         return guard.redact(answer.text.replace("\x00", "\ufffd"))
-    logger.warning("[SideQuestion] {} got no answer: {} {}", record.id, answer.code, answer.text[:200])
+    logger.warning("[SideQuestion] {} got no answer: {}", record.id, answer.code)
     if answer.code in _UPDATE_CODES:
         return NEEDS_UPDATE
     if answer.code == "side_chat_too_large":

@@ -926,7 +926,8 @@ After the commit the accepting process runs `answer_side_question`:
   is dropped, the question stays open, and the recovery pass tries again every 60 seconds (`RETRY_SECONDS`).
 
 A guest below OpenClaw 2026.12.18 is sent nothing (`gateway_outdated`): 2026.12.17 answers a side question without the
-agent's instructions and ignores its timeout. OpenClaw's own words for a failure go to the log, never to the chat.
+agent's instructions and ignores its timeout. OpenClaw's own words for a failure go neither to the chat nor to the log,
+which gets the code.
 
 OpenClaw 2026.12.21 refuses a side question when the chat's history leaves no room for it, and its words ask for
 `/compact`, which no chat member can run. The adapter recognises them (`side_chat_too_large`), and the chat gets "This
