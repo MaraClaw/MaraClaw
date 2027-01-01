@@ -21,6 +21,7 @@ from app.services.storage_runtime.base import (
     WriteCondition,
 )
 from app.services.storage_runtime.bounded import read_bounded
+from app.services.storage_runtime.local_contained import names_fit_a_disk
 from app.services.workspace_collaboration import normalize_workspace_path
 from app.services.workspace_locking import workspace_locks
 
@@ -67,6 +68,9 @@ class _ListedFile:
 
 
 def _safe_local_target(local_root: Path, rel_path: str) -> Path | None:
+    """Where the copy of ``rel_path`` goes; None for a path that leaves ``local_root`` or that no disk can hold."""
+    if not names_fit_a_disk(rel_path):
+        return None
     root_resolved = local_root.resolve()
     target = (local_root / rel_path).resolve()
     if not target.is_relative_to(root_resolved):

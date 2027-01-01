@@ -1867,6 +1867,26 @@ async def test_a_conversion_below_a_file_is_refused_before_any_copy(media_agent,
     assert backend.calls == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/notes.md")]
 
 
+@pytest.mark.parametrize("path", [f"workspace/{'x' * 256}.md", f"workspace/{'é' * 128}/a.md"], ids=["file", "folder"])
+async def test_a_tool_that_works_on_a_copy_leaves_out_a_file_whose_name_only_an_object_store_took(media_agent, path):
+    # Given: an object that no disk can hold beside one that it can
+    agent_id, backend = media_agent
+    key = f"{agent_id}/{path}"
+    await backend.write_bytes(key, b"kept")
+
+    async def add_a_file(root: Path) -> str:
+        _ = (root / "workspace/new.md").write_bytes(b"new")
+        return str((root / "workspace/notes.md").exists())
+
+    # When
+    copied = await agent_tools._run_with_temp_workspace(agent_id, "tenant-a", add_a_file, sync_back=True)
+    sent = await _registered_tool("send_channel_file", agent_id, {"file_path": path})
+    # Then: the tool ran, the object is as it was, and naming it finds no file
+    assert copied == "True"
+    assert (backend.files[key], backend.files[f"{agent_id}/workspace/new.md"]) == (b"kept", b"new")
+    assert sent == f"Error: File not found: {path}"
+
+
 @pytest.mark.parametrize(("tool", "missing"), _CONVERTERS.items())
 @pytest.mark.parametrize("target", ["enterprise_info/x.out", "tasks.json", "workspace/notes.md/x.out"])
 async def test_a_conversion_without_a_source_says_so_whatever_the_target_is(media_agent, tool, missing, target):

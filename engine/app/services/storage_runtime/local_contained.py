@@ -36,6 +36,15 @@ class FolderTooDeepError(OSError):
     """A tree the guest nested deeper than `MAX_DEPTH`."""
 
 
+def names_fit_a_disk(path: str, longest: int | None = NAME_MAX_BYTES) -> bool:
+    """Whether a disk can hold every name of ``path``; an object store takes more. ``longest`` None allows any length."""
+    try:
+        names = [name.encode() for name in path.split("/")]
+    except UnicodeEncodeError:  # half of a surrogate pair, which JSON arguments can carry
+        return False
+    return all((longest is None or len(name) <= longest) and b"\0" not in name for name in names)
+
+
 def refuse_too_deep(relative: str) -> None:
     if relative.count("/") > MAX_DEPTH:
         raise FolderTooDeepError(f"Folders nested deeper than {MAX_DEPTH} levels")
