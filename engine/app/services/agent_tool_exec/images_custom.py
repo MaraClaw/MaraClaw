@@ -12,6 +12,7 @@ from app.core.json_types import (
     json_object_from_response,
     json_value_from_response,
 )
+from app.core.security import header_safe_key
 from app.services import agent_tools
 from app.services.agent_tool_exec.image_downloads import download_image, post_for_image
 from app.services.agent_tool_exec.registry import ToolArgumentValue
@@ -235,7 +236,8 @@ async def _generate_image_custom_api(
             raise ValueError(f"Invalid extra_headers_json: {e}") from e
         if not is_json_object(extra_raw):
             raise ValueError("extra_headers_json must be a JSON object.")
-        headers.update({str(k): str(v) for k, v in extra_raw.items() if v is not None})
+        # Such a header can hold a key too, and an HTTP client that refuses it quotes the value.
+        headers.update({str(k): header_safe_key(str(v)) for k, v in extra_raw.items() if v is not None})
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await post_for_image(client, url, payload, headers)

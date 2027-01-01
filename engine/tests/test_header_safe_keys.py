@@ -1,6 +1,7 @@
 """Keys with invisible characters inside: sent without them, and in no answer, although a real client quotes a key it
 refuses."""
 
+import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,7 +91,7 @@ def test_a_key_loses_the_characters_nobody_can_see_and_the_spaces_at_its_ends(ke
     assert security.header_safe_key(key) == sent
 
 
-@pytest.mark.parametrize("provider", ["search_x", "siliconflow", "openai", "google", "grok"])
+@pytest.mark.parametrize("provider", ["search_x", "siliconflow", "openai", "google", "grok", "custom"])
 async def test_a_saved_tool_key_with_a_line_break_inside_is_sent_joined_and_never_quoted(
     wire: HeaderWire, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str
 ) -> None:
@@ -98,6 +99,13 @@ async def test_a_saved_tool_key_with_a_line_break_inside_is_sent_joined_and_neve
     saved = {
         "api_key": encrypt_data(BROKEN_KEY, get_settings().SECRET_KEY),
     }
+    if provider == "custom":
+        # Another header the settings name can hold a key as well.
+        saved |= {
+            "base_url": "https://images.example",
+            "model": "m",
+            "extra_headers_json": json.dumps({"X-Team-Key": BROKEN_KEY}),
+        }
     tool = {"name": provider, "source": "builtin", "config": {}, "config_schema": {}}
     assigned = AsyncMock(return_value=(SimpleNamespace(config=saved), tool))
     monkeypatch.setattr(tool_config.agent_dao, "get", AsyncMock(return_value=SimpleNamespace(tenant_id=uuid4())))
