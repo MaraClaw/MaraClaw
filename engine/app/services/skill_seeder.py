@@ -937,7 +937,7 @@ async def _push_to_agent(agent_id: UUID, sweep: _Sweep) -> None:
                     sweep.pushed += 1
                 elif outcome in ("edited", "conflict"):
                     sweep.kept += 1
-                    logger.info(f"[SkillSeeder] Kept {path} for agent {agent_id} ({outcome})")
+                    logger.info(f"[SkillSeeder] Kept skill file {skill_file.id} for agent {agent_id} ({outcome})")
     except Exception as exc:
         sweep.failed += 1
         logger.warning(f"[SkillSeeder] Could not push default skills to agent {agent_id}: {type(exc).__name__}: {exc}")
