@@ -179,6 +179,69 @@ async def test_a_channel_without_a_reply_provider_is_not_planned(monkeypatch, na
 
 
 @pytest.mark.parametrize(
+    "provider",
+    ["feishu", "slack", "microsoft_teams", "google_chat", "wecom", "dingtalk", "whatsapp", "wechat", "discord"],
+)
+async def test_a_channel_without_a_configuration_is_not_planned(monkeypatch, provider):
+    store = RelayStore()
+    store.session.source_channel = provider
+
+    async def missing(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(outbound_plan.channel_config_dao, "get_configured_for_agent", missing)
+    monkeypatch.setattr(outbound_plan.channel_config_dao, "get_for_tenant_channel", missing)
+
+    with pytest.raises(ValueError, match="IM configuration is unavailable"):
+        await outbound_plan.configured_outbound(store.source, store.session)
+
+
+@pytest.mark.parametrize(
+    ("provider", "external", "reason"),
+    [
+        ("slack", None, "IM destination is unavailable"),
+        ("slack", "slack_dm_", "IM destination is unavailable"),
+        ("wecom", "wecom_group_id", "IM group destination is unsupported"),
+        ("dingtalk", "dingtalk_group_id", "IM group destination is unsupported"),
+    ],
+)
+async def test_a_conversation_without_a_reachable_recipient_is_not_planned(monkeypatch, provider, external, reason):
+    store = RelayStore()
+    store.session.source_channel = provider
+    store.session.external_conv_id = external
+
+    async def config(*_args, **_kwargs):
+        return store.config
+
+    monkeypatch.setattr(outbound_plan.channel_config_dao, "get_configured_for_agent", config)
+
+    with pytest.raises(ValueError, match=reason):
+        await outbound_plan.configured_outbound(store.source, store.session)
+
+
+@pytest.mark.parametrize(
+    "service_url",
+    [
+        "https://teams.example",
+        "http://smba.trafficmanager.net/amer/",
+        "https://smba.trafficmanager.net.attacker.example/amer/",
+    ],
+)
+async def test_an_untrusted_teams_service_url_is_not_planned(monkeypatch, service_url):
+    store = RelayStore()
+    store.session.source_channel = "microsoft_teams"
+    store.config.extra_config = {"service_url": service_url}
+
+    async def config(*_args, **_kwargs):
+        return store.config
+
+    monkeypatch.setattr(outbound_plan.channel_config_dao, "get_configured_for_agent", config)
+
+    with pytest.raises(ValueError, match="Teams service URL is unavailable or invalid"):
+        await outbound_plan.configured_outbound(store.source, store.session)
+
+
+@pytest.mark.parametrize(
     "spelling",
     ["teams", "ms_teams", "msteams", "microsoft_teams", " Teams\n", "MS_TEAMS", "\u00a0Microsoft_Teams\u3000"],
 )
