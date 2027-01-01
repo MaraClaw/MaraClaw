@@ -30,6 +30,7 @@ from app.services import company_transfer_cleanup, mcp_client, mcp_installation,
 from app.services.agent_tool_exec import images, mcp_smithery, x_search
 from app.services.channels import outbound_transport
 from app.services.channels.outbound_http import reset_outbound_client, shutdown_outbound_client
+from app.services.channels.outbound_identity import preflight_outbound
 from app.services.channels.outbound_plan import ConfiguredOutbound
 from app.services.mcp_client import MCPClient, MCPSessionPool
 from app.services.tool_runtime import tool_config
@@ -254,6 +255,13 @@ def _channel(provider: str) -> ConfiguredOutbound:
 @pytest.mark.parametrize("provider", ["slack", "discord", "whatsapp", "wechat"])
 async def test_a_reply_to_a_member_is_sent_with_a_broken_channel_token_joined(relay: HeaderWire, provider: str) -> None:
     _ = await outbound_transport.send_chunk(_channel(provider), OutboundChunk(text="hello", key=uuid4()))
+
+    assert relay.keys == [f"{'Bot' if provider == 'discord' else 'Bearer'} {SENT_KEY}"]
+
+
+@pytest.mark.parametrize("provider", ["slack", "discord"])
+async def test_a_bot_is_identified_with_a_broken_channel_token_joined(relay: HeaderWire, provider: str) -> None:
+    _ = await preflight_outbound(_channel(provider))
 
     assert relay.keys == [f"{'Bot' if provider == 'discord' else 'Bearer'} {SENT_KEY}"]
 
