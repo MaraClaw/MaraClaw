@@ -13,6 +13,7 @@ import httpx
 from tenacity import AsyncRetrying, RetryError, retry_if_exception_type, retry_if_result, stop_after_attempt
 
 from app.config import get_settings
+from app.core.security import header_safe_key
 from app.services.tavily.errors import (
     TavilyDeadlineExceededError,
     TavilyLimitError,
@@ -100,7 +101,7 @@ async def _send(
         for key, value in headers.items()
         if key.lower() not in {"host", "authorization", "content-length", "transfer-encoding"}
     }
-    outbound["Authorization"] = f"Bearer {api_key}"
+    outbound["Authorization"] = f"Bearer {header_safe_key(api_key)}"
     deadline.bytes_read = 0
     # The client is shared and long-lived: never `async with` it, and bound every hop on the request itself so
     # waiting for a pooled connection counts against the call deadline.
