@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from app.api import atlassian
-from app.config import get_settings
+from app.config import get_sandbox_config, get_settings
 from app.core import security
 from app.core.outbound_policy import validate_public_url
 from app.core.security import encrypt_data
@@ -247,3 +247,11 @@ async def test_a_transfer_finds_a_key_with_a_line_break_as_it_was_saved_and_as_i
     kept = [secrets.without(text.encode()).decode() for text in (saved, sent, json.dumps({"apiKey": saved}))]
     # Then: neither form is left.
     assert [half for half in halves for text in kept if half in text] == []
+
+
+def test_the_sandbox_key_of_the_environment_is_read_without_invisible_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = get_settings().model_copy(update={"SANDBOX_API_KEY": BROKEN_KEY})
+    monkeypatch.setattr("app.config.get_settings", lambda: settings)
+    assert get_sandbox_config().api_key == SENT_KEY
