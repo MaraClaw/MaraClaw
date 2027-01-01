@@ -1225,6 +1225,20 @@ async def test_s3_batch_delete_names_each_object_by_the_key_it_was_listed_with(w
     assert sorted(wire.state.objects) == [f"{root}d/deep/y.txt", f"{root}d/x.txt", f"{root}x.txt"]
 
 
+async def test_s3_says_which_object_is_gone_by_the_key_it_was_listed_with(wire: S3Server):
+    # Given: of each pair of keys that read again name one file, one object is left
+    backend = wire_backend(wire)
+    held, gone = ["d/y.txt", "d//z.txt", "d/ /x.txt", "d/w.txt "], ["d//y.txt", "d/z.txt", "d/x.txt", "d/w.txt"]
+    wire.state.objects.update(dict.fromkeys(held, b"x"))
+    versions = [listed(key, b"x") for key in [*held, *gone]]
+    # When
+    together = await backend.gone_among(versions)
+    alone = [await backend.gone_among([version]) for version in versions]
+    # Then
+    assert together == set(gone)
+    assert frozenset().union(*alone) == together
+
+
 async def test_s3_batch_delete_raises_when_the_provider_does_not_answer_for_a_key(wire: S3Server):
     backend = wire_backend(wire)
     wire.state.objects["d/a"] = b"x"

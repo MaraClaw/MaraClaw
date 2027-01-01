@@ -197,6 +197,22 @@ async def test_existence_checks_use_the_retried_listing(gcs: FakeGCS, storage: S
     assert [call.kind for call in gcs.sent] == ["list"] * 4
 
 
+async def test_a_listed_object_is_deleted_and_looked_for_under_its_own_key(
+    gcs: FakeGCS, storage: StorageBackend
+) -> None:
+    # Given: two objects whose keys read again are one, with other bytes in each
+    parent, _ = snapshot_key()
+    canonical, listed_as = f"{parent}/x.bin", f"{parent}//x.bin"
+    gcs.objects.update({f"{ROOT}/{canonical}": (b"kept", 1), f"{ROOT}/{listed_as}": (b"goes", 2)})
+    versions = {entry.key: entry.version() async for entry in storage.list_files_flat(parent)}
+    before = await storage.gone_among([versions[listed_as]])
+    # When
+    result = (await storage.delete_batch_if_match([versions[listed_as]]))[listed_as]
+    # Then
+    assert (result.ok, gcs.stored(canonical), gcs.stored(listed_as)) == (True, b"kept", None)
+    assert (before, await storage.gone_among(list(versions.values()))) == (frozenset(), {listed_as})
+
+
 @pytest.mark.parametrize("data", PAYLOADS.values(), ids=PAYLOADS)
 async def test_create_list_stat_and_download_name_one_generation_and_the_exact_bytes(
     gcs: FakeGCS, storage: StorageBackend, tmp_path: Path, data: bytes

@@ -363,11 +363,20 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
-        """One file is asked for by its own key: listing its folder takes a request per 1000 objects in it."""
-        if len(versions) != 1:
-            return await super().gone_among(versions)
-        key = versions[0].key
-        return frozenset() if await self.exists(key) else frozenset({key})
+        """One file is asked for by its own key: listing its folder takes a request per 1000 objects in it.
+
+        So is every file that no listing shows, for its key or its folder's is not in normal form.
+        """
+        asked: list[str] = []
+        listed: list[StorageVersion] = []
+        for version in versions:
+            names = (version.key, version.key.rpartition("/")[0])
+            if len(versions) == 1 or any(normalize_storage_key(name) != name for name in names):
+                asked.append(version.key)
+            else:
+                listed.append(version)
+        gone = [key for key in asked if not await self._object_exists(self._listed_object_key(key))]
+        return (await super().gone_among(listed)).union(gone)
 
     @override
     async def stat(self, key: str) -> StorageEntry:
