@@ -271,8 +271,8 @@ async def _reconcile(
     actions = plan(sides, paths, frozen, now_ns)
     report.frozen = len(frozen)
     report.refused = sum(1 for rel in frozen if sides.refused(rel))
-    for rel, reason in frozen.items():
-        logger.debug(f"Workspace mirror froze {rel} of agent {agent_id}: {reason}")
+    for reason in frozen.values():
+        logger.debug(f"Workspace mirror froze a path of agent {agent_id}: {reason}")
     base_count = sum(1 for entry in sides.manifest.values() if entry.generation == generation)
     # Rows dropped by the hold still tell a restore which mode the stored bytes had.
     released: dict[str, WorkspaceMirrorEntryRecord] = {}
@@ -337,7 +337,7 @@ async def _execute(
             done = await run(action, work, now)
         except (FrozenPathError, StorageKeyPendingError) as exc:
             report.frozen += 1
-            logger.info(f"Workspace mirror froze {rel} of agent {agent_id}: {type(exc).__name__}: {exc}")
+            logger.info(f"Workspace mirror froze a path of agent {agent_id}: {type(exc).__name__}")
             continue
         except StorageQuotaExceededError:
             report.quota_exhausted = True
