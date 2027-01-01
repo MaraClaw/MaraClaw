@@ -486,8 +486,5 @@ async def _run_trigger_invocation(
     except ExecutionLeaseLostError:
         raise
     except Exception as e:
-        logger.error(f"Failed to invoke agent {agent_id} for triggers: {e}")
-        import traceback
-
-        traceback.print_exc()
+        logger.exception(f"Failed to invoke agent {agent_id} for triggers")
         return str(e)[:2000]

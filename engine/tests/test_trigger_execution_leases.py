@@ -1495,3 +1495,20 @@ async def test_an_invocation_without_a_model_is_logged_by_agent_id(monkeypatch, 
     assert "marker-42" not in "".join(log)
     (line,) = log
     assert [known for known in (f"Agent {trigger.agent_id}", fact) if known not in line] == []
+
+
+async def test_an_invocation_that_fails_is_logged_with_its_traceback_and_nowhere_else(monkeypatch, capsys):
+    # Given an agent that cannot be loaded
+    trigger = AgentTriggerRecord(uuid4(), uuid4(), name="research", type="once")
+    monkeypatch.setattr(invoker, "load_agent_for_new_work", AsyncMock(side_effect=RuntimeError("pool closed")))
+    # When its trigger is invoked
+    with captured_app_log() as log:
+        async with executions.ExecutionLeaseHold(()) as hold:
+            error = await invoker._run_trigger_invocation(trigger.agent_id, [trigger], hold)
+    # Then the caller gets the cause, and the log alone holds the rest
+    assert error == "pool closed"
+    (line,) = log
+    assert [
+        fact for fact in (str(trigger.agent_id), "Traceback", "RuntimeError: pool closed") if fact not in line
+    ] == []
+    assert capsys.readouterr().err == ""
