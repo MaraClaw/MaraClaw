@@ -229,17 +229,26 @@ class MemoryStorageBackend(StorageBackend):
         return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
 
 
-async def test_storage_document_without_enterprise_tenant_never_opens_storage(monkeypatch):
+@pytest.mark.parametrize("tenant_id", [None, ""])
+async def test_storage_document_without_enterprise_tenant_is_only_ever_the_agents_own(monkeypatch, tenant_id):
     from app.services.agent_tool_exec import documents
 
-    def forbidden():
-        pytest.fail("tenant authorization must happen before storage access")
-
-    monkeypatch.setattr("app.services.storage.get_storage_backend", forbidden)
-
-    result = await documents._read_document_from_storage(uuid.uuid4(), "enterprise_info/report.docx")
-
-    assert result == "File not found: enterprise_info/report.docx"
+    # Given: documents in the folder of no company and of another, and only one of them in the agent's own folder
+    agent_id = uuid.uuid4()
+    shared = {
+        f"{folder}/{name}.txt": b"shared"
+        for folder in ("enterprise_info", "enterprise_info_tenant-a")
+        for name in ("own", "left")
+    }
+    backend = MemoryStorageBackend({**shared, f"{agent_id}/enterprise_info/own.txt": b"mine"})
+    monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: backend)
+    # When
+    own, left = [
+        await documents._read_document_from_storage(agent_id, f"enterprise_info/{name}.txt", tenant_id=tenant_id)
+        for name in ("own", "left")
+    ]
+    # Then
+    assert (own, left) == ("mine", "File not found: enterprise_info/left.txt")
 
 
 @pytest.mark.parametrize("source", ["workspace", "enterprise"])

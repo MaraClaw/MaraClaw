@@ -1026,6 +1026,21 @@ async def test_read_document_when_enterprise_pdf_is_scanned_then_queues_ocr_for_
     assert parse_lane.jobs == 1
 
 
+async def test_read_document_when_an_agent_without_a_company_has_a_scan_in_enterprise_info_then_the_job_is_its_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
+) -> None:
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    stored = f"{agent_id}/enterprise_info/scan.pdf"
+    await storage.write_bytes(stored, data)
+
+    result = await documents._read_document_from_storage(agent_id, "enterprise_info/scan.pdf")
+
+    assert "enterprise_info/scan.md" in result
+    assert ocr_jobs.queued == [_queued_job(data, "scan.pdf", stored, agent_id=agent_id)]
+    assert ocr_jobs.input_lookups == [_job_input(data, stored, owner=agent_id)]
+    assert parse_lane.jobs == 1
+
+
 async def test_read_document_when_a_scan_is_queued_held_or_refused_then_each_reply_differs_and_only_a_job_names_a_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
 ) -> None:

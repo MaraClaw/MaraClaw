@@ -49,9 +49,6 @@ async def _read_document_from_storage(
     from app.services.storage import get_storage_backend
 
     storage_key, normalized, is_enterprise = agent_tools._tool_storage_key(agent_id, rel_path, tenant_id)
-    if is_enterprise and tenant_id in (None, ""):
-        return f"File not found: {rel_path}"
-
     storage = get_storage_backend()
     if await storage.is_dir(storage_key):
         return f"Path is a directory, not a document: {rel_path}"
@@ -77,7 +74,7 @@ async def _read_document_from_storage(
             content_md5=source.md5,
             size_bytes=source.size_bytes,
             agent_id=agent_id,
-            enterprise_tenant=uuid.UUID(tenant_id) if is_enterprise and tenant_id is not None else None,
+            enterprise_tenant=uuid.UUID(tenant_id) if is_enterprise and tenant_id not in (None, "") else None,
         )
 
         async def on_scanned(limit: int) -> str:
