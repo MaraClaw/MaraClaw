@@ -155,13 +155,16 @@ async def test_upload_image_logs_a_failed_config_lookup_without_the_error_text(m
     assert "marker-42" not in line
 
 
-async def test_upload_image_never_sends_a_file_of_its_company(monkeypatch, tmp_path):
-    # Given
+@pytest.mark.parametrize("named", ["enterprise_info/brand/logo.png", "Enterprise_Info/brand/logo.png"])
+async def test_upload_image_never_sends_a_file_of_its_company(monkeypatch, tmp_path, named):
+    # Given a company file, also in the agent's own folder, where an earlier release put a copy
     from app.services.agent_tool_exec import workspace_temp
 
-    logo = tmp_path / "enterprise_info_tenant-a/brand/logo.png"
-    logo.parent.mkdir(parents=True)
-    logo.write_bytes(b"logo")
+    agent_id = uuid.uuid4()
+    for folder in ("enterprise_info_tenant-a", f"{agent_id}/enterprise_info"):
+        logo = tmp_path / folder / "brand/logo.png"
+        logo.parent.mkdir(parents=True)
+        logo.write_bytes(b"logo")
     monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: LocalStorageBackend(str(tmp_path)))
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
     monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"private_key": "private-key"}))
@@ -170,15 +173,15 @@ async def test_upload_image_never_sends_a_file_of_its_company(monkeypatch, tmp_p
     assert upload is not None
     # When
     reply = upload(
-        arguments={"file_path": "enterprise_info/brand/logo.png"},
-        agent_id=uuid.uuid4(),
+        arguments={"file_path": named},
+        agent_id=agent_id,
         user_id=uuid.uuid4(),
         session_id="session",
         on_output=None,
     )
     result = reply if isinstance(reply, str) else await reply
     # Then
-    assert result == "❌ File not found: enterprise_info/brand/logo.png"
+    assert result == f"❌ {named} is shared company information, which cannot be uploaded"
     assert fake_httpx.calls == []
 
 

@@ -9,6 +9,7 @@ import anyio
 from app.core.json_types import json_as_int, json_as_str_or, json_object_from_response
 from app.core.logging import logger
 from app.services import agent_tools
+from app.services.file_storage_paths import is_company_information
 from app.services.storage_runtime.local_create import write_contained_file
 
 from .registry import ToolArguments, ToolArgumentValue
@@ -63,8 +64,11 @@ async def _upload_image(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments)
 
     if file_path:
         full_path = (ws / file_path).resolve()
-        if not full_path.is_relative_to(Path(await anyio.Path(ws).resolve())):
+        root = Path(await anyio.Path(ws).resolve())
+        if not full_path.is_relative_to(root):
             return "❌ Access denied: path is outside the workspace"
+        if is_company_information(full_path.relative_to(root).as_posix()):
+            return f"❌ {file_path} is shared company information, which cannot be uploaded"
         if not full_path.exists():
             return f"❌ File not found: {file_path}"
         if not full_path.is_file():
