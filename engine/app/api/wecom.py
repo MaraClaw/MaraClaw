@@ -201,7 +201,7 @@ async def serve_wecom_verify_file(filename: str) -> Response:
         verify_files = config.get("wecom_verify_files")
         content = json_object_from(verify_files).get(filename) if isinstance(verify_files, dict) else None
         if isinstance(content, str):
-            logger.info(f"[WeCom Verify] Serving {filename} for tenant {provider.tenant_id}")
+            logger.info(f"[WeCom Verify] Serving a verification file for tenant {provider.tenant_id}")
             return Response(content=content, media_type="text/plain")
 
     return Response(status_code=404)
