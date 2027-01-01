@@ -157,7 +157,7 @@ async def _execute_workspace_mutation(
             return "❌ Missing required argument 'content' for write_file"
         if is_focus_file_path(path):
             return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
-        if (refusal := read_only_refusal(path)) is not None:
+        if (refusal := read_only_refusal(path) or name_refusal("path", normalize_workspace_path(path))) is not None:
             return refusal
         write_result = await write_workspace_file(
             agent_id=agent_id,
@@ -187,7 +187,12 @@ async def _execute_workspace_mutation(
         source, destination = normalize_workspace_path(source_path), normalize_workspace_path(destination_path)
         if _is_enterprise_info_path(source):
             return _ENTERPRISE_INFO_READ_ONLY
-        if (refusal := read_only_refusal(destination)) is not None:
+        refusal = (
+            read_only_refusal(destination)
+            or name_refusal("source_path", source, existing=True)
+            or name_refusal("destination_path", destination)
+        )
+        if refusal is not None:
             return refusal
         move_result = await move_workspace_path(
             agent_id=agent_id,
@@ -207,6 +212,8 @@ async def _execute_workspace_mutation(
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
         if _is_enterprise_info_path(normalize_workspace_path(path)):
             return _ENTERPRISE_INFO_READ_ONLY
+        if (refusal := name_refusal("path", normalize_workspace_path(path), existing=True)) is not None:
+            return refusal
         delete_result = await delete_workspace_file(
             agent_id=agent_id,
             path=path,
@@ -242,7 +249,8 @@ async def _execute_workspace_mutation(
         # The path drops leading dots, so ``.focus.md`` is an edit of ``focus.md``: the file that would change is checked.
         if is_focus_file_path(normalized_path):
             return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
-        if (refusal := read_only_refusal(normalized_path)) is not None:
+        refusal = read_only_refusal(normalized_path) or name_refusal("path", normalized_path, existing=True)
+        if refusal is not None:
             return refusal
         if not await storage.is_file(storage_key):
             return f"File not found: {path}"

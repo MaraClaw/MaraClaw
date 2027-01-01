@@ -4062,6 +4062,48 @@ async def test_an_edit_is_refused_by_the_file_it_would_change_not_by_the_one_it_
     assert captured_revisions == []
 
 
+@pytest.mark.parametrize(
+    ("change", "argument", "names"),
+    [
+        ("write", "path", _UNSTORABLE_NAMES),
+        ("edit", "path", _UNSPEAKABLE_NAMES),
+        ("delete", "path", _UNSPEAKABLE_NAMES),
+        ("move from", "source_path", _UNSPEAKABLE_NAMES),
+        ("move to", "destination_path", _UNSTORABLE_NAMES),
+    ],
+)
+async def test_a_change_names_the_path_no_disk_can_hold(agent_files, captured_revisions, change, argument, names):
+    for name in names.values():
+        result = await agent_files.run(*_changes(f"workspace/{name}.md")[change])
+
+        assert result == _cannot_be_stored(argument)
+    assert await agent_files.stored() == WORKSPACE_SEED
+    assert captured_revisions == []
+
+
+_LONG_NAME = f"workspace/{'x' * 300}.md"
+
+
+@pytest.mark.parametrize("change", ["edit", "delete", "move from"])
+async def test_a_file_that_is_not_there_is_said_to_be_missing_however_long_its_name_is(agent_files, change):
+    result = await agent_files.run(*_changes(_LONG_NAME)[change])
+
+    assert result.removeprefix("❌ ") == f"File not found: {_LONG_NAME}"
+
+
+@pytest.mark.parametrize("edit_backend", ["object"], indirect=True)
+@pytest.mark.parametrize(("change", "left"), [("edit", b"mine"), ("delete", None)])
+async def test_an_agent_can_change_a_file_whose_name_only_an_object_store_took(agent_files, change, left):
+    key = f"{agent_files.agent_id}/{_LONG_NAME}"
+    await agent_files.backend.write_bytes(key, b"kept")
+
+    result = await agent_files.run(*_changes(_LONG_NAME)[change])
+
+    assert result.startswith("✅")
+    stored = await agent_files.backend.exists(key)
+    assert (await agent_files.backend.read_bytes_bounded(key, EDIT_LIMIT) if stored else None) == left
+
+
 @pytest.mark.parametrize("path", ["soul.md", "/soul.md"])
 async def test_agent_write_and_edit_file_still_change_soul_md(agent_files, path):
     written = await agent_files.run("write_file", {"path": path, "content": "# new soul"})
