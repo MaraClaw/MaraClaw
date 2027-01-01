@@ -130,7 +130,9 @@ async def _deliver(turn: _Turn, delivery: OkrCollectionDeliveryRecord) -> None:
         await _record_unknown(turn, started, "cancelled during the send")
         raise
     except Exception as error:
-        logger.error(f"[OKR] Daily collection send to {started.target_kind} {started.target_id} failed: {error}")
+        logger.error(
+            f"[OKR] Daily collection send to {started.target_kind} {started.target_id} failed: {type(error).__name__}"
+        )
         await ledger.settle(
             fence, started.id, DeliveryOutcome(Status.UNCERTAIN, f"{type(error).__name__}: {error}"[:DETAIL_LIMIT])
         )
@@ -201,5 +203,6 @@ async def _record_unknown(turn: _Turn, started: OkrCollectionDeliveryRecord, det
         await asyncio.shield(ledger.settle(turn.run.fence, started.id, DeliveryOutcome(Status.UNCERTAIN, detail)))
     except Exception as error:
         logger.warning(
-            f"[OKR] Could not record the interrupted send to {started.target_kind} {started.target_id}: {error}"
+            f"[OKR] Could not record the interrupted send to {started.target_kind} {started.target_id}: "
+            f"{type(error).__name__}"
         )
