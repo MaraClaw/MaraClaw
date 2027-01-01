@@ -377,6 +377,22 @@ async def test_send_message_picks_the_active_agent_target_from_one_batched_evalu
     assert send_env.human_batches == []
 
 
+async def test_a_message_to_a_peer_is_logged_by_agent_ids_and_never_by_names(
+    send_env: SimpleNamespace, app_log: list[str]
+) -> None:
+    # Given a peer whose name carries a marker
+    peer = AgentRecord(
+        id=uuid.uuid4(), creator_id=uuid.uuid4(), name="Peer marker-42", tenant_id=send_env.agent.tenant_id
+    )
+    send_env.agent_rels = [SimpleNamespace(id=uuid.uuid4(), target_agent=peer)]
+    # When a guest writes to it by that name
+    response = await gateway.send_message(GatewaySendMessageRequest(target="marker-42", content="Hello"), "api-key")
+    # Then the answer has the name, and the log leads to both agents
+    assert response["target"] == "Peer marker-42"
+    assert "marker-42" not in _app_output(app_log)
+    assert [agent.id for agent in (send_env.agent, peer) if str(agent.id) not in _app_output(app_log)] == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("target", "members", "expected"),
