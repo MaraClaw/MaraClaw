@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import multiprocessing as mp
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -21,34 +20,6 @@ from .scanned_documents import OCR_STATUS_UNREADABLE, ScannedPdf
 
 # One ranged read per chunk of a stored original; on S3 each is a GET, so about 13 of them for a 50 MiB file.
 _STORAGE_READ_CHUNK_BYTES: Final = 4 * 1024 * 1024
-
-
-def _read_document_worker(
-    out_queue: mp.Queue[tuple[str, str]],
-    ws_str: str,
-    rel_path: str,
-    max_chars: int,
-    tenant_id: str | None,
-) -> None:
-    try:
-        out_queue.put(
-            (
-                "ok",
-                document_reading._read_document_sync(Path(ws_str), rel_path, max_chars=max_chars, tenant_id=tenant_id),
-            )
-        )
-    except BaseException as exc:
-        out_queue.put(("error", f"Document read failed: {str(exc)[:200]}"))
-
-
-def _read_document_with_timeout(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    """Parse in the shared isolated document parser runtime (timeout/bounds live there)."""
-    return document_reading._read_document_sync(ws, rel_path, max_chars=max_chars, tenant_id=tenant_id)
-
-
-async def _read_document(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    """Read content from office documents (PDF, DOCX, XLSX, PPTX)."""
-    return await document_reading._read_document_async(ws, rel_path, max_chars, tenant_id)
 
 
 def _ranged_reader(storage: StorageBackend, key: str) -> Callable[[int], Awaitable[bytes]]:
@@ -78,9 +49,6 @@ async def _read_document_from_storage(
     from app.services.storage import get_storage_backend
 
     storage_key, normalized, is_enterprise = agent_tools._tool_storage_key(agent_id, rel_path, tenant_id)
-    if is_enterprise and tenant_id in (None, ""):
-        return f"File not found: {rel_path}"
-
     storage = get_storage_backend()
     if await storage.is_dir(storage_key):
         return f"Path is a directory, not a document: {rel_path}"
@@ -106,7 +74,7 @@ async def _read_document_from_storage(
             content_md5=source.md5,
             size_bytes=source.size_bytes,
             agent_id=agent_id,
-            enterprise_tenant=uuid.UUID(tenant_id) if is_enterprise and tenant_id is not None else None,
+            enterprise_tenant=uuid.UUID(tenant_id) if is_enterprise and tenant_id not in (None, "") else None,
         )
 
         async def on_scanned(limit: int) -> str:

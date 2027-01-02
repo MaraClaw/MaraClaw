@@ -202,7 +202,7 @@ async def _evaluate_within_deadline(trigger: AgentTriggerRecord, now: datetime, 
     except TimeoutError:
         if not deadline.expired():
             raise
-        logger.warning(f"Trigger '{trigger.name}' evaluation exceeded {EVALUATION_DEADLINE_SECONDS:g}s; abandoned")
+        logger.warning(f"Trigger {trigger.id} evaluation exceeded {EVALUATION_DEADLINE_SECONDS:g}s; abandoned")
         return False
 
 
@@ -224,7 +224,7 @@ async def _process_trigger(trigger: AgentTriggerRecord, now: datetime, agent_tim
         logger.warning(
             f"[A2A Safety] Agent {trigger.agent_id} hit "
             f"on_message rate limit ({ON_MESSAGE_FIRE_LIMIT.max_fires}/hr). "
-            f"Auto-disabling trigger '{trigger.name}'."
+            f"Auto-disabling trigger {trigger.id}."
         )
         t_obj = await agent_trigger_dao.get(trigger.id)
         if t_obj:
@@ -439,11 +439,8 @@ async def start_trigger_daemon():
         while True:
             try:
                 await _tick()
-            except Exception as e:
-                logger.error(f"Trigger Daemon error: {e}")
-                import traceback
-
-                traceback.print_exc()
+            except Exception:
+                logger.exception("Trigger Daemon error")
             else:
                 progress.beat()
 

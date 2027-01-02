@@ -374,6 +374,17 @@ class StorageBackend:
         del prefix
         raise NotImplementedError
 
+    async def list_tree_files(self, key: str) -> list[StorageEntry]:
+        """Every file under ``key``, for a change of the whole folder: one that no path can name is still in it.
+
+        This default lists each folder. An object store lists the prefix once, and an entry's ``key`` is then the
+        object's own, which need not be in normal form (``w//x.txt``). Only the batch calls take such a key.
+        """
+        files: list[StorageEntry] = []
+        for entry in await self.list_dir(key):
+            files.extend(await self.list_tree_files(entry.key) if entry.is_dir else [entry])
+        return files
+
     async def read_bytes(self, key: str) -> bytes:
         raise NotImplementedError
 

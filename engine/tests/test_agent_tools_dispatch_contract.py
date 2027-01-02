@@ -11,10 +11,15 @@ from pathlib import Path
 from typing import Any, Final
 from unittest.mock import AsyncMock
 
-from app.core.json_types import JsonObject
+import pytest
+
+from app.core.json_types import JsonObject, json_object_from
 from app.services import activity_logger, agent_tools, agent_tools_definitions
-from app.services.agent_tool_exec import registry
+from app.services.agent_tool_exec import registry, workspace
+from app.services.agent_tool_exec.workspace import WorkspaceScope
 from app.services.agent_tools import ToolParameters
+from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.tool_definitions import BUILTIN_TOOLS, DEPLOY_BUILTIN_TOOLS
 
 AGENT_TOOLS_PATH: Final = Path("app/services/agent_tool_exec/dispatcher.py")
 
@@ -895,6 +900,7 @@ async def test_normal_image_dispatch_routes_registered_tools_through_workspace(m
 
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", tenant_lookup)
     monkeypatch.setattr(agent_tools, "_run_with_temp_workspace", run_with_temp_workspace)
+    monkeypatch.setattr(workspace, "get_storage_backend", lambda: LocalStorageBackend(str(tmp_path)))
     monkeypatch.setattr(agent_tools, "_upload_image", upload_image)
     monkeypatch.setattr(agent_tools, "_generate_image", generate_image)
     monkeypatch.setattr(activity_logger, "log_activity", _noop_log_activity)
@@ -912,23 +918,22 @@ async def test_normal_image_dispatch_routes_registered_tools_through_workspace(m
         ("generate_image_grok", "grok"),
         ("generate_image_custom", "custom"),
     ):
-        assert (
-            await agent_tools.execute_tool(tool_name, {"prompt": "draw"}, agent_id, user_id) == f"generated {provider}"
-        )
+        arguments: ToolParameters = {"prompt": "draw", "save_path": "images/x.png"}
+        assert await agent_tools.execute_tool(tool_name, arguments, agent_id, user_id) == f"generated {provider}"
 
     assert calls == [
         ("workspace", {"paths": ["workspace/photo.png"]}),
         ("upload", agent_id, tmp_path, {"file_path": "workspace/photo.png"}),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "siliconflow"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "openai"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "google"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "grok"),
-        ("workspace", {"sync_back": True}),
-        ("generate", agent_id, tmp_path, {"prompt": "draw"}, "custom"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "siliconflow"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "openai"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "google"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "grok"),
+        ("workspace", {"paths": ["images/x.png"], "sync_back": True}),
+        ("generate", agent_id, tmp_path, {"prompt": "draw", "save_path": "images/x.png"}, "custom"),
     ]
 
 
@@ -959,9 +964,12 @@ async def test_direct_code_dispatch_uses_facade_without_output_callback(monkeypa
     async def tenant_lookup(_agent_id: uuid.UUID) -> str:
         return "tenant-direct"
 
-    async def execute_code(*args, **kwargs) -> str:
-        calls.append(("execute", args, kwargs))
-        return "code result"
+    async def execute_code(received_id, in_workspace: WorkspaceScope, arguments, **kwargs) -> str:
+        async def run(ws: Path) -> str:
+            calls.append(("execute", (received_id, ws, arguments), kwargs))
+            return "code result"
+
+        return await in_workspace(run)
 
     async def run_with_temp_workspace(_agent_id, _tenant_id, runner: Callable[[Path], Awaitable[str]], **kwargs) -> str:
         calls.append(("workspace", kwargs))
@@ -990,9 +998,12 @@ async def test_normal_code_dispatch_propagates_output_callback(monkeypatch, tmp_
     async def tenant_lookup(_agent_id: uuid.UUID) -> str:
         return "tenant-normal"
 
-    async def execute_code(*args, **kwargs) -> str:
-        calls.append(("execute", args, kwargs))
-        return "code result"
+    async def execute_code(received_id, in_workspace: WorkspaceScope, arguments, **kwargs) -> str:
+        async def run(ws: Path) -> str:
+            calls.append(("execute", (received_id, ws, arguments), kwargs))
+            return "code result"
+
+        return await in_workspace(run)
 
     async def run_with_temp_workspace(_agent_id, _tenant_id, runner: Callable[[Path], Awaitable[str]], **kwargs) -> str:
         calls.append(("workspace", kwargs))
@@ -1295,3 +1306,48 @@ async def test_search_storage_callbacks_use_direct_owners_with_facade_dependenci
             },
         ),
     ]
+
+
+def _path_arguments() -> list[tuple[str, str]]:
+    """Each argument of a built-in tool that names a file or a folder of the workspace."""
+    return [
+        (tool["name"], argument)
+        for tool in (*BUILTIN_TOOLS, *DEPLOY_BUILTIN_TOOLS)
+        for argument in json_object_from(tool["parameters_schema"].get("properties"))
+        if argument.endswith("path") or argument in ("source_dir", "attachments")
+    ]
+
+
+@pytest.mark.parametrize("path", ["workspace/a\0.md", "workspace/a\ud800.md"], ids=["nul", "half-a-surrogate-pair"])
+async def test_a_tool_names_the_path_no_file_can_have_before_anything_is_looked_up(monkeypatch, path):
+    looked_up = AsyncMock(return_value=None)
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", looked_up)
+    agent_id = uuid.uuid4()
+
+    def call(argument: str) -> registry.ToolArguments:
+        return {argument: ["workspace/fine.md", path] if argument == "attachments" else path}
+
+    replies = {
+        (tool, argument): await agent_tools.execute_tool(tool, call(argument), agent_id, agent_id)
+        for tool, argument in _path_arguments()
+    }
+
+    assert {
+        ("read_file", "path"),
+        ("send_file_to_agent", "file_path"),
+        ("vercel_deploy", "source_dir"),
+        ("send_email", "attachments"),
+    } <= set(replies)
+    assert replies == {(tool, argument): workspace.name_refusal(argument, path) for tool, argument in replies}
+    looked_up.assert_not_awaited()
+
+
+async def test_a_path_of_an_mcp_tool_is_left_to_its_server(monkeypatch):
+    called = AsyncMock(return_value="done")
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.services.agent_tool_exec.mcp_tools._execute_mcp_tool", called)
+    monkeypatch.setattr(activity_logger, "log_activity", AsyncMock())
+    agent_id = uuid.uuid4()
+
+    assert await agent_tools.execute_tool("drive_read", {"path": "a\0"}, agent_id, agent_id) == "done"
+    called.assert_awaited_once_with("drive_read", {"path": "a\0"}, agent_id=agent_id)

@@ -7,14 +7,18 @@ import logging
 import re
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any, override
 from uuid import uuid4
 
+import httpcore
 import httpx
+import psycopg
 import pytest
+import requests
 from fastapi import APIRouter, FastAPI, Response, WebSocket
+from psycopg.pq import DiagnosticField
 from starlette.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 
@@ -31,6 +35,7 @@ from app.core.logging import (
 from app.core.logging.levels import DEBUG, INFO
 from app.core.logging.service import DROP_REPORT_INTERVAL, LoggingService
 from app.core.middleware import TraceIdMiddleware
+from app.db.errors import map_psycopg_error
 
 
 class ListSink:
@@ -116,6 +121,68 @@ def test_opt_exception_includes_traceback() -> None:
         logger.opt(exception=exc).error("task failed")
     assert "task failed" in sink.text
     assert "RuntimeError: boom" in sink.text
+
+
+def _send_with_httpcore(headers: dict[str, str]) -> None:
+    with httpcore.ConnectionPool(network_backend=httpcore.MockBackend([])) as pool:
+        _ = pool.request("GET", "http://public.example/", headers=list(headers.items()))
+
+
+def _send_with_requests(headers: dict[str, str]) -> None:
+    _ = requests.Request("GET", "http://public.example/", headers=headers).prepare()
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("key", ["PASTED-KEY\n", "PASTED-'KEY\n", 'PASTED-"KEY\n'])
+@pytest.mark.parametrize("send", [_send_with_httpcore, _send_with_requests])
+def test_a_refused_header_is_logged_without_the_value_its_client_quotes(
+    send: Callable[[dict[str, str]], None], key: str, fmt: str
+) -> None:
+    # Given a real HTTP client that refuses a pasted key and quotes it in the text of its error.
+    sink = _capture(fmt=fmt)
+    with pytest.raises(Exception, match="PASTED-") as refusal:
+        send({"Authorization": f"Bearer {key}"})
+    # When the error is logged by its text, with its traceback and by its representation.
+    logger.opt(exception=refusal.value).error(f"Call failed: {refusal.value}")
+    logger.error(f"Call failed: {refusal.value!r}")
+    # Then each says what was wrong and none holds the key.
+    assert "PASTED" not in sink.text
+    assert "KEY" not in sink.text
+    assert sink.text.count("header value") >= 3
+    assert "Traceback" in sink.text
+
+
+def _refused_row() -> Exception:
+    """The error of a database layer whose statement PostgreSQL refused, as psycopg reports it."""
+    primary = 'null value in column "role" of relation "messages" violates not-null constraint'
+    detail = "Failing row contains (7, jane@example.test, first line\nsecond line of a chat, null)."
+    context = 'JSON data, line 1: {"content": "third line of a chat...'
+    refused = psycopg.errors.NotNullViolation(
+        f"{primary}\nDETAIL:  {detail}\nHINT:  Give it a role.\nCONTEXT:  {context}",
+        info={
+            DiagnosticField.MESSAGE_PRIMARY: primary.encode(),
+            DiagnosticField.MESSAGE_DETAIL: detail.encode(),
+            DiagnosticField.CONTEXT: context.encode(),
+        },
+    )
+    mapped = map_psycopg_error(refused)
+    mapped.__cause__ = refused
+    return mapped
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("grouped", [False, True], ids=["alone", "in-a-group"])
+def test_a_refused_row_is_logged_without_what_postgresql_quotes_of_it(fmt: str, grouped: bool) -> None:
+    # Given: an error of the database that quotes the row it refused.
+    sink = _capture(fmt=fmt)
+    refused = _refused_row()
+    # When: it is logged by its text and with its traceback.
+    logger.opt(exception=ExceptionGroup("tasks", [refused]) if grouped else refused).error(f"Save failed: {refused}")
+    # Then: the record says what was wrong and holds nothing of the row.
+    assert not [part for part in ("jane", "first line", "second line", "third line") if part in sink.text]
+    assert sink.text.count("violates not-null constraint") >= 3
+    assert "NotNullViolation" in sink.text
+    assert "HINT:  Give it a role." in sink.text
 
 
 def test_named_logger_uses_bound_name() -> None:

@@ -17,6 +17,7 @@ from app.records.agent import AgentRecord
 from app.records.schedule import AgentScheduleRecord
 from app.records.schedule_manual_run import ScheduleManualRunRecord
 from app.services import schedule_manual, scheduler, scheduler_tasks
+from im_token_cache_fakes import captured_app_log
 from test_schedule_dao import NEXT, NOW, _next_run, _Pool, _Raw, _schedule, pool
 from test_scheduler_tasks import owner
 from worker_progress_fixtures import WorkerHTTP, worker_http
@@ -85,6 +86,30 @@ async def test_tick_commits_claims_before_detached_launch_and_coalesces_downtime
     assert get_trace_id() not in {"caller", first_trace, None}
 
 
+async def test_a_due_schedule_is_logged_by_its_id_and_agent_without_its_name(
+    pool: _Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a due schedule whose name carries a marker.
+    row = replace(_schedule(), name="marker-42")
+    pool.rows[row.id] = row
+    monkeypatch.setattr(scheduler, "compute_next_run", _next_run)
+    launched = asyncio.Event()
+
+    async def execute(_claim: AgentScheduleRecord) -> None:
+        launched.set()
+
+    monkeypatch.setattr(scheduler, "_execute_periodic_schedule", execute)
+    monkeypatch.setattr("app.services.audit_logger.write_audit_log", AsyncMock())
+    # When the tick launches it.
+    with captured_app_log() as log:
+        await scheduler._tick()
+        await asyncio.wait_for(launched.wait(), timeout=1)
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = [line for line in log if "Triggered schedule" in line]
+    assert line.endswith(f"Triggered schedule {row.id} of agent {row.agent_id} (next: {NEXT})\n")
+
+
 async def test_tick_drops_registered_factories_when_commit_fails(
     pool: _Pool,
     monkeypatch: pytest.MonkeyPatch,
@@ -135,6 +160,37 @@ async def test_execution_skips_without_counting_when_agent_ineligible(
     context.assert_not_awaited()
     activity.assert_not_awaited()
     assert get_trace_id() not in {None, "request"}
+
+
+@pytest.mark.parametrize(
+    ("status", "is_expired", "fact"),
+    [
+        (AgentStatus.STOPPED, False, "not running, skipping"),
+        (AgentStatus.RUNNING, True, "has expired, skipping"),
+        (AgentStatus.RUNNING, False, "reply of 15 characters"),
+    ],
+    ids=["stopped", "expired", "executed"],
+)
+async def test_an_execution_is_logged_by_ids_and_the_length_of_its_reply(
+    pool: _Pool, monkeypatch: pytest.MonkeyPatch, status: AgentStatus, is_expired: bool, fact: str
+) -> None:
+    # Given an agent whose name and reply carry a marker.
+    row = _schedule()
+    pool.rows[row.id] = row
+    agent = AgentRecord(
+        id=row.agent_id, name="marker-42", creator_id=row.created_by, status=status, is_expired=is_expired
+    )
+    monkeypatch.setattr(agent_dao, "get", AsyncMock(return_value=agent))
+    monkeypatch.setattr("app.services.agent_context.build_agent_context", AsyncMock(return_value=("static", "dynamic")))
+    monkeypatch.setattr("app.services.llm.call_agent_llm_with_tools", AsyncMock(return_value="marker-42 reply"))
+    monkeypatch.setattr("app.services.activity_logger.log_activity", AsyncMock())
+    # When the schedule runs.
+    with captured_app_log() as log:
+        await scheduler._execute_schedule(row.id, row.agent_id, row.instruction)
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert [known for known in (f"Schedule {row.id}", f"agent {row.agent_id}", fact) if known not in line] == []
 
 
 @pytest.mark.parametrize("failure", [None, "provider", "context"])

@@ -13,8 +13,9 @@ from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.storage_runtime.quota_keys import ManagedKey
 from app.services.storage_runtime.quota_ledger import settle_with_retry, shielded
 from app.services.storage_runtime.quota_outcomes import Outcome, failure_outcome
+from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.s3_batch import delete_verdicts, quoted_etag
-from app.services.storage_runtime.s3_connection import S3Connection, S3ObjectIdentity
+from app.services.storage_runtime.s3_connection import S3ObjectIdentity
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +43,9 @@ class BatchDeletion:
     refused: frozenset[str]
 
 
-async def delete_claimed_batch(storage: S3Connection, agent_id: UUID, targets: Sequence[DeleteTarget]) -> BatchDeletion:
+async def delete_claimed_batch(
+    storage: S3StorageBackend, agent_id: UUID, targets: Sequence[DeleteTarget]
+) -> BatchDeletion:
     """Claim, delete and settle at most 1000 keys of one agent: two durable transactions however many keys there are.
 
     A provider that compares no ``DeleteObjects`` ETag (``supports_delete_etags`` false) is asked for each versioned key
@@ -96,7 +99,7 @@ async def delete_claimed_batch(storage: S3Connection, agent_id: UUID, targets: S
 
 
 async def delete_versions_batch(
-    storage: S3Connection, agent_id: UUID, entries: Sequence[tuple[StorageVersion, ManagedKey]]
+    storage: S3StorageBackend, agent_id: UUID, entries: Sequence[tuple[StorageVersion, ManagedKey]]
 ) -> tuple[dict[str, ConditionalWriteResult], int]:
     """Delete at most 1000 listed versions of one agent; returns the per-key results and how many keys are unconfirmed.
 
@@ -116,7 +119,7 @@ async def delete_versions_batch(
         storage,
         agent_id,
         [
-            DeleteTarget(storage._object_key(version.key), managed.relative, version.etag)
+            DeleteTarget(storage._listed_object_key(version.key), managed.relative, version.etag)
             for version, managed in checkable
         ],
     )
@@ -139,7 +142,7 @@ class _Screened:
     absent: frozenset[str]
 
 
-async def _screen(storage: S3Connection, agent_id: UUID, targets: Sequence[DeleteTarget]) -> _Screened:
+async def _screen(storage: S3StorageBackend, agent_id: UUID, targets: Sequence[DeleteTarget]) -> _Screened:
     """Check each versioned key against the provider unless it compares the ETag itself as it deletes.
 
     The claim keeps every managed writer off these keys until the delete settles, so a key seen at its listed version
@@ -155,7 +158,7 @@ async def _screen(storage: S3Connection, agent_id: UUID, targets: Sequence[Delet
             send.append(target)
             continue
         await anyio.lowlevel.checkpoint()  # a cancel lands here, between keys, with nothing in flight
-        current = await storage.get_version(f"{agent_id}/{target.relative}")
+        current = await storage.listed_version_now(f"{agent_id}/{target.relative}")
         if not current.exists:
             absent.add(target.relative)
         elif current.etag != target.etag:

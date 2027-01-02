@@ -11,6 +11,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.participant_dao import participant_dao
 from app.services.audit_logger import write_audit_log
+from app.services.file_storage_paths import is_company_information
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.storage_runtime.base import StorageReadChangedError, StorageReadLimitExceededError
 from app.services.storage_runtime.facade import get_storage_backend
@@ -35,6 +36,9 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
     source_key = _published_page_storage_key(from_agent_id, rel_path)
     if source_key is None:
         return "❌ Access denied: path is outside the workspace"
+    # In the receiver's workspace it would look like any other file, which the receiver can send out of the company.
+    if is_company_information(source_key.partition("/")[2]):
+        return f"❌ {rel_path} is shared company information, which cannot be sent"
     storage = get_storage_backend()
     if not await storage.is_file(source_key):
         return f"❌ Source file not found: {rel_path}"
@@ -167,12 +171,7 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
             detail={"source_agent": source_agent_name, "source_file": rel_path, "delivered_file": target_rel_path},
         )
 
-        logger.info(
-            "[A2A-File] Injecting file delivery message: from=%s to=%s file=%s",
-            source_agent_name,
-            target_name,
-            delivered_name,
-        )
+        logger.info(f"[A2A-File] Injecting file delivery message: from={from_agent_id} to={target_id}")
         try:
             session_agent_id = min(from_agent_id, target_id, key=str)
             session_peer_id = max(from_agent_id, target_id, key=str)
@@ -212,11 +211,7 @@ async def _send_file_to_agent(from_agent_id: uuid.UUID, args: ToolArguments) -> 
                 participant_id=src_part2.id if src_part2 else None,
             )
             _ = await chat_session_dao.update(db_obj=chat_session, obj_in={"last_message_at": ts})
-            logger.info(
-                "[A2A-File] Injected file delivery message into session %s for %s",
-                chat_session.id,
-                target_name,
-            )
+            logger.info(f"[A2A-File] Injected file delivery message into session {chat_session.id} for {target_id}")
         except Exception as error:
             logger.error(f"[A2A-File] FAILED to inject file delivery message: {error}")
 

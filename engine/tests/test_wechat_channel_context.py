@@ -3,18 +3,23 @@ import uuid
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app.core.domain.channels import ChannelType
-from app.core.json_types import JsonObject
+from app.core.json_types import JsonObject, json_loads_object, json_object_from
 from app.dao.channel_config_dao import channel_config_dao
 from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
+from app.records.chat import ChatSessionRecord
 from app.records.org import OrgMemberRecord
+from app.records.outbound_plan import OutboundChunk
 from app.records.wechat_poll import WeChatPollState, WeChatRejectionReason
 from app.services import wechat_channel
 from app.services.agent_tool_exec import channel_provider_chat
-from app.services.channels import outbound, submissions
+from app.services.channels import submissions
+from app.services.channels.outbound_plan import configured_outbound
+from app.services.channels.outbound_transport import send_chunk
 from app.services.wechat_channel import (
     WECHAT_CONTEXT_CACHE_KEY,
     WECHAT_CONTEXT_CACHE_LIMIT,
@@ -22,6 +27,7 @@ from app.services.wechat_channel import (
     update_wechat_context_cache,
 )
 from personal_tick_fixtures import record_statements, touching
+from test_channel_delivery_transport import transport
 from test_openclaw_update_postgres import db
 from wechat_poll_fixtures import (
     CORRUPT_IMAGE_CAPTION,
@@ -102,14 +108,29 @@ async def test_a_remembered_context_is_one_narrow_write_in_the_shape_every_reade
     assert set(entry) == {"context_token", "conv_id", "updated_at"}
     assert (entry["context_token"], entry["conv_id"]) == ("ctx-1", "wechat_chat-1")
     # And the relay's delivery and an agent's proactive send both find that context.
+    relayed: list[object] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        relayed.append(json_object_from(json_loads_object(request.content).get("msg")).get("context_token"))
+        return httpx.Response(200, json={"ret": 0})
+
+    transport(monkeypatch, respond)
+    agent = AgentRecord(id=agent_id, name="agent", creator_id=uuid.uuid4())
+    session = ChatSessionRecord(
+        id=uuid.uuid4(),
+        agent_id=agent_id,
+        user_id=uuid.uuid4(),
+        source_channel="wechat",
+        external_conv_id="wechat_friend",
+    )
+    _ = await send_chunk(await configured_outbound(agent, session), OutboundChunk(text="hello", key=uuid.uuid4()))
+    assert relayed == ["ctx-1"]
     send = AsyncMock()
     monkeypatch.setattr(wechat_channel, "send_wechat_text_message", send)
     monkeypatch.setattr(channel_provider_chat, "_save_channel_message", AsyncMock())
-    agent = AgentRecord(id=agent_id, name="agent", creator_id=uuid.uuid4())
-    await outbound._deliver_wechat(agent, "wechat_friend", "hello", strict=True)
     friend = OrgMemberRecord(id=uuid.uuid4(), name="Friend", external_id="friend")
     _ = await channel_provider_chat._send_wechat_channel_message(agent_id, "Friend", "hello", friend)
-    assert [call.kwargs["context_token"] for call in send.await_args_list] == ["ctx-1", "ctx-1"]
+    assert [call.kwargs["context_token"] for call in send.await_args_list] == ["ctx-1"]
 
 
 async def test_a_full_context_cache_keeps_the_limit_and_drops_the_oldest_sender(db: DbConnection) -> None:

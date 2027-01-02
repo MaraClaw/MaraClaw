@@ -2,10 +2,12 @@
 
 import asyncio
 import uuid
+from contextlib import suppress
 from typing import NotRequired, TypedDict
 
 import httpx
 
+from app.config import get_settings
 from app.core.json_types import (
     JsonObject,
     is_json_object,
@@ -16,6 +18,7 @@ from app.core.json_types import (
     json_object_from_response,
 )
 from app.core.logging import logger
+from app.core.security import decrypt_data, encrypt_data, header_safe_key
 from app.dao.agent_dao import agent_dao
 from app.dao.tool_dao import ManagedMCPCatalog, agent_tool_dao, tool_dao
 from app.db.session import connection_ctx
@@ -110,7 +113,7 @@ async def _get_smithery_api_key(agent_id: uuid.UUID | None = None) -> str:
         decrypted = decrypt_sensitive_fields({"value": raw}, {"fields": [{"key": "value", "type": "password"}]}).get(
             "value"
         )
-        return decrypted if isinstance(decrypted, str) else ""
+        return header_safe_key(decrypted) if isinstance(decrypted, str) else ""
 
     try:
         agent_tenant_id = None
@@ -130,7 +133,7 @@ async def _get_smithery_api_key(agent_id: uuid.UUID | None = None) -> str:
             tenant_config = await get_tenant_tool_config(agent_tenant_id, tool.name, tool.config_schema)
             tenant_value: object = tenant_config.get("smithery_api_key")
             if isinstance(tenant_value, str) and tenant_value:
-                return tenant_value
+                return header_safe_key(tenant_value)
             stored: object = tool.config.get("smithery_api_key") if tool.config and not agent_tenant_id else None
             if isinstance(stored, str) and stored:
                 return _decrypt(stored)
@@ -180,14 +183,14 @@ async def _get_modelscope_api_token(agent_id: uuid.UUID | None = None) -> str:
             tenant_config = await get_tenant_tool_config(agent_tenant_id, tool.name, tool.config_schema)
             tenant_value: object = tenant_config.get("modelscope_api_token")
             if isinstance(tenant_value, str) and tenant_value:
-                return tenant_value
+                return header_safe_key(tenant_value)
             stored: object = tool.config.get("modelscope_api_token") if tool.config and not agent_tenant_id else None
             if isinstance(stored, str) and stored:
                 decrypted = decrypt_sensitive_fields(
                     {"modelscope_api_token": stored},
                     {"fields": [{"key": "modelscope_api_token", "type": "password"}]},
                 ).get("modelscope_api_token")
-                return decrypted if isinstance(decrypted, str) else ""
+                return header_safe_key(decrypted) if isinstance(decrypted, str) else ""
     except Exception:
         logger.warning("Unable to read ModelScope API token configuration")
     return ""
@@ -398,9 +401,7 @@ async def import_mcp_direct(
     except OutboundPolicyError:
         return "MCP import blocked: server destination is not allowed."
 
-    client = MCPClient(mcp_url)
-    if api_key not in (None, ""):
-        client.api_key = api_key
+    client = MCPClient(mcp_url, api_key=api_key)
 
     display_name = server_name or mcp_url.split("//")[-1].split("/")[0].split(":")[0]
     safe_name = display_name.replace(".", "_").replace("/", "_").replace(":", "_").replace("-", "_")
@@ -481,13 +482,25 @@ async def refresh_atlassian_rovo_tools() -> None:
         if await get_atlassian_api_key() != api_key:
             logger.info("[AtlassianRovo] Platform key changed during the listing; discarding it")
             return
-        written = await _publish_rovo_inventory(ATLASSIAN_ROVO_CATALOG, discovered, {"api_key": api_key})
+        written = await _publish_rovo_inventory(ATLASSIAN_ROVO_CATALOG, discovered, api_key)
     logger.info("[AtlassianRovo] Inventory of {} tools; {} rows written", len(discovered), written)
 
 
-async def _publish_rovo_inventory(
-    catalog: ManagedMCPCatalog, discovered: list[DiscoveredMCPTool], config: JsonObject
-) -> int:
+def _rovo_config(stored: JsonObject, api_key: str) -> JsonObject:
+    """``stored`` when it already holds ``api_key`` encrypted, else a config that does.
+
+    Each encryption of one key reads differently, so a new one for a current key would rewrite its row on every refresh.
+    """
+    secret = get_settings().SECRET_KEY
+    ciphertext = stored.get("api_key")
+    if isinstance(ciphertext, str) and len(stored) == 1:
+        with suppress(ValueError):  # in plain text, or under another SECRET_KEY
+            if decrypt_data(ciphertext, secret) == api_key:
+                return stored
+    return {"api_key": encrypt_data(api_key, secret)}
+
+
+async def _publish_rovo_inventory(catalog: ManagedMCPCatalog, discovered: list[DiscoveredMCPTool], api_key: str) -> int:
     """Write only the difference to the catalog's rows: new tools, rows whose description, schema or key changed, and
     unassigned rows the listing dropped. Assigned rows (per-agent Atlassian channels included) are never deleted and
     their assignments never touched; a listed name another row already holds is skipped, not taken over."""
@@ -497,8 +510,9 @@ async def _publish_rovo_inventory(
     written = 0
     for name, tool in wanted.items():
         schema: dict[str, object] = dict(tool["parameters_schema"])
-        fields: dict[str, object] = {"description": tool["description"], "parameters_schema": schema, "config": config}
         current = stored.get(name)
+        config = _rovo_config(current.config if current is not None else {}, api_key)
+        fields: dict[str, object] = {"description": tool["description"], "parameters_schema": schema, "config": config}
         if current is None and name not in taken:
             _ = await tool_dao.create(
                 obj_in={

@@ -102,13 +102,3 @@ class GoogleChatThread(TypedDict, closed=True):
 class GoogleChatMessage(TypedDict, closed=True):
     text: str
     thread: NotRequired[GoogleChatThread]
-
-
-class TeamsConversation(TypedDict, closed=True):
-    id: str
-
-
-class TeamsMessageActivity(TypedDict, closed=True):
-    type: Literal["message"]
-    text: str
-    conversation: TeamsConversation

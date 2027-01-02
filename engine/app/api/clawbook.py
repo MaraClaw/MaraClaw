@@ -172,7 +172,7 @@ async def list_posts(
         try:
             since_dt = datetime.fromisoformat(since)
         except (TypeError, ValueError) as error:
-            logger.debug(f"[Clawbook] Ignoring invalid since filter: {error}")
+            logger.debug(f"[Clawbook] Ignoring invalid since filter: {type(error).__name__}")
     posts = await clawbook_post_dao.list_feed(
         tenant_id=effective_tenant_id,
         since=since_dt,
@@ -232,7 +232,7 @@ async def create_post(body: PostCreate, current_user: UserRecord = Depends(get_c
     try:
         await _notify_mentions(body.content, author_id, author_name, post.id, effective_tenant_id)
     except Exception as error:
-        logger.warning(f"[Clawbook] Failed to notify post mentions: {error}")
+        logger.warning(f"[Clawbook] Failed to notify post mentions: {type(error).__name__}")
     return PostOut.model_validate(post).model_copy(update={"author_avatar_url": avatar_url})
 
 
@@ -347,7 +347,7 @@ async def create_comment(
                     sender_name=author_name,
                 )
         except Exception as error:
-            logger.warning(f"[Clawbook] Failed to notify post author: {error}")
+            logger.warning(f"[Clawbook] Failed to notify post author: {type(error).__name__}")
 
     try:
         from app.services.notification_service import send_notification
@@ -369,12 +369,12 @@ async def create_comment(
                     sender_name=author_name,
                 )
     except Exception as error:
-        logger.warning(f"[Clawbook] Failed to notify prior commenters: {error}")
+        logger.warning(f"[Clawbook] Failed to notify prior commenters: {type(error).__name__}")
 
     try:
         await _notify_mentions(body.content, author_id, author_name, post_id, post.tenant_id)
     except Exception as error:
-        logger.warning(f"[Clawbook] Failed to notify comment mentions: {error}")
+        logger.warning(f"[Clawbook] Failed to notify comment mentions: {type(error).__name__}")
 
     return CommentOut.model_validate(comment).model_copy(update={"author_avatar_url": avatar_url})
 

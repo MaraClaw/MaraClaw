@@ -145,7 +145,9 @@ async def send_message(
                 break
 
         logger.info(
-            f"[Gateway] send_message: target='{target_name}', found_agent={target_agent.name if target_agent else None}, agent_type={getattr(target_agent, 'agent_type', None) if target_agent else None}, channel_hint='{channel_hint}'"
+            f"[Gateway] send_message: agent={agent.id}, found_agent={target_agent.id if target_agent else None}, "
+            f"agent_type={getattr(target_agent, 'agent_type', None) if target_agent else None}, "
+            f"has_channel_hint={bool(channel_hint)}"
         )
 
         if target_agent and (not channel_hint or channel_hint == "agent"):

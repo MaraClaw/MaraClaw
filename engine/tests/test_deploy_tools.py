@@ -2,6 +2,7 @@ import importlib
 import json
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,7 +10,10 @@ import httpx
 import pytest
 
 from app.services import agent_tools
-from app.services.agent_tool_exec import _agent_tool_exec_deploy as deploy_mod
+from app.services.agent_tool_exec import (
+    _agent_tool_exec_deploy as deploy_mod,
+    _agent_tool_exec_deploy_ops as deploy_ops_mod,
+)
 from app.services.agent_tools import (
     _check_neon_quota_limit,
     _get_vercel_quota_summary,
@@ -22,6 +26,7 @@ from app.services.agent_tools import (
     _vercel_set_env,
 )
 from guest_config_fakes import act_before_open
+from im_token_cache_fakes import captured_app_log
 
 
 @pytest.mark.asyncio
@@ -204,7 +209,74 @@ async def test_vercel_deploy_uploads_the_project_and_follows_no_link_in_it(
 
     assert result.startswith("✅")
     assert "- **Left out** (a link, or not readable): leak.md\n" in result
+    assert "Not taken by Vercel" not in result
     assert deployed == {"css/a.css": b"agent/workspace/site/css/a.css"}
+
+
+def _answer_as_vercel(monkeypatch: pytest.MonkeyPatch, vercel: Callable[[httpx.Request], httpx.Response]) -> None:
+    monkeypatch.setattr(agent_tools, "_get_vercel_token", AsyncMock(return_value="fake-token"))
+    monkeypatch.setattr(agent_tools, "_get_vercel_quota_summary", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        deploy_mod, "_httpx_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(vercel))
+    )
+
+
+@pytest.mark.parametrize(
+    ("created", "state", "start"),
+    [(200, "READY", "✅"), (200, "ERROR", "⚠️"), (400, "", "❌ Failed to trigger upload deployment: missing_files\n")],
+    ids=["ready", "failed-build", "refused-deployment"],
+)
+async def test_vercel_deploy_names_the_files_vercel_did_not_take_and_still_lists_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, created: int, state: str, start: str
+):
+    # Given a project of which Vercel refuses two files, each with another status.
+    answers = {"index.html": 200, "big.js": 413, "css/a.css": 503}
+    (tmp_path / "workspace/site/css").mkdir(parents=True)
+    for name in answers:
+        _ = (tmp_path / "workspace/site" / name).write_text(name)
+    listed: list[str] = []
+
+    def vercel(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/files":
+            return httpx.Response(answers[request.content.decode()])
+        if request.url.path == "/v13/deployments":
+            listed.extend(file["file"] for file in json.loads(request.content)["files"])
+            return (
+                httpx.Response(200, json={"id": "dep_123"})
+                if created == 200
+                else httpx.Response(created, text="missing_files")
+            )
+        return httpx.Response(200, json={"readyState": state, "url": "site.vercel.app"})
+
+    _answer_as_vercel(monkeypatch, vercel)
+
+    # When it is deployed.
+    result = await _vercel_deploy(uuid.uuid4(), tmp_path, {"project_name": "site", "source_dir": "workspace/site"})
+
+    # Then the answer names both files and statuses, whatever became of the deployment that lists all three.
+    assert result.startswith(start)
+    assert "- **Not taken by Vercel** (HTTP 413, 503): big.js, css/a.css\n" in result
+    assert sorted(listed) == sorted(answers)
+
+
+async def test_vercel_deploy_names_at_most_twenty_files_vercel_did_not_take(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    (tmp_path / "workspace/site").mkdir(parents=True)
+    for number in range(22):
+        _ = (tmp_path / f"workspace/site/{number}.css").write_text("body {}")
+    _answer_as_vercel(
+        monkeypatch,
+        lambda request: httpx.Response(
+            500 if request.url.path == "/v2/files" else 200, json={"id": "dep_123", "readyState": "READY"}
+        ),
+    )
+
+    result = await _vercel_deploy(uuid.uuid4(), tmp_path, {"project_name": "site", "source_dir": "workspace/site"})
+
+    (line,) = [line for line in result.splitlines() if line.startswith("- **Not taken by Vercel** (HTTP 500): ")]
+    assert line.count(".css") == 20
+    assert line.endswith(" and 2 more")
 
 
 @pytest.mark.parametrize("swapped", ["site", "css"])
@@ -239,6 +311,36 @@ async def test_vercel_deploy_publishes_no_folder_outside_the_agents_own_files(
     assert deployed == {}
 
 
+@pytest.mark.parametrize(
+    "source_dir",
+    [
+        "enterprise_info",
+        "/enterprise_info/",
+        "enterprise_info/brand",
+        "Enterprise_Info",
+        "workspace/../enterprise_info",
+        "workspace/brand",
+    ],
+)
+async def test_vercel_deploy_publishes_no_company_information(
+    deployed: dict[str, bytes], agent_folder: Path, source_dir: str
+):
+    # Given company information in the agent's folder, and a link to it that the guest planted
+    (agent_folder / "enterprise_info/brand").mkdir(parents=True)
+    _ = (agent_folder / "enterprise_info/brand/profile.json").write_text("for the company only")
+    (agent_folder / "workspace/brand").symlink_to("../enterprise_info/brand", target_is_directory=True)
+    # A disk that ignores letter case has this folder already.
+    (agent_folder / "Enterprise_Info").mkdir(exist_ok=True)
+
+    result = await _vercel_deploy(uuid.uuid4(), agent_folder, {"project_name": "site", "source_dir": source_dir})
+
+    assert result == (
+        f"❌ '{source_dir}' is shared company information, which cannot be published. "
+        "Name the project's folder, e.g. 'workspace/my-app'."
+    )
+    assert deployed == {}
+
+
 async def test_vercel_deploy_publishes_nothing_when_a_file_is_too_large(
     deployed: dict[str, bytes], agent_folder: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -267,6 +369,56 @@ async def test_vercel_deploy_reads_the_project_off_the_event_loop(
     assert list(deployed) == ["css/a.css"]
     assert threads
     assert threading.current_thread() not in threads
+
+
+@pytest.mark.parametrize("method", ["github", "upload"])
+async def test_vercel_deploy_logs_ids_and_statuses_and_no_name_path_or_reply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str
+):
+    # Given a project whose name, files and provider replies all carry the marker.
+    agent_id, site = uuid.uuid4(), tmp_path / "workspace/marker-42"
+    (site / "css").mkdir(parents=True)
+    _ = (site / "css/marker-42.css").write_text("body {}")
+    (site / "marker-42.md").symlink_to(tmp_path / "secret")
+    refused = httpx.Response(500, text="marker-42 refused")
+
+    def vercel(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            return httpx.Response(403, text="marker-42 denied") if method == "github" else httpx.Response(200)
+        if request.url.path in ("/v9/projects/marker-42/link", "/v2/files"):
+            return refused
+        return httpx.Response(200, json={"id": "dep_123", "readyState": "READY", "url": "marker-42.vercel.app"})
+
+    monkeypatch.setattr(agent_tools, "_get_vercel_token", AsyncMock(return_value="fake-token"))
+    monkeypatch.setattr(agent_tools, "_get_vercel_quota_summary", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        deploy_mod, "_httpx_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(vercel))
+    )
+
+    # When it is deployed.
+    with captured_app_log() as log:
+        result = await _vercel_deploy(
+            agent_id,
+            tmp_path,
+            {
+                "project_name": "marker-42",
+                "source_dir": "workspace/marker-42",
+                "deploy_method": method,
+                "github_repo": "owner/marker-42",
+            },
+        )
+
+    # Then each line names the agent and the status or the error's type, and the answer keeps the names.
+    facts = {
+        "github": ["exists", "HTTP 403", "HTTP 500"],
+        "upload": ["exists", "disabled", "StorageLinkRefusedError", "HTTP 500"],
+    }[method]
+    assert "marker-42" not in "".join(log)
+    assert [fact for line, fact in zip(log, facts, strict=True) if fact not in line or str(agent_id) not in line] == []
+    assert result.startswith("✅")
+    assert "- **URL**: https://marker-42.vercel.app\n" in result
+    assert "- **Project Name**: marker-42\n" in result
+    assert ("- **Left out** (a link, or not readable): marker-42.md\n" in result) is (method == "upload")
 
 
 @pytest.mark.asyncio
@@ -461,6 +613,62 @@ async def test_get_vercel_quota_summary_returns_fallback_when_httpx_raises(mock_
     result = await _get_vercel_quota_summary("fake-token")
 
     assert result == "📊 **Vercel Account status**: Active (Quota details unavailable)"
+
+
+DEPLOY_AGENT = uuid.uuid4()
+
+
+@pytest.mark.parametrize(
+    ("call", "facts", "answer"),
+    [
+        (
+            lambda: _vercel_manage_domain(DEPLOY_AGENT, {"action": "check", "domain": "marker-42.example"}),
+            [[DEPLOY_AGENT, "HTTP 404"], [DEPLOY_AGENT, "HTTP 502"]],
+            "🌐 **Domain Check: marker-42.example**\n- Available for purchase: No\n- Price: $0",
+        ),
+        (
+            lambda: _get_vercel_quota_summary("fake-token"),
+            [["ConnectError"]],
+            "📊 **Vercel Account status**: Active (Quota details unavailable)",
+        ),
+        (
+            lambda: _check_neon_quota_limit("fake-key"),
+            [["ConnectError"]],
+            (False, "📊 **Neon Account Quota**: Normal (unable to retrieve detailed quota)"),
+        ),
+        (
+            lambda: _neon_create_database(DEPLOY_AGENT, {"project_name": "marker-42"}),
+            [["ConnectError"], [DEPLOY_AGENT, "ConnectError"]],
+            "❌ Failed to create Neon project: marker-42 exists",
+        ),
+    ],
+    ids=["domain-check", "vercel-quota", "neon-quota", "neon-organization"],
+)
+async def test_deploy_helpers_log_ids_and_statuses_and_no_provider_text(monkeypatch, call, facts, answer):
+    # Given providers whose replies and errors carry the marker.
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/availability"):
+            return httpx.Response(404, text="marker-42 unknown")
+        if request.url.path.endswith("/price"):
+            return httpx.Response(502, text="marker-42 unavailable")
+        if request.method == "POST":
+            return httpx.Response(409, text="marker-42 exists")
+        raise httpx.ConnectError("marker-42 is unreachable", request=request)
+
+    monkeypatch.setattr(agent_tools, "_get_vercel_token", AsyncMock(return_value="fake-token"))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"neon_api_key": "fake-key"}))
+    monkeypatch.setattr(
+        deploy_ops_mod, "_httpx_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(provider))
+    )
+
+    # When the helper runs.
+    with captured_app_log() as log:
+        result = await call()
+
+    # Then the log holds the status or the error's type, and the answer is unchanged.
+    assert "marker-42" not in "".join(log)
+    assert [fact for line, expected in zip(log, facts, strict=True) for fact in expected if str(fact) not in line] == []
+    assert result == answer
 
 
 @pytest.mark.asyncio

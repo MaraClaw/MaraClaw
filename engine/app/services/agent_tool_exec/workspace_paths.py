@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 type NormalizeRelPathFn = Callable[[str], str]
-type AllowedRootFn = Callable[..., tuple[Path, str]]
+type AllowedRootFn = Callable[[Path, str], tuple[Path, str]]
 type CollapseFilenameFn = Callable[[str], str]
 type NormalizeStorageKeyFn = Callable[[str], str]
 type EnterpriseInfoPathCheck = Callable[[str], bool]
@@ -48,34 +48,20 @@ def _collapse_filename_for_match(name: str) -> str:
 
 
 def _allowed_root_for_tool_path(
-    ws: Path,
-    rel_path: str,
-    tenant_id: str | None = None,
-    *,
-    workspace_root: Path,
-    normalize_tool_rel_path: NormalizeRelPathFn,
+    ws: Path, rel_path: str, *, normalize_tool_rel_path: NormalizeRelPathFn
 ) -> tuple[Path, str]:
-    normalized = normalize_tool_rel_path(rel_path)
-    if normalized.startswith("enterprise_info"):
-        enterprise_root = (
-            (workspace_root / f"enterprise_info_{tenant_id}").resolve()
-            if tenant_id is not None and tenant_id
-            else (workspace_root / "enterprise_info").resolve()
-        )
-        sub = normalized[len("enterprise_info") :].lstrip("/")
-        return enterprise_root, sub
-    return ws.resolve(), normalized
+    """The folder a tool path must stay in, always the workspace, and the path below it."""
+    return ws.resolve(), normalize_tool_rel_path(rel_path)
 
 
 def _resolve_tool_source_path(
     ws: Path,
     rel_path: str,
-    tenant_id: str | None = None,
     *,
     allowed_root_for_tool_path: AllowedRootFn,
     collapse_filename_for_match: CollapseFilenameFn,
 ) -> Path:
-    root, normalized = allowed_root_for_tool_path(ws, rel_path, tenant_id=tenant_id)
+    root, normalized = allowed_root_for_tool_path(ws, rel_path)
     candidate = (root / normalized).resolve() if normalized else root
     if not candidate.is_relative_to(root):
         raise ValueError("Access denied for this path")
@@ -100,11 +86,10 @@ def _resolve_tool_source_path(
 def _resolve_tool_target_path(
     ws: Path,
     rel_path: str,
-    tenant_id: str | None = None,
     *,
     allowed_root_for_tool_path: AllowedRootFn,
 ) -> Path:
-    root, normalized = allowed_root_for_tool_path(ws, rel_path, tenant_id=tenant_id)
+    root, normalized = allowed_root_for_tool_path(ws, rel_path)
     candidate = (root / normalized).resolve() if normalized else root
     if not candidate.is_relative_to(root):
         raise ValueError("❌ Access denied.")
@@ -121,13 +106,15 @@ def _tool_storage_key(
     is_enterprise_info_path: EnterpriseInfoPathCheck,
     normalize_storage_key_fn: NormalizeStorageKeyFn,
 ) -> tuple[str, str, bool]:
+    """The storage key of a path, the path normalized, and whether it is a company path, which tools only read.
+
+    Without a tenant id a company path lies in the agent's own folder, never in one that other companies reach.
+    """
     normalized = normalize_workspace_path_fn(normalize_tool_rel_path(rel_path))
-    if is_enterprise_info_path(normalized):
-        if tenant_id in (None, ""):
-            key = "enterprise_info/" + normalized.removeprefix("enterprise_info").lstrip("/")
-            return normalize_storage_key_fn(key), normalized, True
+    is_enterprise = is_enterprise_info_path(normalized)
+    if is_enterprise and tenant_id not in (None, ""):
         sub = normalized[len("enterprise_info") :].lstrip("/")
         key = f"enterprise_info_{tenant_id}/{sub}" if sub else f"enterprise_info_{tenant_id}"
         return normalize_storage_key_fn(key), normalized, True
     key = f"{agent_id}/{normalized}" if normalized else str(agent_id)
-    return normalize_storage_key_fn(key), normalized, False
+    return normalize_storage_key_fn(key), normalized, is_enterprise

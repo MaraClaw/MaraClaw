@@ -48,6 +48,7 @@ async def list_files(
         agent_id,
         _string_argument(arguments, "path"),
         tenant_id=tenant_id,
+        after=_string_argument(arguments, "after"),
         get_storage_backend=agent_tools.get_storage_backend,
         tool_storage_key=agent_tools._tool_storage_key,
         display_size=agent_tools._display_size,

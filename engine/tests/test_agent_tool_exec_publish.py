@@ -149,6 +149,46 @@ async def test_publish_rejects_unsafe_paths_before_storage_access(monkeypatch: p
     assert storage.reads == []
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "enterprise_info/index.html",
+        "enterprise_info//index.html",
+        r"enterprise_info\index.html",
+        "Enterprise_Info/index.html",
+    ],
+)
+async def test_publish_refuses_company_information_before_it_reads_it(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    agent_id = uuid.uuid4()
+    storage = RecordingStorage({f"{agent_id}/enterprise_info/index.html": b"for the company only"})
+    create = AsyncMock()
+    monkeypatch.setattr(publish, "get_storage_backend", lambda: storage)
+    monkeypatch.setattr(publish, "published_page_dao", SimpleNamespace(create=create))
+
+    result = await publish._publish_page(agent_id, uuid.uuid4(), Path("unused"), {"path": path})
+
+    assert result == f"{path} is shared company information, which cannot be published"
+    assert storage.reads == []
+    create.assert_not_awaited()
+
+
+async def test_publish_accepts_a_folder_of_the_workspace_that_only_shares_the_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_id = uuid.uuid4()
+    storage = RecordingStorage({f"{agent_id}/workspace/enterprise_info/index.html": b"<title>Mine</title>"})
+    create = AsyncMock(return_value=SimpleNamespace(short_id="abc", title="Mine"))
+    monkeypatch.setattr(publish, "get_storage_backend", lambda: storage)
+    monkeypatch.setattr(publish, "agent_dao", SimpleNamespace(get=AsyncMock(return_value=None)))
+    monkeypatch.setattr(publish, "published_page_dao", SimpleNamespace(create=create))
+
+    _ = await publish.publish_workspace_page(agent_id, uuid.uuid4(), "workspace/enterprise_info/index.html")
+
+    create.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_publish_asks_once_whether_the_source_is_a_file(monkeypatch: pytest.MonkeyPatch) -> None:
     agent_id = uuid.uuid4()

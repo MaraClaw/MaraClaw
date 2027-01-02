@@ -37,6 +37,7 @@ from app.core.json_types import JsonObject, JsonValue, http_header, is_json_obje
 from app.core.logging import logger
 from app.core.outbound_policy import OutboundPolicyError, ensure_same_origin
 from app.core.outbound_transport import public_http_client
+from app.core.security import header_safe_key
 from app.services.mcp_inventory import MCPInventoryError, complete_inventory
 
 MCP_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -90,12 +91,16 @@ def _host(url: str) -> str:
 
 
 def _normalize_target(server_url: str, api_key: str | None) -> tuple[str, str | None]:
-    """Move an embedded ``?apiKey=`` into the credential (an explicit key wins) and drop a trailing slash."""
+    """Move an embedded ``?apiKey=`` into the credential (an explicit key wins) and drop a trailing slash.
+
+    The credential is a ``header_safe_key``: a refused header would quote it in the answer of a tool call.
+    """
     parsed = urlparse(server_url)
     query = parse_qs(parsed.query, keep_blank_values=True)
     embedded_key = query.pop("apiKey", None)
+    api_key = api_key and header_safe_key(api_key)
     if api_key in (None, "") and embedded_key is not None:
-        api_key = embedded_key[0]
+        api_key = header_safe_key(embedded_key[0])
     remaining = urlencode({name: values[0] for name, values in query.items()}) if query else ""
     return urlunparse(parsed._replace(query=remaining)).rstrip("/"), api_key
 

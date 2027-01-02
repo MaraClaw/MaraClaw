@@ -470,12 +470,10 @@ Every company model change (create of an enabled model, whether or not it fills 
 
 **`LLMModelCreate`:** `provider`, `model`, `api_key`, `base_url?`, `label`, `temperature?` (0–2), `max_tokens_per_day?`, `enabled`, `supports_vision`, `max_output_tokens?`, `request_timeout?`. For an OpenAI-compatible provider `base_url` now also reaches the OpenClaw guest (see [guest-containers.md](guest-containers.md#ports-and-durable-failures) for the providers that do and do not get it); the engine still stores it verbatim and no validator was added.
 
-#### Enterprise info, approvals, audit, stats
+#### Approvals, audit, stats
 
 | Method | Path | Roles | Request | Response / notes |
 |--------|------|-------|---------|------------------|
-| `GET` | `/api/enterprise/info` | auth | - | `EnterpriseInfoOut[]` |
-| `PUT` | `/api/enterprise/info/{info_type}` | admin | `{ content: object, visible_roles: string[] }` | Upsert + sync to agents |
 | `GET` | `/api/enterprise/approvals` | auth | Query: `tenant_id?`, `status_filter?` | Platform broader; others creator-scoped |
 | `GET` | `/api/enterprise/approvals/page` | auth | Same filters, `limit?`, `cursor?`; a non-platform caller naming another company gets 403 | `ApprovalRequestPageOut`; names only for the returned agents |
 | `POST` | `/api/enterprise/approvals/{approval_id}/resolve` | auth | `{ action: "approve" \| "reject" }` | `ApprovalRequestOut` |
@@ -610,8 +608,8 @@ The Google Workspace admin-sync authorization endpoint, stored sync authorizatio
 | `GET` | `/api/enterprise/knowledge-base/files` | auth + tenant | Query: `path?` | List dir entries |
 | `POST` | `/api/enterprise/knowledge-base/upload` | **admin** | Multipart `file`, `sub_path?` | May auto-extract text from binaries |
 | `GET` | `/api/enterprise/knowledge-base/content` | auth | Query: `path` | `{path, content}`. Read through `read_bytes_bounded` within `WORKSPACE_FILE_CONTENT_MAX_BYTES`: a larger file (an upload may be) is 413 `{code: file_too_large, message, max_bytes}`, never a cut-off body. Bytes that are not UTF-8 answer `[Binary file: <name>, <n> bytes]`; a storage failure is never turned into that placeholder |
-| `PUT` | `/api/enterprise/knowledge-base/content` | **admin** | Query: `path` + body content | Write file; content over the same limit is 422 before any storage call |
-| `DELETE` | `/api/enterprise/knowledge-base/content` | **admin** | Query: `path` | File or tree delete |
+| `PUT` | `/api/enterprise/knowledge-base/content` | **admin** | Query: `path` + body content | Write file; content over the same limit is 422 before any storage call. 409 when `expected_version_token` is given and is no longer the stored version; 400 for a path that names the company folder itself |
+| `DELETE` | `/api/enterprise/knowledge-base/content` | **admin** | Query: `path` | File or tree delete; 400 for a path that names the company folder itself |
 
 ### B7. Tools catalog - `/api/tools/*`
 

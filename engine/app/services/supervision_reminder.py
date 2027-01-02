@@ -282,9 +282,12 @@ async def _send_supervision_reminder(task: TaskRecord, agent_name: str):
                         participant_id=tgt_part.id if tgt_part else None,
                     )
                     send_method = f"agent message + reply({reply[:40]})"
-                    logger.info(f"📋 Target agent {target_agent.name} replied: {reply[:80]}")
+                    logger.info(
+                        f"📋 Target agent {target_agent.id} replied to the reminder of task {task.id}: "
+                        f"{len(reply)} characters"
+                    )
             except Exception as e:
-                logger.warning(f"Target agent reply failed: {e}")
+                logger.opt(exception=e).warning(f"Target agent reply failed: {type(e).__name__}")
         else:
             target_member = await org_member_dao.find_related_to_agent_by_name(task.agent_id, target_name)
             if target_member:
@@ -316,7 +319,9 @@ async def _send_supervision_reminder(task: TaskRecord, agent_name: str):
                                 sent = True
                                 send_method = "Feishu"
                     except Exception as error:
-                        logger.warning(f"Failed to send Feishu supervision reminder to {target_name}: {error}")
+                        logger.warning(
+                            f"Failed to send the Feishu supervision reminder of task {task.id}: {type(error).__name__}"
+                        )
 
         if sent:
             log_content = f"✅ Sent supervision reminder to {target_name} ({send_method})"
@@ -334,7 +339,7 @@ async def _send_supervision_reminder(task: TaskRecord, agent_name: str):
             related_id=task.id,
         )
 
-        logger.info(f"📋 Supervision reminder for '{task.title}' -> {target_name}, sent={sent}")
+        logger.info(f"📋 Supervision reminder for task {task.id}, sent={sent}")
 
     except Exception as e:
         logger.exception(f"Supervision reminder error for task {task.id}: {e}")
@@ -360,7 +365,7 @@ async def _supervision_tick():
                 if task.remind_schedule not in (None, "") and _is_reminder_due(
                     task.remind_schedule, last_reminded, now
                 ):
-                    logger.info(f"[supervision] FIRING reminder for '{task.title}' -> {task.supervision_target_name}")
+                    logger.info(f"[supervision] FIRING reminder for task {task.id}")
                     await write_audit_log(
                         "supervision_fire",
                         {"task_id": str(task.id), "title": task.title, "target": task.supervision_target_name},
@@ -369,7 +374,7 @@ async def _supervision_tick():
                     await _send_supervision_reminder(task, agent_name)
 
             except Exception as e:
-                logger.error(f"Error checking supervision task {task.id}: {e}")
+                logger.exception(f"Error checking supervision task {task.id}: {type(e).__name__}")
 
     except Exception as e:
         logger.exception(f"Supervision tick error: {e}")

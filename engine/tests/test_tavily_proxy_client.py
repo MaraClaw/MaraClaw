@@ -1178,7 +1178,7 @@ async def test_upstream_request_is_the_unprefixed_tavily_url_with_the_payload_an
     ring: MemoryKeyDao, shared_wire: SharedWire, path: str, payload: bytes
 ) -> None:
     _ = ring
-    _ = await add_key(label="a", api_key="tvly-key-a")
+    _ = await add_key(label="a", api_key="tvly-\nkey-a")  # as a terminal wraps a key when it is copied
     shared_wire.responses = [FakeResponse(200, '{"results":[],"failed_results":[],"request_id":"r"}')]
 
     status, body, _headers = await proxy_tavily(

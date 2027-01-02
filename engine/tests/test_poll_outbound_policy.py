@@ -4,14 +4,17 @@ from datetime import UTC, datetime
 from typing import Unpack
 from unittest.mock import AsyncMock
 
+import httpcore
 import httpx
 import pytest
+from httpcore._backends.anyio import AnyIOBackend
 
 from app.core.json_types import JsonObject
 from app.core.outbound_policy import OutboundPolicyError
 from app.records.trigger import AgentTriggerRecord
 from app.services.trigger_runtime import evaluator
 from builtin_keyword_fakes import SocketTypeKeyword
+from im_token_cache_fakes import captured_app_log
 
 
 def _trigger(config: JsonObject) -> AgentTriggerRecord:
@@ -159,6 +162,55 @@ async def test_poll_connection_policy_error_does_not_persist(monkeypatch) -> Non
 
     assert result is None
     persist.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_failed_poll_is_logged_by_status_without_the_key_in_its_url(monkeypatch, status) -> None:
+    # Given a poll target that takes its API key in the URL and refuses the request.
+    url = "https://public.example/poll?api_key=credential-42"
+    requests: list[httpx.Request] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status)
+
+    def client(*, timeout: float, follow_redirects: bool) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(refuse), timeout=timeout, follow_redirects=follow_redirects
+        )
+
+    monkeypatch.setattr(evaluator, "validate_public_url", AsyncMock(return_value=url))
+    monkeypatch.setattr(evaluator, "public_http_client", client)
+    trigger = _trigger({"url": url})
+    # When
+    with captured_app_log() as log:
+        result = await evaluator.poll_check(trigger)
+    # Then
+    assert result is None
+    assert [str(request.url) for request in requests] == [url]
+    assert "credential-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"Poll failed for trigger {trigger.id}: Poll target answered HTTP {status}\n")
+
+
+async def test_a_poll_whose_header_is_refused_is_logged_without_the_value_it_held(monkeypatch) -> None:
+    # Given a poll target whose key was saved with a line break, which the real client refuses by quoting the header.
+    def resolve(_host: str, port: int, **_kwargs: Unpack[SocketTypeKeyword]):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", AsyncMock(return_value=httpcore.AsyncMockStream([])))
+    trigger = _trigger(
+        {"url": "http://public.example/poll", "headers": {"Authorization": "Bearer POLL-SECRET\n"}},
+    )
+    # When
+    with captured_app_log() as log:
+        result = await evaluator.poll_check(trigger)
+    # Then
+    assert result is None
+    assert "POLL-SECRET" not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"Poll failed for trigger {trigger.id}: LocalProtocolError\n")
 
 
 async def test_poll_does_not_follow_redirect_or_persist_redirect_response(monkeypatch) -> None:

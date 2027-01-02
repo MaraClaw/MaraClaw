@@ -1,7 +1,9 @@
 """DingTalk emotion reaction service - "thinking" indicator on user messages."""
 
 import asyncio
+from contextlib import suppress
 
+from app.core.json_types import json_object_from_response
 from app.core.logging import logger
 from app.services.dingtalk_token import dingtalk_token_manager
 
@@ -48,7 +50,10 @@ async def add_thinking_reaction(
             if resp.status_code == 200:
                 logger.info(f"[DingTalk Reaction] Thinking reaction added for msg {message_id[:16]}")
                 return True
-            logger.warning(f"[DingTalk Reaction] Add failed: {resp.status_code} {resp.text[:200]}")
+            code: object = None
+            with suppress(ValueError):  # an answer that is not JSON has no code
+                code = json_object_from_response(resp).get("code")
+            logger.warning(f"[DingTalk Reaction] Add failed: HTTP {resp.status_code} code={code}")
             return False
     except Exception as e:
         logger.warning(f"[DingTalk Reaction] Add thinking reaction error: {e}")

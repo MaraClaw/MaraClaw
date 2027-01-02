@@ -120,7 +120,7 @@ async def scan_messages(trigger: AgentTriggerRecord) -> MessageOutcome:
     try:
         return await _scan(trigger)
     except Exception as error:
-        logger.warning(f"on_message check failed for trigger {trigger.name}: {error}")
+        logger.warning(f"on_message check failed for trigger {trigger.id} of agent {trigger.agent_id}: {error}")
         return MessageCheckFailed()
 
 

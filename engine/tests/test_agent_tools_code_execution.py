@@ -3,19 +3,36 @@ from __future__ import annotations
 import asyncio
 import functools
 import itertools
+import tempfile
 import uuid
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from tests.code_workspace_fakes import CountingWorkspace
 
 from app.core.json_types import JsonObject
-from app.services import agent_tools
-from app.services.agent_tool_exec import code_exec
+from app.services import agent_context_cache, agent_tools
+from app.services.agent_tool_exec import code_exec, workspace_temp
 from app.services.agent_tool_exec.registry import ToolArguments, ToolOutputCallback
-from app.services.sandbox.base import ExecutionDeadline, ExecutionResult, TerminationReason, active_execution_deadline
+from app.services.sandbox.base import (
+    ExecutionDeadline,
+    ExecutionResult,
+    SandboxCapabilities,
+    TerminationReason,
+    active_execution_deadline,
+)
 from app.services.sandbox.config import SandboxConfig, SandboxType
 from app.services.sandbox.local.subprocess_backend import SubprocessBackend
+from app.services.sandbox.registry import get_registered_backends
+from app.services.storage_runtime.local import LocalStorageBackend
+
+
+def works_in_the_copy() -> SandboxCapabilities:
+    return SandboxCapabilities(["python"], 7, 256, False, True, uses_work_dir=True)
 
 
 class RecordingBackend:
@@ -24,6 +41,10 @@ class RecordingBackend:
         self.calls: list[tuple[str, str, int, str | None, uuid.UUID | None]] = []
         self.result: ExecutionResult = ExecutionResult(True, "backend output", "", 0, 1)
         self.failure: Exception | None = None
+        self.capabilities: SandboxCapabilities = works_in_the_copy()
+
+    def get_capabilities(self) -> SandboxCapabilities:
+        return self.capabilities
 
     async def execute(
         self,
@@ -86,6 +107,9 @@ class ParkedBackend:
         self.shielded: bool = False
         self.deadline: ExecutionDeadline | None = None
         self.tasks: list[asyncio.Task[ExecutionResult]] = []
+
+    def get_capabilities(self) -> SandboxCapabilities:
+        return works_in_the_copy()
 
     async def execute(self, **kwargs: object) -> ExecutionResult:
         task = asyncio.current_task()
@@ -159,7 +183,11 @@ async def test_executes_configured_backend_with_agent_overrides(
     monkeypatch.setattr("app.services.sandbox.registry.get_sandbox_backend", select)
     # When: dispatch through the retained facade.
     result = await agent_tools._execute_code(
-        agent_id, tmp_path, {"code": "print('ok')", "timeout": 8}, tool_name=tool_name, on_output=on_output
+        agent_id,
+        CountingWorkspace(tmp_path),
+        {"code": "print('ok')", "timeout": 8},
+        tool_name=tool_name,
+        on_output=on_output,
     )
     # Then: the override wins and execution/streaming happens once in the backend.
     assert result == "📤 Output:\nbackend output\n\nTermination: completed\n\nStreamed output dropped: no"
@@ -200,10 +228,12 @@ async def test_configuration_error_never_launches_host_execution(
             monkeypatch.setattr("app.services.sandbox.registry.get_sandbox_backend", fail_selection)
         case _:
             pytest.fail("unknown configuration stage")
+    workspace = CountingWorkspace(tmp_path)
     # When
-    result = await agent_tools._execute_code(None, tmp_path, {"code": "pass"}, tool_name=tool_name)
-    # Then: the error surfaces without backend execution or host launch.
+    result = await agent_tools._execute_code(None, workspace, {"code": "pass"}, tool_name=tool_name)
+    # Then: the error surfaces without a copy of the workspace, backend execution or host launch.
     assert "sandbox configuration error: invalid sandbox" in result.lower()
+    assert workspace.opened == 0
     assert backend.calls == []
     assert host_launches == []
 
@@ -221,7 +251,9 @@ async def test_partial_execution_failure_is_not_retried(
         chunks.append(content)
 
     # When
-    result = await agent_tools._execute_code(None, tmp_path, {"code": "pass"}, tool_name=tool_name, on_output=on_output)
+    result = await agent_tools._execute_code(
+        None, CountingWorkspace(tmp_path), {"code": "pass"}, tool_name=tool_name, on_output=on_output
+    )
     # Then: execution is single-shot even after externally visible partial output.
     assert f"execution error: {failure}" in result.lower()
     assert len(backend.calls) == 1
@@ -238,7 +270,7 @@ async def test_platform_timeout_policy_is_forwarded(
 ) -> None:
     # Given: platform config is used without per-agent overrides.
     # When
-    await agent_tools._execute_code(None, tmp_path, arguments)
+    await agent_tools._execute_code(None, CountingWorkspace(tmp_path), arguments)
     # Then
     assert backend.calls == [("pass", "python", expected_timeout, str(tmp_path), None)]
 
@@ -256,18 +288,130 @@ async def test_invalid_inputs_do_not_execute(
     tmp_path: Path, backend: RecordingBackend, arguments: ToolArguments, expected: str
 ) -> None:
     # Given: invalid boundary input.
+    workspace = CountingWorkspace(tmp_path)
     # When
-    result = await agent_tools._execute_code(None, tmp_path, arguments)
+    result = await agent_tools._execute_code(None, workspace, arguments)
     # Then
     assert expected in result
+    assert workspace.opened == 0
     assert backend.calls == []
+
+
+@pytest.mark.parametrize(
+    ("platform", "agent", "opened"),
+    [(SandboxType.SUBPROCESS, SandboxType.DOCKER, 0), (SandboxType.DOCKER, SandboxType.SUBPROCESS, 1)],
+)
+async def test_the_workspace_is_copied_only_for_a_merged_sandbox_that_works_in_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: RecordingBackend,
+    platform: SandboxType,
+    agent: SandboxType,
+    opened: int,
+) -> None:
+    # Given: the platform names one sandbox type and the agent's tool settings the other.
+    async def get_tool_config(agent_id: uuid.UUID | None, tool_name: str) -> JsonObject:
+        return {"sandbox_type": agent.value}
+
+    def select(config: SandboxConfig) -> RecordingBackend:
+        # The recorder declares exactly what the real backend of the merged settings declares.
+        backend.capabilities = get_registered_backends()[config.type](config).get_capabilities()
+        return backend
+
+    monkeypatch.setattr("app.config.get_sandbox_config", lambda: SandboxConfig(type=platform))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", get_tool_config)
+    monkeypatch.setattr("app.services.sandbox.registry.get_sandbox_backend", select)
+    workspace = CountingWorkspace(tmp_path)
+    # When
+    result = await agent_tools._execute_code(None, workspace, {"code": "pass"})
+    # Then: the agent's setting decides, and a backend without the copy is told so with no path.
+    assert "backend output" in result
+    assert workspace.opened == opened
+    assert [work_dir for _, _, _, work_dir, _ in backend.calls] == [str(tmp_path) if opened else None]
+
+
+def test_only_the_subprocess_backend_declares_that_it_uses_the_work_dir() -> None:
+    # Given: every registered backend, built with a dummy key and URL.
+    declared = {
+        sandbox_type: build(
+            SandboxConfig(type=sandbox_type, api_key="test-key", api_url="https://box.example/exec")
+        ).get_capabilities()
+        for sandbox_type, build in get_registered_backends().items()
+    }
+    # When / Then: one of them works in the copy, and a backend that says nothing gets it.
+    assert [name for name, capabilities in declared.items() if capabilities.uses_work_dir] == [SandboxType.SUBPROCESS]
+    assert SandboxCapabilities(["python"], 7, 256, False, True).uses_work_dir is True
+
+
+@pytest.fixture
+def agent_storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[LocalStorageBackend]:
+    """The storage behind the real temporary workspace; every copy must be cleaned up when the test ends."""
+    storage = LocalStorageBackend(str(tmp_path / "storage"))
+    copies: list[tempfile.TemporaryDirectory[str]] = []
+
+    # Retained, so that only an explicit cleanup removes a copy and never the finalizer of a dropped one.
+    class RetainedTemporaryDirectory(tempfile.TemporaryDirectory[str]):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            copies.append(self)
+
+    @asynccontextmanager
+    async def local_locks(*args: object, **kwargs: object) -> AsyncGenerator[None]:
+        yield
+
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: storage)
+    monkeypatch.setattr(workspace_temp.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(workspace_temp.tempfile, "TemporaryDirectory", RetainedTemporaryDirectory)
+    monkeypatch.setattr(workspace_temp, "workspace_locks", local_locks)
+    monkeypatch.setattr(agent_context_cache, "invalidate_for_workspace_paths", AsyncMock())
+    yield storage
+    assert [Path(copy.name).exists() for copy in copies] == [False]
+
+
+@pytest.mark.parametrize("edited_meanwhile", [False, True])
+async def test_a_script_reads_the_agent_files_and_its_change_never_overwrites_someone_elses(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_storage: LocalStorageBackend,
+    backend: RecordingBackend,
+    edited_meanwhile: bool,
+) -> None:
+    # Given: an agent with a stored memory and a stored report.
+    agent_id = uuid.uuid4()
+    report = f"{agent_id}/workspace/report.md"
+    await agent_storage.write_bytes(f"{agent_id}/memory/memory.md", b"remembered")
+    await agent_storage.write_bytes(report, b"draft")
+    seen: list[bytes] = []
+
+    async def script(*, work_dir: str, **kwargs: object) -> ExecutionResult:
+        copy = Path(work_dir)
+        seen.append((copy / "memory/memory.md").read_bytes())
+        (copy / "workspace/report.md").write_bytes(b"from the script")
+        if edited_meanwhile:
+            await agent_storage.write_bytes(report, b"from a colleague")
+        return backend.result
+
+    monkeypatch.setattr(backend, "execute", script)
+    # When: the script reads one file and changes another, which a colleague may change during the run.
+    result = await agent_tools._execute_code(
+        agent_id,
+        lambda run: agent_tools._run_with_temp_workspace(agent_id, None, run, sync_back=True),
+        {"code": "pass"},
+    )
+    # Then: the change reaches storage, or the colleague's version stays and the answer says so.
+    assert seen == [b"remembered"]
+    if edited_meanwhile:
+        assert result == "❌ Workspace sync conflict for: workspace/report.md"
+        assert await agent_storage.read_bytes(report) == b"from a colleague"
+    else:
+        assert "backend output" in result
+        assert await agent_storage.read_bytes(report) == b"from the script"
 
 
 async def test_backend_timeout_result_preserves_partial_output(tmp_path: Path, backend: RecordingBackend) -> None:
     # Given: a backend owns timeout enforcement and returns a failed result.
     backend.result = ExecutionResult(False, "partial", "warning", -1, 2, error="timed out")
     # When
-    result = await agent_tools._execute_code(None, tmp_path, {"code": "pass"})
+    result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"})
     # Then
     assert result == (
         "📤 Output:\npartial\n\n⚠️ Stderr:\nwarning\n\n❌ Error: timed out"
@@ -311,7 +455,7 @@ async def test_output_budget_overrides_reach_selected_backend(
     monkeypatch.setattr(agent_tools, "_get_tool_config", get_tool_config)
     monkeypatch.setattr("app.services.sandbox.registry.get_sandbox_backend", select)
     # When
-    await agent_tools._execute_code(None, tmp_path, {"code": "pass"}, tool_name=tool_name)
+    await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}, tool_name=tool_name)
     # Then: missing or non-integer JSON fields inherit independently, including zero overrides.
     assert [(config.max_stdout_bytes, config.max_stderr_bytes) for config in configs] == [expected]
     assert len(backend.calls) == 1
@@ -331,7 +475,7 @@ async def test_negative_output_budget_prevents_backend_execution(
 
     monkeypatch.setattr(agent_tools, "_get_tool_config", get_tool_config)
     # When
-    result = await agent_tools._execute_code(None, tmp_path, {"code": "pass"})
+    result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"})
     # Then: validation fails closed, without a backend call or host retry.
     assert "sandbox configuration error" in result.lower()
     assert backend.calls == []
@@ -364,7 +508,7 @@ async def test_outer_guard_bounds_execution_and_cancellation_cleanup(
     monkeypatch.setattr(backend, "execute", stalled)
     try:
         async with asyncio.timeout(1):
-            result = await agent_tools._execute_code(None, tmp_path, {"code": "pass", "timeout": 0})
+            result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass", "timeout": 0})
         assert started.is_set()
         assert cancelled.is_set()
         assert "Termination: backend abort" in result
@@ -405,7 +549,10 @@ async def test_cap_admits_n_executions_across_agents_and_backend_types(
     monkeypatch.setattr(agent_tools, "_get_tool_config", get_tool_config)
     first, second, third = backends.values()
     # When: all three agents execute at once.
-    calls = [asyncio.create_task(agent_tools._execute_code(agent, tmp_path, {"code": "pass"})) for agent in types]
+    calls = [
+        asyncio.create_task(agent_tools._execute_code(agent, CountingWorkspace(tmp_path), {"code": "pass"}))
+        for agent in types
+    ]
     try:
         async with asyncio.timeout(1):
             _ = await first.started.wait()
@@ -434,12 +581,12 @@ async def test_queue_wait_expiry_returns_busy_without_launching(
     log: list[str] = []
     holder, late = ParkedBackend("holder", log), ParkedBackend("late", log)
     parked.extend((holder, late))
-    running = asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass"}))
+    running = asyncio.create_task(agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}))
     try:
         async with asyncio.timeout(1):
             _ = await holder.started.wait()
             # When: a second call waits past its queue budget.
-            result = await agent_tools._execute_code(None, tmp_path, {"code": "pass"})
+            result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"})
         # Then: it gets the busy result, no backend launch and no lingering queue entry.
         assert result == code_exec.SANDBOX_BUSY_MESSAGE
         assert log == ["start holder"]
@@ -462,12 +609,12 @@ async def test_zero_queue_wait_refuses_without_waiting(
     log: list[str] = []
     holder, late = ParkedBackend("holder", log), ParkedBackend("late", log)
     parked.extend((holder, late))
-    running = asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass"}))
+    running = asyncio.create_task(agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}))
     try:
         async with asyncio.timeout(1):
             _ = await holder.started.wait()
         # When: the next call is driven one step, without yielding to the event loop.
-        pending = agent_tools._execute_code(None, tmp_path, {"code": "pass"})
+        pending = agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"})
         with pytest.raises(StopIteration) as finished:
             _ = pending.send(None)
         # Then: it completed in that step with the busy result and launched nothing.
@@ -476,6 +623,29 @@ async def test_zero_queue_wait_refuses_without_waiting(
     finally:
         holder.release.set()
         _ = await running
+
+
+async def test_the_workspace_is_copied_before_the_call_waits_for_a_slot(
+    tmp_path: Path, parked: list[ParkedBackend], limits: SimpleNamespace
+) -> None:
+    # Given: one slot, two callers and one workspace that both copy.
+    limits.SANDBOX_MAX_CONCURRENT_EXECUTIONS = 1
+    log: list[str] = []
+    holder, queued = ParkedBackend("holder", log), ParkedBackend("queued", log)
+    parked.extend((holder, queued))
+    workspace = CountingWorkspace(tmp_path)
+    # When: the first runs and the second waits for the slot.
+    calls = [asyncio.create_task(agent_tools._execute_code(None, workspace, {"code": "pass"})) for _ in range(2)]
+    try:
+        async with asyncio.timeout(1):
+            _ = await holder.started.wait()
+        # Then: the waiting one has its copy already, so no slot is ever held during a copy.
+        assert queued_callers() == 1
+        assert workspace.opened == 2
+    finally:
+        holder.release.set()
+        queued.release.set()
+        _ = await asyncio.gather(*calls)
 
 
 async def test_time_spent_queued_does_not_shrink_the_execution_deadline(
@@ -488,8 +658,16 @@ async def test_time_spent_queued_does_not_shrink_the_execution_deadline(
     log: list[str] = []
     holder, queued = ParkedBackend("holder", log), ParkedBackend("queued", log)
     parked.extend((holder, queued))
-    calls = [asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass", "timeout": 5}))]
-    calls.append(asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass", "timeout": 5})))
+    calls = [
+        asyncio.create_task(
+            agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass", "timeout": 5})
+        )
+    ]
+    calls.append(
+        asyncio.create_task(
+            agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass", "timeout": 5})
+        )
+    )
     try:
         async with asyncio.timeout(1):
             _ = await holder.started.wait()
@@ -525,16 +703,19 @@ async def test_abandoned_execution_keeps_its_slot_until_the_backend_finishes(
     try:
         # When: the call gives up on the backend past its hard deadline.
         async with asyncio.timeout(1):
-            result = await agent_tools._execute_code(None, tmp_path, {"code": "pass", "timeout": 0})
+            result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass", "timeout": 0})
         assert TerminationReason.BACKEND_ABORT.value.replace("_", " ") in result.lower()
         assert not abandoned.tasks[0].done()
         # Then: its slot stays taken while the backend still runs.
-        assert await agent_tools._execute_code(None, tmp_path, {"code": "pass"}) == code_exec.SANDBOX_BUSY_MESSAGE
+        assert (
+            await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"})
+            == code_exec.SANDBOX_BUSY_MESSAGE
+        )
     finally:
         abandoned.release.set()
         _ = await asyncio.gather(*abandoned.tasks, return_exceptions=True)
     # And the slot frees once that backend task really ends.
-    result = await agent_tools._execute_code(None, tmp_path, {"code": "pass"})
+    result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"})
     assert "admitted" in result
     assert log == ["start abandoned", "end abandoned", "start admitted", "end admitted"]
 
@@ -548,7 +729,7 @@ async def test_configuration_error_neither_waits_for_nor_holds_a_slot(
     log: list[str] = []
     holder = ParkedBackend("holder", log)
     parked.append(holder)
-    running = asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass"}))
+    running = asyncio.create_task(agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}))
 
     async def invalid(agent_id: uuid.UUID | None, tool_name: str) -> JsonObject:
         return {"max_stdout_bytes": -1}
@@ -558,7 +739,7 @@ async def test_configuration_error_neither_waits_for_nor_holds_a_slot(
             _ = await holder.started.wait()
         monkeypatch.setattr(agent_tools, "_get_tool_config", invalid)
         # When
-        result = await agent_tools._execute_code(None, tmp_path, {"code": "pass"})
+        result = await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"})
     finally:
         holder.release.set()
         _ = await running
@@ -577,8 +758,11 @@ async def test_cancelled_caller_leaks_no_slot(
         ParkedBackend(name, log) for name in ("first", "second", "cancelled", "after-1", "after-2")
     )
     parked.extend((first, second, cancelled, *after))
-    holders = [asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass"})) for _ in range(2)]
-    caller = asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass"}))
+    holders = [
+        asyncio.create_task(agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}))
+        for _ in range(2)
+    ]
+    caller = asyncio.create_task(agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}))
     try:
         async with asyncio.timeout(1):
             _ = await first.started.wait()
@@ -623,7 +807,9 @@ async def test_cancelled_caller_leaks_no_slot(
     limits.SANDBOX_EXECUTION_QUEUE_WAIT_SECONDS = 0
     for backend in after:
         backend.release.set()
-    results = await asyncio.gather(*(agent_tools._execute_code(None, tmp_path, {"code": "pass"}) for _ in after))
+    results = await asyncio.gather(
+        *(agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}) for _ in after)
+    )
     assert queued_callers() == 0
     assert [backend.name in result for backend, result in zip(after, results, strict=True)] == [True, True]
 
@@ -647,7 +833,7 @@ async def test_slot_is_released_when_the_backend_raises(
         case _:
             pytest.fail("unknown failure stage")
     # When: two calls run one after the other.
-    results = [await agent_tools._execute_code(None, tmp_path, {"code": "pass"}) for _ in range(2)]
+    results = [await agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}) for _ in range(2)]
     # Then: both reach the backend and report its error; the first failure did not keep the slot.
     assert [result.startswith("❌ Execution error:") for result in results] == [True, True]
 
@@ -662,7 +848,10 @@ def test_limiter_serves_successive_event_loops(
     async def contend() -> list[str]:
         holder, queued = ParkedBackend("holder", log), ParkedBackend("queued", log)
         parked.extend((holder, queued))
-        calls = [asyncio.create_task(agent_tools._execute_code(None, tmp_path, {"code": "pass"})) for _ in range(2)]
+        calls = [
+            asyncio.create_task(agent_tools._execute_code(None, CountingWorkspace(tmp_path), {"code": "pass"}))
+            for _ in range(2)
+        ]
         async with asyncio.timeout(1):
             _ = await holder.started.wait()
         assert queued_callers() == 1

@@ -1,4 +1,4 @@
-"""Enterprise management API routes: LLM pool, enterprise info, approvals, audit logs."""
+"""Enterprise management API routes: LLM pool, approvals, audit logs."""
 
 from __future__ import annotations
 
@@ -23,12 +23,11 @@ from app.core.json_types import (
     object_mapping_from,
 )
 from app.core.logging import logger
-from app.core.security import get_current_admin, get_current_user
+from app.core.security import get_current_admin, get_current_user, header_safe_key
 from app.core.stored_credentials import StoredCredentialError
 from app.dao.agent_dao import agent_dao
 from app.dao.approval_dao import approval_request_dao
 from app.dao.audit_log_dao import audit_log_dao
-from app.dao.enterprise_info_dao import enterprise_info_dao
 from app.dao.identity_dao import identity_dao
 from app.dao.identity_provider_dao import identity_provider_dao
 from app.dao.invitation_code_dao import invitation_code_dao
@@ -69,8 +68,6 @@ from app.schemas.schemas import (
     ApprovalRequestOut,
     ApprovalRequestPageOut,
     AuditLogOut,
-    EnterpriseInfoOut,
-    EnterpriseInfoUpdate,
     IdentityProviderOut,
     LLMModelCreate,
     LLMModelOut,
@@ -107,7 +104,6 @@ from app.services.enterprise_llm import (
     resolve_llm_pool_tenant_id,
     serialize_llm_model,
 )
-from app.services.enterprise_sync import enterprise_sync_service
 from app.services.grok_subscription import (
     GrokSubscriptionRefreshOut,
     GrokSubscriptionStartOut,
@@ -252,7 +248,8 @@ async def probe_llm_model(
                 existing = await ensure_chatgpt_token(existing, actor=current_user)
             else:
                 existing = await ensure_fresh_access_token(existing, actor=current_user)
-    api_key = data.api_key if data.api_key not in (None, "") and not data.api_key.startswith("****") else None
+    typed_key = header_safe_key(data.api_key or "")
+    api_key = None if typed_key.startswith("****") else typed_key
     if api_key in (None, "") and existing is not None:
         api_key = get_model_api_key(existing)
     if api_key in (None, ""):
@@ -694,31 +691,6 @@ async def _update_llm_model(model_id: uuid.UUID, data: LLMModelUpdate, current_u
         )
     except Exception:
         raise HTTPException(status_code=500, detail="Failed to update model") from None
-
-
-# ─── Enterprise Info ────────────────────────────────────
-
-
-@router.get("/info", response_model=list[EnterpriseInfoOut])
-async def list_enterprise_info(current_user: UserRecord = Depends(get_current_user)) -> list[EnterpriseInfoOut]:
-    """List all enterprise information entries."""
-    _ = current_user
-    entries = await enterprise_info_dao.list_all()
-    # Stable order by info_type
-    entries = sorted(entries, key=lambda e: e.info_type)
-    return [EnterpriseInfoOut.model_validate(e) for e in entries]
-
-
-@router.put("/info/{info_type}", response_model=EnterpriseInfoOut)
-async def update_enterprise_info(
-    info_type: str, data: EnterpriseInfoUpdate, current_user: UserRecord = Depends(get_current_admin)
-) -> EnterpriseInfoOut:
-    """Create or update enterprise information. Triggers sync to agents."""
-    info = await enterprise_sync_service.update_enterprise_info(
-        info_type, data.content, data.visible_roles, current_user.id
-    )
-    _ = await enterprise_sync_service.sync_to_all_agents()
-    return EnterpriseInfoOut.model_validate(info)
 
 
 # ─── Approvals ──────────────────────────────────────────

@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import override
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import httpx
@@ -1057,6 +1057,210 @@ async def test_the_knowledge_base_lists_a_stored_folder(monkeypatch: pytest.Monk
     assert [(item["name"], item["path"], item["is_dir"]) for item in listing] == [
         ("handbook.md", "docs/handbook.md", False)
     ]
+
+
+COMPANY_FILE = "enterprise_info/handbook/hours.md"
+COMPANY_KEY = f"enterprise_info_{TENANT_ID}/handbook/hours.md"
+
+
+def make_company_admin(tenant_id: uuid.UUID | None = TENANT_ID) -> UserRecord:
+    return UserRecord(
+        id=uuid.uuid4(), display_name="Admin", role=UserRole.ORG_ADMIN, tenant_id=tenant_id, is_active=True
+    )
+
+
+@pytest.fixture
+def engine_disk(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The folder the engine keeps agent files in, which is not where the storage backend of the test is."""
+    disk = tmp_path_factory.mktemp("engine")
+    monkeypatch.setattr(files.settings, "AGENT_DATA_DIR", str(disk))
+    monkeypatch.setattr(files.settings, "STORAGE_LOCAL_ROOT", "")
+    return disk
+
+
+def saved_on(disk: Path) -> list[str]:
+    return sorted(str(path.relative_to(disk)) for path in disk.rglob("*"))
+
+
+async def test_a_company_file_saved_through_an_agent_reads_back_from_storage(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, engine_disk: Path
+):
+    use_storage(monkeypatch, skills_backend.storage)
+    admin = make_company_admin()
+    # When
+    saved = await files.write_file(agent_id, COMPANY_FILE, files.FileWrite(content="# Giờ làm việc\n"), admin)
+    answer = await files.read_file(agent_id, COMPANY_FILE, current_user=admin)
+    # Then
+    assert saved == {"status": "ok", "path": COMPANY_FILE, "revision_id": None}
+    assert answer.content == "# Giờ làm việc\n"
+    assert await skills_backend.storage.read_bytes(COMPANY_KEY) == "# Giờ làm việc\n".encode()
+    if skills_backend.wire is not None:
+        assert skills_backend.wire.content_types == {COMPANY_KEY: "text/plain; charset=utf-8"}
+    assert saved_on(engine_disk) == []
+
+
+async def test_an_admin_without_a_company_saves_a_company_file_nowhere(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_id: uuid.UUID,
+    skills_backend: SkillsBackend,
+    engine_disk: Path,
+    tmp_path: Path,
+):
+    use_storage(monkeypatch, skills_backend.storage)
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_file(agent_id, COMPANY_FILE, files.FileWrite(content="x"), make_company_admin(None))
+
+    assert (refused.value.status_code, refused.value.detail) == (400, "No tenant associated")
+    assert saved_on(engine_disk) + saved_on(tmp_path) == []
+    assert skills_backend.wire is None or skills_backend.wire.objects == {}
+
+
+async def test_a_company_file_is_saved_only_over_the_version_the_admin_opened(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, engine_disk: Path
+):
+    # Given: a file another admin saved after this one opened it
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"opened")
+    opened = (await files.read_file(agent_id, COMPANY_FILE, current_user=admin)).version_token
+    await storage.write_bytes(COMPANY_KEY, b"saved meanwhile")
+    # When
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_file(
+            agent_id, COMPANY_FILE, files.FileWrite(content="mine", expected_version_token=opened), admin
+        )
+    kept = await storage.read_bytes(COMPANY_KEY)
+    current = (await files.read_file(agent_id, COMPANY_FILE, current_user=admin)).version_token
+    _ = await files.write_file(
+        agent_id, COMPANY_FILE, files.FileWrite(content="mine", expected_version_token=current), admin
+    )
+    # Then
+    assert (refused.value.status_code, refused.value.detail) == (409, f"Conflict detected while writing {COMPANY_FILE}")
+    assert (kept, await storage.read_bytes(COMPANY_KEY)) == (b"saved meanwhile", b"mine")
+    assert saved_on(engine_disk) == []
+
+
+async def test_a_company_file_is_not_saved_by_an_admin_who_lost_the_role_meanwhile(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, engine_disk: Path
+):
+    use_storage(monkeypatch, skills_backend.storage)
+    await skills_backend.storage.write_bytes(COMPANY_KEY, b"as it was")
+    denials: list[str] = []
+
+    async def lost_the_role(_user: UserRecord, denied: str) -> None:
+        denials.append(denied)
+        raise HTTPException(status_code=403, detail=denied)
+
+    monkeypatch.setattr(files, "_recheck_enterprise_admin", lost_the_role)
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_file(agent_id, COMPANY_FILE, files.FileWrite(content="x"), make_company_admin())
+
+    assert (refused.value.status_code, denials) == (403, ["Only admins can edit enterprise knowledge base"])
+    assert await skills_backend.storage.read_bytes(COMPANY_KEY) == b"as it was"
+    assert saved_on(engine_disk) == []
+
+
+@pytest.mark.parametrize("path", [COMPANY_FILE, "enterprise_info/handbook"], ids=["file", "folder"])
+async def test_a_company_path_deleted_through_an_agent_leaves_the_folder_of_the_company(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, path: str
+):
+    # Given: the company's file, another one beside its folder, and a file of the agent at the same path
+    storage, own = skills_backend.storage, f"{agent_id}/{COMPANY_FILE}"
+    beside = f"enterprise_info_{TENANT_ID}/policy.md"
+    use_storage(monkeypatch, storage)
+    for key in (COMPANY_KEY, beside, own):
+        await storage.write_bytes(key, b"text")
+    # When
+    deleted = await files.delete_file(agent_id, path, current_user=make_company_admin())
+    # Then
+    assert deleted == {"status": "ok", "path": path}
+    assert [await storage.exists(key) for key in (COMPANY_KEY, beside, own)] == [False, True, True]
+    with pytest.raises(HTTPException) as missing:
+        _ = await files.delete_file(agent_id, path, current_user=make_company_admin())
+    assert (missing.value.status_code, missing.value.detail) == (404, "File not found")
+
+
+async def test_a_company_file_is_deleted_only_in_the_version_the_admin_opened(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend
+):
+    # Given: a file another admin saved after this one opened it
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"opened")
+    opened = (await files.read_file(agent_id, COMPANY_FILE, current_user=admin)).version_token
+    await storage.write_bytes(COMPANY_KEY, b"saved meanwhile")
+    # When
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.delete_file(agent_id, COMPANY_FILE, expected_version_token=opened, current_user=admin)
+    # Then
+    assert (refused.value.status_code, refused.value.detail) == (
+        409,
+        f"Conflict detected while deleting {COMPANY_FILE}",
+    )
+    assert await storage.read_bytes(COMPANY_KEY) == b"saved meanwhile"
+
+
+@pytest.mark.parametrize(
+    ("lost", "tenant_id", "status"), [(True, TENANT_ID, 403), (False, None, 400)], ids=["lost-role", "no-company"]
+)
+async def test_an_admin_who_may_not_delete_a_company_file_deletes_none(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_id: uuid.UUID,
+    skills_backend: SkillsBackend,
+    lost: bool,
+    tenant_id: uuid.UUID | None,
+    status: int,
+):
+    storage, own = skills_backend.storage, f"{agent_id}/{COMPANY_FILE}"
+    use_storage(monkeypatch, storage)
+    for key in (COMPANY_KEY, own):
+        await storage.write_bytes(key, b"text")
+    if lost:
+        monkeypatch.setattr(files, "_recheck_enterprise_admin", AsyncMock(side_effect=HTTPException(403, "lost")))
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.delete_file(agent_id, COMPANY_FILE, current_user=make_company_admin(tenant_id))
+
+    assert refused.value.status_code == status
+    assert [await storage.exists(key) for key in (COMPANY_KEY, own)] == [True, True]
+
+
+async def test_the_knowledge_base_saves_a_file_only_over_the_version_its_editor_names(
+    monkeypatch: pytest.MonkeyPatch, skills_backend: SkillsBackend
+):
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"opened")
+    opened = (await storage.get_version(COMPANY_KEY)).token
+    await storage.write_bytes(COMPANY_KEY, b"saved meanwhile")
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await files.write_enterprise_file(
+            "handbook/hours.md", files.FileWrite(content="mine", expected_version_token=opened), admin
+        )
+
+    assert refused.value.status_code == 409
+    assert await storage.read_bytes(COMPANY_KEY) == b"saved meanwhile"
+
+
+@pytest.mark.parametrize("path", ["", "/", "handbook/.."])
+async def test_the_knowledge_base_neither_deletes_nor_overwrites_the_whole_folder_of_the_company(
+    monkeypatch: pytest.MonkeyPatch, skills_backend: SkillsBackend, path: str
+):
+    storage, admin = skills_backend.storage, make_company_admin()
+    use_storage(monkeypatch, storage)
+    await storage.write_bytes(COMPANY_KEY, b"text")
+
+    with pytest.raises(HTTPException) as deleted:
+        _ = await files.delete_enterprise_file(path, admin)
+    with pytest.raises(HTTPException) as saved:
+        _ = await files.write_enterprise_file(path, files.FileWrite(content="mine"), admin)
+
+    assert (deleted.value.status_code, saved.value.status_code) == (400, 400)
+    assert await storage.read_bytes(COMPANY_KEY) == b"text"
+    assert not await storage.is_file(f"enterprise_info_{TENANT_ID}")
 
 
 class FailingCheck(PrefixOnlyStorage):

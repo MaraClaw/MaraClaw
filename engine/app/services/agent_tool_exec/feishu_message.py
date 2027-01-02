@@ -57,9 +57,14 @@ async def _save_outgoing_to_feishu_session(outgoing: _OutgoingFeishuMessage) -> 
             conversation_id=str(session.id),
         )
         _ = await chat_session_dao.update(db_obj=session, obj_in={"last_message_at": datetime.now(UTC)})
-        logger.info(f"[Feishu] Saved outgoing message to session {session.id} (user_id: {outgoing.feishu_user_id})")
+        logger.info(f"[Feishu] Saved outgoing message to session {session.id}")
     except Exception as error:
         logger.error(f"[Feishu] Failed to save outgoing message to history: {error}")
+
+
+def _logged_error(error: feishu_service_module.FeishuAPIError) -> str:
+    """What the log may hold of a Feishu error: where and with which codes it failed, none of the provider's text."""
+    return f"stage={error.stage} http_status={error.http_status} code={error.code}"
 
 
 async def _send_feishu_message(
@@ -125,7 +130,10 @@ async def _send_feishu_message(
                     return f"✅ 消息已发送（user_id: {direct_user_id}）"
                 return f"❌ 发送失败：{response.get('msg')} (code {response.get('code')})"
             except feishu_service_module.FeishuAPIError as user_id_error:
-                logger.info(f"❌ 发送失败(user_id): {user_id_error.msg}")
+                logger.info(
+                    f"[Feishu] Send from agent {agent_id} to member {direct_relationship.member_id} failed: "
+                    f"{_logged_error(user_id_error)}"
+                )
                 return f"❌ 飞书发送失败：{user_id_error.user_message}"
 
         target_member = member
@@ -142,15 +150,12 @@ async def _send_feishu_message(
                     break
 
         if not target_member:
-            logger.info(f"❌ {member_name} has no Feishu user_id in relationship")
+            logger.info(f"[Feishu] Agent {agent_id} named a member who is not in its active relationships")
             return f"❌ {member_name} 不是我的关系"
 
-        logger.info(
-            f"target_member={target_member.external_id}, {target_member.open_id}, "
-            f"{target_member.email}, {target_member.phone}"
-        )
+        logger.info(f"[Feishu] Agent {agent_id} is sending to member {target_member.id}")
         if target_member.external_id in (None, ""):
-            logger.error(f"❌ {member_name} has no linked Feishu user_id")
+            logger.error(f"[Feishu] Member {target_member.id} of agent {agent_id} has no linked Feishu user_id")
             return f"❌ {member_name} 没有关联可用的飞书 user_id"
 
         if not await destination_matches("member", target_member.id):
@@ -176,11 +181,14 @@ async def _send_feishu_message(
                     ),
                 )
                 return f"✅ Successfully sent message to {member_name}"
-            logger.info(f"❌ Failed to send message to {target_member.external_id} via Feishu (user_id): {response}")
+            logger.info(
+                f"[Feishu] Send from agent {agent_id} to member {target_member.id} failed: code={response.get('code')}"
+            )
             return f"发送失败: {response.get('msg')} (code {response.get('code')})"
         except feishu_service_module.FeishuAPIError as user_id_error:
             logger.info(
-                f"❌ Failed to send message to {target_member.external_id} via Feishu (user_id): {user_id_error}"
+                f"[Feishu] Send from agent {agent_id} to member {target_member.id} failed: "
+                f"{_logged_error(user_id_error)}"
             )
             return f"❌ 飞书发送失败：{user_id_error.user_message}"
     except Exception as error:

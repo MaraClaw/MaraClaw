@@ -8,25 +8,21 @@ import json
 import uuid
 from typing import TypedDict
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from app.api.whatsapp_personal import router as personal_router
 from app.core.domain.channels import ChannelType
 from app.core.json_types import (
     JsonObject,
-    json_as_str,
     json_as_str_or,
     json_loads_object,
     json_object_from,
-    json_object_from_response,
 )
 from app.core.logging import logger
 from app.core.permissions import check_agent_access, is_agent_creator
 from app.core.request_body import CHANNEL_WEBHOOK_MAX_BODY_SIZE, read_bounded_body
 from app.core.security import get_current_user
 from app.dao.channel_config_dao import channel_config_dao
-from app.records.channel_config import ChannelConfigRecord
 from app.records.user import UserRecord
 from app.schemas.channel_response_contracts import WebhookUrlResponse
 from app.schemas.content_response_catalog import OkAcknowledgement
@@ -40,7 +36,6 @@ router = APIRouter(tags=["whatsapp"])
 
 router.include_router(personal_router)
 
-WHATSAPP_TEXT_LIMIT = 4096
 DEFAULT_WHATSAPP_API_VERSION = "v23.0"
 
 
@@ -50,22 +45,6 @@ class WhatsAppChannelPayload(TypedDict, total=False):
     verify_token: str
     app_secret: str
     api_version: str
-
-
-def _split_text(text: str, limit: int = WHATSAPP_TEXT_LIMIT) -> list[str]:
-    remaining = text or ""
-    chunks: list[str] = []
-    while remaining:
-        if len(remaining) <= limit:
-            chunks.append(remaining)
-            break
-        segment = remaining[:limit]
-        cut = max(segment.rfind("\n\n"), segment.rfind("\n"), segment.rfind(" "))
-        if cut <= 0:
-            cut = limit
-        chunks.append(remaining[:cut].rstrip())
-        remaining = remaining[cut:].lstrip()
-    return chunks or [""]
 
 
 def _verify_signature(app_secret: str, body: bytes, signature: str | None) -> bool:
@@ -89,45 +68,6 @@ def _extract_message_text(message: JsonObject) -> str:
         list_reply = json_object_from(interactive.get("list_reply"))
         return (json_as_str_or(button_reply.get("title")) or json_as_str_or(list_reply.get("title"))).strip()
     return ""
-
-
-async def _send_whatsapp_messages(
-    config: ChannelConfigRecord, to_phone: str, text: str, *, strict: bool = False
-) -> None:
-    token = (config.app_secret or "").strip()
-    phone_number_id = (config.app_id or "").strip()
-    if not token or not phone_number_id:
-        raise RuntimeError("WhatsApp channel is not fully configured")
-
-    api_version = str((config.extra_config or {}).get("api_version") or DEFAULT_WHATSAPP_API_VERSION).strip()
-    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
-
-    async with httpx.AsyncClient(timeout=20) as client:
-        for chunk in _split_text(text):
-            resp = await client.post(
-                url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "messaging_product": "whatsapp",
-                    "recipient_type": "individual",
-                    "to": to_phone,
-                    "type": "text",
-                    "text": {"preview_url": False, "body": chunk},
-                },
-            )
-            if strict:
-                _ = resp.raise_for_status()
-                data = json_object_from_response(resp)
-                messages = data.get("messages")
-                if bool(data.get("error")) or not isinstance(messages, list) or not messages:
-                    raise RuntimeError("WhatsApp did not acknowledge the message")
-                if any(not bool(json_as_str(json_object_from(message).get("id"))) for message in messages):
-                    raise RuntimeError("WhatsApp returned no message id")
-            if resp.status_code >= 400:
-                raise RuntimeError(f"WhatsApp send failed: {resp.text[:300]}")
 
 
 @router.post("/agents/{agent_id}/whatsapp-channel", response_model=ChannelConfigOut, status_code=201)

@@ -5,6 +5,7 @@ import uuid
 from collections import deque
 from types import SimpleNamespace
 from typing import Literal, Self
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,6 +14,7 @@ from app.records.org import OrgMemberRecord
 from app.services import agent_tools
 from app.services.agent_tool_exec import registry
 from app.services.agent_tool_exec.registry import ToolArgumentValue
+from im_token_cache_fakes import captured_app_log
 
 type QueuedResponse = JsonObject | BaseException
 type HttpCall = tuple[str, str, JsonObject]
@@ -320,6 +322,45 @@ async def test_calendar_create_invites_only_the_named_attendees_and_resolves_nam
         {"attendees": [{"type": "user", "user_id": "ou_Alice123"}]},
         {"attendees": [{"type": "user", "user_id": "ou_email"}]},
     ]
+
+
+async def test_calendar_create_logs_whom_it_could_not_invite_without_naming_them(monkeypatch) -> None:
+    # Given an organizer and an attendee that Feishu does not know.
+    target = _calendar_module()
+    _patch_credentials(monkeypatch, _FakeFeishuService())
+    monkeypatch.setattr(agent_tools, "_get_agent_calendar_id", AsyncMock(return_value=("cal-1", None)))
+    monkeypatch.setattr(agent_tools, "_feishu_resolve_open_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(agent_tools, "_feishu_user_search", AsyncMock(return_value="❌ No user named marker-42"))
+    httpx = _FakeHttpxModule({"code": 0, "data": {"event": {"event_id": "event-1"}}})
+    monkeypatch.setattr(target, "_httpx_module", lambda: httpx)
+    agent_id = uuid.uuid4()
+
+    # When the event is created.
+    with captured_app_log() as log:
+        result = await target._feishu_calendar_create(
+            agent_id,
+            {
+                "summary": "Review marker-42",
+                "start_time": "2026-07-07T09:00:00+08:00",
+                "end_time": "2026-07-07T10:00:00+08:00",
+                "user_email": "marker-42@example.test",
+                "attendee_names": ["Eve marker-42"],
+            },
+        )
+
+    # Then one line stands for each of the two, with the agent's id, and the event is created all the same.
+    assert "marker-42" not in "".join(log)
+    organizer, attendee = log
+    assert str(agent_id) in organizer
+    assert "organizer" in organizer
+    assert str(agent_id) in attendee
+    assert "attendee" in attendee
+    assert result == (
+        "✅ 日历事件已创建！\n"
+        "**标题**: Review marker-42\n"
+        "**时间**: 2026-07-07T09:00:00+08:00 → 2026-07-07T10:00:00+08:00\n"
+        "**Event ID**: `event-1`"
+    )
 
 
 async def test_calendar_update_preserves_provider_error_shape(monkeypatch) -> None:

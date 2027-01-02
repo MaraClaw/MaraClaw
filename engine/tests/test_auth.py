@@ -38,6 +38,7 @@ from app.records.user import UserRecord
 from app.schemas.schemas import UserLogin
 from app.services import chat_tickets, oauth_state, password_reset_service
 from app.services.auth_throttle import throttle_sign_in
+from im_token_cache_fakes import captured_app_log
 
 DEFAULT_TEST_CREDENTIAL = "correctpassword"
 
@@ -787,6 +788,22 @@ async def test_login_invalid_credentials_wrong_password(monkeypatch):
     assert exc.value.status_code == 401
 
 
+async def test_a_failed_login_is_logged_by_identity_and_never_by_what_was_typed(monkeypatch):
+    # Given an account whose address carries a marker.
+    identity = _make_identity(email="marker-42@example.com")
+    monkeypatch.setattr(auth_api.identity_dao, "get_by_login_identifier", AsyncMock(return_value=identity))
+    data = _make_login_data(login_identifier="marker-42@example.com", password="wrong marker-42")
+
+    # When someone signs in to it with a wrong password.
+    with captured_app_log() as log, pytest.raises(HTTPException) as refused:
+        await auth_api.login(data, AsyncMock(), _dummy_request())
+
+    # Then the log leads to the identity.
+    assert refused.value.status_code == 401
+    assert "marker-42" not in "".join(log)
+    assert str(identity.id) in "".join(log)
+
+
 @pytest.mark.asyncio
 async def test_login_disabled_account(monkeypatch):
     """Login with a disabled account returns 403."""
@@ -988,6 +1005,28 @@ async def test_register_init_returns_submitted_email(monkeypatch):
     assert result.user_id == user.id
     assert result.access_token == "tok"
     assert "needs_company_setup" not in result.model_dump()
+
+
+async def test_a_registration_that_finds_another_identity_is_logged_without_either_address(monkeypatch):
+    from app.schemas.schemas import RegisterInitRequest
+
+    # Given a lookup that answers with an identity of another address, both with a marker.
+    identity = _make_identity(email="marker-42@other.example")
+    monkeypatch.setattr(auth_api.identity_dao, "get_by_email", AsyncMock(return_value=identity))
+    data = RegisterInitRequest(email="marker-42@example.com", password="secret1")
+
+    # When registration refuses it.
+    with (
+        patch("app.services.system_email_service.resolve_email_config_async", AsyncMock(return_value=None)),
+        captured_app_log() as log,
+        pytest.raises(HTTPException) as refused,
+    ):
+        await auth_api.register_init(data, AsyncMock(), _dummy_request())
+
+    # Then the log leads to the identity that was found.
+    assert refused.value.status_code == 409
+    assert "marker-42" not in "".join(log)
+    assert str(identity.id) in "".join(log)
 
 
 def test_http_header_reads_present_value_and_default():

@@ -6,6 +6,7 @@ from app.services.storage_runtime.facade import close_storage_lane, reopen_stora
 
 
 def _thread_lanes() -> tuple[ThreadLane, ...]:
+    from app.services.agent_tool_exec.web_read import WEB_READ_LANE
     from app.services.document_conversion.conversion_lane import CONVERSION_LANE
     from app.services.email_service import AGENT_EMAIL_LANE
     from app.services.guest_config_lane import GUEST_CONFIG_LANE
@@ -24,6 +25,7 @@ def _thread_lanes() -> tuple[ThreadLane, ...]:
         GOAL_READ_LANE,
         GOAL_PAUSE_LANE,
         SIDE_QUESTION_LANE,
+        WEB_READ_LANE,
     )
 
 

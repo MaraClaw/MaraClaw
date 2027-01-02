@@ -346,14 +346,10 @@ class SSOService:
 
         other_providers = await identity_provider_dao.list_active_sso_excluding_tenant(tenant_id)
         if other_providers:
-            conflict_names: list[str] = []
-            for other_provider in other_providers:
-                conflict_tenant = await tenant_dao.get(other_provider.tenant_id) if other_provider.tenant_id else None
-                name = conflict_tenant.name if conflict_tenant else str(other_provider.tenant_id)
-                conflict_names.append(f"'{name}'")
             logger.warning(
                 f"[SSO] IP conflict: tenant_id={tenant_id} cannot enable SSO, "
-                f"other tenants already have SSO enabled on IP base: {', '.join(conflict_names)}"
+                "other tenants already have SSO enabled on IP base: "
+                f"{', '.join(str(provider.tenant_id) for provider in other_providers)}"
             )
         return len(other_providers) == 0
 

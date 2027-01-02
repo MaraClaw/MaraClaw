@@ -120,7 +120,7 @@ async def _calendar_attendees(
             attendee_open_ids.append(match.group(1))
             attendee_display.append(attendee_name)
         elif not match:
-            logger.warning(f"[Calendar] Could not resolve attendee '{attendee_name}': {search_result[:100]}")
+            logger.warning(f"[Calendar] Could not resolve an attendee named by agent {agent_id}")
     attendee_email_values = arguments.get("attendee_emails")
     attendee_emails = (
         [email for email in attendee_email_values if isinstance(email, str)]

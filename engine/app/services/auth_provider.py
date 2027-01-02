@@ -345,7 +345,7 @@ class FeishuAuthProvider(BaseAuthProvider):
         async with httpx.AsyncClient() as client:
             info_resp = await client.get(self.FEISHU_USER_INFO_URL, headers={"Authorization": f"Bearer {access_token}"})
             info_data = _as_payload(_payload_from_response(info_resp).get("data", {}))
-            logger.info("Feishu user info received union_id={}", info_data.get("union_id"))
+            logger.info("Feishu user info received has_union_id={}", bool(info_data.get("union_id")))
 
             return ExternalUserInfo(
                 provider_type=self.provider_type,
@@ -403,7 +403,10 @@ class DingTalkAuthProvider(BaseAuthProvider):
             )
             resp_data = _payload_from_response(resp)
             if resp.status_code != 200:
-                logger.error(f"DingTalk token exchange failed (HTTP {resp.status_code}): {resp_data}")
+                logger.error(
+                    f"DingTalk token exchange failed (HTTP {resp.status_code}): "
+                    f"code={resp_data.get('code')} message={resp_data.get('message')}"
+                )
                 return {}
 
             # New DingTalk OAuth2 returns flat JSON with camelCase fields
@@ -423,18 +426,17 @@ class DingTalkAuthProvider(BaseAuthProvider):
                 # Common error: errCode=403 means Contact.User.Read scope not granted.
                 # Ensure 'Contact.User.Read' is included in the OAuth scope AND
                 # that the app has been authorized by the employee in the login flow.
-                err_msg = info_data.get("message") or info_data.get("errmsg") or str(info_data)
+                refusal = f"code={info_data.get('code')} message={info_data.get('message') or info_data.get('errmsg')}"
                 logger.error(
-                    f"DingTalk user info fetch failed (HTTP {info_resp.status_code}): {info_data}. "
+                    f"DingTalk user info fetch failed (HTTP {info_resp.status_code}): {refusal}. "
                     "This usually means the 'Contact.User.Read' OAuth scope is missing from "
                     "the authorization URL, or the app lacks the corresponding permission."
                 )
                 raise httpx.HTTPStatusError(
-                    f"Failed to fetch user info: {err_msg}", request=info_resp.request, response=info_resp
+                    f"Failed to fetch user info: {refusal}", request=info_resp.request, response=info_resp
                 )
 
             # DingTalk new OAuth2 returns openId, unionId, nick, avatarUrl, mobile, email
-            logger.info(f"DingTalk user info: {info_data}")
             return ExternalUserInfo(
                 provider_type=self.provider_type,
                 provider_union_id=self._payload_string(info_data, "unionId") or None,
@@ -520,7 +522,9 @@ class WeComAuthProvider(BaseAuthProvider):
             token_data = _payload_from_response(token_resp)
             access_token = token_data.get("access_token")
             if not isinstance(access_token, str) or not access_token:
-                logger.error(f"[WeCom SSO] gettoken failed: {token_data}")
+                logger.error(
+                    f"[WeCom SSO] gettoken failed: HTTP {token_resp.status_code} errcode={token_data.get('errcode')}"
+                )
                 return {}
 
             # Step 2: Exchange OAuth code for userid + user_ticket
@@ -538,7 +542,7 @@ class WeComAuthProvider(BaseAuthProvider):
             user_ticket_raw = info_data.get("user_ticket", "")
             user_ticket = user_ticket_raw if isinstance(user_ticket_raw, str) else ""
             if not userid:
-                logger.error(f"[WeCom SSO] getuserinfo missing userid: {info_data}")
+                logger.error(f"[WeCom SSO] getuserinfo missing userid: errcode={info_data.get('errcode')}")
                 return {}
 
             # Step 3a: Fetch sensitive profile fields using user_ticket.
@@ -556,14 +560,17 @@ class WeComAuthProvider(BaseAuthProvider):
                     detail_json = _payload_from_response(detail_resp)
                     if detail_json.get("errcode") == 0:
                         sensitive_data = detail_json
-                        logger.info(f"[WeCom SSO] getuserdetail succeeded for {userid}")
+                        logger.info("[WeCom SSO] getuserdetail succeeded")
                     else:
-                        logger.warning(f"[WeCom SSO] getuserdetail failed: {detail_json}")
+                        logger.warning(
+                            "[WeCom SSO] getuserdetail failed: "
+                            f"errcode={detail_json.get('errcode')} errmsg={detail_json.get('errmsg')}"
+                        )
                 except Exception as e:
-                    logger.warning(f"[WeCom SSO] getuserdetail error: {e}")
+                    logger.warning(f"[WeCom SSO] getuserdetail error: {type(e).__name__}")
             else:
                 logger.info(
-                    f"[WeCom SSO] No user_ticket for {userid}; "
+                    "[WeCom SSO] No user_ticket; "
                     "sensitive fields (avatar/email/mobile) will be unavailable. "
                     "Ensure the WeCom app has 'snsapi_privateinfo' scope."
                 )
@@ -580,11 +587,13 @@ class WeComAuthProvider(BaseAuthProvider):
                 get_json = _payload_from_response(get_resp)
                 if get_json.get("errcode") == 0:
                     basic_data = get_json
-                    logger.info(f"[WeCom SSO] user/get succeeded for {userid}")
+                    logger.info("[WeCom SSO] user/get succeeded")
                 else:
-                    logger.warning(f"[WeCom SSO] user/get failed: {get_json}")
+                    logger.warning(
+                        f"[WeCom SSO] user/get failed: errcode={get_json.get('errcode')} errmsg={get_json.get('errmsg')}"
+                    )
             except Exception as e:
-                logger.warning(f"[WeCom SSO] user/get error: {e}")
+                logger.warning(f"[WeCom SSO] user/get error: {type(e).__name__}")
 
             # Pack all data for get_user_info() to consume
             packed_token = json.dumps(
@@ -783,7 +792,10 @@ class GoogleAuthProvider(BaseAuthProvider):
             )
             data = _payload_from_response(resp)
             if resp.status_code != 200:
-                logger.error(f"Google token exchange failed (HTTP {resp.status_code}): {data}")
+                logger.error(
+                    f"Google token exchange failed (HTTP {resp.status_code}): "
+                    f"error={data.get('error')} error_description={data.get('error_description')}"
+                )
                 return {}
             return data
 
@@ -854,7 +866,10 @@ class GitHubAuthProvider(BaseAuthProvider):
             )
             data = _payload_from_response(resp)
             if resp.status_code != 200:
-                logger.error(f"GitHub token exchange failed (HTTP {resp.status_code}): {data}")
+                logger.error(
+                    f"GitHub token exchange failed (HTTP {resp.status_code}): "
+                    f"error={data.get('error')} message={data.get('error_description') or data.get('message')}"
+                )
                 return {}
             return data
 

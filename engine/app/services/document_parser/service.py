@@ -18,7 +18,6 @@ import anyio
 from app.config import get_settings
 from app.core.domain.documents import DocumentType
 from app.core.json_types import is_any_list
-from app.core.logging import logger
 from app.schemas.content_response_files import PreviewDocumentType
 from app.services.document_parser.docling_adapter import (
     PDF_MAX_PAGES,
@@ -480,29 +479,6 @@ def convert_document_path(path: Path, *, max_output_chars: int | None = None) ->
     except OSError as exc:
         raise DocumentParseError(f"Could not read document: {exc}") from exc
     return convert_document(data, path.name, max_output_chars=max_output_chars)
-
-
-def extract_document_text(data: bytes, filename: str) -> str | None:
-    """Best-effort inbound extract. Returns None when conversion is impossible."""
-    if not needs_extraction(filename):
-        return None
-    try:
-        markdown = convert_document(data, filename)
-    except DocumentParseError as exc:
-        logger.error(f"[DocumentParser] Failed to extract from {filename}: {exc}")
-        return None
-    return markdown or None
-
-
-def save_extracted_markdown(save_path: Path, data: bytes, filename: str) -> Path | None:
-    """Write a same-stem UTF-8 Markdown sidecar next to the original file."""
-    text = extract_document_text(data, filename)
-    if text in (None, ""):
-        return None
-    md_path = save_path.parent / f"{save_path.stem}.md"
-    _ = md_path.write_text(text, encoding="utf-8")
-    logger.info(f"[DocumentParser] Extracted {len(text)} chars from {filename} -> {md_path.name}")
-    return md_path
 
 
 def reconstruct_parse_error(

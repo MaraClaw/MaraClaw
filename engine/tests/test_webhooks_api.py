@@ -9,6 +9,7 @@ import pytest
 
 from app.api import webhooks as webhooks_api
 from app.core.logging import configure_logging
+from app.db.errors import LockNotAvailableError
 from app.main import app
 
 CANARY_TOKEN = "cnry_tkn_91"  # eleven characters: the legacy shape, still accepted
@@ -251,6 +252,38 @@ async def test_throttled_webhook_logs_and_audit_carry_no_token_fragment(monkeypa
                 {"agent_id": trigger.agent_id},
             )
         ]
+
+
+@pytest.mark.parametrize(
+    ("config", "enqueued", "status", "line"),
+    [
+        ({"secret": "secret"}, None, 200, "Webhook signature mismatch for trigger {trigger}"),
+        ({}, LockNotAvailableError("busy"), 503, "Webhook enqueue busy for trigger {trigger} (agent {agent})"),
+        ({}, (None, False), 200, "Webhook duplicate ignored for trigger {trigger}"),
+        ({}, (None, True), 200, "Webhook queued for trigger {trigger} (agent {agent})"),
+    ],
+    ids=["mismatch", "busy", "duplicate", "queued"],
+)
+async def test_a_webhook_is_logged_by_trigger_id_and_never_by_name(
+    monkeypatch, client, app_log, config, enqueued, status, line
+):
+    # Given: a trigger whose name says what it is for
+    trigger = _throttled_trigger()
+    trigger.config = config
+    monkeypatch.setattr(webhooks_api.agent_trigger_dao, "find_webhook_by_token", AsyncMock(return_value=trigger))
+    monkeypatch.setattr(webhooks_api.agent_dao, "get", AsyncMock(return_value=None))
+    monkeypatch.setattr(webhooks_api, "_record_and_count_hits", AsyncMock(return_value=1))
+    monkeypatch.setattr(webhooks_api, "enqueue_webhook_execution", AsyncMock(side_effect=[enqueued]))
+
+    # When
+    async with await client() as ac:
+        response = await ac.post(f"/api/webhooks/t/{CANARY_TOKEN}", json={"event": "test"})
+
+    # Then
+    output = _app_output(app_log)
+    assert response.status_code == status
+    assert "deploy-hook" not in output
+    assert line.format(trigger=trigger.id, agent=trigger.agent_id) in output
 
 
 async def test_unknown_token_stays_opaque_and_unlogged(monkeypatch, client, app_log):

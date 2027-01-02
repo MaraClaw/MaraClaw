@@ -217,6 +217,21 @@ async def test_probe_remote_failure_or_cancel_releases_checkout(monkeypatch, own
     assert owned_pool.active == 0
 
 
+async def test_probe_drops_spaces_pasted_around_the_typed_key_as_a_saved_key_is_read(monkeypatch, owned_pool):
+    user = _actor(_model())
+    monkeypatch.setattr(enterprise.user_dao, "get_with_identity", AsyncMock(return_value=user))
+    keys = []
+
+    def client(**kwargs):
+        keys.append(kwargs["api_key"])
+        return SimpleNamespace(complete=AsyncMock(return_value=SimpleNamespace(content="ok")))
+
+    monkeypatch.setattr(enterprise, "create_llm_client", client)
+    request = enterprise.LLMTestRequest(provider="openai", model="model", api_key=" typed-\nkey \n")
+    result = await enterprise.probe_llm_model(request, user)
+    assert (result["success"], keys) == (True, ["typed-key"])
+
+
 async def test_probe_rejects_authority_revoked_during_completion(monkeypatch, owned_pool):
     model = _model()
     user = _actor(model)

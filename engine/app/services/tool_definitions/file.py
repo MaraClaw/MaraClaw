@@ -6,14 +6,18 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
     {
         "name": "list_files",
         "display_name": "List Files",
-        "description": "List files and folders in a directory within the workspace. Use this before writing new workspace documents so you can inspect the current folder structure, reuse existing topical subfolders when appropriate, and avoid dumping files directly into the workspace root unless there is a clear reason. Can also list enterprise_info/ for shared company information.",
+        "description": "List files and folders in a directory within the workspace. Use this before writing new workspace documents so you can inspect the current folder structure, reuse existing topical subfolders when appropriate, and avoid dumping files directly into the workspace root unless there is a clear reason. Can also list enterprise_info/ for shared company information. Shows at most 200 entries per call.",
         "category": "file",
         "icon": "📁",
         "is_default": True,
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Directory path to list, defaults to root (empty string)"}
+                "path": {"type": "string", "description": "Directory path to list, defaults to root (empty string)"},
+                "after": {
+                    "type": "string",
+                    "description": "Continue after this entry. Copy the value from the last line of the previous page; folder names end with a slash.",
+                },
             },
         },
         "config": {},
@@ -201,7 +205,7 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
     {
         "name": "search_files",
         "display_name": "Search Files",
-        "description": "Search file contents using regex, returning at most 50 matching lines per page. Pass next_cursor as cursor with identical arguments to continue, including after an empty partial page. Searches expire one hour after starting. Metadata distinguishes exhaustion, budgets, and unreadable files. Origin reads use bounded ranges; long unfinished lines and oversized traversal positions spill privately on the server. Captured windows survive changes; future ranges use current bytes at saved offsets and can mix versions. Directory changes can affect results. No snapshot isolation or bound on regex time or memory for one logical line.",
+        "description": "Search file contents using regex, returning at most 50 matching lines per page. Pass next_cursor as cursor with identical arguments to continue, including after an empty partial page. Searches expire one hour after starting. Metadata distinguishes exhaustion, budgets, and unreadable files. Origin reads use bounded ranges; long unfinished lines and long positions, the unread rest of a file included, are stored privately on the server. Captured windows survive changes; future ranges use current bytes at saved offsets and can mix versions. Directory changes can affect results. No snapshot isolation or bound on regex time or memory for one logical line.",
         "category": "file",
         "icon": "🔍",
         "is_default": True,
@@ -281,7 +285,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source CSV file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source CSV file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output Excel file (.xlsx)"},
             },
             "required": ["source_path", "target_path"],
@@ -299,7 +306,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source HTML file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source HTML file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output PDF file (.pdf)"},
                 "design_width": {
                     "type": "number",
@@ -342,7 +352,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source HTML file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source HTML file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output PowerPoint file (.pptx)"},
                 "design_width": {
                     "type": "number",
@@ -377,7 +390,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source Markdown file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source Markdown file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output Word file (.docx)"},
             },
             "required": ["source_path", "target_path"],
@@ -395,7 +411,10 @@ FILE_TOOLS: list[BuiltinToolDefinition] = [
         "parameters_schema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Path to the source Markdown file"},
+                "source_path": {
+                    "type": "string",
+                    "description": "Path to the source Markdown file: a workspace file, or a company file under enterprise_info/",
+                },
                 "target_path": {"type": "string", "description": "Path for the output PDF file (.pdf)"},
             },
             "required": ["source_path", "target_path"],

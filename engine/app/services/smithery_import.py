@@ -8,6 +8,7 @@ import httpx
 
 from app.core.json_types import JsonObject, json_as_str_or
 from app.core.logging import logger
+from app.core.security import header_safe_key
 from app.db.errors import DbError
 from app.records.agent_setup_mcp import MCPWarningCode
 from app.services.mcp_installation import NAME_TAKEN_MESSAGE, MCPInstallation, persist_mcp_installation
@@ -57,15 +58,11 @@ async def prepare_smithery_import(
 
     prefix = f"mcp_{server_id.replace('/', '_').replace('@', '')}"
     server_config = {**await _saved_config(agent_id, prefix), **(config or {})}
-    configured_key = server_config.pop("smithery_api_key", None)
-    api_key = (
-        configured_key
-        if isinstance(configured_key, str) and configured_key
-        else await discovery._get_smithery_api_key(agent_id)
-    )
+    configured_key = header_safe_key(json_as_str_or(server_config.pop("smithery_api_key", None)))
+    api_key = configured_key or await discovery._get_smithery_api_key(agent_id)
     if not api_key:
         return MCPImportOutcome("missing_credentials", "❌ Smithery API key is required to import MCP servers.")
-    if isinstance(configured_key, str) and configured_key:
+    if configured_key:
         try:
             for name in ("discover_resources", "import_mcp_server"):
                 tool = await discovery.tool_dao.get_by_name(name)

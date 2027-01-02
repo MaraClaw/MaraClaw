@@ -8,6 +8,7 @@ import tracemalloc
 import zlib
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import override
 from uuid import uuid4
@@ -34,6 +35,7 @@ from app.services.channels.media_limits import (
     spool_capped,
 )
 from app.services.channels.media_spool import media_spool
+from app.services.channels.outbound_errors import retry_at
 from app.services.channels.submissions import ChannelEvent
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 from app.services.storage_runtime import agent_files
@@ -388,6 +390,47 @@ async def test_read_capped_lets_transient_failures_propagate(failure):
     # When / Then: the provider keeps its retry signal
     with pytest.raises(httpx.ReadTimeout if failure == "read_timeout" else httpx.HTTPStatusError):
         await read(handler)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_refused_download_keeps_its_answer_and_never_names_its_url(status):
+    # Given: a host refusing a URL that is itself the credential, as a signed link or one with an access token is
+    url = "https://files.invalid/credential-42?access_token=credential-42"
+    refused = httpx.MockTransport(lambda _: httpx.Response(status, headers={"Retry-After": "900"}))
+    # When
+    async with httpx.AsyncClient(transport=refused) as client, client.stream("GET", url) as response:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            _ = await read_capped(response, LIMIT)
+    # Then
+    assert str(failure.value) == f"File host answered HTTP {status}"
+    assert failure.value.response.status_code == status
+    now = datetime.now(UTC)
+    assert retry_at(failure.value, now) == now + timedelta(seconds=900)
+
+
+@pytest.mark.parametrize("status", [206, 500])
+async def test_any_status_leaves_the_status_to_the_caller_and_keeps_the_limit(status):
+    # Given: a body whose status read_capped refuses before it takes a byte
+    refused = Chunked([b"not ", b"found"])
+    async with streamed(lambda _: httpx.Response(status, stream=refused)) as response:
+        with pytest.raises(httpx.HTTPStatusError):
+            await read_capped(response, LIMIT)
+    assert refused.consumed == 0
+    # When / Then: with the keyword the body is returned, and the caller reads the status itself
+    async with streamed(lambda _: httpx.Response(status, stream=Chunked([b"not ", b"found"]))) as response:
+        assert await read_capped(response, LIMIT, any_status=True) == b"not found"
+    # Then: the size rule still holds, for a body that streams and for one that declares its size
+    oversize = CountingStream(total=2 * LIMIT)
+    async with streamed(lambda _: httpx.Response(status, stream=oversize)) as response:
+        with pytest.raises(MediaTooLargeError):
+            await read_capped(response, LIMIT, any_status=True)
+    assert LIMIT < oversize.consumed <= LIMIT + READ_CHUNK_BYTES
+    declared = CountingStream(total=2 * LIMIT)
+    sizes = {"content-length": str(2 * LIMIT)}
+    async with streamed(lambda _: httpx.Response(status, headers=sizes, stream=declared)) as response:
+        with pytest.raises(MediaTooLargeError):
+            await read_capped(response, LIMIT, any_status=True)
+    assert declared.consumed == 0
 
 
 @pytest.mark.parametrize(("count", "kept"), [(0, 0), (1, 1), (2, 2), (3, 2), (7, 2)])

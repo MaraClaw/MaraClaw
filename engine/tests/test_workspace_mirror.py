@@ -76,6 +76,7 @@ from app.services.workspace_mirror_sides import (
     gather,
     recorded_count,
 )
+from im_token_cache_fakes import captured_app_log
 
 NOW = datetime(2026, 11, 19, 12, 30, 45, tzinfo=UTC)
 NOW_NS = int(NOW.timestamp()) * 1_000_000_000
@@ -960,13 +961,17 @@ async def test_a_pass_leaves_a_replacement_that_is_being_repaired_alone_and_stil
     os.utime(note, ns=(1, 1))
 
     # When a pass runs while another process holds the repair of that folder.
-    async with folder_guard(world.ws, "reporting"):
-        report = await _pass(world)
+    with captured_app_log() as log:
+        async with folder_guard(world.ws, "reporting"):
+            report = await _pass(world)
 
     # Then the folder is out of the pass: nothing is pulled into the vacated place, nothing deleted from storage, the
-    # replacement is still unfinished, and the unrelated file went up.
+    # replacement is still unfinished, and the unrelated file went up. The log counts the files left alone.
     assert (report.pulled, report.deleted_remote, report.deleted_local) == (0, 0, 0)
     assert report.frozen > 0
+    froze = [line for line in log if f"{world.agent_id}: skill replacement unfinished" in line]
+    assert len(froze) == report.frozen
+    assert [line for line in froze if "reporting" in line] == []
     assert not world.guest.exists()
     assert tree(world.durable) == stored
     assert unfinished_skill_folders(world.ws) == {"reporting"}

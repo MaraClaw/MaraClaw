@@ -424,7 +424,7 @@ class ConnectionManager:
             text = encode_event_text(serialize_chat_server_event(payload))
         except Exception as error:
             report_exception(error, source="websocket", operation="pubsub-delivery")
-            logger.warning(f"[WS] Failed to encode message for connected clients: {error}")
+            logger.warning(f"[WS] Failed to encode message for connected clients: {type(error).__name__}")
             return
         acl_version = await read_delivery_acl_version(agent_id, targets)
         send_timeout = (
@@ -781,7 +781,9 @@ class WebSocketChatHandler:
             display_content = _payload_str(data.get("display_content", ""))
             file_name = _payload_str(data.get("file_name", ""))
             is_onboarding_trigger = data.get("kind") == "onboarding_trigger"
-            logger.info(f"[WS] Received: {content[:50]}" + (" [onboarding]" if is_onboarding_trigger else ""))
+            logger.info(
+                f"[WS] Received: {len(content)} characters" + (" [onboarding]" if is_onboarding_trigger else "")
+            )
 
             if not is_onboarding_trigger and not self._submission_window.admit():
                 await _send_chat_event(self.websocket, _rate_limited_rejection(data))

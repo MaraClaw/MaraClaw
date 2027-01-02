@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import codecs
 import fnmatch
+import json
 import re
 import uuid
+from bisect import bisect_right
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
+from itertools import accumulate
 from pathlib import Path
 from typing import Final
 
@@ -18,6 +22,11 @@ from .workspace_search_scope import search_key_allowed, search_path_allowed
 
 READ_CHUNK_BYTES: Final = FILE_BYTES
 MAX_READ_CHUNK_BYTES: Final = 4 * FILE_BYTES
+LIST_ROWS: Final = 200
+# A page (its rows, its header and its last line) must stay below ``TOOL_RESULT_MAX_CHARS`` of ``llm/tool_result.py``.
+LIST_CHARS: Final = 50_000
+COUNTS_AT_ONCE: Final = 4
+_WIDEST_COUNT: Final = 999_999_999
 
 type StorageBackendFactory = Callable[[], StorageBackend]
 type ToolStorageKeyFn = Callable[[uuid.UUID, str, str | None], tuple[str, str, bool]]
@@ -35,6 +44,7 @@ async def _storage_list_dir(
     rel_path: str,
     tenant_id: str | None = None,
     *,
+    after: str = "",
     get_storage_backend: StorageBackendFactory,
     tool_storage_key: ToolStorageKeyFn,
     display_size: DisplaySizeFn,
@@ -48,34 +58,76 @@ async def _storage_list_dir(
     if not is_dir and normalized:
         return f"Directory not found: {rel_path or '/'}"
 
-    items: list[str] = []
-    dir_count = 0
-    file_count = 0
-    if not normalized and tenant_id not in (None, ""):
-        items.append("  📁 enterprise_info/ (shared company info)")
-        dir_count += 1
-
     entries = await storage.list_dir(storage_key) if is_dir else []
-    for entry in entries:
-        if entry.name.startswith("."):
-            continue
-        if entry.is_dir:
-            dir_count += 1
-            try:
-                child_count = len(
-                    [child for child in await storage.list_dir(entry.key) if not child.name.startswith(".")]
-                )
-            except Exception:
-                child_count = 0
-            items.append(f"  📁 {entry.name}/ ({child_count} items)")
-        else:
-            file_count += 1
-            items.append(f"  📄 {entry.name} ({display_size(entry.size)})")
-
-    if not items:
+    visible = sorted((entry for entry in entries if not entry.name.startswith(".")), key=_row_order)
+    shared_folder = not normalized and tenant_id not in (None, "")
+    dir_count = sum(entry.is_dir for entry in visible) + shared_folder
+    file_count = sum(not entry.is_dir for entry in visible)
+    if not dir_count and not file_count:
         return f"📂 {rel_path or 'root'}: Empty directory (0 files, 0 folders)"
+
+    start = bisect_right(visible, _last_shown(visible, after), key=_row_order) if after else 0
+    page = _fitting(visible[start : start + LIST_ROWS], display_size)
+    child_counts = await _child_counts(storage, [entry for entry in page if entry.is_dir])
+
+    items: list[str] = []
+    if shared_folder and not after:
+        items.append("  📁 enterprise_info/ (shared company info)")
+    items.extend(_list_row(entry, child_counts.get(entry.key, 0), display_size) for entry in page)
+    remaining = len(visible) - start - len(page)
+    if remaining:
+        last = page[-1]
+        marker = json.dumps(f"{last.name}/" if last.is_dir else last.name, ensure_ascii=False)
+        hint = f"To continue, call list_files with the same path and after={marker}"
+        items.append(f"  ... [{remaining} more entries not shown. {hint}]")
+    if not items:
+        items.append(f"  No entries after {json.dumps(after, ensure_ascii=False)}.")
     header = f"📂 {rel_path or 'root'}: {dir_count} folder(s), {file_count} file(s)\n"
     return header + "\n".join(items)
+
+
+def _row_order(entry: StorageEntry) -> tuple[bool, str]:
+    return (not entry.is_dir, entry.name)
+
+
+def _last_shown(visible: list[StorageEntry], after: str) -> tuple[bool, str]:
+    """The place of ``after`` in the row order; a name without a slash is a folder only when no file has it."""
+    is_folder = after.endswith("/") or {entry.is_dir for entry in visible if entry.name == after} == {True}
+    return (not is_folder, after.removesuffix("/"))
+
+
+def _list_row(entry: StorageEntry, item_count: int, display_size: DisplaySizeFn) -> str:
+    if entry.is_dir:
+        return f"  📁 {entry.name}/ ({item_count} items)"
+    return f"  📄 {entry.name} ({display_size(entry.size)})"
+
+
+def _fitting(entries: list[StorageEntry], display_size: DisplaySizeFn) -> list[StorageEntry]:
+    """The first entries whose rows have at most ``LIST_CHARS`` characters together, and at least one.
+
+    The items of a folder are counted only once it is on the page, so its row is measured with the widest count.
+    """
+    ends = accumulate(len(_list_row(entry, _WIDEST_COUNT, display_size)) + 1 for entry in entries)
+    return entries[: max(1, sum(end <= LIST_CHARS for end in ends))]
+
+
+async def _child_counts(storage: StorageBackend, folders: list[StorageEntry]) -> dict[str, int]:
+    """The visible items of each folder by its key, ``COUNTS_AT_ONCE`` listings at a time; 0 if a listing fails."""
+    counts: dict[str, int] = {}
+    pending = iter(folders)
+
+    async def count() -> None:
+        for folder in pending:
+            try:
+                children = await storage.list_dir(folder.key)
+            except Exception:
+                children = []
+            counts[folder.key] = sum(not child.name.startswith(".") for child in children)
+
+    async with asyncio.TaskGroup() as group:
+        for _ in range(min(COUNTS_AT_ONCE, len(folders))):
+            _ = group.create_task(count())
+    return counts
 
 
 async def _storage_read_file(
@@ -170,9 +222,7 @@ async def _storage_search_files(
         return "Access denied for this path"
     storage = get_storage_backend()
     rel_path = "" if path in ("", ".") else path
-    base_key, normalized, enterprise = tool_storage_key(agent_id, rel_path, tenant_id)
-    if enterprise and tenant_id in (None, ""):
-        return f"Directory not found: {path}"
+    base_key, normalized, _ = tool_storage_key(agent_id, rel_path, tenant_id)
     query = SearchQuery(
         agent=str(agent_id),
         tenant=tenant_id,

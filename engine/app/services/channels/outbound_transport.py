@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, assert_never
 import httpx
 
 from app.core.json_types import JsonObject, json_as_str_or, json_object_from, json_object_from_response
+from app.core.security import header_safe_key
 from app.dao.personal_send_retirement_dao import RetiredState
 from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, OutboundProvider, OutboundTarget
 from app.services import im_token_cache
@@ -168,7 +169,7 @@ async def send_chunk(
         case OutboundProvider.SLACK:
             response = await client.post(
                 "https://slack.com/api/chat.postMessage",
-                headers={"Authorization": f"Bearer {app_secret}"},
+                headers={"Authorization": f"Bearer {header_safe_key(app_secret)}"},
                 json={"channel": target.destination, "text": chunk.text},
             )
             body = response_body(response, target.provider)
@@ -176,7 +177,7 @@ async def send_chunk(
         case OutboundProvider.DISCORD:
             response = await client.post(
                 f"https://discord.com/api/v10/channels/{target.destination}/messages",
-                headers={"Authorization": f"Bot {app_secret}"},
+                headers={"Authorization": f"Bot {header_safe_key(app_secret)}"},
                 json={"content": chunk.text, "nonce": chunk.key.hex[:25], "enforce_nonce": True},
             )
             body = response_body(response, target.provider)
@@ -188,7 +189,7 @@ async def send_chunk(
             await ensure_lease_held()
             response = await client.post(
                 f"https://graph.facebook.com/{target.endpoint}/{app_id}/messages",
-                headers={"Authorization": f"Bearer {app_secret}"},
+                headers={"Authorization": f"Bearer {header_safe_key(app_secret)}"},
                 json={
                     "messaging_product": "whatsapp",
                     "recipient_type": "individual",

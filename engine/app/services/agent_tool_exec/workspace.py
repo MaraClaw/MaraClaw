@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import posixpath
 import uuid
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from app.config import get_settings
 from app.services.agent_tool_exec.registry import ToolArguments
@@ -12,9 +13,11 @@ from app.services.agent_tool_exec.workspace_temp import (
     _prepare_temp_workspace,
     flush_temp_workspace,
 )
+from app.services.file_storage_paths import is_company_information
 from app.services.focus_service import is_focus_file_path
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.local_contained import NAME_MAX_BYTES, names_fit_a_disk
 from app.services.workspace_collaboration import (
     TASKS_SNAPSHOT_FILE,
     delete_workspace_file,
@@ -24,9 +27,14 @@ from app.services.workspace_collaboration import (
 )
 
 type TempWorkspaceRunner = Callable[[Path], Awaitable[str]]
+# Opens a workspace, runs the given runner in it and closes it again.
+type WorkspaceScope = Callable[[TempWorkspaceRunner], Awaitable[str]]
 
 _TASKS_SNAPSHOT_READ_ONLY = (
     f"❌ {TASKS_SNAPSHOT_FILE} is a legacy read-only snapshot. Use the task APIs/UI to manage tasks."
+)
+_ENTERPRISE_INFO_READ_ONLY = (
+    "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
 )
 
 
@@ -39,6 +47,70 @@ def _is_tasks_snapshot(path: str) -> bool:
     return normalize_workspace_path(path) == TASKS_SNAPSHOT_FILE
 
 
+def climbs_out(path: str) -> bool:
+    """Whether the ``..`` segments of a relative path lead above the folder it starts in."""
+    return posixpath.normpath(path).split("/", 1)[0] == ".."
+
+
+def settle_tool_path(raw: str) -> str:
+    """The one spelling of a tool path, or "" when it names nothing below the workspace root.
+
+    The copy into a temporary workspace strips leading dots and composes Unicode, the write-back does not, so a tool that
+    writes back uses this spelling for ``paths`` and for its own reads and writes. It drops leading ``../`` as the copy
+    does: whoever has to refuse a path that climbs out checks ``climbs_out`` on the raw one first.
+    """
+    path = _normalize_tool_rel_path(raw)
+    while (settled := _normalize_tool_rel_path(path)) != path:
+        path = settled
+    stored = normalize_workspace_path(path)
+    if stored and posixpath.normpath(path) != stored and not climbs_out(path):
+        # An inner ``..`` stays as written, unless resolving it leaves a space at an end of the path (``a/../ x.png``):
+        # storage trims that space, a tool would write it into the name.
+        return settle_tool_path(stored)
+    return path if stored else ""
+
+
+def read_only_refusal(path: str) -> str | None:
+    """The reply to a tool that would save a file where agents may only read, or None when the path is their own."""
+    if _is_tasks_snapshot(path):
+        return _TASKS_SNAPSHOT_READ_ONLY
+    if is_company_information(normalize_workspace_path(path)):
+        return _ENTERPRISE_INFO_READ_ONLY
+    return None
+
+
+def name_refusal(argument: str, path: str, *, existing: bool = False) -> str | None:
+    """The reply to a tool whose ``argument`` is a path no disk can hold, or None. An object store would take it.
+
+    An ``existing`` file may have a longer name: one that such a store took can still be edited, renamed and deleted.
+    """
+    if names_fit_a_disk(path, None if existing else NAME_MAX_BYTES):
+        return None
+    return (
+        f"❌ '{argument}' cannot be stored: a folder or file name can have at most {NAME_MAX_BYTES} bytes of UTF-8 "
+        "and no NUL character"
+    )
+
+
+async def file_in_the_way(agent_id: uuid.UUID, path: str) -> str | None:
+    """The first parent of a settled path, from the workspace root down, that is stored as a file, or None.
+
+    No disk keeps anything below a file, while S3 would take the object. Each parent folder is probed once, but for one
+    whose key names another file: the key of the folder ``a/notes `` read again is ``a/notes``.
+    """
+    storage = get_storage_backend()
+    for parent in reversed(PurePosixPath(normalize_workspace_path(path)).parents[:-1]):
+        key = f"{agent_id}/{parent}"
+        if normalize_storage_key(key) == key and await storage.is_file(key):
+            return str(parent)
+    return None
+
+
+def below_a_file(parent: str) -> str:
+    """The reply to a tool that would save something below the file ``parent``."""
+    return f"❌ {parent} is a file, so nothing can be saved below it."
+
+
 async def _run_with_temp_workspace(
     agent_id: uuid.UUID,
     tenant_id: str | None,
@@ -46,9 +118,16 @@ async def _run_with_temp_workspace(
     *,
     paths: list[str] | None = None,
     sync_back: bool = False,
+    company_files: bool = False,
 ) -> str:
-    """Materialize a temporary workspace for tools that require local files."""
-    temp_workspace = await _prepare_temp_workspace(agent_id, tenant_id=tenant_id, paths=paths)
+    """Materialize a temporary workspace for tools that require local files.
+
+    ``company_files`` is only for a tool whose result stays in the agent's workspace, never for one that sends a file
+    out of the company.
+    """
+    temp_workspace = await _prepare_temp_workspace(
+        agent_id, tenant_id=tenant_id, paths=paths, company_files=company_files
+    )
     try:
         result = await runner(temp_workspace.root)
         if sync_back:
@@ -79,12 +158,8 @@ async def _execute_workspace_mutation(
             return "❌ Missing required argument 'content' for write_file"
         if is_focus_file_path(path):
             return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
-        if _is_tasks_snapshot(path):
-            return _TASKS_SNAPSHOT_READ_ONLY
-        if _is_enterprise_info_path(path):
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+        if (refusal := read_only_refusal(path) or name_refusal("path", normalize_workspace_path(path))) is not None:
+            return refusal
         write_result = await write_workspace_file(
             agent_id=agent_id,
             path=path,
@@ -110,10 +185,16 @@ async def _execute_workspace_mutation(
             return "❌ Missing required argument 'destination_path' for move_file"
         if is_focus_file_path(source_path) or is_focus_file_path(destination_path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
-        if _is_enterprise_info_path(source_path) or _is_enterprise_info_path(destination_path):
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+        source, destination = normalize_workspace_path(source_path), normalize_workspace_path(destination_path)
+        if is_company_information(source):
+            return _ENTERPRISE_INFO_READ_ONLY
+        refusal = (
+            read_only_refusal(destination)
+            or name_refusal("source_path", source, existing=True)
+            or name_refusal("destination_path", destination)
+        )
+        if refusal is not None:
+            return refusal
         move_result = await move_workspace_path(
             agent_id=agent_id,
             source_path=source_path,
@@ -130,10 +211,10 @@ async def _execute_workspace_mutation(
         path = _string_argument(arguments, "path")
         if is_focus_file_path(path):
             return "❌ Focus is no longer stored in focus.md. Use Focus tools instead."
-        if _is_enterprise_info_path(path):
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+        if is_company_information(normalize_workspace_path(path)):
+            return _ENTERPRISE_INFO_READ_ONLY
+        if (refusal := name_refusal("path", normalize_workspace_path(path), existing=True)) is not None:
+            return refusal
         delete_result = await delete_workspace_file(
             agent_id=agent_id,
             path=path,
@@ -154,14 +235,10 @@ async def _execute_workspace_mutation(
             return "❌ Missing required argument 'old_string' for edit_file"
         if "new_string" not in arguments:
             return "❌ Missing required argument 'new_string' for edit_file"
-        if is_focus_file_path(path):
-            return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
-        if _is_tasks_snapshot(path):
-            return _TASKS_SNAPSHOT_READ_ONLY
 
         replace_all = arguments.get("replace_all") is True
         storage = get_storage_backend()
-        storage_key, normalized_path, is_enterprise = _tool_storage_key(
+        storage_key, normalized_path, _ = _tool_storage_key(
             agent_id,
             path,
             None,
@@ -170,10 +247,12 @@ async def _execute_workspace_mutation(
             is_enterprise_info_path=_is_enterprise_info_path,
             normalize_storage_key_fn=normalize_storage_key,
         )
-        if is_enterprise:
-            return (
-                "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
-            )
+        # The path drops leading dots, so ``.focus.md`` is an edit of ``focus.md``: the file that would change is checked.
+        if is_focus_file_path(normalized_path):
+            return "❌ Focus is no longer stored in focus.md. Use upsert_focus_item or complete_focus_item."
+        refusal = read_only_refusal(normalized_path) or name_refusal("path", normalized_path, existing=True)
+        if refusal is not None:
+            return refusal
         if not await storage.is_file(storage_key):
             return f"File not found: {path}"
 

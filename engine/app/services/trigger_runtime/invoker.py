@@ -177,10 +177,10 @@ async def _run_okr_firings(firings: list[AgentTriggerRecord], hold: ExecutionLea
         except ExecutionLeaseLostError:
             raise
         except (CollectionUnresolvedError, ReportTooLongError) as exc:
-            logger.error(f"OKR firing {firing.name} failed for good: {exc}")
+            logger.error(f"OKR firing {firing.id} of agent {firing.agent_id} failed for good: {exc}")
             outcomes.unresolved.append((firing, str(exc)[:2000]))
         except Exception as exc:
-            logger.error(f"OKR firing {firing.name} failed: {exc}")
+            logger.error(f"OKR firing {firing.id} of agent {firing.agent_id} failed: {exc}")
             outcomes.retry.append((firing, str(exc)[:2000]))
         else:
             outcomes.succeeded.append(firing)
@@ -197,13 +197,13 @@ async def _run_trigger_invocation(
         agent = await load_agent_for_new_work(agent_id)
 
         if not agent.primary_model_id:
-            logger.warning(f"Agent {agent.name} has no LLM model, skipping trigger invocation")
+            logger.warning(f"Agent {agent_id} has no LLM model, skipping trigger invocation")
             return "Agent has no LLM model configured"
         model = await llm_model_dao.get(agent.primary_model_id)
         from app.services.enterprise_llm import model_usable_in_tenant
 
         if not model or not model_usable_in_tenant(model, getattr(agent, "tenant_id", None)):
-            logger.warning(f"Agent {agent.name}'s model is unavailable, skipping trigger invocation")
+            logger.warning(f"Agent {agent_id}'s model is unavailable, skipping trigger invocation")
             return "Agent primary model is unavailable or disabled"
 
         context_parts: list[str] = []
@@ -317,7 +317,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.warning(f"Failed to persist tool call for trigger session: {e}")
+                logger.warning(f"Failed to persist tool call for trigger session: {type(e).__name__}")
 
         from_agent_name: str | None = None
         for t in triggers:
@@ -390,7 +390,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.warning(f"[A2A] Failed to save reply to A2A session {a2a_sid}: {e}")
+                logger.warning(f"[A2A] Failed to save reply to A2A session {a2a_sid}: {type(e).__name__}")
             break
 
         hold.ensure_held()
@@ -446,7 +446,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.error(f"Failed to persist trigger delivery: {e}")
+                logger.error(f"Failed to persist trigger delivery: {type(e).__name__}")
                 notification = None
                 notify_session_id = None
                 notify_owner_user_id = None
@@ -473,7 +473,7 @@ async def _run_trigger_invocation(
             except ExecutionLeaseLostError:
                 raise
             except Exception as e:
-                logger.error(f"Failed to push trigger result to WebSocket: {e}")
+                logger.error(f"Failed to push trigger result to WebSocket: {type(e).__name__}")
 
         hold.ensure_held()
         await write_audit_log(
@@ -486,8 +486,5 @@ async def _run_trigger_invocation(
     except ExecutionLeaseLostError:
         raise
     except Exception as e:
-        logger.error(f"Failed to invoke agent {agent_id} for triggers: {e}")
-        import traceback
-
-        traceback.print_exc()
+        logger.exception(f"Failed to invoke agent {agent_id} for triggers")
         return str(e)[:2000]

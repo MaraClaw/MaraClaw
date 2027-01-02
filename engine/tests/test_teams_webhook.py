@@ -153,6 +153,7 @@ async def test_teams_authenticates_before_persist_dedup_or_dispatch(monkeypatch,
         assert update.call_args.kwargs["obj_in"]["extra_config"]["service_url"] == SERVICE_URL
         dispatch.assert_awaited_once()
         assert "private-message" not in repr(logs.mock_calls)
+        assert SERVICE_URL not in repr(logs.mock_calls)
     else:
         assert response.status_code == 401
         assert not update.called
@@ -330,13 +331,13 @@ async def test_strict_send_with_an_activity_id_succeeds_quietly(monkeypatch, app
     assert "failed" not in _app_output(app_log)
 
 
-async def test_handler_failure_logs_the_exception_class_and_never_the_inbound_text(monkeypatch, app_log):
+async def test_handler_failure_logs_the_exception_class_and_never_the_sender_or_the_inbound_text(monkeypatch, app_log):
     config = channel_config("microsoft_teams")
     activity = {
         "id": "teams-event",
         "type": "message",
         "text": f"{CANARY} private message",
-        "from": {"id": "customer"},
+        "from": {"id": f"customer-{CANARY}"},
         "conversation": {"id": "conversation"},
     }
     monkeypatch.setattr(teams.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
@@ -349,9 +350,9 @@ async def test_handler_failure_logs_the_exception_class_and_never_the_inbound_te
 
     output = _app_output(app_log)
     assert response.status_code == 500
-    assert f"Teams: webhook handler failed agent={AGENT_ID} error_type=RuntimeError" in output
-    assert f"[Teams] Message from=customer, conversation=conversation, chars={len(activity['text'])}" in output
     assert CANARY not in output
+    assert f"Teams: webhook handler failed agent={AGENT_ID} error_type=RuntimeError" in output
+    assert f"[Teams] Message for agent={AGENT_ID}, conversation=conversation, chars={len(activity['text'])}" in output
 
 
 @pytest.fixture

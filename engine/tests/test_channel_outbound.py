@@ -46,7 +46,7 @@ async def test_report_result_scopes_ws_and_queues_im(monkeypatch: pytest.MonkeyP
         conversation_id=str(session.id),
     )
     sent: list[tuple[str, str, object, str | None]] = []
-    delivered: list[tuple[object, object, str]] = []
+    delivered: list[object] = []
     intents: list[dict[str, object]] = []
 
     async def get_agent(_key: str) -> AgentRecord:
@@ -89,8 +89,8 @@ async def test_report_result_scopes_ws_and_queues_im(monkeypatch: pytest.MonkeyP
         ) -> None:
             sent.append((agent_id, session_id, message, user_id))
 
-    async def deliver_session_reply(*, agent, session, content: str) -> None:
-        delivered.append((agent, session, content))
+    async def send_chunk(_outbound: object, chunk: object) -> None:
+        delivered.append(chunk)
 
     async def create_intent(**kwargs: object) -> None:
         intents.append(kwargs)
@@ -111,7 +111,7 @@ async def test_report_result_scopes_ws_and_queues_im(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(delivery.participant_dao, "get_by_type_ref", get_participant)
     monkeypatch.setattr(delivery.gateway_report_delivery_dao, "create_intent", create_intent)
     monkeypatch.setattr("app.api.websocket.manager", _Manager())
-    monkeypatch.setattr("app.services.channels.outbound.deliver_session_reply", deliver_session_reply)
+    monkeypatch.setattr("app.services.channels.outbound_transport.send_chunk", send_chunk)
     monkeypatch.setattr("app.services.openclaw_routing.wake_shared_lane", lambda *_args: None)
 
     result = await gateway.report_result(
@@ -144,17 +144,3 @@ async def test_report_result_scopes_ws_and_queues_im(monkeypatch: pytest.MonkeyP
             "tenant_id": agent.tenant_id,
         }
     ]
-
-
-@pytest.mark.asyncio
-async def test_deliver_session_reply_skips_web() -> None:
-    from app.services.channels.outbound import deliver_session_reply
-
-    agent = AgentRecord(id=uuid.uuid4(), creator_id=uuid.uuid4(), name="Bot")
-    session = ChatSessionRecord(
-        id=uuid.uuid4(),
-        agent_id=agent.id,
-        user_id=uuid.uuid4(),
-        source_channel="web",
-    )
-    await deliver_session_reply(agent=agent, session=session, content="hi")

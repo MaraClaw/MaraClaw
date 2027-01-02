@@ -1,5 +1,3 @@
-from typing import Protocol
-
 from app.core.json_types import (
     JsonObject,
     json_as_str,
@@ -7,19 +5,10 @@ from app.core.json_types import (
     json_object_from,
     object_list_from_row,
 )
-from app.services.agent_tool_exec.image_downloads import download_image
+from app.services.agent_tool_exec.image_downloads import ProviderReply, download_image, post_for_image
 
 
-class _JsonResponse(Protocol):
-    status_code: int
-
-    @property
-    def text(self) -> str: ...
-
-    def json(self) -> object: ...
-
-
-def _response_mapping(response: _JsonResponse) -> JsonObject:
+def _response_mapping(response: ProviderReply) -> JsonObject:
     raw: object = response.json()
     return json_object_from(raw)
 
@@ -29,7 +18,7 @@ def _first_image(data: JsonObject) -> JsonObject:
     return json_object_from(images[0])
 
 
-def _api_error_message(response: _JsonResponse) -> str:
+def _api_error_message(response: ProviderReply) -> str:
     err_body = _response_mapping(response)
     nested = json_object_from(err_body.get("error"))
     return json_as_str(err_body.get("message")) or json_as_str(nested.get("message")) or response.text[:300]
@@ -55,7 +44,7 @@ async def _generate_image_siliconflow(api_key: str, model: str, base_url: str, p
     }
 
     async with httpx.AsyncClient(timeout=120) as client:
-        resp: httpx.Response = await client.post(url, json=payload, headers=headers)
+        resp = await post_for_image(client, url, payload, headers)
         if resp.status_code != 200:
             try:
                 err_msg = _api_error_message(resp)
@@ -96,7 +85,7 @@ async def _generate_image_openai(api_key: str, model: str, base_url: str, prompt
     }
 
     async with httpx.AsyncClient(timeout=120) as client:
-        resp: httpx.Response = await client.post(url, json=payload, headers=headers)
+        resp = await post_for_image(client, url, payload, headers)
         if resp.status_code != 200:
             try:
                 err_msg = _api_error_message(resp)
@@ -151,13 +140,8 @@ async def _generate_image_google(api_key: str, model: str, base_url: str, prompt
     }
 
     async with httpx.AsyncClient(timeout=120) as client:
-        resp: httpx.Response = await client.post(
-            url,
-            json=payload,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            },
+        resp = await post_for_image(
+            client, url, payload, {"Content-Type": "application/json", "x-goog-api-key": api_key}
         )
         if resp.status_code != 200:
             try:
@@ -292,7 +276,7 @@ async def _generate_image_grok(api_key: str, model: str, base_url: str, prompt: 
         payload["resolution"] = resolution
 
     async with httpx.AsyncClient(timeout=120) as client:
-        resp: httpx.Response = await client.post(url, json=payload, headers=headers)
+        resp = await post_for_image(client, url, payload, headers)
         if resp.status_code != 200:
             try:
                 err_msg = _api_error_message(resp)

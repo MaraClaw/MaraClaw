@@ -23,7 +23,7 @@ from app.core.json_types import (
 from app.core.logging import logger
 from app.services import agent_tools
 from app.services.agent_tool_exec.registry import ToolArguments, ToolArgumentValue
-from app.services.file_storage_paths import is_member_visible_path
+from app.services.file_storage_paths import is_company_information, is_member_visible_path
 from app.services.storage_runtime.base import StorageReadLimitExceededError
 from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.local_contained import open_regular_file, walk_contained
@@ -70,6 +70,14 @@ def _named(paths: list[str]) -> str:
     return ", ".join(paths[:_MAX_NAMED_FILES]) + more
 
 
+def _not_taken(refused: dict[str, int]) -> str:
+    """The reply's line about the files whose upload Vercel refused, by path and HTTP status; empty without one."""
+    if not refused:
+        return ""
+    statuses = ", ".join(map(str, sorted(set(refused.values()))))
+    return f"- **Not taken by Vercel** (HTTP {statuses}): {_named(list(refused))}\n"
+
+
 def _read_project_file(agent_root: Path, path: Path) -> tuple[bytes, str]:
     """A file's bytes and SHA-1, read through no link the guest planted; blocking."""
     with open_regular_file(agent_root, path.relative_to(agent_root).as_posix()) as stream:
@@ -99,17 +107,20 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
         return "❌ Access denied: source directory is outside the workspace"
     if not await anyio.Path(source_dir_path).is_dir():
         return f"❌ Source directory '{source_dir_arg}' does not exist in workspace."
-    # A deployment is public, and the agent's own folder holds its keys and settings beside the workspace.
-    if deploy_method != "github" and (
-        source_dir_path == agent_root or not is_member_visible_path(source_dir_path.relative_to(agent_root).as_posix())
-    ):
-        return f"❌ '{source_dir_arg}' holds the agent's own keys and settings. Name the project's folder, e.g. 'workspace/my-app'."
+    # A deployment is public, and beside the workspace the agent's own folder holds its keys and settings and can hold
+    # company information that an earlier release put there.
+    if deploy_method != "github":
+        project = source_dir_path.relative_to(agent_root).as_posix()
+        if is_company_information(project):
+            return f"❌ '{source_dir_arg}' is shared company information, which cannot be published. Name the project's folder, e.g. 'workspace/my-app'."
+        if source_dir_path == agent_root or not is_member_visible_path(project):
+            return f"❌ '{source_dir_arg}' holds the agent's own keys and settings. Name the project's folder, e.g. 'workspace/my-app'."
 
     async with _httpx_client(timeout=60.0) as client:
         try:
             project_res = await client.get(f"https://api.vercel.com/v9/projects/{project_name}", headers=headers)
             if project_res.status_code == 200:
-                logger.info(f"Vercel project '{project_name}' exists.")
+                logger.info(f"[Vercel] Agent {agent_id} deploys to a project that exists")
             else:
                 payload = {"name": project_name}
                 if framework:
@@ -123,13 +134,16 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 f"https://api.vercel.com/v9/projects/{project_name}", headers=headers, json=patch_payload
             )
             if patch_res.status_code == 200:
-                logger.info(f"Successfully disabled deployment protection for project '{project_name}'")
+                logger.info(f"[Vercel] Successfully disabled deployment protection for agent {agent_id}")
             else:
-                logger.warning(f"Failed to disable deployment protection: {patch_res.text}")
+                logger.warning(
+                    f"[Vercel] Failed to disable deployment protection for agent {agent_id}: HTTP {patch_res.status_code}"
+                )
 
             dep_id = None
             dep_url = None
             left_out: list[str] = []
+            refused: dict[str, int] = {}
             if deploy_method == "github":
                 if not github_repo:
                     return "❌ Argument 'github_repo' (format 'owner/repo') is required when deploy_method='github'."
@@ -138,7 +152,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                     f"https://api.vercel.com/v9/projects/{project_name}/link", headers=headers, json=link_payload
                 )
                 if link_res.status_code not in (200, 201, 409):
-                    logger.warning(f"Repo linking returned status {link_res.status_code}: {link_res.text}")
+                    logger.warning(f"[Vercel] Repo linking for agent {agent_id} returned HTTP {link_res.status_code}")
                 deploy_payload: dict[str, ToolArgumentValue] = {
                     "name": project_name,
                     "gitSource": {"type": "github", "repo": github_repo, "ref": "main"},
@@ -163,7 +177,9 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                         limit = too_large.max_bytes // (1024 * 1024)
                         return f"❌ '{rel_path}' is larger than the {limit} MB a deployed file may have. Nothing was deployed."
                     except Exception as e:
-                        logger.warning(f"Could not read file {file_path}: {e}")
+                        logger.warning(
+                            f"[Vercel] Could not read a project file of agent {agent_id}: {type(e).__name__}"
+                        )
                         left_out.append(str(rel_path))
                         continue
                     file_size = len(file_bytes)
@@ -177,7 +193,10 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                         "https://api.vercel.com/v2/files", headers=file_headers, content=file_bytes
                     )
                     if upload_res.status_code not in (200, 201):
-                        logger.error(f"Failed to upload file {rel_path}: {upload_res.text}")
+                        logger.error(
+                            f"[Vercel] Failed to upload a file for agent {agent_id}: HTTP {upload_res.status_code}"
+                        )
+                        refused[str(rel_path)] = upload_res.status_code
                     files_payload.append({"file": str(rel_path), "sha": sha1, "size": file_size})
 
                 deploy_payload = {"name": project_name, "files": files_payload}
@@ -189,7 +208,8 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                     "https://api.vercel.com/v13/deployments", headers=headers, json=deploy_payload
                 )
                 if dep_res.status_code not in (200, 201):
-                    return f"❌ Failed to trigger upload deployment: {dep_res.text}"
+                    failure = f"❌ Failed to trigger upload deployment: {dep_res.text}"
+                    return f"{failure}\n{_not_taken(refused)}" if refused else failure
                 dep_data = _response_mapping(dep_res)
                 dep_id = json_as_str(dep_data.get("id"))
                 dep_url = json_as_str(dep_data.get("url"))
@@ -208,6 +228,7 @@ async def _vercel_deploy(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
 
             quota_summary = await agent_tools._get_vercel_quota_summary(token)
             missing = f"- **Left out** (a link, or not readable): {_named(left_out)}\n" if left_out else ""
+            missing += _not_taken(refused)
             if status == "READY":
                 return (
                     "✅ **Deployment triggered successfully!**\n\n"

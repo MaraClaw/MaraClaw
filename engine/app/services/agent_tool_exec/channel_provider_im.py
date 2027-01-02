@@ -33,7 +33,6 @@ async def _send_dingtalk_message(
             if user_id in (None, ""):
                 return f"❌ {member_name} has no DingTalk user_id"
 
-        logger.info(f"[DingTalk] Sending to user_id: {user_id}")
         app_id = config.app_id
         app_secret = config.app_secret
         if app_id in (None, "") or app_secret in (None, ""):
@@ -63,7 +62,9 @@ async def _send_dingtalk_message(
                 logger.error(f"[DingTalk] Failed to save proactive message to session: {error}")
             return f"✅ Message sent to {member_name} via DingTalk"
         errmsg = result.get("errmsg", "Unknown error")
-        logger.error(f"[DingTalk] Send failed: {result}")
+        logger.error(
+            f"[DingTalk] Send from agent {agent_id} to member {target_member.id} failed: errcode={result.get('errcode')}"
+        )
         return f"❌ DingTalk send failed: {errmsg}"
     except Exception as error:
         logger.exception("[DingTalk] Error")
@@ -90,7 +91,6 @@ async def _send_wecom_message(
             if user_id in (None, ""):
                 return f"❌ {member_name} has no WeCom user_id"
 
-        logger.info(f"[WeCom] Sending to user_id: {user_id}")
         app_id = config.app_id
         app_secret = config.app_secret
         if app_id in (None, "") or app_secret in (None, ""):
@@ -121,7 +121,9 @@ async def _send_wecom_message(
                 logger.error(f"[WeCom] Failed to save proactive message to session: {error}")
             return f"✅ Message sent to {member_name} via WeCom"
         errmsg = result.get("errmsg", "Unknown error")
-        logger.error(f"[WeCom] Send failed: {result}")
+        logger.error(
+            f"[WeCom] Send from agent {agent_id} to member {target_member.id} failed: errcode={result.get('errcode')}"
+        )
         return f"❌ WeCom send failed: {errmsg}"
     except Exception as error:
         logger.exception("[WeCom] Error")

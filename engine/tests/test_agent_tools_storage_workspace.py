@@ -1,13 +1,16 @@
 import asyncio
+import json
 import re
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import override
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -32,7 +35,7 @@ from app.services.agent_tool_exec.registry import (
     use_execution_context,
 )
 from app.services.focus_service import SerializedFocusItem
-from app.services.llm.tool_result import clip_tool_result
+from app.services.llm.tool_result import TOOL_RESULT_MAX_CHARS, clip_tool_result
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     CopyRequest,
@@ -52,10 +55,11 @@ from app.services.workspace_locking import (
     check_workspace_lock,
     workspace_locks as real_workspace_locks,
 )
+from storage_walk_fixtures import PagedS3Client, s3_backend
 
 
-@pytest.mark.parametrize("source", ["local", "storage", "enterprise"])
-async def test_read_document_cancel_reaches_owned_parser(monkeypatch, tmp_path, source):
+@pytest.mark.parametrize("source", ["storage", "enterprise"])
+async def test_read_document_cancel_reaches_owned_parser(monkeypatch, source):
     # Given
     from app.services.agent_tool_exec import document_reading, documents
 
@@ -64,9 +68,6 @@ async def test_read_document_cancel_reaches_owned_parser(monkeypatch, tmp_path, 
     rel = "enterprise_info/report.docx" if source == "enterprise" else "workspace/report.docx"
     key = f"enterprise_info_{tenant_id}/report.docx" if source == "enterprise" else f"{agent_id}/{rel}"
     backend = MemoryStorageBackend({key: b"document"})
-    target = tmp_path / "workspace/report.docx"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"document")
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -79,12 +80,7 @@ async def test_read_document_cancel_reaches_owned_parser(monkeypatch, tmp_path, 
 
     monkeypatch.setattr(document_reading, "convert_document_input_async", parse)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: backend)
-    operation = (
-        documents._read_document(tmp_path, rel)
-        if source == "local"
-        else documents._read_document_from_storage(agent_id, rel, tenant_id=tenant_id)
-    )
-    task = asyncio.create_task(operation)
+    task = asyncio.create_task(documents._read_document_from_storage(agent_id, rel, tenant_id=tenant_id))
     # When
     try:
         await asyncio.wait_for(started.wait(), 1)
@@ -233,17 +229,26 @@ class MemoryStorageBackend(StorageBackend):
         return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
 
 
-async def test_storage_document_without_enterprise_tenant_never_opens_storage(monkeypatch):
+@pytest.mark.parametrize("tenant_id", [None, ""])
+async def test_storage_document_without_enterprise_tenant_is_only_ever_the_agents_own(monkeypatch, tenant_id):
     from app.services.agent_tool_exec import documents
 
-    def forbidden():
-        pytest.fail("tenant authorization must happen before storage access")
-
-    monkeypatch.setattr("app.services.storage.get_storage_backend", forbidden)
-
-    result = await documents._read_document_from_storage(uuid.uuid4(), "enterprise_info/report.docx")
-
-    assert result == "File not found: enterprise_info/report.docx"
+    # Given: documents in the folder of no company and of another, and only one of them in the agent's own folder
+    agent_id = uuid.uuid4()
+    shared = {
+        f"{folder}/{name}.txt": b"shared"
+        for folder in ("enterprise_info", "enterprise_info_tenant-a")
+        for name in ("own", "left")
+    }
+    backend = MemoryStorageBackend({**shared, f"{agent_id}/enterprise_info/own.txt": b"mine"})
+    monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: backend)
+    # When
+    own, left = [
+        await documents._read_document_from_storage(agent_id, f"enterprise_info/{name}.txt", tenant_id=tenant_id)
+        for name in ("own", "left")
+    ]
+    # Then
+    assert (own, left) == ("mine", "File not found: enterprise_info/left.txt")
 
 
 @pytest.mark.parametrize("source", ["workspace", "enterprise"])
@@ -361,11 +366,7 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
     monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", tmp_path)
 
     # When
-    enterprise_root, enterprise_subpath = agent_tools._allowed_root_for_tool_path(
-        workspace,
-        "enterprise_info/catalog.md",
-        tenant_id="tenant-a",
-    )
+    allowed = agent_tools._allowed_root_for_tool_path(workspace, "enterprise_info/catalog.md")
     source = agent_tools._resolve_tool_source_path(workspace, "workspace/report .md")
     agent_key = agent_tools._tool_storage_key(agent_id, " .//workspace\\notes.md ")
     enterprise_key = agent_tools._tool_storage_key(agent_id, "enterprise_info/catalog.md", tenant_id="tenant-a")
@@ -374,8 +375,7 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
     assert agent_tools._agent_workspace_root(agent_id) == workspace
     assert agent_tools._normalize_tool_rel_path(" .//workspace\\notes.md ") == "workspace/notes.md"
     assert agent_tools._collapse_filename_for_match("Re\u0301 port .md") == "réport.md"
-    assert enterprise_root == tmp_path / "enterprise_info_tenant-a"
-    assert enterprise_subpath == "catalog.md"
+    assert allowed == (workspace, "enterprise_info/catalog.md")
     assert source == report
     assert agent_key == (f"{agent_id}/workspace/notes.md", "workspace/notes.md", False)
     assert enterprise_key == ("enterprise_info_tenant-a/catalog.md", "enterprise_info/catalog.md", True)
@@ -383,6 +383,27 @@ def test_workspace_path_helpers_preserve_mapping_normalization_and_traversal(mon
         agent_tools._resolve_tool_source_path(workspace, "workspace/../../escape.md")
     with pytest.raises(ValueError, match=re.escape("❌ Access denied.")):
         agent_tools._resolve_tool_target_path(workspace, "workspace/../../escape.md")
+
+
+@pytest.mark.parametrize(
+    ("path", "in_company_folder"),
+    [("enterprise_info", True), ("enterprise_info_2026/a.md", False), ("enterprise_information.md", False)],
+)
+def test_a_caller_with_a_company_reaches_exactly_its_company_folder(path, in_company_folder):
+    agent_id = uuid.uuid4()
+
+    key, _, read_only = agent_tools._tool_storage_key(agent_id, path, "tenant-a")
+
+    assert key == ("enterprise_info_tenant-a" if in_company_folder else f"{agent_id}/{path}")
+    assert read_only is in_company_folder
+
+
+@pytest.mark.parametrize("tenant_id", [None, ""])
+@pytest.mark.parametrize("path", ["enterprise_info", "enterprise_info/docs/a.md"])
+def test_a_company_path_without_a_company_is_stored_in_the_own_folder_and_stays_read_only(tenant_id, path):
+    agent_id = uuid.uuid4()
+
+    assert agent_tools._tool_storage_key(agent_id, path, tenant_id) == (f"{agent_id}/{path}", path, True)
 
 
 @pytest.mark.asyncio
@@ -470,7 +491,11 @@ async def test_storage_read_callbacks_use_direct_owners_with_facade_dependencies
     monkeypatch.setattr(agent_tools, "_storage_read_file", legacy_owner)
 
     list_result = storage.list_files(
-        arguments={"path": "workspace"}, agent_id=agent_id, user_id=agent_id, session_id="storage", on_output=None
+        arguments={"path": "workspace", "after": "reports/"},
+        agent_id=agent_id,
+        user_id=agent_id,
+        session_id="storage",
+        on_output=None,
     )
     assert not isinstance(list_result, str)
     assert await list_result == "list result"
@@ -490,6 +515,7 @@ async def test_storage_read_callbacks_use_direct_owners_with_facade_dependencies
             (agent_id, "workspace"),
             {
                 "tenant_id": "tenant-storage",
+                "after": "reports/",
                 "get_storage_backend": agent_tools.get_storage_backend,
                 "tool_storage_key": agent_tools._tool_storage_key,
                 "display_size": agent_tools._display_size,
@@ -748,6 +774,81 @@ async def test_temp_workspace_materializes_only_requested_paths(monkeypatch):
         assert not (temp_ws.root / "workspace" / "other.md").exists()
     finally:
         temp_ws.cleanup()
+
+
+@pytest.mark.parametrize("named", ["enterprise_info/docs", "enterprise_info/docs/plan.md"])
+@pytest.mark.parametrize("change", ["none", "edit", "delete", "add"])
+async def test_a_named_company_path_is_copied_and_never_written_back(monkeypatch, named, change):
+    from app.services.agent_tool_exec import workspace_temp
+
+    # Given
+    agent_id = uuid.uuid4()
+    company = {"docs/plan.md": b"plan", "docs/deep/old.md": b"old", "other.md": b"not named"}
+    storage = MemoryStorageBackend(
+        {f"enterprise_info_tenant-a/{name}": data for name, data in company.items()}
+        | {f"{agent_id}/workspace/a.md": b"mine"}
+    )
+    before = dict(storage.files)
+    locked: list[list[str]] = []
+
+    @asynccontextmanager
+    async def record_locks(_agent_id, paths):
+        locked.append(list(paths))
+        yield
+
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: storage)
+    monkeypatch.setattr(workspace_temp, "workspace_locks", record_locks)
+    # When: a tool changes its copy of the company path and its own file
+    temp = await workspace_temp._prepare_temp_workspace(
+        agent_id, tenant_id="tenant-a", paths=[named, "workspace/a.md"], company_files=True
+    )
+    try:
+        shared = temp.root / "enterprise_info"
+        copied = {path.relative_to(shared).as_posix(): path.read_bytes() for path in shared.rglob("*.md")}
+        if change == "edit":
+            (shared / "docs/plan.md").write_bytes(b"changed")
+        elif change == "delete":
+            (shared / "docs/plan.md").unlink()
+        elif change == "add":
+            (shared / "docs/new.md").write_bytes(b"new")
+        (temp.root / "workspace/a.md").write_bytes(b"mine too")
+        result = await workspace_temp.flush_temp_workspace(temp)
+    finally:
+        temp.cleanup()
+    # Then
+    assert copied == {name: data for name, data in company.items() if f"enterprise_info/{name}".startswith(named)}
+    assert result == {"updated": ["workspace/a.md"], "deleted": [], "conflicted": [], "skipped": []}
+    assert storage.files == before | {f"{agent_id}/workspace/a.md": b"mine too"}
+    assert locked == [["workspace/a.md"]]
+
+
+@pytest.mark.parametrize(
+    ("tenant_id", "asked"), [(None, {"company_files": True}), ("", {"company_files": True}), ("tenant-a", {})]
+)
+async def test_a_company_path_is_neither_copied_nor_written_back_without_a_company_or_unasked(
+    monkeypatch, tenant_id, asked
+):
+    from app.services.agent_tool_exec import workspace_temp
+
+    agent_id = uuid.uuid4()
+    folders = ("enterprise_info", "enterprise_info_", "enterprise_info_tenant-a", f"{agent_id}/enterprise_info")
+    storage = MemoryStorageBackend({f"{folder}/a.md": b"not to be copied" for folder in folders})
+    before = dict(storage.files)
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: storage)
+
+    temp = await workspace_temp._prepare_temp_workspace(
+        agent_id, tenant_id=tenant_id, paths=["enterprise_info"], **asked
+    )
+    try:
+        copied = (temp.root / "enterprise_info").exists()
+        (temp.root / "enterprise_info").mkdir(exist_ok=True)
+        (temp.root / "enterprise_info/new.md").write_bytes(b"new")
+        _ = await workspace_temp.flush_temp_workspace(temp)
+    finally:
+        temp.cleanup()
+
+    assert not copied
+    assert storage.files == before
 
 
 @pytest.mark.asyncio
@@ -1090,7 +1191,8 @@ async def test_search_files_stops_listing_directories_once_it_holds_fifty_matche
     # Then
     assert "Found 50+ match(es) in 17 file(s)" in result
     assert backend.listed() == [
-        key for index in range(17) for key in (f"{agent_id}/workspace", f"{agent_id}/workspace/d{index:02d}")
+        f"{agent_id}/workspace",
+        *(f"{agent_id}/workspace/d{index:02d}" for index in range(17)),
     ]
 
 
@@ -1120,6 +1222,276 @@ async def test_list_dir_checks_the_directory_once_and_lists_each_child_once(monk
     assert listing.startswith("📂 workspace: 2 folder(s), 1 file(s)")
     assert [operation for operation, _key in backend.calls if operation != "list_dir"] == ["is_dir"]
     assert backend.listed() == [f"{agent_id}/workspace", f"{agent_id}/workspace/a", f"{agent_id}/workspace/b"]
+
+
+_MORE_ENTRIES = re.compile(
+    r'  \.\.\. \[(\d+) more entries not shown\. To continue, call list_files with the same path and after=(".*")\]'
+)
+
+
+async def _registered_list(agent_id: uuid.UUID, **arguments: ToolArgumentValue) -> str:
+    return await _registered_tool("list_files", agent_id, arguments)
+
+
+async def test_registered_list_files_pages_through_a_large_folder_without_gaps(search_backend):
+    # Given: folder names that sort behind the file names, and quotes that the value for `after` has to escape
+    agent_id, backend = search_backend
+    folders = [f"reports {index}" for index in range(3)]
+    files = [f'chapter {index:03} "final".txt' for index in range(400)]
+    for name in (*(f"{folder}/summary.md" for folder in folders), *files, ".cache/page.html", ".draft.txt"):
+        await backend.write_bytes(f"{agent_id}/workspace/{name}", b"x")
+    arguments: dict[str, ToolArgumentValue] = {"path": "workspace"}
+    pages: list[list[str]] = []
+    headers: list[str] = []
+    remaining: list[int] = []
+    # When
+    for _ in range(4):
+        header, *rows = (await _registered_list(agent_id, **arguments)).split("\n")
+        more = _MORE_ENTRIES.fullmatch(rows[-1])
+        headers.append(header)
+        pages.append(rows if more is None else rows[:-1])
+        if more is None:
+            break
+        remaining.append(int(more.group(1)))
+        arguments["after"] = json.loads(more.group(2))
+    # Then
+    assert [len(page) for page in pages] == [200, 200, 3]
+    assert [row for page in pages for row in page] == [
+        *(f"  📁 {name}/ (1 items)" for name in folders),
+        *(f"  📄 {name} (1B)" for name in files),
+    ]
+    assert remaining == [203, 3]
+    assert headers == ["📂 workspace: 3 folder(s), 400 file(s)"] * 3
+
+
+async def _list_pages(agent_id: uuid.UUID, path: str) -> list[str]:
+    """Every page of a folder, each asked for with the hint of the page before it."""
+    pages = [await _registered_list(agent_id, path=path)]
+    while more := _MORE_ENTRIES.fullmatch(pages[-1].rpartition("\n")[2]):
+        assert len(pages) < 20
+        pages.append(await _registered_list(agent_id, path=path, after=json.loads(more.group(2))))
+    return pages
+
+
+def _shown_rows(page: str) -> list[str]:
+    return [row for row in page.split("\n")[1:] if _MORE_ENTRIES.fullmatch(row) is None]
+
+
+async def test_list_files_ends_a_page_before_the_model_would_lose_rows(monkeypatch):
+    # Given: names of 1,000 characters, about the longest an S3 key has room for, and longer still in the hint
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    folders = [f"{index:03}" + '"' * 997 for index in range(110)]
+    files = [f"{index:03}" + "\x01" * 997 for index in range(110)]
+    backend = CountingStorageBackend(
+        {f"{root}/{name}": b"x" for name in (*(f"{folder}/summary.md" for folder in folders), *files)}
+    )
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    # When
+    pages = await _list_pages(agent_id, "workspace")
+    # Then: no page is cut in the middle, and none is shorter than it has to be
+    assert max(len(page) for page in pages) <= TOOL_RESULT_MAX_CHARS
+    assert len(pages) == 5
+    assert [row for page in pages for row in _shown_rows(page)] == [
+        *(f"  📁 {name}/ (1 items)" for name in folders),
+        *(f"  📄 {name} (1B)" for name in files),
+    ]
+    # Then: every page lists the folder itself, and counts only the folders it shows
+    assert sorted(backend.listed()) == sorted([root] * len(pages) + [f"{root}/{name}" for name in folders])
+
+
+@pytest.mark.parametrize("room", [1, 75])
+async def test_list_files_shows_a_row_on_every_page_and_never_more_than_fit(monkeypatch, room):
+    # Given: four rows without their item counts have 72 characters, and 76 with them
+    agent_id = uuid.uuid4()
+    files = {f"{agent_id}/workspace/d{folder}/{index}.md": b"x" for folder in range(5) for index in range(12)}
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: MemoryStorageBackend(files))
+    monkeypatch.setattr(workspace_read, "LIST_CHARS", room)
+    # When
+    pages = [_shown_rows(page) for page in await _list_pages(agent_id, "workspace")]
+    # Then
+    assert [row for page in pages for row in page] == [f"  📁 d{folder}/ (12 items)" for folder in range(5)]
+    assert all(len(page) == 1 or sum(len(row) + 1 for row in page) <= room for page in pages)
+
+
+async def test_list_files_continues_after_a_folder(monkeypatch):
+    # Given
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    backend = MemoryStorageBackend(
+        {f"{root}/a/x.md": b"x", f"{root}/báo cáo/x.md": b"x", f"{root}/c/x.md": b"x", f"{root}/a.md": b"x"}
+    )
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(workspace_read, "LIST_ROWS", 2)
+    # When
+    first = await _registered_list(agent_id, path="workspace")
+    second = await _registered_list(agent_id, path="workspace", after="báo cáo/")
+    # Then
+    assert first == (
+        "📂 workspace: 3 folder(s), 1 file(s)\n  📁 a/ (1 items)\n  📁 báo cáo/ (1 items)\n"
+        "  ... [2 more entries not shown. "
+        'To continue, call list_files with the same path and after="báo cáo/"]'
+    )
+    assert second == "📂 workspace: 3 folder(s), 1 file(s)\n  📁 c/ (1 items)\n  📄 a.md (1B)"
+
+    # When: the named folder goes and two earlier ones come before the next call
+    await backend.delete_tree(f"{root}/báo cáo")
+    await backend.write_bytes(f"{root}/a1/x.md", b"x")
+    await backend.write_bytes(f"{root}/a2/x.md", b"x")
+    changed = await _registered_list(agent_id, path="workspace", after="báo cáo/")
+    # Then: no other entry is repeated or lost
+    assert changed == "📂 workspace: 4 folder(s), 1 file(s)\n  📁 c/ (1 items)\n  📄 a.md (1B)"
+
+
+@pytest.mark.parametrize(
+    ("after", "shown"),
+    [
+        pytest.param("a", "b/ c/ a.md b z.md", id="a folder without its slash"),
+        pytest.param("a/", "b/ c/ a.md b z.md", id="a folder"),
+        pytest.param("b", "z.md", id="a file that shares its name with a folder"),
+        pytest.param("b/", "c/ a.md b z.md", id="a folder that shares its name with a file"),
+        pytest.param("ab", "b z.md", id="nothing"),
+        pytest.param(".a", "a.md b z.md", id="a hidden folder"),
+    ],
+)
+async def test_list_files_takes_a_bare_name_for_a_folder_when_no_file_has_it(monkeypatch, after, shown):
+    # Given: S3 can hold a file b beside the folder b/
+    agent_id = uuid.uuid4()
+    names = (".a/x.md", "a/x.md", "a.md", "b", "b/x.md", "c/x.md", "z.md")
+    backend = s3_backend(PagedS3Client({f"{agent_id}/workspace/{name}": 1 for name in names}), monkeypatch)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    # When
+    page = await _registered_list(agent_id, path="workspace", after=after)
+    # Then
+    assert " ".join(row.split()[1] for row in _shown_rows(page)) == shown
+
+
+class _HeldListings(CountingStorageBackend):
+    """Holds each listing of a subfolder of ``folder`` until ``together`` of them are open."""
+
+    def __init__(self, files: dict[str, bytes], folder: str, *, together: int):
+        super().__init__(files)
+        self.folder: str = folder
+        self.held: asyncio.Barrier = asyncio.Barrier(together)
+        self.four_open: asyncio.Event = asyncio.Event()
+        self.open: int = 0
+        self.peak: int = 0
+        self.closed: list[str] = []
+
+    @override
+    async def list_dir(self, key: str) -> list[StorageEntry]:
+        entries = await super().list_dir(key)
+        if key == self.folder:
+            return entries
+        self.open += 1
+        self.peak = max(self.peak, self.open)
+        if self.open == 4:
+            self.four_open.set()
+        try:
+            _ = await self.held.wait()
+        finally:
+            self.open -= 1
+            self.closed.append(key)
+        return entries
+
+
+async def test_list_files_counts_only_the_folders_on_the_page_four_at_a_time(monkeypatch):
+    import anyio
+
+    # Given: folder d0 holds one file, d1 two, and so on
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    files = {f"{root}/d{folder}/{index}.md": b"x" for folder in range(10) for index in range(folder + 1)}
+    backend = _HeldListings(files, root, together=4)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(workspace_read, "LIST_ROWS", 8)
+    # When: counting one folder after the other would wait forever
+    with anyio.fail_after(5):
+        listing = await _registered_list(agent_id, path="workspace")
+    # Then
+    header, *rows, _more = listing.split("\n")
+    assert header == "📂 workspace: 10 folder(s), 0 file(s)"
+    assert rows == [f"  📁 d{folder}/ ({folder + 1} items)" for folder in range(8)]
+    assert backend.peak == 4
+    assert sorted(backend.listed()) == [root, *(f"{root}/d{folder}" for folder in range(8))]
+
+
+async def test_list_files_shows_zero_for_a_folder_it_cannot_count(monkeypatch):
+    # Given
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+
+    class DeniedFolder(MemoryStorageBackend):
+        @override
+        async def list_dir(self, key: str) -> list[StorageEntry]:
+            if key == f"{root}/b":
+                raise PermissionError(key)
+            return await super().list_dir(key)
+
+    names = ("a/1.md", "a/2.md", "a/.hidden", "b/1.md", "c/1.md")
+    backend = DeniedFolder({f"{root}/{name}": b"x" for name in names})
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    # When
+    listing = await _registered_list(agent_id, path="workspace")
+    # Then
+    assert listing == "📂 workspace: 3 folder(s), 0 file(s)\n  📁 a/ (2 items)\n  📁 b/ (0 items)\n  📁 c/ (1 items)"
+
+
+async def test_list_files_cancelled_while_counting_stops_the_open_listings(monkeypatch):
+    import anyio
+
+    # Given: seven listings never come together, so every one of the six stays open
+    agent_id = uuid.uuid4()
+    root = f"{agent_id}/workspace"
+    backend = _HeldListings({f"{root}/d{index}/x.md": b"x" for index in range(6)}, root, together=7)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    task = asyncio.create_task(_registered_list(agent_id, path="workspace"))
+    # When
+    with anyio.fail_after(5):
+        await backend.four_open.wait()
+        task.cancel()
+        _ = await asyncio.wait({task})
+    # Then
+    assert task.cancelled()
+    started = [f"{root}/d{index}" for index in range(4)]
+    assert backend.listed() == [root, *started]
+    assert sorted(backend.closed) == started
+
+
+async def test_list_files_shows_the_shared_folder_on_the_first_page_only(monkeypatch):
+    # Given
+    agent_id, new_agent_id = uuid.uuid4(), uuid.uuid4()
+    files = {f"{agent_id}/memory/memory.md": b"x", f"{agent_id}/workspace/notes.md": b"x"}
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: MemoryStorageBackend(files))
+    monkeypatch.setattr(workspace_read, "LIST_ROWS", 1)
+    # When
+    first = await _registered_list(agent_id)
+    second = await _registered_list(agent_id, after="memory/")
+    only_shared = await _registered_list(new_agent_id)
+    after_shared = await _registered_list(new_agent_id, after="workspace/")
+    # Then: the shared folder comes on top of the page and stays in the header
+    assert first == (
+        "📂 root: 3 folder(s), 0 file(s)\n  📁 enterprise_info/ (shared company info)\n  📁 memory/ (1 items)\n"
+        '  ... [1 more entries not shown. To continue, call list_files with the same path and after="memory/"]'
+    )
+    assert second == "📂 root: 3 folder(s), 0 file(s)\n  📁 workspace/ (1 items)"
+    assert only_shared == "📂 root: 1 folder(s), 0 file(s)\n  📁 enterprise_info/ (shared company info)"
+    assert after_shared == '📂 root: 1 folder(s), 0 file(s)\n  No entries after "workspace/".'
+
+
+async def test_list_files_catalogs_advertise_the_same_continuation():
+    from app.services.agent_tools_definitions import AGENT_TOOLS
+    from app.services.tool_definitions.file import FILE_TOOLS
+
+    seeded = next(tool for tool in FILE_TOOLS if tool["name"] == "list_files")
+    runtime = next(tool["function"] for tool in AGENT_TOOLS if tool["function"]["name"] == "list_files")
+
+    assert seeded["parameters_schema"]["properties"]["after"] == runtime["parameters"]["properties"]["after"]
+    assert runtime["parameters"]["properties"]["after"]["type"] == "string"
+    for schema in (seeded["parameters_schema"], runtime["parameters"]):
+        assert "after" not in schema.get("required", [])
+    for description in (seeded["description"], runtime["description"]):
+        assert f"at most {workspace_read.LIST_ROWS} entries" in description
 
 
 async def test_search_files_cancelled_while_listing_requests_no_further_directories(monkeypatch):
@@ -1176,6 +1548,558 @@ async def _registered_tool(
 
 async def _registered_search(agent_id: uuid.UUID, arguments: ToolArguments, tenant: str | None = "tenant-a") -> str:
     return await _registered_tool("search_files", agent_id, arguments, tenant)
+
+
+class _CopyStorage(CountingStorageBackend):
+    """Also records the calls with which a temporary workspace copies files in and writes them back."""
+
+    @override
+    async def is_file(self, key: str) -> bool:
+        self.calls.append(("is_file", key))
+        return await super().is_file(key)
+
+    @override
+    async def read_snapshot_bounded(self, key: str, max_bytes: int) -> StorageSnapshot:
+        self.calls.append(("read_snapshot_bounded", key))
+        return await super().read_snapshot_bounded(key, max_bytes)
+
+    @override
+    async def write_bytes_if_match(
+        self,
+        key: str,
+        data: bytes,
+        *,
+        condition: WriteCondition | None = None,
+        content_type: str | None = None,
+    ) -> ConditionalWriteResult:
+        self.calls.append(("write_bytes_if_match", key))
+        return await super().write_bytes_if_match(key, data, condition=condition, content_type=content_type)
+
+
+_PAINTERS = {
+    "siliconflow": "_generate_image_siliconflow",
+    "openai": "_generate_image_openai",
+    "google": "_generate_image_google",
+    "grok": "_generate_image_grok",
+    "custom": "_generate_image_custom_api",
+}
+
+
+def _parent_probes(agent_id: uuid.UUID, path: str) -> list[tuple[str, str]]:
+    """The calls that ask, from the workspace root down, whether a parent folder of a target is stored as a file."""
+    return [("is_file", f"{agent_id}/{parent}") for parent in reversed(PurePosixPath(path).parents[:-1])]
+
+
+@pytest.fixture
+def media_agent(monkeypatch: pytest.MonkeyPatch) -> tuple[uuid.UUID, _CopyStorage]:
+    """An agent with files in its default folders, a storage that records every call, and an image provider key."""
+    from app.services.agent_tool_exec import workspace_temp
+
+    agent_id = uuid.uuid4()
+    backend = _CopyStorage(
+        {f"{agent_id}/workspace/notes.md": b"notes", f"{agent_id}/workspace/images/old.png": b"old picture"}
+        | {f"{agent_id}/memory/memory.md": b"memory"}
+    )
+    for module in (workspace, workspace_temp):
+        monkeypatch.setattr(module, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key", "model": "model"}))
+    return agent_id, backend
+
+
+@pytest.mark.parametrize("provider", _PAINTERS)
+async def test_an_image_touches_only_its_target_and_is_kept_outside_the_default_folders(
+    monkeypatch, media_agent, provider
+):
+    # Given
+    agent_id, backend = media_agent
+    monkeypatch.setattr(agent_tools, _PAINTERS[provider], AsyncMock(return_value=b"picture"))
+    # When
+    reply = await _registered_tool(
+        f"generate_image_{provider}", agent_id, {"prompt": "a fox", "save_path": "images/x.png"}
+    )
+    # Then
+    assert backend.files[f"{agent_id}/images/x.png"] == b"picture"
+    assert "✅ Image generated and saved to: images/x.png\n" in reply
+    assert f"(/api/agents/{agent_id}/files/download?path=images/x.png)" in reply
+    assert backend.listed() == []
+    assert backend.calls[0] == ("is_file", f"{agent_id}/images")
+    assert {key for _operation, key in backend.calls[1:]} == {f"{agent_id}/images/x.png"}
+
+
+@pytest.mark.parametrize(
+    ("spelled", "stored"),
+    [
+        (".images/x.png", "images/x.png"),
+        ("images\\x.png", "images/x.png"),
+        ("drafts/../images/x.png", "images/x.png"),
+        # Resolving the dots leaves a space at an end of the path, which storage trims.
+        ("drafts/../ x.png", "x.png"),
+        ("images/x.png /.", "images/x.png"),
+        (unicodedata.normalize("NFD", "ảnh/Bức tranh.png"), "ảnh/Bức tranh.png"),
+    ],
+)
+async def test_an_image_is_stored_however_its_path_is_spelled(monkeypatch, media_agent, spelled, stored):
+    # Given
+    agent_id, backend = media_agent
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", AsyncMock(return_value=b"picture"))
+    # When
+    reply = await _registered_tool("generate_image_openai", agent_id, {"prompt": "a fox", "save_path": spelled})
+    # Then
+    assert reply.startswith("✅")
+    path = unicodedata.normalize("NFC", stored)
+    key, probes = f"{agent_id}/{path}", _parent_probes(agent_id, path)
+    assert backend.files[key] == b"picture"
+    assert backend.calls[: len(probes)] == probes
+    assert {used for _operation, used in backend.calls[len(probes) :]} == {key}
+
+
+@pytest.mark.parametrize(
+    "prompt", ["Paint a small fox", unicodedata.normalize("NFD", "숲에서 춤추는 작은 여우를 그려 주세요")]
+)
+@pytest.mark.parametrize("blank", [None, "", "  "])
+async def test_an_image_without_a_path_is_one_new_file_and_the_reply_names_it(monkeypatch, media_agent, prompt, blank):
+    # Given: a clock on which a second reading falls into the next second
+    from datetime import datetime, tzinfo
+    from itertools import count
+    from typing import Self
+
+    from app.services.agent_tool_exec import images
+
+    seconds = count(1_798_600_000)
+
+    class Clock(datetime):
+        @override
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(next(seconds), tz)
+
+    monkeypatch.setattr(images, "datetime", Clock)
+    agent_id, backend = media_agent
+    before = set(backend.files)
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", AsyncMock(return_value=b"picture"))
+    arguments: ToolArguments = {"prompt": prompt} if blank is None else {"prompt": prompt, "save_path": blank}
+    # When
+    reply = await _registered_tool("generate_image_openai", agent_id, arguments)
+    # Then
+    (key,) = set(backend.files) - before
+    assert backend.files[key] == b"picture"
+    path = key.removeprefix(f"{agent_id}/")
+    assert f"saved to: {path}\n" in reply
+    assert path.startswith("workspace/images/")
+    assert path == unicodedata.normalize("NFC", path)
+    assert backend.listed() == []
+    assert backend.calls[:2] == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/images")]
+    assert {used for _operation, used in backend.calls[2:]} == {key}
+
+
+async def test_an_image_never_replaces_a_picture_someone_else_changed_meanwhile(monkeypatch, media_agent):
+    # Given
+    agent_id, backend = media_agent
+    key = f"{agent_id}/images/x.png"
+    await backend.write_bytes(key, b"first")
+
+    async def paint(*_args, **_kwargs) -> bytes:
+        await backend.write_bytes(key, b"theirs")
+        return b"mine"
+
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", paint)
+    # When
+    reply = await _registered_tool("generate_image_openai", agent_id, {"prompt": "a fox", "save_path": "images/x.png"})
+    # Then
+    assert "Workspace sync conflict for: images/x.png" in reply
+    assert backend.files[key] == b"theirs"
+
+
+async def test_an_image_replaces_a_picture_nobody_else_changed(monkeypatch, media_agent):
+    agent_id, backend = media_agent
+    key = f"{agent_id}/images/x.png"
+    await backend.write_bytes(key, b"first")
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", AsyncMock(return_value=b"mine"))
+
+    reply = await _registered_tool("generate_image_openai", agent_id, {"prompt": "a fox", "save_path": "images/x.png"})
+
+    assert reply.startswith("✅")
+    assert backend.files[key] == b"mine"
+
+
+@pytest.mark.parametrize("provider", _PAINTERS)
+@pytest.mark.parametrize(
+    ("path", "refusal"),
+    [
+        ("../x.png", "outside the workspace"),
+        ("workspace/../../x.png", "outside the workspace"),
+        # Settling drops the first folder, and only then does the path climb.
+        (". /a/../../x.png", "outside the workspace"),
+        ("/x.png", "outside the workspace"),
+        ("workspace/..", "must name a file with an extension"),
+        ("workspace", "must name a file with an extension"),
+        ("workspace/images", "must name a file with an extension"),
+        ("workspace/images/", "must name a file with an extension"),
+        ("tasks.json", "legacy read-only snapshot"),
+        ("enterprise_info/x.png", "enterprise_info is shared company context and is read-only"),
+        ("workspace/a\0.png", "'save_path' cannot be stored"),
+        (f"workspace/{'x' * 256}/a.png", "'save_path' cannot be stored"),
+    ],
+)
+async def test_an_image_path_that_is_not_allowed_is_refused_before_any_copy_or_payment(
+    monkeypatch, media_agent, provider, path, refusal
+):
+    agent_id, backend = media_agent
+    paint = AsyncMock(return_value=b"picture")
+    monkeypatch.setattr(agent_tools, _PAINTERS[provider], paint)
+
+    reply = await _registered_tool(f"generate_image_{provider}", agent_id, {"prompt": "a fox", "save_path": path})
+
+    assert reply.startswith("❌")
+    assert refusal in reply
+    assert backend.calls == []
+    paint.assert_not_awaited()
+
+
+@pytest.mark.parametrize("provider", _PAINTERS)
+@pytest.mark.parametrize("path", ["workspace/notes.md/x.png", "workspace/drafts/../notes.md/deep/x.png"])
+async def test_an_image_below_a_file_is_refused_before_any_copy_or_payment(monkeypatch, media_agent, provider, path):
+    # Given
+    agent_id, backend = media_agent
+    paint = AsyncMock(return_value=b"picture")
+    monkeypatch.setattr(agent_tools, _PAINTERS[provider], paint)
+    # When
+    reply = await _registered_tool(f"generate_image_{provider}", agent_id, {"prompt": "a fox", "save_path": path})
+    # Then: the first file on the way ends the questions, and nothing is listed
+    assert reply == "❌ workspace/notes.md is a file, so nothing can be saved below it."
+    assert backend.calls == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/notes.md")]
+    paint.assert_not_awaited()
+
+
+async def test_an_image_upload_by_url_reads_no_storage(monkeypatch, media_agent):
+    agent_id, backend = media_agent
+    upload = AsyncMock(return_value="uploaded")
+    monkeypatch.setattr(agent_tools, "_upload_image", upload)
+
+    assert await _registered_tool("upload_image", agent_id, {"url": "https://images.example/x.png"}) == "uploaded"
+
+    upload.assert_awaited_once()
+    assert backend.calls == []
+
+
+@pytest.mark.parametrize(
+    ("spelled", "stored"),
+    [
+        (".docs/a", "docs/a"),
+        ("drafts/../ a", "a"),
+        (unicodedata.normalize("NFD", "tài liệu/Báo cáo"), unicodedata.normalize("NFC", "tài liệu/Báo cáo")),
+    ],
+)
+async def test_a_conversion_keeps_its_source_and_stores_its_target_however_they_are_spelled(
+    media_agent, spelled, stored
+):
+    # Given
+    agent_id, backend = media_agent
+    source, target = f"{agent_id}/{stored}.csv", f"{agent_id}/{stored}.xlsx"
+    await backend.write_bytes(source, b"name,count\nfox,1\n")
+    # When
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": f"{spelled}.csv", "target_path": f"{spelled}.xlsx"}
+    )
+    # Then
+    assert reply.startswith("✅")
+    assert f"{stored}.xlsx" in reply
+    assert backend.files[source] == b"name,count\nfox,1\n"
+    assert backend.files[target].startswith(b"PK")
+    probes = _parent_probes(agent_id, f"{stored}.xlsx")
+    assert backend.calls[: len(probes)] == probes
+    assert {key for _operation, key in backend.calls[len(probes) :]} == {source, target}
+
+
+@pytest.mark.parametrize("folder", [".", "docs/.."])
+async def test_a_conversion_of_the_workspace_itself_deletes_nothing(media_agent, folder):
+    agent_id, backend = media_agent
+    before = dict(backend.files)
+
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": folder, "target_path": "docs/a.xlsx"}
+    )
+
+    assert backend.files == before
+    assert reply == "❌ Missing 'source_path' or 'target_path'."
+
+
+_CSV = b"name,count\nfox,one\n"
+_CONVERTERS = {
+    "convert_csv_to_xlsx": "❌ Missing 'source_path' or 'target_path'.",
+    "convert_html_to_pdf": "❌ Missing 'source_path' or 'target_path'.",
+    "convert_html_to_pptx": "❌ Missing paths.",
+    "convert_markdown_to_docx": "❌ Missing paths.",
+    "convert_markdown_to_pdf": "❌ Missing paths.",
+}
+
+
+@pytest.mark.parametrize("tool", _CONVERTERS)
+@pytest.mark.parametrize(
+    ("target", "refusal"),
+    [
+        ("enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("enterprise_info", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("workspace/../enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("../enterprise_info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("Enterprise_Info/salary.xlsx", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
+        ("workspace/../tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
+    ],
+)
+async def test_a_conversion_into_a_read_only_place_is_refused_before_any_copy(media_agent, tool, target, refusal):
+    agent_id, backend = media_agent
+
+    reply = await _registered_tool(tool, agent_id, {"source_path": "workspace/absent.md", "target_path": target})
+
+    assert reply == refusal
+    assert backend.calls == []
+
+
+@pytest.mark.parametrize("tool", _CONVERTERS)
+async def test_a_conversion_below_a_file_is_refused_before_any_copy(media_agent, tool):
+    agent_id, backend = media_agent
+    paths: ToolArguments = {"source_path": "workspace/absent.md", "target_path": "workspace/notes.md/deep/x.out"}
+
+    reply = await _registered_tool(tool, agent_id, paths)
+
+    assert reply == "❌ workspace/notes.md is a file, so nothing can be saved below it."
+    assert backend.calls == [("is_file", f"{agent_id}/workspace"), ("is_file", f"{agent_id}/workspace/notes.md")]
+
+
+_UNSPEAKABLE_NAMES = {"nul": "a\0", "half a surrogate pair": "a\ud800"}
+_UNSTORABLE_NAMES = {**_UNSPEAKABLE_NAMES, "too long": "x" * 256}
+
+
+def _cannot_be_stored(argument: str) -> str:
+    return (
+        f"❌ '{argument}' cannot be stored: a folder or file name can have at most 255 bytes of UTF-8 "
+        "and no NUL character"
+    )
+
+
+@pytest.mark.parametrize("path", [f"workspace/{'x' * 256}.md", f"workspace/{'é' * 128}/a.md"], ids=["file", "folder"])
+async def test_a_tool_that_works_on_a_copy_leaves_out_a_file_whose_name_only_an_object_store_took(media_agent, path):
+    # Given: an object that no disk can hold beside one that it can
+    agent_id, backend = media_agent
+    key = f"{agent_id}/{path}"
+    await backend.write_bytes(key, b"kept")
+
+    async def add_a_file(root: Path) -> str:
+        _ = (root / "workspace/new.md").write_bytes(b"new")
+        return str((root / "workspace/notes.md").exists())
+
+    # When
+    copied = await agent_tools._run_with_temp_workspace(agent_id, "tenant-a", add_a_file, sync_back=True)
+    sent = await _registered_tool("send_channel_file", agent_id, {"file_path": path})
+    # Then: the tool ran, the object is as it was, and naming it finds no file
+    assert copied == "True"
+    assert (backend.files[key], backend.files[f"{agent_id}/workspace/new.md"]) == (b"kept", b"new")
+    assert sent == f"Error: File not found: {path}"
+
+
+@pytest.mark.parametrize("tool", _CONVERTERS)
+@pytest.mark.parametrize("argument", ["source_path", "target_path"])
+@pytest.mark.parametrize("name", _UNSTORABLE_NAMES)
+async def test_a_conversion_names_the_path_no_disk_can_hold_before_any_copy(media_agent, tool, argument, name):
+    agent_id, backend = media_agent
+    paths: ToolArguments = {"source_path": "workspace/notes.md", "target_path": "workspace/x.out"}
+
+    reply = await _registered_tool(tool, agent_id, {**paths, argument: f"workspace/{_UNSTORABLE_NAMES[name]}/b.out"})
+
+    assert reply == _cannot_be_stored(argument)
+    assert backend.calls == []
+
+
+async def test_a_conversion_into_a_folder_named_like_a_file_and_a_space_is_stored(media_agent):
+    # Given: the file workspace/notes.md, whose key is what storage makes of the folder "workspace/notes.md "
+    agent_id, backend = media_agent
+    await backend.write_bytes(f"{agent_id}/workspace/a.csv", _CSV)
+    target = "workspace/notes.md /a.xlsx"
+    # When
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": "workspace/a.csv", "target_path": target}
+    )
+    # Then: the folder is not taken for that file, and storage is not asked about it
+    assert reply == f"✅ Successfully converted CSV to Excel: {target}"
+    assert backend.files[f"{agent_id}/{target}"].startswith(b"PK")
+    asked = {key.rstrip() for operation, key in backend.calls if operation == "is_file"}
+    assert f"{agent_id}/workspace/notes.md" not in asked
+
+
+@pytest.mark.parametrize(("tool", "missing"), _CONVERTERS.items())
+@pytest.mark.parametrize("target", ["enterprise_info/x.out", "tasks.json", "workspace/notes.md/x.out"])
+async def test_a_conversion_without_a_source_says_so_whatever_the_target_is(media_agent, tool, missing, target):
+    agent_id, _backend = media_agent
+
+    assert await _registered_tool(tool, agent_id, {"target_path": target}) == missing
+
+
+@pytest.fixture
+def companies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """The root of a real local storage that holds the folders of every agent and every company."""
+    from app.services.agent_tool_exec import workspace_temp
+
+    root = tmp_path / "companies"
+    backend = LocalStorageBackend(str(root))
+    for module in (workspace, workspace_temp):
+        monkeypatch.setattr(module, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", root)
+    return root
+
+
+def _put(root: Path, files: dict[str, bytes]) -> None:
+    for name, data in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        _ = (root / name).write_bytes(data)
+
+
+def _on_disk(root: Path) -> dict[str, bytes]:
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+async def test_a_conversion_reads_a_file_of_its_company_and_leaves_it_as_it_was(monkeypatch, companies):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    # Given: two companies with a file of the same name, which only the storage holds, as with S3
+    monkeypatch.setattr(agent_tools, "WORKSPACE_ROOT", companies.with_name("empty"))
+    agent_id = uuid.uuid4()
+    before = {
+        "enterprise_info_tenant-a/prices/q1.csv": _CSV,
+        "enterprise_info_tenant-b/prices/q1.csv": b"name\nother company\n",
+        f"{agent_id}/workspace/notes.md": b"notes",
+    }
+    _put(companies, before)
+    # When
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx",
+        agent_id,
+        {"source_path": "enterprise_info/prices/q1.csv", "target_path": "workspace/q1.xlsx"},
+    )
+    # Then
+    assert reply == "✅ Successfully converted CSV to Excel: workspace/q1.xlsx"
+    after = _on_disk(companies)
+    book = load_workbook(BytesIO(after.pop(f"{agent_id}/workspace/q1.xlsx")))
+    rows = [[cell.value for cell in row] for row in book.worksheets[0].iter_rows()]
+    assert rows == [["name", "count"], ["fox", "one"]]
+    assert after == before
+    assert not (companies / str(agent_id) / "enterprise_info").exists()
+
+
+@pytest.mark.parametrize("tenant", ["tenant-a", None])
+@pytest.mark.parametrize("target", ["enterprise_info/salary.xlsx", "workspace/../enterprise_info/salary.xlsx"])
+async def test_a_conversion_into_the_company_folder_leaves_no_file_anywhere(companies, tenant, target):
+    agent_id = uuid.uuid4()
+    before = {f"{agent_id}/workspace/a.csv": _CSV, "enterprise_info_tenant-a/plan.md": b"plan"}
+    _put(companies, before)
+
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx", agent_id, {"source_path": "workspace/a.csv", "target_path": target}, tenant
+    )
+
+    assert reply == workspace._ENTERPRISE_INFO_READ_ONLY
+    assert _on_disk(companies) == before
+
+
+@pytest.mark.parametrize("tenant", ["tenant-b", None])
+@pytest.mark.parametrize("folder", ["enterprise_info", "enterprise_info_tenant-a"])
+async def test_a_conversion_finds_no_company_file_outside_the_folder_of_its_company(companies, tenant, folder):
+    agent_id = uuid.uuid4()
+    before = {f"{folder}/salary.csv": _CSV}
+    _put(companies, before)
+
+    reply = await _registered_tool(
+        "convert_csv_to_xlsx",
+        agent_id,
+        {"source_path": "enterprise_info/salary.csv", "target_path": "workspace/salary.xlsx"},
+        tenant,
+    )
+
+    assert reply == "❌ Source file not found: enterprise_info/salary.csv"
+    assert _on_disk(companies) == before
+
+
+@pytest.mark.parametrize("lookup", ["no company", "failed"])
+@pytest.mark.parametrize(
+    ("tool", "arguments", "answer"),
+    [
+        ("list_files", {"path": "enterprise_info"}, "Directory not found: enterprise_info"),
+        ("list_files", {"path": ""}, "📂 root: 1 folder(s), 0 file(s)\n  📁 workspace/ (1 items)"),
+        ("read_file", {"path": "enterprise_info/left.md"}, "File not found: enterprise_info/left.md"),
+        ("find_files", {"path": "enterprise_info", "pattern": "*"}, "Directory not found: enterprise_info"),
+        ("find_files", {"pattern": "left*"}, "No files matching pattern: left*"),
+        ("search_files", {"path": "enterprise_info", "pattern": "salary"}, "Directory not found: enterprise_info"),
+        (
+            "write_file",
+            {"path": "enterprise_info/left.md", "content": "mine"},
+            "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it.",
+        ),
+    ],
+)
+async def test_an_agent_without_a_company_is_shown_no_file_another_company_left(
+    monkeypatch, companies, lookup, tool, arguments, answer
+):
+    # Given: a file in the folder that belongs to no company
+    agent_id = uuid.uuid4()
+    before = {"enterprise_info/left.md": b"salary", f"{agent_id}/workspace/a.md": b"notes"}
+    _put(companies, before)
+    agent = AsyncMock(
+        return_value=SimpleNamespace(tenant_id=None), side_effect=RuntimeError("down") if lookup == "failed" else None
+    )
+    monkeypatch.setattr(agent_dao, "get", agent)
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: LocalStorageBackend(str(companies)))
+    handler = resolve(tool)
+    assert handler is not None
+    # When
+    reply = handler(arguments=arguments, agent_id=agent_id, user_id=agent_id, session_id="", on_output=None)
+    # Then
+    assert (reply if isinstance(reply, str) else await reply) == answer
+    assert _on_disk(companies) == before
+
+
+async def test_a_conversion_works_in_an_own_folder_whose_name_begins_like_the_company_folder(companies):
+    agent_id = uuid.uuid4()
+    source, target = "enterprise_info_2026/a.csv", "enterprise_info_2026/a.xlsx"
+    _put(companies, {f"{agent_id}/{source}": _CSV})
+
+    reply = await _registered_tool("convert_csv_to_xlsx", agent_id, {"source_path": source, "target_path": target})
+
+    assert reply == f"✅ Successfully converted CSV to Excel: {target}"
+    assert set(_on_disk(companies)) == {f"{agent_id}/{source}", f"{agent_id}/{target}"}
+
+
+@pytest.mark.parametrize("limit", ["copy", "conversion"])
+async def test_a_company_file_over_a_limit_is_answered_like_an_own_file_over_it(monkeypatch, companies, limit):
+    from app.services.agent_tool_exec import workspace_temp
+
+    # Given
+    agent_id = uuid.uuid4()
+    before = {f"{agent_id}/workspace/a.csv": _CSV, "enterprise_info_tenant-a/a.csv": _CSV}
+    _put(companies, before)
+    if limit == "copy":
+        monkeypatch.setattr(workspace_temp, "TOOL_MATERIALIZE_MAX_FILE_BYTES", 8)
+    else:
+        monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", 8)
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
+    monkeypatch.setattr(activity_logger, "log_activity", AsyncMock())
+    # When
+    own, shared = [
+        await agent_tools.execute_tool(
+            "convert_csv_to_xlsx",
+            {"source_path": f"{folder}/a.csv", "target_path": "workspace/a.xlsx"},
+            agent_id,
+            agent_id,
+        )
+        for folder in ("workspace", "enterprise_info")
+    ]
+    # Then
+    assert "8" in own
+    assert "✅" not in own
+    assert shared == own
+    assert _on_disk(companies) == before
 
 
 class _SearchStorage(MemoryStorageBackend):
@@ -1280,6 +2204,33 @@ async def test_registered_search_scan_budget_can_return_an_empty_progressing_pag
     assert _search_metadata(second).complete
 
 
+async def test_registered_search_lists_a_flat_folder_once_per_page(monkeypatch):
+    agent_id = uuid.uuid4()
+    backend = CountingStorageBackend(
+        {
+            f"{agent_id}/workspace/f{index:04}.txt": b"needle" if index % 100 == 0 else b"other"
+            for index in range(1, 1001)
+        }
+    )
+    monkeypatch.setattr(agent_tools, "get_storage_backend", lambda: backend)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace"}
+    rows: list[str] = []
+    scanned: list[int] = []
+    for _ in range(9):
+        result = await _registered_search(agent_id, arguments)
+        metadata = _search_metadata(result)
+        rows.extend(row for row in result.splitlines() if row.startswith("workspace/"))
+        scanned.append(metadata.entries_scanned)
+        if metadata.next_cursor is None:
+            assert metadata.complete
+            break
+        arguments["cursor"] = metadata.next_cursor
+
+    assert rows == [f"workspace/f{index:04}.txt:1: needle" for index in range(100, 1001, 100)]
+    assert scanned == [128] * 7 + [104]
+    assert backend.listed() == [f"{agent_id}/workspace"] * 8
+
+
 async def test_registered_search_content_budget_and_file_size_boundary(search_backend):
     from app.services.agent_tool_exec.workspace_search_cursor import CONTENT_BYTES, FILE_BYTES
 
@@ -1330,6 +2281,76 @@ async def test_registered_search_line_budget_preserves_unfinished_file(search_ba
     assert metadata.lines_scanned == LINE_STEPS
     assert f"workspace/lines.md:{LINE_STEPS + 1}: needle" in second
     assert _search_metadata(second).complete
+
+
+async def test_registered_search_pauses_by_interval_and_not_by_line(search_backend, monkeypatch):
+    import anyio
+
+    from app.services.agent_tool_exec.workspace_search_cursor import LINE_STEPS
+
+    agent_id = await _stored_notes(search_backend, b"\n" * LINE_STEPS + b"needle")
+    original = anyio.lowlevel.checkpoint
+    pauses = 0
+
+    async def counted_checkpoint() -> None:
+        nonlocal pauses
+        pauses += 1
+        await original()
+
+    monkeypatch.setattr(anyio.lowlevel, "checkpoint", counted_checkpoint)
+    result = await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"})
+
+    assert _search_metadata(result).lines_scanned == LINE_STEPS
+    # One pause per 200 lines, and up to three before the first line: the folder, the read and the first line itself.
+    assert 50 <= pauses <= 53
+
+
+async def test_registered_search_pauses_on_every_folder_step_after_an_uneven_line_count(search_backend, monkeypatch):
+    import anyio
+
+    # Given one line in the first file, so the count of read lines stays at 1 while the walk skips the images.
+    agent_id = await _stored_notes(search_backend, b"one line")
+    for index in range(100):
+        await search_backend[1].write_bytes(f"{agent_id}/workspace/p{index:03}.png", b"image")
+    original = anyio.lowlevel.checkpoint
+    pauses = 0
+
+    async def counted_checkpoint() -> None:
+        nonlocal pauses
+        pauses += 1
+        await original()
+
+    monkeypatch.setattr(anyio.lowlevel, "checkpoint", counted_checkpoint)
+    metadata = _search_metadata(await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"}))
+
+    assert (metadata.entries_scanned, metadata.lines_scanned) == (101, 1)
+    assert pauses >= 101
+
+
+async def test_registered_search_cancelled_between_lines_stops_at_the_next_pause(search_backend, monkeypatch):
+    import anyio
+
+    from app.services.agent_tool_exec import workspace_search
+    from app.services.agent_tool_exec.workspace_search_cursor import LINE_STEPS
+
+    agent_id = await _stored_notes(search_backend, b"\n" * LINE_STEPS + b"needle")
+    original = workspace_search.take_line
+    calls = 0
+
+    with anyio.CancelScope() as scope:
+
+        async def cancelling_take_line(*arguments):
+            nonlocal calls
+            calls += 1
+            if calls == 300:
+                scope.cancel()
+            return await original(*arguments)
+
+        monkeypatch.setattr(workspace_search, "take_line", cancelling_take_line)
+        await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"})
+
+    assert scope.cancelled_caught
+    assert 300 <= calls <= 500
 
 
 async def test_registered_search_preserves_captured_text_but_reads_unvisited_changes(search_backend):
@@ -1410,12 +2431,14 @@ async def test_search_catalogs_advertise_equivalent_continuation_schema():
     from app.services.agent_tools_definitions import AGENT_TOOLS
     from app.services.tool_definitions.file import FILE_TOOLS
 
-    seeded = next(tool for tool in FILE_TOOLS if tool["name"] == "search_files")["parameters_schema"]
-    runtime = next(tool["function"] for tool in AGENT_TOOLS if tool["function"]["name"] == "search_files")["parameters"]
+    seeded = next(tool for tool in FILE_TOOLS if tool["name"] == "search_files")
+    runtime = next(tool["function"] for tool in AGENT_TOOLS if tool["function"]["name"] == "search_files")
+    seeded_properties, properties = seeded["parameters_schema"]["properties"], runtime["parameters"]["properties"]
 
+    assert seeded["description"] == runtime["description"]
     for name in ("cursor", "limit"):
-        assert seeded["properties"][name] == runtime["properties"][name]
-    assert runtime["properties"]["limit"]["maximum"] == 50
+        assert seeded_properties[name] == properties[name]
+    assert properties["limit"]["maximum"] == 50
 
 
 @pytest.mark.parametrize("filename", ["*.md", "workspace/a/nested/*.md", "*"])
@@ -1459,6 +2482,33 @@ async def test_registered_search_resumes_nested_traversal_with_filename_and_case
     assert _search_metadata(sensitive).complete
 
 
+async def test_registered_search_page_ending_inside_a_batch_keeps_only_the_position(search_backend):
+    from app.services.agent_tool_exec.workspace_search_cursor import SearchPosition, _cipher
+
+    agent_id, backend = search_backend
+    for name in ("a.md", "b/x.md", "c.md"):
+        await backend.write_bytes(f"{agent_id}/workspace/{name}", b"needle")
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace", "limit": 1}
+    first = await _registered_search(agent_id, arguments)
+    cursor = _search_metadata(first).next_cursor
+    assert cursor is not None
+    position = SearchPosition.model_validate_json(_cipher().decrypt(cursor.encode()))
+    second = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    cursor = _search_metadata(second).next_cursor
+    assert cursor is not None
+    third = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+
+    assert [directory.model_dump() for directory in position.directories] == [
+        {"key": "", "after": "a.md", "done": False}
+    ]
+    assert [row for page in (first, second, third) for row in page.splitlines() if row.startswith("workspace/")] == [
+        "workspace/a.md:1: needle",
+        "workspace/b/x.md:1: needle",
+        "workspace/c.md:1: needle",
+    ]
+    assert _search_metadata(third).complete
+
+
 async def test_registered_search_unreadable_file_is_incomplete_but_traversal_continues(
     search_backend: tuple[uuid.UUID, StorageBackend], monkeypatch
 ):
@@ -1481,6 +2531,38 @@ async def test_registered_search_unreadable_file_is_incomplete_but_traversal_con
     assert metadata.unreadable_files == 1
     assert metadata.issues == ["workspace/a.md: content unreadable"]
     assert "workspace/b.md:1: needle" in result
+
+
+async def test_registered_search_reports_an_unreadable_folder_and_finishes_the_batch(
+    search_backend: tuple[uuid.UUID, StorageBackend], monkeypatch
+):
+    from app.services.agent_tool_exec.workspace_search_cursor import SCAN_STEPS
+
+    agent_id, backend = search_backend
+    for name in ("a.md", "b/x.md", "c.md"):
+        await backend.write_bytes(f"{agent_id}/workspace/{name}", b"needle")
+    original = backend.list_dir_page
+    listings: list[tuple[str, int]] = []
+
+    async def refusing_listing(key: str, *, limit: int, after: str = "") -> StoragePage:
+        listings.append((key, limit))
+        if key.endswith("/b"):
+            raise PermissionError(key)
+        return await original(key, limit=limit, after=after)
+
+    monkeypatch.setattr(backend, "list_dir_page", refusing_listing)
+    result = await _registered_search(agent_id, {"pattern": "needle", "path": "workspace"})
+
+    metadata = _search_metadata(result)
+    assert [row for row in result.splitlines() if row.startswith("workspace/")] == [
+        "workspace/a.md:1: needle",
+        "workspace/c.md:1: needle",
+    ]
+    assert metadata.issues == ["workspace/b: directory unreadable"]
+    assert metadata.unreadable_files == 1
+    assert metadata.entries_scanned == 4
+    # Each listing asks for the steps its page has left: two entries were consumed before the folder b was listed.
+    assert listings == [(f"{agent_id}/workspace", SCAN_STEPS), (f"{agent_id}/workspace/b", SCAN_STEPS - 2)]
 
 
 @pytest.mark.parametrize("operation", ["listing", "read"])
@@ -1586,6 +2668,30 @@ async def test_registered_search_shared_scope_uses_context_tenant_and_rejects_mi
     assert "enterprise_info/notes.md:1: needle allowed" in first
     assert foreign.startswith("Invalid search_files cursor:")
     assert missing == "Directory not found: enterprise_info"
+
+
+async def test_registered_search_without_a_company_searches_only_the_agents_own_folder_of_that_name(search_backend):
+    # Given: an own folder of the shared name, beside the folder of no company and the one of another
+    agent_id, backend = search_backend
+    await backend.write_bytes(f"{agent_id}/enterprise_info/own.md", b"needle mine\nneedle mine too\n")
+    await backend.write_bytes(f"{agent_id}/enterprise_info/notes/deep.md", b"needle deep\n")
+    await backend.write_bytes("enterprise_info/own.md", b"needle LEGACY")
+    await backend.write_bytes("enterprise_info_tenant-a/own.md", b"needle FOREIGN")
+    arguments: ToolArguments = {"pattern": "needle", "path": "enterprise_info", "limit": 1}
+    # When: the search goes on from page to page
+    pages = [await _registered_search(agent_id, arguments, None)]
+    while (cursor := _search_metadata(pages[-1]).next_cursor) is not None:
+        pages.append(await _registered_search(agent_id, {**arguments, "cursor": cursor}, None))
+    missing = await _registered_search(agent_id, {"pattern": "needle", "path": "enterprise_info/absent"}, None)
+    # Then
+    found = [line for page in pages for line in page.splitlines() if line.startswith("enterprise_info/")]
+    assert sorted(found) == [
+        "enterprise_info/notes/deep.md:1: needle deep",
+        "enterprise_info/own.md:1: needle mine",
+        "enterprise_info/own.md:2: needle mine too",
+    ]
+    assert _search_metadata(pages[-1]).complete
+    assert missing == "Directory not found: enterprise_info/absent"
 
 
 async def test_registered_search_rejects_unknown_cursor_version(search_backend):
@@ -1744,6 +2850,85 @@ async def test_registered_search_long_line_spills_and_replays_without_file_sized
     assert replay.split("\nSearch page: ")[0] == replay_again.split("\nSearch page: ")[0]
 
 
+# One full search window: 4,096 numbered rows of 64 bytes, each of which matches "needle".
+NUMBERED_WINDOW = "".join(f"needle {number:05} ".ljust(63, "x") + "\n" for number in range(1, 4097)).encode()
+
+
+def _numbered_matches(result: str) -> list[int]:
+    """The line numbers a search of NUMBERED_WINDOW found, each checked against the number in the text of its row."""
+    rows = re.findall(r"^workspace/notes\.md:(\d+): needle (\d{5}) x{50}$", result, re.MULTILINE)
+    assert result.count(f"{NOTES}:") == len(rows)
+    assert all(int(line) == int(number) for line, number in rows)
+    return [int(line) for line, _number in rows]
+
+
+async def test_registered_search_cursor_stays_short_inside_a_large_file(search_backend):
+    agent_id = await _stored_notes(search_backend, NUMBERED_WINDOW)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace"}
+    first = await _registered_search(agent_id, arguments)
+    cursor = _search_metadata(first).next_cursor
+    assert cursor is not None
+    await search_backend[1].delete(f"{agent_id}/{NOTES}")
+    second = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    replay = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    following = _search_metadata(second).next_cursor
+
+    assert _numbered_matches(first) == list(range(1, 51))
+    assert len(cursor) <= 4096
+    assert _numbered_matches(second) == list(range(51, 101))
+    assert following is not None
+    assert len(following) <= 4096
+    assert _numbered_matches(replay) == list(range(51, 101))
+
+
+async def test_registered_search_still_accepts_a_long_inline_cursor(search_backend, monkeypatch):
+    from app.services.agent_tool_exec import workspace_search_cursor
+
+    agent_id = await _stored_notes(search_backend, NUMBERED_WINDOW)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace"}
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_search_cursor, "INLINE_CURSOR_LENGTH", workspace_search_cursor.MAX_CURSOR_LENGTH)
+        first = await _registered_search(agent_id, arguments)
+    cursor = _search_metadata(first).next_cursor
+    assert cursor is not None
+    assert len(cursor) > 100_000
+    second = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+    following = _search_metadata(second).next_cursor
+
+    assert _numbered_matches(second) == list(range(51, 101))
+    assert following is not None
+    assert len(following) <= 4096
+
+
+@pytest.mark.parametrize("first_line", ["short", "two_windows"])
+async def test_registered_search_cursor_holds_only_the_unread_text(search_backend, first_line):
+    from app.services.agent_tool_exec.workspace_search_cursor import FILE_BYTES, SearchPosition, _cipher
+
+    data, limit, text, line = {
+        "short": (b"needle a\r\nneedle b\nneedle c", 2, "needle c", 3),
+        "two_windows": (b"x" * FILE_BYTES + b"needle\nneedle b", 1, "needle b", 2),
+    }[first_line]
+    agent_id = await _stored_notes(search_backend, data)
+    arguments: ToolArguments = {"pattern": "needle", "path": "workspace", "limit": limit}
+    cursor = _search_metadata(await _registered_search(agent_id, arguments)).next_cursor
+    assert cursor is not None
+    pending = SearchPosition.model_validate_json(_cipher().decrypt(cursor.encode())).pending
+    last = await _registered_search(agent_id, {**arguments, "cursor": cursor})
+
+    assert pending is not None
+    assert pending.model_dump() == {
+        "key": f"{agent_id}/{NOTES}",
+        "text": text,
+        "line": line,
+        "offset": len(data),
+        "utf8": "",
+        "eof": True,
+        "fragments": "",
+    }
+    assert [row for row in last.splitlines() if row.startswith("workspace/")] == [f"{NOTES}:{line}: {text}"]
+    assert _search_metadata(last).complete
+
+
 @pytest.mark.parametrize("boundary", ["utf8", "crlf", "unicode", "invalid_utf8", "eof"])
 async def test_registered_search_window_boundaries_keep_decode_and_line_semantics(search_backend, boundary):
     from app.services.agent_tool_exec.workspace_search_cursor import FILE_BYTES
@@ -1785,8 +2970,8 @@ async def test_registered_search_deep_branched_tree_emits_consumable_cursors_thr
 ):
     from app.services.agent_tool_exec import workspace_search_cursor
 
-    maximum = workspace_search_cursor.MAX_CURSOR_LENGTH if cursor_limit is None else cursor_limit
-    monkeypatch.setattr(workspace_search_cursor, "MAX_CURSOR_LENGTH", maximum)
+    maximum = workspace_search_cursor.INLINE_CURSOR_LENGTH if cursor_limit is None else cursor_limit
+    monkeypatch.setattr(workspace_search_cursor, "INLINE_CURSOR_LENGTH", maximum)
 
     agent_id = uuid.uuid4()
     backend = _SearchStorage()
@@ -1839,16 +3024,16 @@ async def test_registered_search_future_ranges_observe_current_bytes_at_saved_of
 
 
 @pytest.mark.parametrize("continuation_storage", ["inline", "stored"])
-@pytest.mark.parametrize("failure", ["missing", "corrupt", "expired", "foreign"])
+@pytest.mark.parametrize("failure", ["missing", "corrupt", "expired", "foreign", "another data folder"])
 async def test_registered_search_spill_or_cursor_loss_fails_explicitly(
-    search_backend, monkeypatch, failure, continuation_storage
+    search_backend, monkeypatch, tmp_path, failure, continuation_storage
 ):
     import sqlite3
 
     from app.services.agent_tool_exec import workspace_search_cursor, workspace_search_spill
 
     if continuation_storage == "stored":
-        monkeypatch.setattr(workspace_search_cursor, "MAX_CURSOR_LENGTH", 512)
+        monkeypatch.setattr(workspace_search_cursor, "INLINE_CURSOR_LENGTH", 512)
     agent_id, backend = search_backend
     await backend.write_bytes(
         f"{agent_id}/workspace/long.md", b"x" * (workspace_search_cursor.CONTENT_BYTES + 1) + b"needle"
@@ -1859,6 +3044,8 @@ async def test_registered_search_spill_or_cursor_loss_fails_explicitly(
     if failure == "expired":
         now = workspace_search_cursor.time()
         monkeypatch.setattr(workspace_search_cursor, "time", lambda: now + workspace_search_cursor.CURSOR_TTL + 1)
+    elif failure == "another data folder":
+        monkeypatch.setattr(workspace_search_spill, "_cache_path", lambda: tmp_path / "elsewhere" / "lines.sqlite3")
     elif failure != "foreign":
         with sqlite3.connect(workspace_search_spill._cache_path()) as connection:
             if failure == "missing":
@@ -1871,6 +3058,7 @@ async def test_registered_search_spill_or_cursor_loss_fails_explicitly(
     )
 
     assert result.startswith("Invalid search_files cursor:")
+    assert "without a cursor" in result
     assert "Search page:" not in result
 
 
@@ -2808,6 +3996,115 @@ async def test_agent_write_and_edit_file_refuse_the_tasks_json_snapshot(agent_fi
         assert "tasks.json" in result
     assert await agent_files.stored() == WORKSPACE_SEED
     assert captured_revisions == []
+
+
+def _changes(path: str) -> dict[str, tuple[str, ToolArguments]]:
+    """Every way a tool changes the file at ``path``: the argument that carries it, with the tool and its arguments."""
+    return {
+        "write": ("write_file", {"path": path, "content": "mine"}),
+        "edit": ("edit_file", {"path": path, "old_string": "kept", "new_string": "mine"}),
+        "delete": ("delete_file", {"path": path}),
+        "move from": ("move_file", {"source_path": path, "destination_path": "workspace/moved.md"}),
+        "move to": ("move_file", {"source_path": "workspace/a.md", "destination_path": path, "overwrite": True}),
+    }
+
+
+@pytest.mark.parametrize("change", _changes(""))
+@pytest.mark.parametrize(
+    ("path", "file", "refusal"),
+    [
+        ("workspace/../enterprise_info/x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("enterprise_info/a/../x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
+        # A disk that ignores letter case opens the same file.
+        ("Enterprise_Info/x.md", "enterprise_info/x.md", workspace._ENTERPRISE_INFO_READ_ONLY),
+        ("workspace/../focus.md", "focus.md", "❌ Focus is no longer stored in focus.md."),
+        ("workspace/../AGENDA.md", "AGENDA.md", "❌ Focus is no longer stored in focus.md."),
+    ],
+)
+async def test_an_agent_changes_no_file_it_may_only_read_through_a_detour(
+    agent_files, captured_revisions, change, path, file, refusal
+):
+    key = f"{agent_files.agent_id}/{file}"
+    await agent_files.backend.write_bytes(key, b"kept")
+
+    result = await agent_files.run(*_changes(path)[change])
+
+    assert result.startswith(refusal)
+    assert await agent_files.backend.read_bytes_bounded(key, EDIT_LIMIT) == b"kept"
+    assert await agent_files.stored() == WORKSPACE_SEED
+    assert captured_revisions == []
+
+
+@pytest.mark.parametrize("path", ["tasks.json", "./tasks.json", "workspace/../tasks.json"])
+async def test_an_agent_moves_nothing_over_the_tasks_json_snapshot(agent_files, captured_revisions, path):
+    result = await agent_files.run(*_changes(path)["move to"])
+
+    assert result == workspace._TASKS_SNAPSHOT_READ_ONLY
+    assert await agent_files.stored() == WORKSPACE_SEED
+    assert captured_revisions == []
+
+
+@pytest.mark.parametrize(
+    ("path", "file", "refusal"),
+    [
+        (".tasks.json", "tasks.json", workspace._TASKS_SNAPSHOT_READ_ONLY),
+        (".focus.md", "focus.md", "❌ Focus is no longer stored in focus.md."),
+    ],
+)
+async def test_an_edit_is_refused_by_the_file_it_would_change_not_by_the_one_it_names(
+    agent_files, captured_revisions, path, file, refusal
+):
+    # Given: edit_file drops the leading dot of a path
+    key = f"{agent_files.agent_id}/{file}"
+    await agent_files.backend.write_bytes(key, b"kept")
+
+    result = await agent_files.run(*_changes(path)["edit"])
+
+    assert result.startswith(refusal)
+    assert await agent_files.backend.read_bytes_bounded(key, EDIT_LIMIT) == b"kept"
+    assert captured_revisions == []
+
+
+@pytest.mark.parametrize(
+    ("change", "argument", "names"),
+    [
+        ("write", "path", _UNSTORABLE_NAMES),
+        ("edit", "path", _UNSPEAKABLE_NAMES),
+        ("delete", "path", _UNSPEAKABLE_NAMES),
+        ("move from", "source_path", _UNSPEAKABLE_NAMES),
+        ("move to", "destination_path", _UNSTORABLE_NAMES),
+    ],
+)
+async def test_a_change_names_the_path_no_disk_can_hold(agent_files, captured_revisions, change, argument, names):
+    for name in names.values():
+        result = await agent_files.run(*_changes(f"workspace/{name}.md")[change])
+
+        assert result == _cannot_be_stored(argument)
+    assert await agent_files.stored() == WORKSPACE_SEED
+    assert captured_revisions == []
+
+
+_LONG_NAME = f"workspace/{'x' * 300}.md"
+
+
+@pytest.mark.parametrize("change", ["edit", "delete", "move from"])
+async def test_a_file_that_is_not_there_is_said_to_be_missing_however_long_its_name_is(agent_files, change):
+    result = await agent_files.run(*_changes(_LONG_NAME)[change])
+
+    assert result.removeprefix("❌ ") == f"File not found: {_LONG_NAME}"
+
+
+@pytest.mark.parametrize("edit_backend", ["object"], indirect=True)
+@pytest.mark.parametrize(("change", "left"), [("edit", b"mine"), ("delete", None)])
+async def test_an_agent_can_change_a_file_whose_name_only_an_object_store_took(agent_files, change, left):
+    key = f"{agent_files.agent_id}/{_LONG_NAME}"
+    await agent_files.backend.write_bytes(key, b"kept")
+
+    result = await agent_files.run(*_changes(_LONG_NAME)[change])
+
+    assert result.startswith("✅")
+    stored = await agent_files.backend.exists(key)
+    assert (await agent_files.backend.read_bytes_bounded(key, EDIT_LIMIT) if stored else None) == left
 
 
 @pytest.mark.parametrize("path", ["soul.md", "/soul.md"])

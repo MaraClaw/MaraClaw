@@ -713,7 +713,10 @@ async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> Workspace
     destination_is_dir = await storage.is_dir(move.destination_key)
     if (destination_exists or destination_is_dir) and not move.overwrite:
         return _destination_exists(move.destination)
-    versions = await _collect_tree_versions(storage, move.source_key)
+    # An object whose key ends with a slash is a folder, and only files are copied. The answer says when it is all there is.
+    versions = [
+        version for version in await _collect_tree_versions(storage, move.source_key) if not version.key.endswith("/")
+    ]
     replaced, replaced_text = TreeOutcome([], []), None
     if destination_is_dir:
         replaced = await _delete_files(
@@ -853,12 +856,16 @@ class FolderMove:
 
 
 def _delete_entries(agent_id: uuid.UUID, tree: TreeOutcome) -> list[tuple[str, str]]:
-    """The (path, operation) of each file a delete removed, and of each it may have removed."""
+    """The (path, operation) of each file a delete removed, and of each it may have removed.
+
+    An object whose key is not in normal form has none: its path would be that of another file, which may still exist.
+    """
     prefix = f"{agent_id}/"
     return [
         (key.removeprefix(prefix), operation)
         for keys, operation in ((tree.done, "delete"), (tree.unconfirmed, "delete_unconfirmed"))
         for key in keys
+        if normalize_storage_key(key) == key
     ]
 
 
@@ -962,10 +969,13 @@ async def _move_storage_tree(
     """Move the source folder's listed files: a server-side copy of up to 1000 files, then a delete.
 
     A file is deleted from the source only once its copy landed, and only while it still has its listed version, so a
-    file edited after the listing is never lost; it stays at the source and is reported as rejected.
+    file edited after the listing is never lost; it stays at the source and is reported as rejected. So does an object
+    whose key is not in normal form: its path at the destination could be another file's, or lie outside the folder.
     """
     source_prefix = move.source_key.rstrip("/") + "/"
-    outcome = TreeOutcome([], [])
+    unnamed = [version.key for version in versions if normalize_storage_key(version.key) != version.key]
+    versions = [version for version in versions if normalize_storage_key(version.key) == version.key]
+    outcome = TreeOutcome([], unnamed)
     for start in range(0, len(versions), BATCH_KEY_LIMIT):
         chunk = versions[start : start + BATCH_KEY_LIMIT]
         if _lock_lost():
@@ -1066,10 +1076,9 @@ async def _record_each_file(
         else:
             fitting.append((uuid.uuid4(), normalized, operation))
     if left_out:
-        first = left_out[0].encode(errors="backslashreplace").decode()
         logger.warning(
             f"{len(left_out)} revision(s) of agent {agent_id} were left out: a path has over "
-            f"{MAX_REVISION_PATH_CHARS} characters or is no UTF-8 text, the first is {first}"
+            f"{MAX_REVISION_PATH_CHARS} characters or is no UTF-8 text"
         )
     if not fitting:
         return None
@@ -1092,14 +1101,8 @@ def _lock_lost() -> bool:
 
 
 async def _collect_tree_versions(storage: StorageBackend, root_key: str) -> list[StorageVersion]:
-    """Every file under ``root_key`` with the version its directory listing reported, one listing per folder."""
-    versions: list[StorageVersion] = []
-    for entry in await storage.list_dir(root_key):
-        if entry.is_dir:
-            versions.extend(await _collect_tree_versions(storage, entry.key))
-        else:
-            versions.append(entry.version())
-    return versions
+    """Every file under ``root_key`` with the version its listing reported."""
+    return [entry.version() for entry in await storage.list_tree_files(root_key)]
 
 
 async def read_revision_text(storage: StorageBackend, key: str, *, stored_as: str | None = None) -> RevisionText:

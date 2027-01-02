@@ -11,11 +11,11 @@ from typing import TypeIs, cast
 
 from app.config import get_settings
 from app.core.json_types import JsonObject, is_any_list, is_str_dict, json_object_from
-from app.core.security import decrypt_data
+from app.core.security import decrypt_data, header_safe_key
 from app.core.tool_types import ToolConfigField, ToolConfigSchema
 from app.dao.agent_dao import agent_dao
 from app.dao.tool_dao import agent_tool_dao, tool_dao
-from app.services.tool_config import SENSITIVE_FIELD_KEYS, get_tenant_tool_config
+from app.services.tool_config import SENSITIVE_FIELD_KEYS, get_sensitive_keys, get_tenant_tool_config
 from app.services.tool_runtime.provenance import ConfigLayer, merge_layers
 
 _tool_config_cache: OrderedDict[tuple[str | None, str], tuple[JsonObject, datetime]] = OrderedDict()
@@ -70,7 +70,11 @@ def decrypt_sensitive_fields(
     *,
     sensitive_field_keys: set[str] | None = None,
 ) -> JsonObject:
-    """Decrypt sensitive configuration fields without mutating the caller's mapping."""
+    """Decrypt sensitive configuration fields without mutating the caller's mapping.
+
+    Each is read with ``header_safe_key``: an HTTP client refuses a header with a line break in the key, and the tool's
+    answer would quote it.
+    """
     if not config:
         return config
 
@@ -89,7 +93,7 @@ def decrypt_sensitive_fields(
         if (value := result.get(key)) is not None and value:
             value = result[key]
             if isinstance(value, str) and value:
-                result[key] = decrypt_data(value, settings.SECRET_KEY)
+                result[key] = header_safe_key(decrypt_data(value, settings.SECRET_KEY))
     return result
 
 
@@ -146,9 +150,15 @@ def _decrypt_layer(
 
 async def _tenant_layer(tenant_id: uuid.UUID | None, tool_name: str, schema: ToolConfigSchema | None) -> JsonObject:
     try:
-        return await get_tenant_tool_config(tenant_id, tool_name, schema)
+        config = await get_tenant_tool_config(tenant_id, tool_name, schema)
     except ValueError:
         raise ToolConfigDecryptionError from None
+    # Read as ``decrypt_sensitive_fields`` reads the other layers.
+    return config | {
+        key: header_safe_key(key_text)
+        for key in get_sensitive_keys(schema)
+        if isinstance(key_text := config.get(key), str)
+    }
 
 
 def _global_layer(source: object) -> ConfigLayer:

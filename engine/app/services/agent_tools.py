@@ -14,7 +14,6 @@ The agent reads/writes these files directly. No per-concept tools needed.
 from __future__ import annotations
 
 import importlib
-import multiprocessing as mp
 import uuid
 from collections.abc import AsyncGenerator, Awaitable
 from datetime import date
@@ -92,6 +91,7 @@ from .agent_tool_exec.a2a_triggers import (
 )
 from .agent_tool_exec.registry import ToolArgumentMapping, ToolArguments, ToolArgumentValue, ToolOutputCallback
 from .agent_tool_exec.workspace import (
+    WorkspaceScope,
     _execute_workspace_mutation,
     _run_with_temp_workspace,
 )
@@ -324,9 +324,8 @@ def _agent_workspace_root(agent_id: uuid.UUID) -> Path:
     return workspace_paths._agent_workspace_root(agent_id, workspace_root=WORKSPACE_ROOT)
 
 
-def _non_empty_paths(*paths: str | None) -> list[str] | None:
-    selected = [path for path in paths if path not in (None, "")]
-    return selected or None
+def _non_empty_paths(*paths: str | None) -> list[str]:
+    return [path for path in paths if path not in (None, "")]
 
 
 async def _execute_tool_direct(
@@ -431,37 +430,29 @@ def _collapse_filename_for_match(name: str) -> str:
     return workspace_paths._collapse_filename_for_match(name)
 
 
-def _allowed_root_for_tool_path(ws: Path, rel_path: str, tenant_id: str | None = None) -> tuple[Path, str]:
+def _allowed_root_for_tool_path(ws: Path, rel_path: str) -> tuple[Path, str]:
     from app.services.agent_tool_exec import workspace_paths
 
-    return workspace_paths._allowed_root_for_tool_path(
-        ws,
-        rel_path,
-        tenant_id=tenant_id,
-        workspace_root=WORKSPACE_ROOT,
-        normalize_tool_rel_path=_normalize_tool_rel_path,
-    )
+    return workspace_paths._allowed_root_for_tool_path(ws, rel_path, normalize_tool_rel_path=_normalize_tool_rel_path)
 
 
-def _resolve_tool_source_path(ws: Path, rel_path: str, tenant_id: str | None = None) -> Path:
+def _resolve_tool_source_path(ws: Path, rel_path: str) -> Path:
     from app.services.agent_tool_exec import workspace_paths
 
     return workspace_paths._resolve_tool_source_path(
         ws,
         rel_path,
-        tenant_id=tenant_id,
         allowed_root_for_tool_path=_allowed_root_for_tool_path,
         collapse_filename_for_match=_collapse_filename_for_match,
     )
 
 
-def _resolve_tool_target_path(ws: Path, rel_path: str, tenant_id: str | None = None) -> Path:
+def _resolve_tool_target_path(ws: Path, rel_path: str) -> Path:
     from app.services.agent_tool_exec import workspace_paths
 
     return workspace_paths._resolve_tool_target_path(
         ws,
         rel_path,
-        tenant_id=tenant_id,
         allowed_root_for_tool_path=_allowed_root_for_tool_path,
     )
 
@@ -576,32 +567,6 @@ async def _storage_find_files(
     )
 
 
-def _read_document_sync(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    from app.services.agent_tool_exec.document_reading import _read_document_sync as read_document_sync
-
-    return read_document_sync(ws, rel_path, max_chars=max_chars, tenant_id=tenant_id)
-
-
-def _read_document_worker(
-    out_queue: mp.Queue[tuple[str, str]], ws_str: str, rel_path: str, max_chars: int, tenant_id: str | None
-) -> None:
-    from app.services.agent_tool_exec.documents import _read_document_worker as read_document_worker
-
-    read_document_worker(out_queue, ws_str, rel_path, max_chars, tenant_id)
-
-
-def _read_document_with_timeout(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    from app.services.agent_tool_exec.documents import _read_document_with_timeout as read_document_with_timeout
-
-    return read_document_with_timeout(ws, rel_path, max_chars=max_chars, tenant_id=tenant_id)
-
-
-async def _read_document(ws: Path, rel_path: str, max_chars: int = 8000, tenant_id: str | None = None) -> str:
-    from app.services.agent_tool_exec.documents import _read_document as read_document
-
-    return await read_document(ws, rel_path, max_chars=max_chars, tenant_id=tenant_id)
-
-
 async def _read_document_from_storage(
     agent_id: uuid.UUID,
     rel_path: str,
@@ -710,7 +675,7 @@ async def _clawbook_add_comment(agent_id: uuid.UUID, arguments: ToolArgumentMapp
 
 async def _execute_code(
     agent_id: uuid.UUID | None,
-    ws: Path,
+    in_workspace: WorkspaceScope,
     arguments: ToolParameters,
     *,
     tool_name: str = "execute_code",
@@ -718,7 +683,7 @@ async def _execute_code(
 ) -> str:
     from app.services.agent_tool_exec.code_exec import _execute_code as execute_code
 
-    return await execute_code(agent_id, ws, arguments, tool_name=tool_name, on_output=on_output)
+    return await execute_code(agent_id, in_workspace, arguments, tool_name=tool_name, on_output=on_output)
 
 
 # ─── Resource Discovery Executors ───────────────────────────────

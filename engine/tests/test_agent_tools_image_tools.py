@@ -1,18 +1,27 @@
 import base64
+import json
 import re
 import sys
 import types
+import unicodedata
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app.services import agent_tools
-from app.services.agent_tool_exec import images
+
+# ``image_downloads`` is loaded here so that it binds the real httpx before a test swaps the module.
+from app.services.agent_tool_exec import image_downloads, images
+from app.services.agent_tool_exec.registry import resolve
+from app.services.storage_runtime.local import LocalStorageBackend
+from im_token_cache_fakes import captured_app_log
 from provider_download_fixtures import download_wire, response_bytes
 
-__all__ = ["download_wire"]
+__all__ = ["download_wire", "image_downloads"]
 
 
 class FakeResponse:
@@ -31,6 +40,10 @@ class FakeResponse:
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
 
+    def as_httpx(self, method, url):
+        content = self.content or (json.dumps(self._payload) if self._payload else self.text)
+        return httpx.Response(self.status_code, content=content, request=httpx.Request(method, url))
+
 
 class FakeAsyncClient:
     def __init__(self, transport, client_kwargs):
@@ -48,6 +61,10 @@ class FakeAsyncClient:
 
     async def get(self, url, **kwargs):
         return self._transport.request("GET", url, self._client_kwargs, kwargs)
+
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
+        yield self._transport.request(method, url, self._client_kwargs, kwargs).as_httpx(method, url)
 
 
 class FakeTimeoutError(Exception):
@@ -125,6 +142,49 @@ async def test_upload_image_returns_http_failure_without_retrying(monkeypatch, t
     assert len(fake_httpx.calls) == 1
 
 
+async def test_upload_image_logs_a_failed_config_lookup_without_the_error_text(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(side_effect=RuntimeError("marker-42")))
+    agent_id = uuid.uuid4()
+
+    with captured_app_log() as log:
+        result = await agent_tools._upload_image(agent_id, tmp_path, {"file_path": "photo.png"})
+
+    assert result.startswith("❌ ImageKit Private Key not configured.")
+    [line] = log
+    assert f"agent {agent_id}: RuntimeError" in line
+    assert "marker-42" not in line
+
+
+@pytest.mark.parametrize("named", ["enterprise_info/brand/logo.png", "Enterprise_Info/brand/logo.png"])
+async def test_upload_image_never_sends_a_file_of_its_company(monkeypatch, tmp_path, named):
+    # Given a company file, also in the agent's own folder, where an earlier release put a copy
+    from app.services.agent_tool_exec import workspace_temp
+
+    agent_id = uuid.uuid4()
+    for folder in ("enterprise_info_tenant-a", f"{agent_id}/enterprise_info"):
+        logo = tmp_path / folder / "brand/logo.png"
+        logo.parent.mkdir(parents=True)
+        logo.write_bytes(b"logo")
+    monkeypatch.setattr(workspace_temp, "get_storage_backend", lambda: LocalStorageBackend(str(tmp_path)))
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant-a"))
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"private_key": "private-key"}))
+    fake_httpx = install_fake_httpx(monkeypatch, [FakeResponse(201, {"url": "https://cdn.test/logo.png"})])
+    upload = resolve("upload_image")
+    assert upload is not None
+    # When
+    reply = upload(
+        arguments={"file_path": named},
+        agent_id=agent_id,
+        user_id=uuid.uuid4(),
+        session_id="session",
+        on_output=None,
+    )
+    result = reply if isinstance(reply, str) else await reply
+    # Then
+    assert result == f"❌ {named} is shared company information, which cannot be uploaded"
+    assert fake_httpx.calls == []
+
+
 async def test_upload_image_rejects_rollback_sibling_symlink(monkeypatch, tmp_path):
     workspace = tmp_path / "agent"
     sibling = tmp_path / "agent.rollback-1"
@@ -181,7 +241,11 @@ async def test_siliconflow_generates_then_downloads_url_with_expected_timeouts(m
             {"timeout": 120},
             {
                 "json": {"model": "flux", "prompt": "draw a fox", "image_size": "768x1024", "n": 1},
-                "headers": {"Authorization": "Bearer key", "Content-Type": "application/json"},
+                "headers": {
+                    "Authorization": "Bearer key",
+                    "Content-Type": "application/json",
+                    "Accept-Encoding": "identity",
+                },
             },
         ),
     ]
@@ -221,7 +285,11 @@ async def test_openai_and_google_preserve_provider_payloads(monkeypatch):
                     "n": 1,
                     "response_format": "b64_json",
                 },
-                "headers": {"Authorization": "Bearer openai-key", "Content-Type": "application/json"},
+                "headers": {
+                    "Authorization": "Bearer openai-key",
+                    "Content-Type": "application/json",
+                    "Accept-Encoding": "identity",
+                },
             },
         ),
         (
@@ -233,7 +301,11 @@ async def test_openai_and_google_preserve_provider_payloads(monkeypatch):
                     "contents": [{"parts": [{"text": "draw a bird"}]}],
                     "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "16:9"}},
                 },
-                "headers": {"Content-Type": "application/json", "x-goog-api-key": "google-key"},
+                "headers": {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": "google-key",
+                    "Accept-Encoding": "identity",
+                },
             },
         ),
     ]
@@ -264,7 +336,11 @@ async def test_grok_preserves_imagine_payload_and_maps_size_to_aspect_ratio(monk
                     "aspect_ratio": "16:9",
                     "resolution": "1k",
                 },
-                "headers": {"Authorization": "Bearer xai-key", "Content-Type": "application/json"},
+                "headers": {
+                    "Authorization": "Bearer xai-key",
+                    "Content-Type": "application/json",
+                    "Accept-Encoding": "identity",
+                },
             },
         )
     ]
@@ -487,6 +563,96 @@ async def test_generate_image_rejects_sibling_prefix_output_path(monkeypatch, tm
     assert result == "❌ Access denied: save path is outside the workspace"
 
 
+@pytest.mark.parametrize(
+    ("given", "settled"),
+    [
+        ("./images/x.png", "images/x.png"),
+        (".images/x.png", "images/x.png"),
+        ("images\\x.png", "images/x.png"),
+        (". x.png", "x.png"),
+        (" images//x.png ", "images/x.png"),
+        ("drafts/../images/x.png", "drafts/../images/x.png"),
+        ("drafts/../ x.png", "x.png"),
+        ("images/x.png /.", "images/x.png"),
+        (unicodedata.normalize("NFD", "ảnh/Bức tranh.png"), unicodedata.normalize("NFC", "ảnh/Bức tranh.png")),
+        # 255 bytes in 130 characters, the longest name a disk takes.
+        (f"images/{'é' * 125}a.png", f"images/{'é' * 125}a.png"),
+    ],
+)
+def test_image_save_path_gives_a_path_its_one_spelling(given, settled):
+    assert images.image_save_path({"prompt": "paint a tree", "save_path": given}) == settled
+    assert images.image_save_path({"prompt": "paint a tree", "save_path": settled}) == settled
+
+
+OUTSIDE = "❌ Access denied: save path is outside the workspace"
+NO_FILE = "❌ 'save_path' must name a file with an extension, such as images/x.png"
+TASKS = "❌ tasks.json is a legacy read-only snapshot. Use the task APIs/UI to manage tasks."
+ENTERPRISE = "❌ enterprise_info is shared company context and is read-only for agents. Ask an admin to update it."
+UNSTORABLE = (
+    "❌ 'save_path' cannot be stored: a folder or file name can have at most 255 bytes of UTF-8 and no NUL character"
+)
+
+
+@pytest.mark.parametrize(
+    ("given", "refusal"),
+    [
+        ("../x.png", OUTSIDE),
+        (" ../x.png", OUTSIDE),
+        ("..\\x.png", OUTSIDE),
+        ("images/../../x.png", OUTSIDE),
+        (". /images/../../x.png", OUTSIDE),
+        ("..", OUTSIDE),
+        ("/etc/x.png", OUTSIDE),
+        ("\\etc\\x.png", OUTSIDE),
+        (".", NO_FILE),
+        ("images/..", NO_FILE),
+        ("workspace/images", NO_FILE),
+        ("images/x.png/", NO_FILE),
+        ("images/.png", NO_FILE),
+        ("tasks.json", TASKS),
+        ("./tasks.json", TASKS),
+        ("images/../tasks.json", TASKS),
+        ("enterprise_info/x.png", ENTERPRISE),
+        ("./enterprise_info/x.png", ENTERPRISE),
+        ("images/../enterprise_info/x.png", ENTERPRISE),
+        ("enterprise_info/a\0.png", ENTERPRISE),
+        ("images/a\0.png", UNSTORABLE),
+        ("a\0/x.png", UNSTORABLE),
+        (f"images/{'é' * 126}.png", UNSTORABLE),
+        (f"{'x' * 256}/x.png", UNSTORABLE),
+        ("images/\ud800.png", UNSTORABLE),
+    ],
+)
+async def test_generate_image_refuses_a_path_it_may_not_write_before_the_provider(
+    monkeypatch, tmp_path, given, refusal
+):
+    paint = AsyncMock(return_value=b"image")
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", paint)
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key"}))
+    arguments = {"prompt": "paint a tree", "save_path": given}
+
+    with pytest.raises(ValueError, match=f"^{re.escape(refusal)}$"):
+        images.image_save_path(arguments)
+    assert await images._generate_image(uuid.uuid4(), tmp_path, arguments, "openai") == refusal
+
+    paint.assert_not_awaited()
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_generate_image_refuses_an_existing_folder_with_a_dot_before_the_provider(monkeypatch, tmp_path):
+    (tmp_path / "workspace/v1.2").mkdir(parents=True)
+    paint = AsyncMock(return_value=b"image")
+    monkeypatch.setattr(agent_tools, "_generate_image_openai", paint)
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key"}))
+
+    result = await images._generate_image(
+        uuid.uuid4(), tmp_path, {"prompt": "paint a tree", "save_path": "workspace/v1.2"}, "openai"
+    )
+
+    assert result == NO_FILE
+    paint.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_generate_image_follows_no_link_the_guest_plants_while_the_provider_works(monkeypatch, tmp_path):
     agent, theirs = tmp_path / "agent", tmp_path / "other"
@@ -575,6 +741,7 @@ async def test_custom_image_api_renders_template_headers_and_data_url(monkeypatc
                     "Content-Type": "application/json",
                     "X-Trace": "trace-1",
                     "X-Number": "7",
+                    "Accept-Encoding": "identity",
                 },
             },
         )

@@ -35,14 +35,12 @@ from app.services.document_parser import (
     convert_document,
     convert_document_isolated,
     decode_text_bytes,
-    extract_document_text,
     format_parse_failure,
     is_plain_text_document,
     needs_extraction,
     normalize_markdown,
     ocr_document_isolated_async,
     preview_kind,
-    save_extracted_markdown,
 )
 from app.services.document_parser.blank_pages import BLANK_PAGE_STDDEV, page_contrasts, select_ocr_pages
 from app.services.document_parser.child_workers import WorkerRequest, _write_worker_error
@@ -545,27 +543,6 @@ def test_verify_docling_when_the_weights_are_the_sealed_artifact_then_converts_o
     # Then its DOCX, PDF and table-and-picture PDF conversions all pass from the baked weights alone
     assert code == 0
     assert attempts == []
-
-
-def test_extract_and_sidecar_when_supported_then_write_same_stem_utf8(tmp_path: Path) -> None:
-    data = _fixture("supported.docx")
-    original = tmp_path / "report.docx"
-    original.write_bytes(data)
-
-    text = extract_document_text(data, "report.docx")
-    assert text is not None
-    assert "Ada" in text
-
-    sidecar = save_extracted_markdown(original, data, "report.docx")
-    assert sidecar == tmp_path / "report.md"
-    assert sidecar is not None
-    written = sidecar.read_text(encoding="utf-8")
-    assert written == text
-    assert original.exists()
-
-
-def test_extract_when_encrypted_then_returns_none() -> None:
-    assert extract_document_text(_fixture("encrypted.odt"), "secret.odt") is None
 
 
 def test_convert_document_when_too_large_then_rejects_before_docling(monkeypatch: pytest.MonkeyPatch) -> None:

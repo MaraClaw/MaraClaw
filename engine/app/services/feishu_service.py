@@ -3,19 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from collections import OrderedDict
 from pathlib import Path
-from typing import ClassVar, Protocol, TypeIs
+from typing import TypeIs
 
 import httpx
-
-from app.core.logging import logger
-
-try:
-    import lark_oapi
-except ImportError:
-    lark_oapi = None
 
 from app.config import get_settings
 from app.core.json_types import (
@@ -26,13 +17,12 @@ from app.core.json_types import (
     json_value_from_response,
     object_list_from_row,
 )
+from app.core.logging import logger
 from app.core.outbound_transport import public_http_client
 from app.services.agent_tool_exec.delivery_target import delivery_target, ensure_lease_held
 from app.services.channels.media_limits import read_capped
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 from app.services.im_token_cache import ImTokenKey, ImTokenRefusedError, MintedToken, get_or_mint_im_token
-
-_HAS_LARK = lark_oapi is not None
 
 
 def _is_json_object(value: object) -> TypeIs[JsonObject]:
@@ -47,6 +37,16 @@ def _response_json_object(resp: httpx.Response) -> JsonObject:
     return json_object_from_response(resp)
 
 
+def _logged_refusal(resp: httpx.Response) -> str:
+    """What the log may hold of a refused call: the codes and log ID Feishu support finds it by, not the reply's text."""
+    try:
+        data = _response_json_object(resp)
+    except ValueError:
+        return f"http_status={resp.status_code}"
+    log_id = _json_object(data.get("error")).get("log_id")
+    return f"http_status={resp.status_code}, code={data.get('code')}, log_id={log_id}"
+
+
 def _json_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -57,64 +57,6 @@ def _first_user_id(data: JsonObject) -> str | None:
         if uid not in (None, ""):
             return uid
     return None
-
-
-class _LarkApiResponse(Protocol):
-    code: object
-    msg: object
-    data: object
-
-    def success(self) -> bool: ...
-
-
-class _LarkCardResource(Protocol):
-    async def acreate(self, request: object) -> _LarkApiResponse: ...
-
-    async def asettings(self, request: object) -> _LarkApiResponse: ...
-
-    async def aupdate(self, request: object) -> _LarkApiResponse: ...
-
-
-class _LarkCardElementResource(Protocol):
-    async def acontent(self, request: object) -> _LarkApiResponse: ...
-
-
-class _LarkCardkitV1(Protocol):
-    card: _LarkCardResource
-    card_element: _LarkCardElementResource
-
-
-class _LarkCardkitService(Protocol):
-    v1: _LarkCardkitV1
-
-
-class LarkClient(Protocol):
-    cardkit: _LarkCardkitService | None
-
-
-class _LarkClientBuilder(Protocol):
-    def app_id(self, app_id: str) -> _LarkClientBuilder: ...
-
-    def app_secret(self, app_secret: str) -> _LarkClientBuilder: ...
-
-    def build(self) -> object: ...
-
-
-def _is_lark_client(value: object) -> TypeIs[LarkClient]:
-    return hasattr(value, "cardkit")
-
-
-def _is_lark_builder(value: object) -> TypeIs[_LarkClientBuilder]:
-    return callable(getattr(value, "app_id", None)) and callable(getattr(value, "build", None))
-
-
-def _require_lark_client_cls() -> type[object]:
-    if not _HAS_LARK or lark_oapi is None:
-        raise RuntimeError("lark-oapi package is not installed. Install with: pip install lark-oapi")
-    client_cls: object = getattr(lark_oapi, "Client", None)
-    if not isinstance(client_cls, type):
-        raise TypeError("lark-oapi package is missing Client")
-    return client_cls
 
 
 settings = get_settings()
@@ -198,20 +140,10 @@ class FeishuAPIError(RuntimeError):
 class FeishuService:
     """Service for the Feishu message and document API."""
 
-    # Maximum number of lark SDK client instances to keep alive simultaneously.
-    # Each entry corresponds to a unique (app_id, app_secret) pair.  Excess entries
-    # are evicted in LRU order (oldest-accessed first) to bound memory usage in
-    # long-running multi-tenant deployments.
-    _LARK_CLIENT_CACHE_MAX: ClassVar[int] = 50
-
     def __init__(self) -> None:
         self.app_id: str = settings.FEISHU_APP_ID
         self.app_secret: str = settings.FEISHU_APP_SECRET
         self._app_access_token: str | None = None
-        # OrderedDict is used as a simple LRU cache: move_to_end() on each hit
-        # keeps the most-recently-used entries at the tail so we can evict from
-        # the head when the cache is full.
-        self._lark_clients: OrderedDict[str, LarkClient] = OrderedDict()
 
     @staticmethod
     def _parse_api_response(
@@ -238,15 +170,12 @@ class FeishuService:
         troubleshooter = json_as_str(error_info.get("troubleshooter"))
 
         if resp.status_code >= 400:
-            logger.warning(
-                f"[Feishu] {stage} HTTP failure "
-                f"(http_status={resp.status_code}, message_id={message_id}, body={str(raw)[:300]})"
-            )
+            logger.warning(f"[Feishu] {stage} HTTP failure (message_id={message_id}, {_logged_refusal(resp)})")
 
         code: object = data_obj.get("code")
         msg = json_as_str_or(data_obj.get("msg"), "")
         if code is not None and code != 0:
-            logger.warning(f"[Feishu] {stage} business failure (message_id={message_id}, code={code}, msg={msg})")
+            logger.warning(f"[Feishu] {stage} business failure (message_id={message_id}, {_logged_refusal(resp)})")
             raise FeishuAPIError(
                 stage=stage,
                 http_status=resp.status_code,
@@ -275,8 +204,6 @@ class FeishuService:
         content: str,
         receive_id_type: str = "open_id",
         stage: str = "send_message",
-        *,
-        strict: bool = False,
     ) -> JsonObject:
         """Send a message via a specific Feishu bot (per-agent credentials).
 
@@ -297,10 +224,6 @@ class FeishuService:
                 raise FeishuAPIError(stage="app_access_token", msg="Could not obtain a token") from refused
             if not isinstance(refused, ImTokenRefusedError):
                 raise
-            if strict:
-                _ = refused.response.raise_for_status()
-                _ = self._parse_api_response(refused.response, stage="app_access_token")
-                raise RuntimeError("Feishu returned no app access token") from refused
             app_token = ""
         async with httpx.AsyncClient() as client:
             typed_client: httpx.AsyncClient = client
@@ -316,7 +239,7 @@ class FeishuService:
             )
             if fenced and resp.is_client_error and resp.status_code != 408:
                 raise FeishuAPIError(stage=stage, http_status=resp.status_code, msg="Feishu refused the request")
-            if strict or fenced:
+            if fenced:
                 _ = resp.raise_for_status()
             result = self._parse_api_response(resp, stage=stage)
             if fenced and _json_int(result.get("code")) is None:
@@ -516,8 +439,7 @@ class FeishuService:
                 if text_resp.status_code != 200:
                     logger.error(
                         "[Feishu] Failed to send text accompany message: "
-                        f"status={text_resp.status_code}, body={text_resp.text}, "
-                        f"receive_id={receive_id}, receive_id_type={receive_id_type}"
+                        f"{_logged_refusal(text_resp)}, receive_id_type={receive_id_type}"
                     )
 
             # Send file message
@@ -529,9 +451,7 @@ class FeishuService:
             if resp.status_code != 200:
                 logger.error(
                     "[Feishu] Failed to send file message: "
-                    f"status={resp.status_code}, body={resp.text}, "
-                    f"receive_id={receive_id}, receive_id_type={receive_id_type}, "
-                    f"file_key={file_key}"
+                    f"{_logged_refusal(resp)}, receive_id_type={receive_id_type}, file_key={file_key}"
                 )
             return _response_json_object(resp)
 
@@ -735,214 +655,6 @@ class FeishuService:
                 headers={"Authorization": f"Bearer {tenant_token}"},
             )
             return _response_json_object(resp)
-
-    # --- CardKit Streaming API ---
-
-    def _get_lark_client(self, app_id: str, app_secret: str) -> LarkClient:
-        """Get or create a cached lark-oapi SDK client for the given app credentials.
-
-        Implements a simple LRU eviction policy: when the cache exceeds
-        _LARK_CLIENT_CACHE_MAX entries, the least-recently-used client is removed.
-        """
-        client_cls = _require_lark_client_cls()
-        cache_key = f"{app_id}:{app_secret}"
-        cached = self._lark_clients.get(cache_key)
-        if cached is None:
-            # Evict the oldest entry if the cache is at capacity.
-            if len(self._lark_clients) >= self._LARK_CLIENT_CACHE_MAX:
-                evicted_key, _ = self._lark_clients.popitem(last=False)
-                logger.debug(f"[Feishu] _lark_clients LRU evict: {evicted_key[:8]}...")
-            builder_fn: object = getattr(client_cls, "builder", None)
-            if not callable(builder_fn):
-                raise RuntimeError("lark-oapi Client is missing builder()")
-            started: object = builder_fn()
-            if not _is_lark_builder(started):
-                raise RuntimeError("lark-oapi Client.builder() returned an unexpected object")
-            built: object = started.app_id(app_id).app_secret(app_secret).build()
-            if not _is_lark_client(built):
-                raise RuntimeError("lark-oapi Client.builder() did not return a client")
-            self._lark_clients[cache_key] = built
-            return built
-        # Move hit entry to the tail so it is considered most-recently-used.
-        self._lark_clients.move_to_end(cache_key)
-        return cached
-
-    async def create_card_entity(
-        self,
-        app_id: str,
-        app_secret: str,
-        card_dict: JsonObject,
-    ) -> str:
-        """Create a CardKit card entity and return its card_id."""
-        from lark_oapi.api.cardkit.v1.model import (
-            CreateCardRequest,
-            CreateCardRequestBody,
-        )
-
-        client = self._get_lark_client(app_id, app_secret)
-        cardkit = client.cardkit
-        if cardkit is None:
-            raise RuntimeError("lark-oapi client is missing the cardkit service")
-        body: object = CreateCardRequestBody.builder().type("card_json").data(json.dumps(card_dict)).build()
-        request: object = CreateCardRequest.builder().request_body(body).build()
-
-        try:
-            resp = await cardkit.v1.card.acreate(request)
-            logger.info(f"[Feishu CardKit] create_card_entity response: code={resp.code}, msg={resp.msg}")
-            if not resp.success():
-                raise RuntimeError(f"Feishu CardKit create_card_entity failed: code={resp.code}, msg={resp.msg}")
-            card_id: object = getattr(getattr(resp, "data", None), "card_id", None)
-            if not isinstance(card_id, str) or not card_id:
-                raise RuntimeError("Feishu CardKit create_card_entity returned no card_id")
-            return card_id
-        except Exception as e:
-            if isinstance(e, RuntimeError):
-                raise
-            logger.error(f"[Feishu CardKit] create_card_entity error: {e}")
-            raise RuntimeError(f"Feishu CardKit create_card_entity error: {e}") from e
-
-    async def send_card_by_card_id(
-        self,
-        app_id: str,
-        app_secret: str,
-        receive_id: str,
-        card_id: str,
-        receive_id_type: str = "open_id",
-    ) -> None:
-        """Send an interactive message referencing an existing card_id."""
-        content = json.dumps(
-            {
-                "type": "card",
-                "data": {"card_id": card_id},
-            }
-        )
-        _ = await self.send_message(
-            app_id=app_id,
-            app_secret=app_secret,
-            receive_id=receive_id,
-            msg_type="interactive",
-            content=content,
-            receive_id_type=receive_id_type,
-            stage="send_card_by_card_id",
-        )
-
-    async def stream_card_content(
-        self,
-        app_id: str,
-        app_secret: str,
-        card_id: str,
-        element_id: str,
-        content: str,
-        sequence: int,
-    ) -> None:
-        """Stream content to a specific card element via CardKit API."""
-        from lark_oapi.api.cardkit.v1.model import (
-            ContentCardElementRequest,
-            ContentCardElementRequestBody,
-        )
-
-        client = self._get_lark_client(app_id, app_secret)
-        cardkit = client.cardkit
-        if cardkit is None:
-            raise RuntimeError("lark-oapi client is missing the cardkit service")
-        body: object = ContentCardElementRequestBody.builder().content(content).sequence(sequence).build()
-        request: object = (
-            ContentCardElementRequest.builder().card_id(card_id).element_id(element_id).request_body(body).build()
-        )
-
-        try:
-            resp = await cardkit.v1.card_element.acontent(request)
-            logger.info(
-                "[Feishu CardKit] stream_card_content response: "
-                f"code={resp.code}, msg={resp.msg}, card_id={card_id}, "
-                f"element_id={element_id}, sequence={sequence}"
-            )
-            if not resp.success():
-                raise RuntimeError(f"Feishu CardKit stream_card_content failed: code={resp.code}, msg={resp.msg}")
-        except Exception as e:
-            if isinstance(e, RuntimeError):
-                raise
-            logger.error(f"[Feishu CardKit] stream_card_content error: {e}")
-            raise RuntimeError(f"Feishu CardKit stream_card_content error: {e}") from e
-
-    async def set_card_streaming_mode(
-        self,
-        app_id: str,
-        app_secret: str,
-        card_id: str,
-        streaming_mode: int,
-        sequence: int,
-    ) -> None:
-        """Toggle streaming mode on a card via CardKit settings API."""
-        from lark_oapi.api.cardkit.v1.model import (
-            SettingsCardRequest,
-            SettingsCardRequestBody,
-        )
-
-        client = self._get_lark_client(app_id, app_secret)
-        cardkit = client.cardkit
-        if cardkit is None:
-            raise RuntimeError("lark-oapi client is missing the cardkit service")
-        body: object = (
-            SettingsCardRequestBody.builder()
-            .settings(json.dumps({"streaming_mode": streaming_mode}))
-            .sequence(sequence)
-            .build()
-        )
-        request: object = SettingsCardRequest.builder().card_id(card_id).request_body(body).build()
-
-        try:
-            resp = await cardkit.v1.card.asettings(request)
-            logger.info(
-                "[Feishu CardKit] set_card_streaming_mode response: "
-                f"code={resp.code}, msg={resp.msg}, card_id={card_id}, "
-                f"streaming_mode={streaming_mode}, sequence={sequence}"
-            )
-            if not resp.success():
-                raise RuntimeError(f"Feishu CardKit set_card_streaming_mode failed: code={resp.code}, msg={resp.msg}")
-        except Exception as e:
-            if isinstance(e, RuntimeError):
-                raise
-            logger.error(f"[Feishu CardKit] set_card_streaming_mode error: {e}")
-            raise RuntimeError(f"Feishu CardKit set_card_streaming_mode error: {e}") from e
-
-    async def update_cardkit_card(
-        self,
-        app_id: str,
-        app_secret: str,
-        card_id: str,
-        card_dict: JsonObject,
-        sequence: int,
-    ) -> None:
-        """Full card update via CardKit API."""
-        from lark_oapi.api.cardkit.v1.model import (
-            Card,
-            UpdateCardRequest,
-            UpdateCardRequestBody,
-        )
-
-        client = self._get_lark_client(app_id, app_secret)
-        cardkit = client.cardkit
-        if cardkit is None:
-            raise RuntimeError("lark-oapi client is missing the cardkit service")
-        card: object = Card.builder().type("card_json").data(json.dumps(card_dict)).build()
-        body: object = UpdateCardRequestBody.builder().card(card).sequence(sequence).build()
-        request: object = UpdateCardRequest.builder().card_id(card_id).request_body(body).build()
-
-        try:
-            resp = await cardkit.v1.card.aupdate(request)
-            logger.info(
-                "[Feishu CardKit] update_cardkit_card response: "
-                f"code={resp.code}, msg={resp.msg}, card_id={card_id}, "
-                f"sequence={sequence}"
-            )
-            if not resp.success():
-                raise RuntimeError(f"Feishu CardKit update_cardkit_card failed: code={resp.code}, msg={resp.msg}")
-        except Exception as e:
-            if isinstance(e, RuntimeError):
-                raise
-            logger.error(f"[Feishu CardKit] update_cardkit_card error: {e}")
-            raise RuntimeError(f"Feishu CardKit update_cardkit_card error: {e}") from e
 
 
 feishu_service = FeishuService()

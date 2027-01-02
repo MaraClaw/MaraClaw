@@ -74,4 +74,4 @@ class TriggerScanner:
         try:
             await evaluate(due)
         except Exception as error:
-            logger.warning(f"Error evaluating trigger {due.trigger.name}: {error}")
+            logger.warning(f"Error evaluating trigger {due.trigger.id} of agent {due.trigger.agent_id}: {error}")

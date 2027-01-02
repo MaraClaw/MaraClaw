@@ -299,7 +299,7 @@ def make_way(root: Path, relative: str) -> os.stat_result | None:
             return None
         if stat.S_ISLNK(info.st_mode):
             os.unlink(path.name, dir_fd=parent)
-            logger.warning("[GuestFiles] Removed a link guest {} had put at {}", root.name, relative)
+            logger.warning("[GuestFiles] Removed a link guest {} had put in the place of a file", root.name)
         else:
             directory = os.open(root, _DIRECTORY)
             stack.callback(os.close, directory)

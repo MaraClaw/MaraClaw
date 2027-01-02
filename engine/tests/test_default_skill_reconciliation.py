@@ -382,7 +382,9 @@ async def test_content_change_keeps_a_copy_the_owner_edited(
     # Then: the edit survives, every other file is updated, the kept file is logged, and the run still records.
     expect_files(reconciliation, {pristine: CURRENT, edited: {**CURRENT, SKILL_MD: "owner edit"}})
     assert skill_key(edited, SKILL_MD) not in reconciliation.storage.written
-    assert any(str(edited) in message and SKILL_MD in message for message in infos)
+    (kept,) = [message for message in infos if str(edited) in message]
+    assert str(reconciliation.defaults[0].files[0].id) in kept
+    assert SKILL_MD not in kept
     assert recorded(reconciliation)["files"] == current_manifest(reconciliation)
 
 
@@ -413,7 +415,9 @@ async def test_edit_landing_between_read_and_write_wins(
     assert store.files[racing_key] == "edit landing after the read"
     assert racing_key not in store.written
     assert store.files[skill_key(agent_id, RUN_PY)] == CURRENT[RUN_PY]
-    assert any(str(agent_id) in message and SKILL_MD in message for message in infos)
+    (kept,) = [message for message in infos if str(agent_id) in message]
+    assert str(reconciliation.defaults[0].files[0].id) in kept
+    assert SKILL_MD not in kept
     assert recorded(reconciliation)["files"] == current_manifest(reconciliation)
 
 

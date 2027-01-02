@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.services.agent_tool_exec import x_search
+from im_token_cache_fakes import captured_app_log
 
 
 def clear_xai_env(monkeypatch):
@@ -123,7 +124,7 @@ async def test_search_x_posts_responses_payload_and_formats_citations(monkeypatc
     from app.services import agent_tools
 
     clear_xai_env(monkeypatch)
-    config = AsyncMock(return_value={"api_key": "xai-key", "model": "grok-4.8", "base_url": "https://api.x.ai/v1/"})
+    config = AsyncMock(return_value={"api_key": " xai-\nkey", "model": "grok-4.8", "base_url": "https://api.x.ai/v1/"})
     monkeypatch.setattr(agent_tools, "_get_tool_config", config)
     agent_id = uuid.uuid4()
 
@@ -188,12 +189,30 @@ async def test_search_x_reports_timeout(monkeypatch):
     assert result.startswith("❌ X search timed out after 120 seconds")
 
 
+async def test_search_x_logs_the_type_of_an_error_and_not_its_text(monkeypatch):
+    from app.services import agent_tools
+
+    clear_xai_env(monkeypatch)
+    install_fake_httpx(monkeypatch, [ValueError("marker-42 is not a header")])
+    monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={"api_key": "key"}))
+    agent_id = uuid.uuid4()
+
+    with captured_app_log() as log:
+        result = await x_search._search_x(agent_id, {"query": "marker-42"})
+
+    (line,) = log
+    assert "marker-42" not in line
+    assert str(agent_id) in line
+    assert "ValueError" in line
+    assert result == "❌ X search failed: marker-42 is not a header"
+
+
 @pytest.mark.asyncio
 async def test_search_x_uses_env_key_and_default_model(monkeypatch):
     from app.services import agent_tools
 
     fake_httpx = install_fake_httpx(monkeypatch, [FakeResponse(200, {"output_text": "ok"})])
-    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(XAI_API_KEY="env-key"))
+    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(XAI_API_KEY=" env-\nkey\n"))
     monkeypatch.setattr(agent_tools, "_get_tool_config", AsyncMock(return_value={}))
 
     result = await x_search._search_x(uuid.uuid4(), {"query": "xAI", "excluded_x_handles": ["openai"]})

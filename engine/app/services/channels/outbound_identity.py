@@ -5,6 +5,7 @@ from typing import assert_never
 import httpx
 
 from app.core.json_types import json_as_str_or, json_object_from_response
+from app.core.security import header_safe_key
 from app.records.outbound_plan import OutboundProvider, OutboundTarget
 from app.services.channels.outbound_plan import ConfiguredOutbound
 from app.services.channels.outbound_transport import require_ack
@@ -25,7 +26,8 @@ async def preflight_outbound(outbound: ConfiguredOutbound) -> OutboundPreflight:
         case OutboundProvider.SLACK:
             async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
                 response = await client.post(
-                    "https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {config.app_secret or ''}"}
+                    "https://slack.com/api/auth.test",
+                    headers={"Authorization": f"Bearer {header_safe_key(config.app_secret or '')}"},
                 )
             _ = response.raise_for_status()
             body = json_object_from_response(response)
@@ -38,7 +40,8 @@ async def preflight_outbound(outbound: ConfiguredOutbound) -> OutboundPreflight:
         case OutboundProvider.DISCORD:
             async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
                 response = await client.get(
-                    "https://discord.com/api/v10/users/@me", headers={"Authorization": f"Bot {config.app_secret or ''}"}
+                    "https://discord.com/api/v10/users/@me",
+                    headers={"Authorization": f"Bot {header_safe_key(config.app_secret or '')}"},
                 )
             _ = response.raise_for_status()
             body = json_object_from_response(response)

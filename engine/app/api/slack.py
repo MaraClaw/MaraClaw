@@ -133,13 +133,12 @@ async def _send_slack_messages(
     channel: str,
     text: str,
     *,
-    strict: bool = False,
     before_post: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Send text to Slack, splitting into SLACK_MSG_LIMIT chunks if needed.
 
-    ``before_post`` runs right before each chunk's request. Strict mode raises unless Slack acknowledges every chunk;
-    a first chunk it refuses with a reason is a ``SlackRejectedError``, any other failure may have posted something.
+    ``before_post`` runs right before each chunk's request. Raises unless Slack acknowledges every chunk; a first chunk
+    it refuses with a reason is a ``SlackRejectedError``, any other failure may have posted something.
     """
     import httpx
 
@@ -153,14 +152,13 @@ async def _send_slack_messages(
                 headers={"Authorization": f"Bearer {bot_token}", "Content-Type": "application/json"},
                 json={"channel": channel, "text": chunk},
             )
-            if strict:
-                _ = resp.raise_for_status()
-                data = json_object_from_response(resp)
-                if data.get("ok") is not True:
-                    error = json_as_str_or(data.get("error"))
-                    if index == 0 and error and error not in SLACK_MAY_HAVE_POSTED:
-                        raise SlackRejectedError(error)
-                    raise RuntimeError("Slack rejected the message")
+            _ = resp.raise_for_status()
+            data = json_object_from_response(resp)
+            if data.get("ok") is not True:
+                error = json_as_str_or(data.get("error"))
+                if index == 0 and error and error not in SLACK_MAY_HAVE_POSTED:
+                    raise SlackRejectedError(error)
+                raise RuntimeError("Slack rejected the message")
 
 
 @router.post("/channel/slack/{agent_id}/webhook", response_model=None)

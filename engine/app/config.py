@@ -794,11 +794,13 @@ def get_sandbox_config() -> SandboxConfig:
 
     Server settings are the operator's own endpoint, so it may reach private addresses.
     """
+    from app.core.security import header_safe_key
+
     settings = get_settings()
     config = SandboxConfig(
         type=settings.SANDBOX_TYPE,
         enabled=True,
-        api_key=settings.SANDBOX_API_KEY,
+        api_key=header_safe_key(settings.SANDBOX_API_KEY),
         api_url=settings.SANDBOX_API_URL,
         cpu_limit=settings.SANDBOX_CPU_LIMIT,
         memory_limit=settings.SANDBOX_MEMORY_LIMIT,

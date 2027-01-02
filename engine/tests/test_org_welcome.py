@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.core.domain.users import UserRole
+from app.db.errors import UniqueViolationError
 from app.records.identity import IdentityRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
@@ -18,6 +19,7 @@ from app.services import org_membership as membership
 from app.services.org_welcome import send_organization_welcome
 from app.services.registration_service import RegistrationService
 from app.services.system_email_service import SystemEmailConfig
+from im_token_cache_fakes import captured_app_log
 
 SMTP = SystemEmailConfig(
     from_address="noreply@example.com",
@@ -209,6 +211,23 @@ async def test_nondefault_source_transfer_is_rejected_without_welcome(monkeypatc
     move.update.assert_not_awaited()
     move.unbind.assert_not_awaited()
     move.welcome.assert_not_awaited()
+
+
+async def test_a_refused_second_organization_is_logged_by_identity_and_constraint(monkeypatch: pytest.MonkeyPatch):
+    # Given a database that refuses the membership with an error that quotes the row.
+    target = _tenant()
+    member = replace(_user(), identity_id=uuid.uuid4())
+    move = _Move(monkeypatch, member, target)
+    move.update.side_effect = UniqueViolationError("Key (email)=(marker-42)", constraint="uq_users_identity")
+
+    # When the member joins.
+    with captured_app_log() as log, pytest.raises(membership.AlreadyInOrgError):
+        await membership.attach_user_to_org(member, target)
+
+    # Then the log says whose membership and which rule, and not what the row holds.
+    (line,) = log
+    assert "marker-42" not in line
+    assert [fact for fact in (str(member.identity_id), "uq_users_identity") if fact not in line] == []
 
 
 async def test_stale_same_target_move_is_a_no_op_without_welcome(monkeypatch: pytest.MonkeyPatch):

@@ -139,7 +139,7 @@ async def receive_webhook(token: str, request: Request) -> JSONResponse:
         sig_header = request.headers.get("x-hub-signature-256", "")
         expected_sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig_header.encode(), expected_sig.encode()):
-            logger.warning(f"Webhook signature mismatch for trigger {target_name}")
+            logger.warning(f"Webhook signature mismatch for trigger {target.id}")
             # Still return 200 to not leak info
             return JSONResponse({"ok": True})
 
@@ -166,12 +166,12 @@ async def receive_webhook(token: str, request: Request) -> JSONResponse:
             request_headers={k.lower(): v for k, v in request.headers.items()},
         )
     except LockNotAvailableError:
-        logger.warning(f"Webhook enqueue busy for trigger {target_name} (agent {target_agent_id})")
+        logger.warning(f"Webhook enqueue busy for trigger {target.id} (agent {target_agent_id})")
         return JSONResponse({"ok": False, "error": "busy"}, status_code=503)
     if not created:
-        logger.info(f"Webhook duplicate ignored for trigger {target_name}")
+        logger.info(f"Webhook duplicate ignored for trigger {target.id}")
         return JSONResponse({"ok": True})
 
-    logger.info(f"Webhook queued for trigger {target_name} (agent {target_agent_id})")
+    logger.info(f"Webhook queued for trigger {target.id} (agent {target_agent_id})")
 
     return JSONResponse({"ok": True})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import traceback
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +15,7 @@ from app.db import session
 from app.records.organization_plan import OrganizationPlanId
 from app.services import system_org_seeder as seeder
 from app.services.tenant_provisioning import AdminEmailTakenError, GenesisOrgAdminExistsError
+from im_token_cache_fakes import captured_app_log
 
 ATTACH = "app.services.tenant_provisioning.attach_genesis_org_admin"
 
@@ -203,11 +205,14 @@ async def test_default_admin_seeds_validated_credentials_when_genesis_missing(mo
     attach = AsyncMock(return_value=SimpleNamespace(org_admin=SimpleNamespace(id=uuid.uuid4())))
     monkeypatch.setattr(ATTACH, attach)
 
-    await seeder._ensure_default_org_admin(kabers)
+    with captured_app_log() as log:
+        await seeder._ensure_default_org_admin(kabers)
 
     attach.assert_awaited_once_with(
         tenant_id=kabers.id, admin_email="owner@example.com", admin_password=" spaced secret "
     )
+    assert "owner@example.com" not in "".join(log)
+    assert str(attach.return_value.org_admin.id) in "".join(log)
 
 
 @pytest.mark.parametrize("genesis_identity", [None, SimpleNamespace(email="", password_hash=None)])
@@ -263,10 +268,12 @@ async def test_default_admin_rejects_taken_email_without_leaking_password(monkey
     monkeypatch.setattr(seeder.user_dao, "genesis_org_admin_for_tenant", AsyncMock(return_value=None))
     monkeypatch.setattr(ATTACH, AsyncMock(side_effect=AdminEmailTakenError("taken@example.com")))
 
-    with pytest.raises(seeder.SystemOrgSeedError, match=r"taken@example\.com") as exc:
+    with pytest.raises(seeder.SystemOrgSeedError, match="KABERS_ORG_ADMIN_EMAIL") as exc:
         await seeder._ensure_default_org_admin(_tenant())
 
-    assert "initial-secret" not in str(exc.value)
+    # The startup log shows the whole traceback, with what the error was raised from.
+    shown = "".join(traceback.format_exception(exc.value))
+    assert [secret for secret in ("initial-secret", "taken@example.com") if secret in shown] == []
 
 
 @pytest.mark.asyncio

@@ -173,14 +173,14 @@ async def _ensure_default_org_admin(tenant: TenantRecord) -> None:
     email, password = _default_admin_credentials()
     try:
         provisioned = await attach_genesis_org_admin(tenant_id=tenant.id, admin_email=email, admin_password=password)
-    except AdminEmailTakenError as exc:
+    except AdminEmailTakenError:
+        # Not chained: the startup traceback would show the address, which is all this error says.
         raise SystemOrgSeedError(
-            f"KABERS_ORG_ADMIN_EMAIL {email} already belongs to another account; use an unused email."
-        ) from exc
+            "The address in KABERS_ORG_ADMIN_EMAIL already belongs to another account; use an unused email."
+        ) from None
     except GenesisOrgAdminExistsError:
         return
     logger.info(
-        "[startup] Seeded default organization genesis admin %s (id=%s); password change required on first login",
-        email,
+        "[startup] Seeded default organization genesis admin (id=%s); password change required on first login",
         provisioned.org_admin.id,
     )

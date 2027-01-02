@@ -22,6 +22,7 @@ import httpx
 
 from app.core.domain.channels import ChannelType
 from app.core.logging import logger
+from app.core.security import header_safe_key
 from app.records.channel_config import ChannelConfigRecord
 from app.runtime.callbacks import CallbackAdmission, CallbackRefusedError
 from app.runtime.tasks import cancel_tasks
@@ -187,9 +188,7 @@ class DiscordGatewayManager:
             user = client.user
             if user is None:
                 return
-            logger.info(
-                f"[Discord GW] Bot connected for agent {agent_id}: {user.name}#{user.discriminator} ({user.id})"
-            )
+            logger.info(f"[Discord GW] Bot connected for agent {agent_id}: {user.id}")
 
         @client.event
         @callbacks.wrap
@@ -227,7 +226,7 @@ class DiscordGatewayManager:
                 await callbacks.report_refusal(report)
 
         async def process_message(message: _DiscordMessageLike, user_text: str) -> None:
-            logger.info(f"[Discord GW] Message for agent {agent_id} from {message.author.name}: {user_text[:80]}")
+            logger.info(f"[Discord GW] Message for agent {agent_id}: {len(user_text)} characters")
 
             # Show typing indicator while processing
             await authorize_stream_source(source)
@@ -245,7 +244,7 @@ class DiscordGatewayManager:
         async def _run_bot():
             try:
                 # discord.py supports proxy via the `proxy` kwarg on Client.start
-                await client.start(bot_token, reconnect=True)
+                await client.start(header_safe_key(bot_token), reconnect=True)
             except asyncio.CancelledError:
                 logger.info(f"[Discord GW] Bot task cancelled for agent {agent_id}")
             except Exception as exc:

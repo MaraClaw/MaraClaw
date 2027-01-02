@@ -961,14 +961,6 @@ class AgentDAO(BaseDAO[AgentRecord]):
             )
             return [AgentRecord.from_row(row) for row in rows]
 
-    async def list_by_status(self, status: AgentStatus) -> Sequence[AgentRecord]:
-        async with self.session() as db:
-            rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM agents WHERE status = %(status)s",
-                {"status": status.value},
-            )
-            return [AgentRecord.from_row(row) for row in rows]
-
     async def list_by_statuses(
         self, statuses: Sequence[AgentStatus], *, exclude_id: UUID | None = None
     ) -> Sequence[AgentRecord]:

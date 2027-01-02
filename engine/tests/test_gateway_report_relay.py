@@ -20,6 +20,7 @@ from app.services import gateway_report_relay as relay, gateway_report_wake as w
 from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError, PersonalSendTerminalError
 from app.services.channels.whatsapp_window import WhatsAppReplyWindowError
 from gateway_report_relay_fakes import RelayStore
+from im_token_cache_fakes import captured_app_log
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
@@ -399,6 +400,22 @@ async def test_failed_claims_do_not_beat_so_readiness_goes_stale_then_recovers(
     gate.error = None
     await next_pass(worker_http)
     await worker_http.ready(expected=True)
+
+
+@pytest.mark.usefixtures("offline_wakes")
+async def test_a_failed_claim_is_logged_by_its_error_type(
+    store: RelayStore, worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a claim that fails with an error whose text is not ours to print.
+    gate = ClaimGate(store, monkeypatch)
+    gate.error = RuntimeError("credential-42")
+    # When the relay makes one pass.
+    with captured_app_log() as log:
+        _ = start_relay(worker_http, store)
+        await parked()
+    # Then
+    assert "credential-42" not in "".join(log)
+    assert "[GatewayReportRelay] batch failed: RuntimeError\n" in "".join(log)
 
 
 @pytest.mark.usefixtures("offline_wakes")

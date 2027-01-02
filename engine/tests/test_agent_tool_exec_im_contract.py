@@ -2,11 +2,15 @@ import importlib
 import inspect
 import uuid
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from app.records.agent_relationship import AgentRelationshipRecord
+from app.records.org import OrgMemberRecord
 from app.services import agent_tools
 from app.services.agent_tool_exec import channel_messaging, dispatcher, registry
+from im_token_cache_fakes import captured_app_log
 
 
 def test_okr_daily_collection_uses_platform_messaging_owner():
@@ -36,6 +40,7 @@ async def test_platform_facade_defers_once_and_preserves_arguments_identity(monk
 
 async def test_channel_platform_user_reroutes_once_through_the_facade(monkeypatch):
     member = SimpleNamespace(
+        id=uuid.uuid4(),
         name="Alex",
         status="active",
         user_id=uuid.uuid4(),
@@ -87,6 +92,57 @@ async def test_channel_platform_user_reroutes_once_through_the_facade(monkeypatc
     )
     assert len(calls) == 1
     assert calls[0][1] == {"username": "alex@example.com", "message": "hello"}
+
+
+@pytest.mark.parametrize("platform_user", [False, True], ids=["two-channels", "platform-user"])
+async def test_a_channel_send_logs_ids_and_no_name_address_or_text(monkeypatch, platform_user):
+    # Given a person whose name, address and message all carry the marker.
+    agent_id, name = uuid.uuid4(), "Alex marker-42"
+    member = OrgMemberRecord(
+        id=uuid.uuid4(), name=name, external_id=None if platform_user else "marker-42", user_id=uuid.uuid4()
+    )
+    providers = [None] if platform_user else ["dingtalk", "wecom"]
+    relationships = [
+        AgentRelationshipRecord(uuid.uuid4(), agent_id, member.id, member=member, provider_type=provider)
+        for provider in providers
+    ]
+    user = SimpleNamespace(display_name=name, email="marker-42@example.com")
+    platform_send = AsyncMock(return_value="✅ Message sent to marker-42@example.com on web platform.")
+    provider_send = AsyncMock(return_value=f"✅ Message sent to {name} via DingTalk")
+    monkeypatch.setattr(
+        channel_messaging.agent_relationship_dao,
+        "list_for_agent_with_members_and_providers",
+        AsyncMock(return_value=relationships),
+    )
+    monkeypatch.setattr(
+        channel_messaging, "evaluate_human_relationship_status", AsyncMock(return_value={"access_status": "active"})
+    )
+    monkeypatch.setattr(channel_messaging.user_dao, "get_with_identity", AsyncMock(return_value=user))
+    monkeypatch.setattr(channel_messaging.agent_tools, "_send_platform_message", platform_send)
+    monkeypatch.setattr(channel_messaging.channel_providers, "_send_dingtalk_message", provider_send)
+
+    # When the agent sends the message.
+    with captured_app_log() as log:
+        result = await channel_messaging._send_channel_message(
+            agent_id, {"member_name": name, "message": "text marker-42"}
+        )
+
+    # Then every line names the agent and the member by id, and the answer and the send keep the texts.
+    facts = (
+        [[agent_id, member.id]]
+        if platform_user
+        else [[agent_id, member.id, "wecom"], [agent_id, member.id, "via dingtalk"]]
+    )
+    assert "marker-42" not in "".join(log)
+    assert [fact for line, expected in zip(log, facts, strict=True) for fact in expected if str(fact) not in line] == []
+    if platform_user:
+        assert result == "✅ Message sent to marker-42@example.com on web platform."
+        platform_send.assert_awaited_once_with(
+            agent_id, {"username": "marker-42@example.com", "message": "text marker-42"}
+        )
+    else:
+        assert result == f"✅ Message sent to {name} via DingTalk"
+        provider_send.assert_awaited_once_with(agent_id, name, "text marker-42", member)
 
 
 @pytest.mark.parametrize("name", ["send_platform_message", "send_channel_message", "send_channel_file"])

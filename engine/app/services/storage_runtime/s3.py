@@ -64,14 +64,13 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def exists(self, key: str) -> bool:
-        return await self._object_exists(key)
+        return await self._object_exists(self._object_key(key))
 
     @override
     async def is_file(self, key: str) -> bool:
-        return await self._object_exists(key)
+        return await self._object_exists(self._object_key(key))
 
-    async def _object_exists(self, key: str) -> bool:
-        object_key = self._object_key(key)
+    async def _object_exists(self, object_key: str) -> bool:
         if not object_key:
             return False
         client = self._read_client_or_raise()
@@ -126,16 +125,19 @@ class S3StorageBackend(S3CopyBackend):
         return f"{prefix}/" if prefix else ""
 
     def _listing_entries(self, page: Mapping[str, object], prefix: str) -> list[StorageEntry]:
-        """The children on one page, but for a name its key cannot say: the key ``skills/ `` read again is ``skills``."""
+        """The children on one page, but for a name its key cannot say: the key ``skills/ `` read again is ``skills``.
+
+        An object ``skills//x`` makes such a name too, an empty one: the folder ``skills/`` in ``skills``.
+        """
         entries: list[StorageEntry] = []
         for item in mapping_items(page.get("CommonPrefixes")):
-            rel = _strip_prefix(str(item.get("Prefix", "")).rstrip("/"), self.prefix)
+            rel = _strip_prefix(str(item.get("Prefix", "")).removesuffix("/"), self.prefix)
             entries.append(StorageEntry(name=rel.split("/")[-1], key=rel, is_dir=True))
         for item in mapping_items(page.get("Contents")):
             raw = str(item.get("Key", ""))
             if raw and raw != prefix:
                 entries.append(self._file_entry(item, _strip_prefix(raw, self.prefix)))
-        return [entry for entry in entries if normalize_storage_key(entry.key) == entry.key]
+        return [entry for entry in entries if entry.name and normalize_storage_key(entry.key) == entry.key]
 
     @override
     def walk(self, key: str) -> AsyncGenerator[StorageEntry]:
@@ -196,6 +198,16 @@ class S3StorageBackend(S3CopyBackend):
                 raw = str(item.get("Key", ""))
                 if raw and raw != object_prefix and not raw.endswith("/"):
                     yield self._file_entry(item, _strip_prefix(raw, self.prefix))
+
+    @override
+    async def list_tree_files(self, key: str) -> list[StorageEntry]:
+        """Every object under ``key``, with each one that is a folder: some clients make one whose key ends in a slash."""
+        return [
+            self._file_entry(item, _strip_prefix(raw, self.prefix))
+            async for page in self._list_pages({"Bucket": self.bucket, "Prefix": self._listing_prefix(key)})
+            for item in mapping_items(page.get("Contents"))
+            if (raw := str(item.get("Key", "")))
+        ]
 
     async def _list_page(self, arguments: S3ListArguments) -> Mapping[str, object]:
         client = self._read_client_or_raise()
@@ -326,7 +338,9 @@ class S3StorageBackend(S3CopyBackend):
         unconfirmed: list[str] = []
         codes: frozenset[str] = frozenset()
         for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
-            sendable = {self._object_key(version.key): version for version in chunk if self._can_carry(version.etag)}
+            sendable = {
+                self._listed_object_key(version.key): version for version in chunk if self._can_carry(version.etag)
+            }
             results.update(
                 {
                     version.key: kept_result(version.key, exists=False)
@@ -359,11 +373,20 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def gone_among(self, versions: Sequence[StorageVersion]) -> frozenset[str]:
-        """One file is asked for by its own key: listing its folder takes a request per 1000 objects in it."""
-        if len(versions) != 1:
-            return await super().gone_among(versions)
-        key = versions[0].key
-        return frozenset() if await self.exists(key) else frozenset({key})
+        """One file is asked for by its own key: listing its folder takes a request per 1000 objects in it.
+
+        So is every file that no listing shows, for its key or its folder's is not in normal form.
+        """
+        asked: list[str] = []
+        listed: list[StorageVersion] = []
+        for version in versions:
+            names = (version.key, version.key.rpartition("/")[0])
+            if len(versions) == 1 or any(normalize_storage_key(name) != name for name in names):
+                asked.append(version.key)
+            else:
+                listed.append(version)
+        gone = [key for key in asked if not await self._object_exists(self._listed_object_key(key))]
+        return (await super().gone_among(listed)).union(gone)
 
     @override
     async def stat(self, key: str) -> StorageEntry:
@@ -390,16 +413,24 @@ class S3StorageBackend(S3CopyBackend):
 
     @override
     async def get_version(self, key: str) -> StorageVersion:
+        return await self._head_version(self._object_key(key), normalize_storage_key(key))
+
+    async def listed_version_now(self, key: str) -> StorageVersion:
+        """The version now at a ``key`` a listing gave, which ``get_version`` would normalize."""
+        if normalize_storage_key(key) == key:
+            return await self.get_version(key)
+        return await self._head_version(self._listed_object_key(key), key)
+
+    async def _head_version(self, object_key: str, key: str) -> StorageVersion:
         client = self._client_or_raise()
-        object_key = self._object_key(key)
         try:
             response = await self.lane.run(partial(client.head_object, Bucket=self.bucket, Key=object_key))
         except ClientError as exc:
             if client_error_response(exc).get("Error", {}).get("Code") in _MISSING_OBJECT_CODES:
-                return StorageVersion(key=normalize_storage_key(key), exists=False, is_dir=False)
+                return StorageVersion(key=key, exists=False, is_dir=False)
             raise
         return StorageVersion(
-            key=normalize_storage_key(key),
+            key=key,
             exists=True,
             is_dir=False,
             size=json_as_int(response.get("ContentLength")),

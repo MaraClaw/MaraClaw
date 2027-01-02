@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from tests.health_caller_fakes import install_model_pair
@@ -10,6 +12,7 @@ from app.services.llm.provider_health import Admission, is_unavailable, model_ke
 from app.services.llm.retry_policy import LLMHTTPError
 from app.services.llm.types import LLMResponse
 from app.services.supervision_reminder import _is_reminder_due
+from im_token_cache_fakes import captured_app_log
 
 
 def test_reminder_due_returns_false_for_invalid_json_schedule_interval() -> None:
@@ -97,3 +100,49 @@ async def test_successful_probe_closes_the_circuit(monkeypatch, warnings):
     # Then the circuit is closed and the following reminder goes out like any other.
     assert tracker.admit(key) is Admission.CALL
     assert await supervision_reminder._get_agent_reply(pair.agent, "Please report") == "after"
+
+
+@pytest.mark.parametrize("target", ["agent", "member"])
+async def test_a_reminder_logs_ids_and_never_the_task_the_target_or_the_reply(monkeypatch, target):
+    # Given a due task for an agent that replies, or for a member whom Feishu cannot reach.
+    task = SimpleNamespace(
+        id=uuid4(),
+        agent_id=uuid4(),
+        title="marker-42 title",
+        description=None,
+        due_date=None,
+        created_at=None,
+        remind_schedule="daily",
+        supervision_target_name="marker-42 target",
+    )
+    peer = SimpleNamespace(id=uuid4(), name="marker-42 target") if target == "agent" else None
+    member = SimpleNamespace(email="marker-42@example.com", phone=None)
+    config = SimpleNamespace(app_id="app", app_secret="secret")
+    daos = {
+        "task_dao": {"list_active_supervision": [(task, "Writer")], "get": task},
+        "task_log_dao": {"latest_for_task": None, "create": None},
+        "agent_dao": {"get_by_name": peer, "get": SimpleNamespace(creator_id=uuid4())},
+        "participant_dao": {"get_by_type_ref": None},
+        "chat_session_dao": {"get_agent_peer_session": SimpleNamespace(id=uuid4()), "update": None},
+        "chat_message_dao": {"insert_message": None},
+        "org_member_dao": {"find_related_to_agent_by_name": member},
+        "channel_config_dao": {"get_for_agent": config},
+    }
+    for name, answers in daos.items():
+        fake = SimpleNamespace(**{method: AsyncMock(return_value=answer) for method, answer in answers.items()})
+        monkeypatch.setattr(supervision_reminder, name, fake)
+    monkeypatch.setattr(supervision_reminder, "_is_reminder_due", lambda *_: True)
+    monkeypatch.setattr(supervision_reminder, "_get_agent_reply", AsyncMock(return_value="marker-42 reply"))
+    monkeypatch.setattr("app.services.audit_logger.write_audit_log", AsyncMock())
+    monkeypatch.setattr(supervision_reminder, "log_activity", AsyncMock())
+    refused = AsyncMock(side_effect=RuntimeError("marker-42 refused"))
+    monkeypatch.setattr("app.services.feishu_service.feishu_service.resolve_open_id", refused)
+    # When the tick sends it.
+    with captured_app_log() as log:
+        await supervision_reminder._supervision_tick()
+    # Then the lines name the task, and the reply's length or the type of the failure.
+    said = "".join(log)
+    assert "marker-42" not in said
+    assert said.count(str(task.id)) == 3
+    assert ("15 characters" in said) is (target == "agent")
+    assert ("RuntimeError" in said) is (target == "member")

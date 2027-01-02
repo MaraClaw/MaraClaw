@@ -59,4 +59,4 @@ async def save_tool_call_log(
                 conversation_id=conversation_id,
             )
     except Exception as e:
-        logger.warning(f"Failed to save tool call log: {e}")
+        logger.warning(f"Failed to save tool call log: {type(e).__name__}")

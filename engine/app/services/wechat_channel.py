@@ -24,6 +24,7 @@ from app.core.json_types import (
     json_object_from_response,
 )
 from app.core.logging import logger
+from app.core.security import header_safe_key
 from app.dao.channel_config_dao import channel_config_dao
 from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState, WeChatRejectionReason
 from app.runtime.tasks import jittered_backoff
@@ -46,6 +47,10 @@ class WeChatSessionExpiredError(RuntimeError):
     """Raised when the remote iLink session has expired."""
 
 
+class WeChatPollRefusedError(RuntimeError):
+    """iLink refused a poll. The text holds the codes of its answer, never the answer's own text."""
+
+
 class WeChatLoginChangedError(RuntimeError):
     """Raised when a relink or a deletion replaced the login a poll was started under."""
 
@@ -60,7 +65,7 @@ def build_wechat_headers(token: str, route_tag: str | None = None) -> dict[str, 
     headers = {
         "Content-Type": "application/json",
         "AuthorizationType": "ilink_bot_token",
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {header_safe_key(token)}",
         "X-WECHAT-UIN": random_wechat_uin(),
     }
     if route_tag not in (None, ""):
@@ -417,7 +422,8 @@ class WeChatPollManager:
                     self._connected[agent_id] = False
                     if connected:
                         await self._set_connected(poll, False)
-                    logger.error(f"[WeChat] Poll error for agent {agent_id}: {exc}")
+                    detail = str(exc) if isinstance(exc, WeChatPollRefusedError) else type(exc).__name__
+                    logger.error(f"[WeChat] Poll error for agent {agent_id}: {detail}")
                     await asyncio.sleep(
                         jittered_backoff(
                             failures,
@@ -454,15 +460,13 @@ class WeChatPollManager:
         )
         data = json_object_from_response(resp)
         if resp.status_code >= 400:
-            raise RuntimeError(f"WeChat getupdates HTTP {resp.status_code}: {str(data)[:300]}")
+            raise WeChatPollRefusedError(f"HTTP {resp.status_code}")
         ret = data.get("ret", 0)
         errcode = data.get("errcode", 0)
         if ret == -14 or errcode == -14:
             raise WeChatSessionExpiredError(json_as_str(data.get("errmsg")) or "session expired")
         if ret not in (0, None) or errcode not in (0, None):
-            raise RuntimeError(
-                json_as_str(data.get("errmsg")) or f"WeChat getupdates failed: ret={ret}, errcode={errcode}"
-            )
+            raise WeChatPollRefusedError(f"ret={ret}, errcode={errcode}")
         return data
 
     async def _set_connected(self, poll: WeChatPollState, connected: bool) -> None:

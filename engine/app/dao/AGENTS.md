@@ -96,7 +96,7 @@ Most product tables (agents, chat, tools, skills, triggers, clawbook, workspace,
 
 No dedicated DAO: `okr_alignments`, `tenant_settings`, `agent_user_onboardings`, `daily_token_usage`.
 
-Cascade gaps vs baseline (will 23503 on real data): `skill_files` before `skills`; `agent_templates.created_by`; `enterprise_info.updated_by`.
+Cascade gaps vs baseline (will 23503 on real data): `skill_files` before `skills`; `agent_templates.created_by`.
 
 ## Identity joins
 

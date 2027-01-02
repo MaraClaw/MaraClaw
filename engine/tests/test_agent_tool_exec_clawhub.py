@@ -4,8 +4,10 @@ import importlib
 import sys
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -62,6 +64,18 @@ async def test_required_input_returns_before_api_import(
     )
 
     assert result == expected
+
+
+@pytest.mark.parametrize("read", ["_get_clawhub_key", "_get_github_token"])
+async def test_a_company_key_pasted_with_spaces_around_it_is_read_without_them(
+    monkeypatch: pytest.MonkeyPatch, read: str
+) -> None:
+    # An HTTP client refuses such a header, and the answer of the search and of the install quotes its error.
+    connection = AsyncMock()
+    connection.fetchone.return_value = {"value": {"token": " k\ney \n"}}
+    monkeypatch.setattr(_skills(), "connection_ctx", lambda: nullcontext(connection))
+
+    assert await getattr(_skills(), read)(str(uuid.uuid4())) == "key"
 
 
 async def test_search_formats_results_and_preserves_request_contract(monkeypatch: pytest.MonkeyPatch) -> None:

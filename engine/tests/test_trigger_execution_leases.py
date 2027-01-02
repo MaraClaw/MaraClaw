@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal, assert_never, override
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -17,6 +18,7 @@ from app.db.session import connection_ctx
 from app.records.trigger import AgentTriggerRecord, TriggerExecutionRecord
 from app.services.okr_report_failure import ReportTooLongError
 from app.services.trigger_runtime import dispatch, executions, invoker, okr
+from im_token_cache_fakes import captured_app_log
 from test_crud_perf import _FakeCursor, _FakePool, _FakeRawConnection, _PoolConnectionCM
 
 
@@ -1448,3 +1450,65 @@ async def test_retry_write_is_fenced_to_the_lease_owner(table, monkeypatch):
     # Then only the owned execution is reported as queued again
     assert retried == [lease.execution_ids[0]]
     assert calls == [(lease.execution_ids[0], lease.token), (stolen, lease.token)]
+
+
+@pytest.mark.parametrize(
+    ("error", "words"),
+    [(ReportTooLongError(), "failed for good"), (RuntimeError("provider down"), "failed")],
+    ids=["for-good", "to-retry"],
+)
+async def test_a_failed_okr_firing_is_logged_by_trigger_and_agent(monkeypatch, error, words):
+    # Given an OKR firing whose trigger name carries a marker
+    firing = AgentTriggerRecord(uuid4(), uuid4(), name="marker-42", type="cron")
+
+    async def run(_firing, *, guard):
+        raise error
+
+    monkeypatch.setattr(invoker, "run_okr_firing", run)
+    # When it fails
+    with captured_app_log() as log:
+        async with executions.ExecutionLeaseHold(()) as hold:
+            await invoker._run_okr_firings([firing], hold)
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"OKR firing {firing.id} of agent {firing.agent_id} {words}: {error}\n")
+
+
+@pytest.mark.parametrize(
+    ("model_id", "fact"),
+    [(None, "has no LLM model"), (uuid4(), "model is unavailable")],
+    ids=["no-model", "unavailable"],
+)
+async def test_an_invocation_without_a_model_is_logged_by_agent_id(monkeypatch, model_id, fact):
+    # Given an agent whose name carries a marker and who has no model to run on
+    trigger = AgentTriggerRecord(uuid4(), uuid4(), name="research", type="once")
+    agent = SimpleNamespace(name="marker-42", primary_model_id=model_id)
+    monkeypatch.setattr(invoker, "load_agent_for_new_work", AsyncMock(return_value=agent))
+    monkeypatch.setattr(invoker.llm_model_dao, "get", AsyncMock(return_value=None))
+    # When its trigger is invoked
+    with captured_app_log() as log:
+        async with executions.ExecutionLeaseHold(()) as hold:
+            error = await invoker._run_trigger_invocation(trigger.agent_id, [trigger], hold)
+    # Then
+    assert error is not None
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert [known for known in (f"Agent {trigger.agent_id}", fact) if known not in line] == []
+
+
+async def test_an_invocation_that_fails_is_logged_with_its_traceback_and_nowhere_else(monkeypatch, capsys):
+    # Given an agent that cannot be loaded
+    trigger = AgentTriggerRecord(uuid4(), uuid4(), name="research", type="once")
+    monkeypatch.setattr(invoker, "load_agent_for_new_work", AsyncMock(side_effect=RuntimeError("pool closed")))
+    # When its trigger is invoked
+    with captured_app_log() as log:
+        async with executions.ExecutionLeaseHold(()) as hold:
+            error = await invoker._run_trigger_invocation(trigger.agent_id, [trigger], hold)
+    # Then the caller gets the cause, and the log alone holds the rest
+    assert error == "pool closed"
+    (line,) = log
+    assert [
+        fact for fact in (str(trigger.agent_id), "Traceback", "RuntimeError: pool closed") if fact not in line
+    ] == []
+    assert capsys.readouterr().err == ""

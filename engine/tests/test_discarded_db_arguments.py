@@ -7,10 +7,11 @@ import pytest
 
 from app.records.agent import AgentRecord
 from app.records.org import OrgMemberRecord
-from app.services import gogcli_persistence, okr_agent_hook, tool_config
+from app.services import autonomy_service, gogcli_persistence, okr_agent_hook, tool_config
 from app.services.agent_manager import AgentManager
 from app.services.autonomy_service import AutonomyService
 from app.services.llm.caller import call_agent_llm, call_agent_llm_with_tools
+from im_token_cache_fakes import captured_app_log
 
 
 @pytest.mark.parametrize(
@@ -94,6 +95,27 @@ async def test_autonomy_canonical_call_preserves_audit_and_policy(monkeypatch: p
     audit.assert_awaited_once_with(
         action="autonomy_check:send", details={"level": "L1", "tool": "send"}, agent_id=agent.id
     )
+
+
+@pytest.mark.parametrize("level", ["L1", "L2", "L3"])
+async def test_an_autonomy_decision_is_logged_by_agent_id_without_its_name(
+    monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    # Given: an agent whose name carries a marker, and every other effect of the decision replaced.
+    agent = AgentRecord(id=uuid4(), name="Agent marker-42", creator_id=uuid4(), autonomy_policy={"send": level})
+    monkeypatch.setattr(autonomy_service, "write_audit_log", AsyncMock())
+    monkeypatch.setattr(autonomy_service.approval_request_dao, "create_pending", AsyncMock())
+    monkeypatch.setattr(AutonomyService, "_notify_creator", AsyncMock())
+    monkeypatch.setattr(AutonomyService, "_request_approval", AsyncMock())
+
+    # When: the action is checked.
+    with captured_app_log() as log:
+        _ = await AutonomyService().check_and_enforce(agent, "send")
+
+    # Then: the one line names the level, the action and the agent's row.
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert [fact for fact in (f"{level}: ", " send ", f"agent {agent.id}") if fact not in line] == []
 
 
 async def test_okr_canonical_call_binds_new_member(monkeypatch: pytest.MonkeyPatch) -> None:

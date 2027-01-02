@@ -10,6 +10,7 @@ from app.api import background_tasks, dingtalk, discord_bot, feishu, teams, weco
 from app.config import get_settings
 from app.core.security import get_current_user
 from app.dao.channel_config_dao import channel_config_dao
+from im_token_cache_fakes import captured_app_log
 
 PROVIDERS = {
     "feishu": (feishu, "channel", {"app_id": "app", "app_secret": "secret"}, "verification_token"),
@@ -119,6 +120,35 @@ async def test_webhook_config_accepts_required_verification_credentials(monkeypa
     assert response.status_code == 201
     stored_field = {"feishu": "verification_token", "whatsapp": "encrypt_key", "discord": "encrypt_key"}[provider]
     assert (update if existing else create).call_args.kwargs["obj_in"][stored_field] == secret
+
+
+async def test_failed_slash_commands_are_logged_by_error_type_and_the_channel_is_still_saved(monkeypatch):
+    # Given a Discord API that fails with an error whose text carries a marker.
+    config = channel_config("discord")
+    monkeypatch.setattr(discord_bot, "check_agent_access", AsyncMock(return_value=(Mock(), None)))
+    monkeypatch.setattr(discord_bot, "is_agent_creator", lambda *_: True)
+    monkeypatch.setattr(discord_bot.channel_config_dao, "get_for_agent", AsyncMock(return_value=None))
+    monkeypatch.setattr(discord_bot.channel_config_dao, "create", AsyncMock(return_value=config))
+    register = AsyncMock(side_effect=httpx.LocalProtocolError("Illegal request marker-42"))
+    monkeypatch.setattr(discord_bot, "_register_slash_commands", register)
+    app = FastAPI()
+    app.include_router(discord_bot.router, prefix="/api")
+    app.dependency_overrides[get_current_user] = lambda: Mock()
+    payload = {
+        "application_id": "app",
+        "bot_token": "token",
+        "public_key": SigningKey.generate().verify_key.encode().hex(),
+    }
+    # When the channel is saved.
+    with captured_app_log() as log:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/agents/{AGENT_ID}/discord-channel", json=payload)
+    # Then
+    assert response.status_code == 201
+    register.assert_awaited_once()
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith("[Discord] Could not register slash commands: LocalProtocolError\n")
 
 
 @pytest.mark.parametrize("provider", ["feishu", "discord"])

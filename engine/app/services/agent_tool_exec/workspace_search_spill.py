@@ -1,10 +1,11 @@
 """Immutable continuation state shared by workers using the same agent data directory.
 
-Incomplete logical lines and oversized traversal positions spill. Retaining
-predecessors makes cursor retries and branches safe. Expired rows are reclaimed in
-bounded batches on later writes; SQLite reuses freed pages. Final Python regex
-evaluation needs one complete line in memory, regardless of its length; neither
-that memory nor regex time is bounded.
+Incomplete logical lines spill, and so does every position whose cursor would be
+longer than INLINE_CURSOR_LENGTH, the unread rest of a file window included.
+Retaining predecessors makes cursor retries and branches safe. Expired rows are
+reclaimed in bounded batches on later writes; SQLite reuses freed pages. Final
+Python regex evaluation needs one complete line in memory, regardless of its
+length; neither that memory nor regex time is bounded.
 """
 
 import sqlite3

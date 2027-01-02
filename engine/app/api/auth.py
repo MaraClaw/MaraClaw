@@ -287,7 +287,7 @@ async def register_init_flow(
     from app.services.system_email_service import resolve_email_config_async
 
     settings = get_settings()
-    logger.info(f"[REGISTER_INIT] Starting registration for email={data.email}")
+    logger.info("[REGISTER_INIT] Starting registration")
 
     # 1. Resolve email config outside transaction
     email_config = await resolve_email_config_async()
@@ -304,9 +304,7 @@ async def register_init_flow(
     if identity:
         # Defense-in-depth: verify the returned identity actually belongs to the submitted email.
         if identity.email not in (None, "") and identity.email.casefold() != data.email.casefold():
-            logger.warning(
-                f"[REGISTER_INIT] Identity email mismatch: submitted={data.email} returned={identity.email} - rejecting"
-            )
+            logger.warning(f"[REGISTER_INIT] Identity email mismatch: returned identity_id={identity.id} - rejecting")
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Email already registered with another identity.",
@@ -449,9 +447,7 @@ async def login_flow(
         or identity.password_hash in (None, "")
         or not await verify_password_async(data.password, identity.password_hash)
     ):
-        logger.warning(
-            f"[LOGIN] Invalid credentials for {data.login_identifier} identity_id={identity.id if identity else 'None'}"
-        )
+        logger.warning(f"[LOGIN] Invalid credentials, identity_id={identity.id if identity else 'None'}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     all_users: Sequence[UserRecord] | None = None

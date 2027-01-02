@@ -27,3 +27,13 @@ def parse_managed_key(key: str) -> ManagedKey | None:
     if str(agent_id) != head:
         raise ManagedKeyError
     return ManagedKey(agent_id, relative)
+
+
+def listed_managed_key(key: str) -> ManagedKey | None:
+    """``parse_managed_key`` for the key of a listed object: the rest of it stays as the provider spells it.
+
+    ``w//x.txt`` and ``w/x.txt`` are two objects with a ledger row each, and a ``..`` leads to no other agent.
+    """
+    head, _, relative = key.partition("/")
+    managed = parse_managed_key(head)
+    return None if managed is None else ManagedKey(managed.agent_id, relative)

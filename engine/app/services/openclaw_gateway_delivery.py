@@ -254,7 +254,7 @@ async def publish_report(agent: AgentRecord, report: RecordedReport) -> None:
             )
             logger.info("[Gateway] pushed reply to session {} agent={}", message.conversation_id, agent.id)
         except Exception as error:
-            logger.warning("[Gateway] Skipped done notification for disconnected user: {}", error)
+            logger.warning("[Gateway] Skipped done notification for disconnected user: {}", type(error).__name__)
 
 
 async def publish_chunk(message: GatewayMessageRecord, delta: Published) -> RoutingOutcome:

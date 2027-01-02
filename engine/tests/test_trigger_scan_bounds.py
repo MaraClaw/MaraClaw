@@ -12,6 +12,7 @@ from app.records.trigger import AgentTriggerRecord, DueTrigger
 from app.runtime.tasks import OwnedTasks
 from app.services import trigger_daemon
 from app.services.trigger_runtime.scan import Cursor, TriggerScanner
+from im_token_cache_fakes import captured_app_log
 
 DUE_AT = datetime(2026, 1, 1, tzinfo=UTC)
 ZONE = "Asia/Ho_Chi_Minh"
@@ -132,7 +133,8 @@ async def test_deadline_warns_and_makes_the_trigger_eligible_again(monkeypatch: 
     await settle_tasks()
     # Then it logged a warning per timeout and was evaluated again
     assert attempts == 2
-    assert [message for message in warnings if "hung" in message and "abandoned" in message] == warnings
+    assert [message for message in warnings if str(hung.id) in message and "abandoned" in message] == warnings
+    assert [message for message in warnings if "hung" in message] == []
     assert len(warnings) == 2
 
 
@@ -441,9 +443,13 @@ async def test_the_hourly_limit_disables_only_the_trigger_that_hit_it(monkeypatc
     patch_evaluate(monkeypatch, evaluate)
     monkeypatch.setattr(trigger_daemon, "enqueue_due_trigger", enqueue)
     # When the daemon processes it
-    await trigger_daemon._process_trigger(trigger, DUE_AT, None)
-    # Then it is disabled, through the update that settles its pending executions
+    with captured_app_log() as log:
+        await trigger_daemon._process_trigger(trigger, DUE_AT, None)
+    # Then it is disabled, through the update that settles its pending executions, and the log names it by id
     assert disables.updates == [(trigger.id, {"is_enabled": False})]
+    (line,) = log
+    assert "chatty" not in line
+    assert [fact for fact in (trigger.id, trigger.agent_id) if str(fact) not in line] == []
 
 
 async def test_any_other_enqueue_failure_leaves_the_trigger_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -491,3 +497,50 @@ async def test_the_scan_journal_is_pruned_every_fourth_tick(monkeypatch: pytest.
     _ = await asyncio.gather(loop, return_exceptions=True)
     # Then the journal was pruned after the fourth tick
     assert ticks_before_prune == [4]
+
+
+async def test_a_failed_tick_is_logged_with_its_traceback_and_nowhere_else(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Given a loop whose first tick fails
+    parked = asyncio.Event()
+    outcomes = iter((RuntimeError("pool closed"), None))
+
+    async def tick() -> None:
+        if (outcome := next(outcomes)) is not None:
+            raise outcome
+        parked.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(trigger_daemon, "_tick", tick)
+    monkeypatch.setattr(trigger_daemon, "TICK_INTERVAL", 0)
+    # When it runs
+    with captured_app_log() as log:
+        loop = asyncio.create_task(trigger_daemon.start_trigger_daemon())
+        await asyncio.wait_for(parked.wait(), 1)
+        loop.cancel()
+        _ = await asyncio.gather(loop, return_exceptions=True)
+    # Then it goes on, and the log alone holds the cause
+    (line,) = [line for line in log if "Trigger Daemon error" in line]
+    assert "Traceback" in line
+    assert "RuntimeError: pool closed" in line
+    assert capsys.readouterr().err == ""
+
+
+async def test_a_failed_evaluation_is_logged_by_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a trigger whose name carries a marker and whose evaluation fails
+    trigger = make_trigger("marker-42")
+    _ = use_table(monkeypatch, [trigger])
+
+    async def evaluate(_trigger: AgentTriggerRecord) -> bool:
+        raise RuntimeError("pool closed")
+
+    patch_evaluate(monkeypatch, evaluate)
+    # When a tick evaluates it
+    with captured_app_log() as log:
+        await trigger_daemon._tick()
+        await settle_tasks()
+    # Then
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert line.endswith(f"Error evaluating trigger {trigger.id} of agent {trigger.agent_id}: pool closed\n")

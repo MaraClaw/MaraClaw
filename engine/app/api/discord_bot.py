@@ -24,7 +24,7 @@ from app.core.json_types import (
 from app.core.logging import logger
 from app.core.permissions import check_agent_access, is_agent_creator
 from app.core.request_body import CHANNEL_WEBHOOK_MAX_BODY_SIZE, read_bounded_body
-from app.core.security import get_current_user
+from app.core.security import get_current_user, header_safe_key
 from app.dao.channel_config_dao import channel_config_dao
 from app.process_roles import parse_process_roles, role_enabled
 from app.records.user import UserRecord
@@ -34,8 +34,6 @@ from app.services.channels.config import get_channel_config_metadata
 from app.services.channels.redact import channel_config_out
 
 router = APIRouter(tags=["discord"])
-
-DISCORD_MSG_LIMIT = 2000  # Discord message char limit
 
 
 class DiscordChannelPayload(TypedDict, total=False):
@@ -119,7 +117,7 @@ async def configure_discord_channel(
             reg = await _register_slash_commands(application_id, bot_token)
             logger.info(f"[Discord] Slash command registration: {reg['status']}")
         except Exception as e:
-            logger.warning(f"[Discord] Could not register slash commands: {e}")
+            logger.warning(f"[Discord] Could not register slash commands: {type(e).__name__}")
 
     return channel_config_out(config)
 
@@ -191,7 +189,7 @@ async def _register_slash_commands(application_id: str, bot_token: str) -> Disco
     async with httpx.AsyncClient(timeout=15, proxy=proxy) as client:
         resp = await client.put(
             url,
-            headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bot {header_safe_key(bot_token)}", "Content-Type": "application/json"},
             json=[command],
         )
         return {"status": resp.status_code, "body": resp.text}
@@ -220,28 +218,6 @@ def _verify_discord_signature(public_key: str, body: bytes, headers: Mapping[str
         return True
     except BadSignatureError, ValueError:
         return False
-
-
-async def _send_discord_followup(application_id: str, bot_token: str, interaction_token: str, text: str) -> None:
-    """Send follow-up message(s) to Discord Interactions, chunked at 2000 chars."""
-    import httpx
-
-    chunks = [text[i : i + DISCORD_MSG_LIMIT] for i in range(0, len(text), DISCORD_MSG_LIMIT)]
-    proxy = os.environ.get("DISCORD_PROXY") or os.environ.get("HTTPS_PROXY") or None
-    async with httpx.AsyncClient(timeout=10, proxy=proxy) as client:
-        for i, chunk in enumerate(chunks):
-            if i == 0:
-                _ = await client.patch(
-                    f"https://discord.com/api/v10/webhooks/{application_id}/{interaction_token}/messages/@original",
-                    headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
-                    json={"content": chunk},
-                )
-            else:
-                _ = await client.post(
-                    f"https://discord.com/api/v10/webhooks/{application_id}/{interaction_token}",
-                    headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
-                    json={"content": chunk},
-                )
 
 
 @router.post("/channel/discord/{agent_id}/webhook", response_model=None)

@@ -8,6 +8,7 @@ import httpx
 from app.core.domain.channels import ChannelType
 from app.core.json_types import json_as_str, json_object_from, json_object_from_response
 from app.core.logging import logger
+from app.core.security import header_safe_key
 from app.dao.agent_dao import agent_dao
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
@@ -33,7 +34,7 @@ async def _send_slack_message(
         user_id = (target_member.external_id or "").strip()
         if not user_id:
             return f"❌ {member_name} has no Slack user_id"
-        bot_token = (config.app_secret or "").strip()
+        bot_token = header_safe_key(config.app_secret or "")
         if not bot_token:
             return "❌ Slack bot token is missing"
 
@@ -57,7 +58,7 @@ async def _send_slack_message(
             return f"❌ Slack DM channel unavailable for {member_name}"
 
         try:
-            await _send_slack_messages(bot_token, channel_id, message_text, strict=True, before_post=ensure_lease_held)
+            await _send_slack_messages(bot_token, channel_id, message_text, before_post=ensure_lease_held)
         except SlackRejectedError as rejected:
             return f"❌ Slack send failed: {rejected.error}"
         try:
@@ -245,7 +246,7 @@ async def _send_wechat_channel_message(
         if not context_token:
             return f"❌ WeChat proactive send to {member_name} requires them to message the bot first"
         extra = json_object_from(config.extra_config)
-        token = (json_as_str(extra.get("bot_token")) or "").strip()
+        token = header_safe_key(json_as_str(extra.get("bot_token")) or "")
         base_url = (json_as_str(extra.get("baseurl")) or WECHAT_ILINK_BASE_URL).strip()
         route_tag = (json_as_str(extra.get("route_tag")) or "").strip() or None
         if not token:

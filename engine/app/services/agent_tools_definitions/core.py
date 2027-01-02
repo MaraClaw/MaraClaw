@@ -7,14 +7,18 @@ CORE_AGENT_TOOLS: list[ToolDefinition] = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files and folders in a directory within my workspace. Use this before writing new workspace documents so you can inspect the current folder structure, reuse existing topical subfolders when appropriate, and avoid dumping files directly into the workspace root unless there is a clear reason. Can also list enterprise_info/ for shared company information.",
+            "description": "List files and folders in a directory within my workspace. Use this before writing new workspace documents so you can inspect the current folder structure, reuse existing topical subfolders when appropriate, and avoid dumping files directly into the workspace root unless there is a clear reason. Can also list enterprise_info/ for shared company information. Shows at most 200 entries per call.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "description": "Directory path to list, defaults to root (empty string). e.g.: '', 'skills', 'workspace', 'enterprise_info', 'enterprise_info/knowledge_base'",
-                    }
+                    },
+                    "after": {
+                        "type": "string",
+                        "description": "Continue after this entry. Copy the value from the last line of the previous page; folder names end with a slash.",
+                    },
                 },
             },
         },
@@ -207,7 +211,7 @@ CORE_AGENT_TOOLS: list[ToolDefinition] = [
         "type": "function",
         "function": {
             "name": "search_files",
-            "description": "Search file contents using regex, returning at most 50 matching lines per page. Pass next_cursor as cursor with identical arguments to continue, including after an empty partial page. Searches expire one hour after starting. Metadata distinguishes exhaustion, budgets, and unreadable files. Origin reads use bounded ranges; long unfinished lines and oversized traversal positions spill privately on the server. Captured windows survive changes; future ranges use current bytes at saved offsets and can mix versions. Directory changes can affect results. No snapshot isolation or bound on regex time or memory for one logical line.",
+            "description": "Search file contents using regex, returning at most 50 matching lines per page. Pass next_cursor as cursor with identical arguments to continue, including after an empty partial page. Searches expire one hour after starting. Metadata distinguishes exhaustion, budgets, and unreadable files. Origin reads use bounded ranges; long unfinished lines and long positions, the unread rest of a file included, are stored privately on the server. Captured windows survive changes; future ranges use current bytes at saved offsets and can mix versions. Directory changes can affect results. No snapshot isolation or bound on regex time or memory for one logical line.",
             "parameters": {
                 "type": "object",
                 "properties": {

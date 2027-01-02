@@ -193,6 +193,7 @@ class DockerBackend(BaseSandboxBackend):
             max_memory_mb=256,
             network_available=self.config.allow_network,
             filesystem_available=True,
+            uses_work_dir=False,
         )
 
     @override

@@ -50,6 +50,13 @@ def test_no_path_a_tool_is_given_leaves_the_agent_or_its_company():
     assert {path: key for path, key in keys.items() if key.partition("/")[0] not in roots} == {}
 
 
+@pytest.mark.parametrize("tenant", [None, ""])
+def test_no_path_a_tool_is_given_leaves_an_agent_without_a_company(tenant: str | None):
+    keys = {path: agent_tools._tool_storage_key(AGENT, path, tenant)[0] for path in SPELLINGS}
+
+    assert {path: key for path, key in keys.items() if key.partition("/")[0] != str(AGENT)} == {}
+
+
 @pytest.fixture
 async def disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effects: Effects) -> Path:
     """Two agents on one local store: the tools and routes under test act for the first."""

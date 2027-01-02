@@ -507,8 +507,8 @@ async def test_a_path_too_long_for_the_history_leaves_out_its_own_row_only(quota
     named = (await history(world, agent))[str(result.revision_id)]
     assert (named["path"], named["operation"]) == last
     [warning] = [line for line in lines if "WARNING" in line]
-    assert f"workspace/moved/{LONG_NAME}" in warning
-    assert str(agent) in warning
+    assert f"1 revision(s) of agent {agent} were left out" in warning
+    assert LONG_NAME not in warning
 
 
 async def test_a_path_that_is_no_text_leaves_out_its_own_row_only(quota_world: StorageWorld):
@@ -526,7 +526,8 @@ async def test_a_path_that_is_no_text_leaves_out_its_own_row_only(quota_world: S
     assert last is not None
     assert last.path == "workspace/tree/é"
     [warning] = [line for line in lines if "WARNING" in line]
-    assert r"workspace/tree/\udcff" in warning
+    assert f"1 revision(s) of agent {agent} were left out" in warning
+    assert "workspace/tree" not in warning
 
 
 async def test_a_folder_delete_without_a_path_that_fits_sends_no_insert(quota_world: StorageWorld):

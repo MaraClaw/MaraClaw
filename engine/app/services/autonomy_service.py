@@ -75,7 +75,7 @@ class AutonomyService:
         )
 
         if level == "L1":
-            logger.info(f"L1: Auto-executing {action_type} for agent {agent.name}")
+            logger.info(f"L1: Auto-executing {action_type} for agent {agent.id}")
             return {
                 "allowed": True,
                 "level": "L1",
@@ -83,7 +83,7 @@ class AutonomyService:
             }
 
         if level == "L2":
-            logger.info(f"L2: Executing {action_type} for agent {agent.name} with notification")
+            logger.info(f"L2: Executing {action_type} for agent {agent.id} with notification")
             await self._notify_creator(agent, action_type, details)
             return {
                 "allowed": True,
@@ -99,7 +99,7 @@ class AutonomyService:
                 execution_args=execution_args,
             )
 
-            logger.info(f"L3: Approval required for {action_type} by agent {agent.name}")
+            logger.info(f"L3: Approval required for {action_type} by agent {agent.id}")
             await self._request_approval(agent, approval)
 
             return {

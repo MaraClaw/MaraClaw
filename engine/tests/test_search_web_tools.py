@@ -1,17 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import socket
 import sys
+import uuid
 from collections import deque
+from threading import current_thread
 from types import SimpleNamespace
 from typing import Self, Unpack
+from unittest.mock import AsyncMock, Mock
 
+import anyio
 import pytest
+from bs4 import BeautifulSoup
 
 from app.core.json_types import JsonObject, JsonValue
+from app.core.thread_lanes import ThreadLane
 from app.services import agent_tools
 from builtin_keyword_fakes import SocketTypeKeyword
+from thread_lane_fixtures import ParkedThread, forbid_shared_threads, lane_gauge, turns
 
 type HttpCall = tuple[str, str, JsonObject]
 
@@ -221,6 +229,186 @@ async def test_read_webpage_extracts_metadata_text_and_links_without_network(mon
             },
         )
     ]
+
+
+def _html_page(html: str) -> _HttpResponse:
+    return _HttpResponse(text=html, headers={"content-type": "text/html"})
+
+
+def _serve_pages(monkeypatch: pytest.MonkeyPatch, *pages: _HttpResponse) -> None:
+    """Answer the next downloads with these pages, without DNS or network."""
+    target = _web_read_module()
+
+    async def validate_url(_url: str) -> tuple[str, None]:
+        return "https://example.test/page", None
+
+    monkeypatch.setattr(target, "public_http_client", _FakeHttpxModule(*pages).AsyncClient)
+    monkeypatch.setattr(target, "_validate_public_http_url", validate_url)
+
+
+async def test_read_webpage_keeps_the_event_loop_free_while_a_page_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a page whose text extraction holds its thread.
+    target, parked = _web_read_module(), ParkedThread()
+
+    def extract(_html: str, **_kwargs) -> str:
+        parked.run()
+        return "# Heading\n\nReadable body"
+
+    _serve_pages(
+        monkeypatch,
+        _html_page(
+            '<html><head><title>Example Title</title><meta name="description" content="Example description"></head>'
+            '<body><p>Readable body</p><a href="/next">Next link</a></body></html>'
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "trafilatura", SimpleNamespace(extract=extract))
+
+    with forbid_shared_threads(monkeypatch):
+        read = asyncio.create_task(target._read_webpage({"url": "example.test/page", "include_links": True}))
+        try:
+            with anyio.fail_after(5):
+                await parked.entered.wait()
+
+                # When a second coroutine runs on the same loop.
+                await asyncio.create_task(turns())
+
+            # Then it finishes while the page is still being parsed on the lane.
+            assert not read.done()
+            assert lane_gauge("web-read-lane", "running") == 1
+        finally:
+            parked.release.set()
+        with anyio.fail_after(5):
+            result = await read
+
+    assert result == (
+        "🌐 **Webpage content**\n\n"
+        "URL: https://example.test/page\n"
+        "Status: HTTP 200\n"
+        "Title: Example Title\n"
+        "Description: Example description\n\n"
+        "---\n\n"
+        "# Heading\n\nReadable body\n\n"
+        "---\n\n"
+        "Links:\n- Next link: https://example.test/next"
+    )
+    assert lane_gauge("web-read-lane", "running") == 0
+
+
+async def test_a_full_web_read_lane_refuses_html_and_still_reads_plain_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given the only thread of a lane without waiting places is taken.
+    target, parked = _web_read_module(), ParkedThread()
+    lane = ThreadLane(1, name="test-web-read-lane", max_waiters=0)
+    monkeypatch.setattr(target, "WEB_READ_LANE", lane)
+    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value=None))
+    extract = Mock(return_value="Readable body")
+    monkeypatch.setitem(sys.modules, "trafilatura", SimpleNamespace(extract=extract))
+    html = "<html><body><p>Readable body</p></body></html>"
+    plain = _HttpResponse(text="Plain body", headers={"content-type": "text/plain"})
+    _serve_pages(monkeypatch, _html_page(html), _html_page(html), plain)
+    arguments: JsonObject = {"url": "example.test/page"}
+
+    occupied = asyncio.create_task(lane.run(parked.run))
+    try:
+        with anyio.fail_after(5):
+            await parked.entered.wait()
+
+            # When an agent and an approved call each read an HTML page, and an agent reads a plain text page.
+            read = await target._read_webpage(arguments)
+            approved = await agent_tools._execute_tool_direct("read_webpage", arguments, uuid.uuid4())
+            text = await target._read_webpage(arguments)
+    finally:
+        parked.release.set()
+    with anyio.fail_after(5):
+        await occupied
+
+    # Then both HTML pages are refused before any parsing, and the plain text page needs no thread.
+    busy = "❌ Too many webpages are being read right now. Try again in a few seconds."
+    assert (read, approved) == (busy, busy)
+    extract.assert_not_called()
+    assert text.endswith("---\n\nPlain body")
+
+
+async def test_a_cancelled_read_leaves_at_once_and_its_thread_keeps_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a one-thread lane whose thread is parsing a page.
+    target, parked = _web_read_module(), ParkedThread()
+    lane = ThreadLane(1, name="web-read-lane", max_waiters=1)
+    monkeypatch.setattr(target, "WEB_READ_LANE", lane)
+
+    def extract(_html: str, **_kwargs) -> str:
+        parked.run()
+        return "Readable body"
+
+    monkeypatch.setitem(sys.modules, "trafilatura", SimpleNamespace(extract=extract))
+    _serve_pages(monkeypatch, _html_page("<html><body><p>Readable body</p></body></html>"))
+    read = asyncio.create_task(target._read_webpage({"url": "example.test/page"}))
+    try:
+        with anyio.fail_after(5):
+            await parked.entered.wait()
+
+            # When the agent turn is cancelled.
+            _ = read.cancel()
+            await turns()
+
+        # Then the call has ended before the thread is released, and the thread still holds its slot.
+        assert read.done()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        assert lane_gauge("web-read-lane", "running") == 1
+    finally:
+        parked.release.set()
+
+    # And the slot is free again once the thread has returned.
+    with anyio.fail_after(5):
+        assert await lane.run(lambda: 7) == 7
+    assert lane_gauge("web-read-lane", "running") == 0
+
+
+@pytest.mark.parametrize(
+    ("extracted", "body", "parses"),
+    [("Readable body", "Readable body", 1), (None, "Example Title\nVisible body", 2)],
+    ids=["extracted_text", "fallback"],
+)
+async def test_read_webpage_parses_a_page_once_and_again_only_for_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, extracted: str | None, body: str, parses: int
+) -> None:
+    # Given a page with a link inside the navigation, which the fallback removes from its own document.
+    target = _web_read_module()
+    loaded_on: list[str] = []
+    parsed_on: list[str] = []
+
+    def load_extract():
+        loaded_on.append(current_thread().name)
+        return lambda _html, **_kwargs: extracted
+
+    def parse(html: str, features: str) -> BeautifulSoup:
+        parsed_on.append(current_thread().name)
+        return BeautifulSoup(html, features)
+
+    monkeypatch.setattr(target, "_trafilatura_extract", load_extract)
+    monkeypatch.setattr(target, "_beautiful_soup", lambda: parse)
+    _serve_pages(
+        monkeypatch,
+        _html_page(
+            "<html><head><title>Example Title</title></head>"
+            '<body><nav><a href="/home">Home</a></nav><p>Visible body</p></body></html>'
+        ),
+    )
+
+    # When the agent reads it and asks for the links.
+    result = await target._read_webpage({"url": "example.test/page", "include_links": True})
+
+    # Then title and links share one document, and every step, the fallback too, ran on a lane thread.
+    assert result == (
+        "🌐 **Webpage content**\n\n"
+        "URL: https://example.test/page\n"
+        "Status: HTTP 200\n"
+        "Title: Example Title\n\n"
+        f"---\n\n{body}\n\n"
+        "---\n\n"
+        "Links:\n- Home: https://example.test/home"
+    )
+    assert (len(loaded_on), len(parsed_on)) == (1, parses)
+    assert all(name.startswith("web-read-lane") for name in (*loaded_on, *parsed_on))
 
 
 @pytest.fixture

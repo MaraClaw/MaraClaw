@@ -118,8 +118,9 @@ class S3CopyBackend(S3CreateBackend):
         try:
             source = await self.get_version(copy.source.key)
         except (BotoCoreError, ClientError) as exc:
+            owner = copy.source.key.partition("/")[0]
             logger.warning(
-                f"[storage] a refused copy of {copy.source.key} could not be classified: {type(exc).__name__}"
+                f"[storage] a refused copy of a file of {owner} could not be classified: {type(exc).__name__}"
             )
             return ConditionalWriteResult(ok=False, conflict=True)
         if source.exists and source.etag == copy.source.etag:

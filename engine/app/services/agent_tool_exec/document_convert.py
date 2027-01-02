@@ -15,6 +15,7 @@ from app.services.document_conversion.csv import _convert_csv_to_xlsx as _csv_to
 
 
 def _resolve_paths(ws: Path, source_path: str, target_path: str) -> tuple[Path, Path] | str:
+    """Both files inside the temporary workspace, which also holds the copy of a company file."""
     from app.services import agent_tools
 
     try:

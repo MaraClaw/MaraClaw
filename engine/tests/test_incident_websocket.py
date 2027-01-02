@@ -14,6 +14,7 @@ from app.services import chat_tickets
 from app.services.incident_report import IncidentReport
 from app.services.openclaw_routing import GuestConfigWriteError
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
+from im_token_cache_fakes import captured_app_log
 from test_websocket_failure_lifecycle import Lifecycle, lifecycle, peer_socket
 from test_websocket_turn_transaction import TurnConnection, TurnState, drive_turn, turn
 
@@ -117,3 +118,20 @@ async def test_pubsub_failure_is_reported_with_static_label(
     assert len(reports) == 1
     assert reports[0].operation == "pubsub-delivery"
     assert "private" not in reports[0].body
+
+
+async def test_an_event_that_breaks_the_wire_contract_is_logged_without_its_text(lifecycle: Lifecycle) -> None:
+    # Given a connected socket and a finished reply whose text is no string, which the schema error quotes.
+    binding, manager, _ = lifecycle
+    manager.active_connections[str(binding.agent_id)] = [
+        (peer_socket([]), str(binding.session_id), str(binding.user_id))
+    ]
+    # When
+    with captured_app_log() as log:
+        await manager.deliver_pubsub_message(
+            agent_id=str(binding.agent_id), payload={"type": "done", "content": ["private body"]}
+        )
+    # Then
+    (line,) = log
+    assert "private body" not in line
+    assert "ValidationError" in line

@@ -360,13 +360,16 @@ async def deliver_claim(claim: GatewayReportDeliveryRecord, clock: Callable[[], 
         await _finish_failed(claim, "payload_rejected", error, clock)
     except ProviderPermanentError as error:
         timing.result = "terminal"
-        logger.warning("[GatewayReportRelay] permanent failure intent={}: {}", claim.id, error)
+        logger.warning("[GatewayReportRelay] permanent failure intent={}: {}", claim.id, _failure_detail(error))
         await _finish_failed(claim, "provider_permanent_error", error, clock)
     except Exception as exc:
-        logger.warning("[GatewayReportRelay] delivery failed intent={} attempt={}: {}", claim.id, claim.attempts, exc)
+        detail = _failure_detail(exc)
+        logger.warning(
+            "[GatewayReportRelay] delivery failed intent={} attempt={}: {}", claim.id, claim.attempts, detail
+        )
         now = clock()
         available_at = max(now + retry_delay(claim.attempts, jitter_unit()), retry_at(exc, now) or now)
-        timing.result = await retry_or_expire(claim, clock, Retry(available_at, _failure_detail(exc)))
+        timing.result = await retry_or_expire(claim, clock, Retry(available_at, detail))
     finally:
         timing.emit()
 
@@ -381,7 +384,7 @@ async def _run_claim(
     try:
         await deliver_claim(claim, clock)
     except Exception as exc:
-        logger.warning("[GatewayReportRelay] delivery task failed intent={}: {}", claim.id, exc)
+        logger.warning("[GatewayReportRelay] delivery task failed intent={}: {}", claim.id, _failure_detail(exc))
     finally:
         slots.finish(claim)
         done()
@@ -445,7 +448,7 @@ async def start_gateway_report_relay(*, idle_timeout: float = 1.0, clock: Callab
                     count = len(await _claim_into(tasks, slots, clock, wake.set))
                     progress.beat()
                 except Exception as exc:
-                    logger.warning("[GatewayReportRelay] batch failed: {}", exc)
+                    logger.warning("[GatewayReportRelay] batch failed: {}", _failure_detail(exc))
                     count = 0
                 else:
                     # An empty claim can also mean that every due report belongs to a provider already at its share.

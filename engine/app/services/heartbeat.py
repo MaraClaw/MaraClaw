@@ -73,12 +73,6 @@ async def drain_heartbeat_tasks(grace_seconds: float = 20.0) -> None:
     await _admission.drain(grace_seconds)
 
 
-def _tool_argument_preview(arguments: str | ToolPayload, length: int) -> str:
-    if isinstance(arguments, str):
-        return arguments[:length]
-    return repr(arguments)[:length]
-
-
 def _tool_call_parts(tool_call: LLMToolCall) -> tuple[str, str, LLMToolFunction]:
     tool_call_id = tool_call.get("id")
     function = tool_call.get("function")
@@ -244,6 +238,7 @@ async def _run_heartbeat(agent_id: uuid.UUID) -> None:
         from app.dao.activity_log_dao import agent_activity_log_dao
         from app.dao.agent_dao import agent_dao
         from app.dao.notification_dao import notification_dao
+        from app.services.llm.caller import _argument_names
 
         # ── Phase 1: Read all context from DB (short transactions via DAOs) ──
         agent_name = ""
@@ -489,18 +484,18 @@ async def _run_heartbeat(agent_id: uuid.UUID) -> None:
 
                 for tool_call_id, tool_name, function in tool_call_parts:
                     raw_args = function.get("arguments", "{}")
-                    logger.info(
-                        f"[Heartbeat] Raw arguments for {tool_name} (len={len(raw_args) if raw_args else 0}): "
-                        f"{_tool_argument_preview(raw_args, 300) if raw_args else 'None'}"
-                    )
                     try:
                         args = parse_tool_arguments(raw_args)
                     except json.JSONDecodeError as je:
                         logger.warning(
-                            f"[Heartbeat] JSON parse failed for {tool_name}: {je}. "
-                            f"Raw: {_tool_argument_preview(raw_args, 200)!r}"
+                            f"[Heartbeat] JSON parse failed for {tool_name}: {je.msg} "
+                            f"(pos={je.pos}, length={len(raw_args)})"
                         )
                         args = {}
+                    logger.info(
+                        f"[Heartbeat] Calling tool: {tool_name} args={_argument_names(args)} "
+                        f"length={len(raw_args) if isinstance(raw_args, str) else None}"
+                    )
 
                     # Guard: if a tool that requires arguments received empty args,
                     # return an error to LLM instead of executing
@@ -566,7 +561,7 @@ async def _run_heartbeat(agent_id: uuid.UUID) -> None:
                 detail={"reply": reply[:500]},
             )
 
-        logger.info(f"💓 Heartbeat for {agent_name}: {'OK' if is_ok else reply[:60]}")
+        logger.info(f"💓 Heartbeat for agent {agent_id}: {'OK' if is_ok else f'reply of {len(reply)} characters'}")
 
     except Exception as e:
         logger.exception(f"Heartbeat error for agent {agent_id}: {e}")
@@ -590,11 +585,11 @@ async def _claim_and_start_heartbeat(agent: AgentRecord, now: datetime, interval
     try:
         if not await agent_dao.claim_heartbeat(agent.id, now=now, interval=interval):
             return 0
-        logger.info(f"💓 Triggering heartbeat for {agent.name}")
+        logger.info(f"💓 Triggering heartbeat for agent {agent.id}")
         try:
             await write_audit_log("heartbeat_fire", {"agent_name": agent.name}, agent_id=agent.id)
         except Exception as e:
-            logger.warning(f"Failed to write heartbeat_fire audit log for {agent.name}: {e}")
+            logger.warning(f"Failed to write heartbeat_fire audit log for agent {agent.id}: {e}")
         # Enter the run's cleanup before shutdown can cancel the task.
         task = asyncio.create_task(_execute_heartbeat(agent.id), eager_start=True)
         started = True
@@ -764,7 +759,6 @@ class _OneshotState:
     """One running one-shot: what was said, what it cost and how far it got."""
 
     agent_id: uuid.UUID
-    agent_name: str
     creator_id: uuid.UUID
     model: LLMModelRecord
     client: LLMClient
@@ -863,7 +857,7 @@ async def _call_tool(state: _OneshotState, name: str, arguments: ToolPayload) ->
                 actor_id = gate.actor_id or actor_id
             case _:
                 assert_never(gate.verdict)
-    logger.info(f"[Oneshot:{state.agent_name}] Tool call: {name}({list(arguments)})")
+    logger.info(f"[Oneshot:{state.agent_id}] Tool call: {name}({list(arguments)})")
     with delivery_target.set(target):
         result = str(await execute_tool(name, arguments, state.agent_id, actor_id))
     if observer is not None:
@@ -986,11 +980,10 @@ async def _run_oneshot(agent_id: uuid.UUID, task: OneshotTask) -> OneshotOutcome
     try:
         model, client = await create_fresh_llm_client_from_model(model, timeout=float(model.request_timeout or 120.0))
     except Exception as error:
-        logger.error(f"[Oneshot] Failed to create LLM client for {agent.name}: {error}")
+        logger.error(f"[Oneshot] Failed to create LLM client for agent {agent_id}: {error}")
         return _failed(f"Failed to initialise the LLM client: {error}")
     state = _OneshotState(
         agent_id=agent_id,
-        agent_name=agent.name,
         creator_id=agent.creator_id,
         model=model,
         client=client,
@@ -1005,7 +998,7 @@ async def _run_oneshot(agent_id: uuid.UUID, task: OneshotTask) -> OneshotOutcome
         outcome = await _play(state)
     finally:
         await _release(state)
-    logger.info(f"[Oneshot] {agent.name} completed ({state.rounds} rounds, {state.usage.total_tokens} tokens)")
+    logger.info(f"[Oneshot] Agent {agent_id} completed ({state.rounds} rounds, {state.usage.total_tokens} tokens)")
     if outcome.reply:
         await _log_oneshot_activity(agent_id, outcome.reply)
     return outcome

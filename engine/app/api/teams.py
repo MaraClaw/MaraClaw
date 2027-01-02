@@ -496,7 +496,7 @@ async def teams_event_webhook(agent_id: uuid.UUID, request: Request) -> Response
                 )
                 or config
             )
-            logger.info(f"Teams: Updated service_url for agent {agent_id} to {service_url}")
+            logger.info(f"Teams: Updated service_url for agent {agent_id}")
 
         activity_id = activity.get("id")
         if activity.get("type") != "message":
@@ -520,7 +520,9 @@ async def teams_event_webhook(agent_id: uuid.UUID, request: Request) -> Response
             logger.warning(f"[Teams] Missing conversation_id or sender_id in activity for agent {agent_id}")
             return {"ok": True}
 
-        logger.info("[Teams] Message from={}, conversation={}, chars={}", sender_id, conversation_id, len(user_text))
+        logger.info(
+            "[Teams] Message for agent={}, conversation={}, chars={}", agent_id, conversation_id, len(user_text)
+        )
 
         if not bool(activity_id):
             return Response(status_code=400, content="Teams activity ID is required")

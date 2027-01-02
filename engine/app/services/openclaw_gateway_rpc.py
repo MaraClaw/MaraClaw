@@ -156,7 +156,7 @@ class GoalPauseOutcome:
 class SideAnswer:
     """What one side question settled: the answer, or a ``code`` naming what went wrong.
 
-    With a ``code``, ``text`` is what OpenClaw said about the failure, when it said anything: for a log, never a chat.
+    With a ``code``, ``text`` is what OpenClaw said about the failure, when it said anything: for no log and no chat.
     """
 
     text: str

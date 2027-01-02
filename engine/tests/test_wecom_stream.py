@@ -622,6 +622,81 @@ async def test_stream_message_that_cannot_be_accepted_is_finished_with_an_empty_
 
 
 @pytest.mark.asyncio
+async def test_a_text_message_and_its_reply_are_logged_by_agent_and_length_without_sender_or_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: a live client and a group message whose sender, text and reply carry a marker
+    client = FakeWSClient({})
+    install_sdk(monkeypatch, client)
+    monkeypatch.setattr(wecom_stream, "_reply_stream", AsyncMock())
+    monkeypatch.setattr(wecom_stream, "_process_wecom_stream_message", AsyncMock(return_value="reply marker-42"))
+    manager = WeComStreamManager()
+    agent_id = uuid.uuid4()
+    connection_config(monkeypatch, agent_id, "wecom")
+    await manager.start_client(agent_id, "bot", "secret")
+    await asyncio.wait_for(client.initial_connection.wait(), timeout=1)
+    body: JsonObject = {
+        "msgtype": "text",
+        "msgid": "native-1",
+        "chattype": "group",
+        "chatid": "group-7",
+        "from_userid": "marker-42",
+        "text": {"content": "text marker-42"},
+    }
+
+    # When: the SDK delivers the message
+    try:
+        with captured_app_log() as log:
+            await client.handlers["message.text"](SimpleNamespace(body=body))
+    finally:
+        await manager.stop_client(agent_id)
+
+    # Then: both lines lead to the agent, and the texts are only measured
+    assert "marker-42" not in "".join(log)
+    received, replied = log
+    facts = (
+        f"agent {agent_id}",
+        "chat_type=group",
+        "is_group=True",
+        f"{list(body)}",
+        "14 characters",
+    )
+    assert [fact for fact in facts if fact not in received] == []
+    assert "group-7" not in received
+    assert f"agent {agent_id}: 15 characters" in replied
+
+
+@pytest.mark.asyncio
+async def test_a_text_message_that_fails_is_logged_with_its_traceback_and_nowhere_else(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Given: a live client whose messages cannot be handled, nor their senders told
+    client = FakeWSClient({})
+    install_sdk(monkeypatch, client)
+    monkeypatch.setattr(wecom_stream, "_reply_stream", AsyncMock(side_effect=RuntimeError("errcode: 846607")))
+    monkeypatch.setattr(wecom_stream, "_process_wecom_stream_message", AsyncMock(side_effect=RuntimeError("pool down")))
+    manager = WeComStreamManager()
+    agent_id = uuid.uuid4()
+    connection_config(monkeypatch, agent_id, "wecom")
+    await manager.start_client(agent_id, "bot", "secret")
+    await asyncio.wait_for(client.initial_connection.wait(), timeout=1)
+    body: JsonObject = {"msgid": "native-1", "from_userid": "sender", "text": {"content": "hello"}}
+
+    # When: the SDK delivers one
+    try:
+        with captured_app_log() as log:
+            await client.handlers["message.text"](SimpleNamespace(body=body))
+    finally:
+        await manager.stop_client(agent_id)
+
+    # Then: the log leads to the agent and to both causes, and nothing goes past the log
+    _received, failed, untold = log
+    assert [fact for fact in (str(agent_id), "Traceback", "RuntimeError: pool down") if fact not in failed] == []
+    assert [fact for fact in (str(agent_id), "RuntimeError: errcode: 846607") if fact not in untold] == []
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["text", "image", "file", "mixed", "video"])
 async def test_stream_message_without_a_sender_id_is_refused_before_any_download_store_or_acceptance(
     monkeypatch: pytest.MonkeyPatch, kind: str

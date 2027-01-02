@@ -377,6 +377,22 @@ async def test_send_message_picks_the_active_agent_target_from_one_batched_evalu
     assert send_env.human_batches == []
 
 
+async def test_a_message_to_a_peer_is_logged_by_agent_ids_and_never_by_names(
+    send_env: SimpleNamespace, app_log: list[str]
+) -> None:
+    # Given a peer whose name carries a marker
+    peer = AgentRecord(
+        id=uuid.uuid4(), creator_id=uuid.uuid4(), name="Peer marker-42", tenant_id=send_env.agent.tenant_id
+    )
+    send_env.agent_rels = [SimpleNamespace(id=uuid.uuid4(), target_agent=peer)]
+    # When a guest writes to it by that name
+    response = await gateway.send_message(GatewaySendMessageRequest(target="marker-42", content="Hello"), "api-key")
+    # Then the answer has the name, and the log leads to both agents
+    assert response["target"] == "Peer marker-42"
+    assert "marker-42" not in _app_output(app_log)
+    assert [agent.id for agent in (send_env.agent, peer) if str(agent.id) not in _app_output(app_log)] == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("target", "members", "expected"),
@@ -565,7 +581,7 @@ def report_env(monkeypatch: pytest.MonkeyPatch, delivery_store: _DeliveryStore) 
     monkeypatch.setattr(delivery.chat_session_dao, "get_for_agent", get_session_for_agent)
     monkeypatch.setattr(delivery.gateway_report_delivery_dao, "create_intent", delivery_store.create_intent)
     monkeypatch.setattr("app.api.websocket.manager", SimpleNamespace(send_to_session=ws))
-    monkeypatch.setattr("app.services.channels.outbound.deliver_session_reply", direct_delivery)
+    monkeypatch.setattr("app.services.channels.outbound_transport.send_chunk", direct_delivery)
     monkeypatch.setattr("app.services.openclaw_routing.enqueue_openclaw_message", direct_delivery)
     monkeypatch.setattr("app.services.openclaw_routing.wake_shared_lane", lambda *_args: None)
     return SimpleNamespace(

@@ -25,7 +25,7 @@ from app.services.storage_runtime.quota_errors import (
     StorageDeleteIncompleteError,
     StorageKeyPendingError,
 )
-from app.services.storage_runtime.quota_keys import ManagedKey, parse_managed_key
+from app.services.storage_runtime.quota_keys import ManagedKey, listed_managed_key, parse_managed_key
 from app.services.storage_runtime.quota_ledger import (
     Admission,
     Blocked,
@@ -216,7 +216,7 @@ class ManagedS3StorageBackend(S3StorageBackend):
         by_agent: dict[UUID, list[tuple[StorageVersion, ManagedKey]]] = {}
         unmanaged: list[StorageVersion] = []
         for version in versions:
-            managed = parse_managed_key(version.key)
+            managed = listed_managed_key(version.key)
             if managed is None:
                 unmanaged.append(version)
             else:

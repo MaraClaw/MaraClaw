@@ -386,9 +386,7 @@ async def _settle(storage: StorageBackend, agent_dir: Path, folder: str) -> None
             f"The journal of skill {folder!r} cannot be read ({journal.root}): {unreadable}"
         ) from unreadable
     await _finalize(storage, journal, plan)
-    logger.info(
-        f"Settled the interrupted replacement of skill {folder} of agent {plan.agent_id}: published={published}"
-    )
+    logger.info(f"Settled an interrupted skill replacement of agent {plan.agent_id}: published={published}")
 
 
 def _journaled_store(storage: StorageBackend) -> StorageBackend:
@@ -490,7 +488,10 @@ async def replace_skill_folder(
                 if isinstance(failure, Exception) and await anyio.to_thread.run_sync(
                     partial(journal.published, shared=plan.shared)
                 ):
-                    logger.warning(f"Skill {skill_dir.name} is published; only its commit record failed: {failure!r}")
+                    logger.warning(
+                        f"A skill of agent {plan.agent_id} is published; "
+                        f"only its commit record failed: {type(failure).__name__}"
+                    )
                 else:
                     await _undo_live(storage, journal, plan, skill_dir, failure)
                     raise

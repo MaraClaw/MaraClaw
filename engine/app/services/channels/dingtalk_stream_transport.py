@@ -10,6 +10,7 @@ from urllib.parse import quote_plus
 
 import httpx
 from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidURI, SecurityError
 
 from app.core.json_types import JsonObject, json_as_str, json_loads_object, json_object_from_response
 from app.runtime.tasks import OwnedTasks
@@ -82,6 +83,9 @@ class DingTalkTransport:
                 finally:
                     await websocket.close()
                     await children.stop()
+        except (InvalidURI, SecurityError) as error:
+            # The text quotes the URL, or the one it redirects to, and with it the ticket.
+            raise ValueError(f"DingTalk's stream endpoint was refused ({type(error).__name__})") from None
         except asyncio.CancelledError:
             if not self._stop_event.is_set():
                 raise

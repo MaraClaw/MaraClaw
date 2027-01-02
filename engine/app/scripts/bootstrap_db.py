@@ -6,9 +6,9 @@ organization admission provisioning, approval arguments and execution outcomes, 
 workspace usage, trigger due times and scan observations, gateway delivery failures, workspace file revisions,
 primary workspace IDs, built-in avatars, personal bridge lease indexes, and the replacement of the session list index),
 the removal of the retired indexes ``ix_chat_messages_conversation_id``, ``ix_chat_messages_agent_id``,
-``ix_chat_sessions_agent_id``, ``ix_chat_sessions_is_primary`` and ``ix_whatsapp_personal_agent``,
-plus the Telegram/Personal channel enum additions and the in-place Zalo connector rename. The trigger upgrade also
-backfills due times in this transaction.
+``ix_chat_sessions_agent_id``, ``ix_chat_sessions_is_primary`` and ``ix_whatsapp_personal_agent``, the removal of the
+table ``enterprise_info``, plus the Telegram/Personal channel enum additions and the in-place Zalo connector rename.
+The trigger upgrade also backfills due times in this transaction.
 Schema errors are fatal, except lock timeouts and deadlocks: those retry the whole transaction a few times.
 """
 

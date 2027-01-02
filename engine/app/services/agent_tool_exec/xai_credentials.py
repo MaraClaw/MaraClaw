@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
+from app.core.security import header_safe_key
+
 DEFAULT_XAI_BASE_URL = "https://api.x.ai/v1"
 ALLOWED_XAI_HOSTS = frozenset({"api.x.ai"})
 
 
 def resolve_xai_api_key(config_api_key: str) -> str:
-    key = config_api_key.strip()
+    key = header_safe_key(config_api_key)
     if key:
         return key
     from app.config import get_settings
 
-    return get_settings().XAI_API_KEY.strip()
+    return header_safe_key(get_settings().XAI_API_KEY)
 
 
 def resolve_xai_base_url(config_base_url: str) -> tuple[str, str | None]:

@@ -2150,6 +2150,46 @@ async def test_retired_indexes_are_dropped_and_rows_are_kept(
             await bootstrap_db.main()
 
 
+async def test_the_information_table_all_companies_shared_is_dropped_and_accounts_are_kept(
+    schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a database from before the table was retired, with an entry that names the account that wrote it.
+    await bootstrap_db.main()
+    shared = "SELECT to_regclass('enterprise_info') IS NOT NULL"
+    accounts = "SELECT id::text AS id, xmin::text AS version FROM users ORDER BY id"
+    assert await schema_db.fetchval(shared) is False
+    agent = await _approval_agent(schema_db)
+    await schema_db.execute(
+        "CREATE TABLE enterprise_info (id UUID NOT NULL, info_type VARCHAR(50) NOT NULL, content JSON NOT NULL, "
+        "version INTEGER NOT NULL, visible_roles JSON NOT NULL, updated_by UUID, "
+        "created_at TIMESTAMPTZ DEFAULT now() NOT NULL, updated_at TIMESTAMPTZ DEFAULT now() NOT NULL, "
+        "PRIMARY KEY (id), UNIQUE (info_type), FOREIGN KEY (updated_by) REFERENCES users (id))"
+    )
+    await schema_db.execute(
+        "INSERT INTO enterprise_info (id, info_type, content, version, visible_roles, updated_by) "
+        "SELECT gen_random_uuid(), 'profile', '{}', 1, '[]', creator_id FROM agents WHERE id = %(agent)s",
+        {"agent": agent},
+    )
+    kept = await schema_db.fetchall(accounts)
+    assert len(kept) == 1
+    _bounded_lock_waits(monkeypatch, 200)
+    # When the runner meets an open read of the accounts, which the drop locks too, Then it gives up with the entry kept.
+    async with _peer(schema_db) as reader:
+        await reader.fetchval("SELECT count(*) FROM users")
+        with fail_after(10), pytest.raises(LockNotAvailableError):
+            await bootstrap_db.main()
+    assert await schema_db.fetchval("SELECT count(*) FROM enterprise_info") == 1
+    # And when the read has ended, Then the table is gone and the accounts are the ones from before.
+    await bootstrap_db.main()
+    assert await schema_db.fetchval(shared) is False
+    assert await schema_db.fetchall(accounts) == kept
+    # And one more run drops nothing: it completes while an open read holds the accounts.
+    async with _peer(schema_db) as reader:
+        await reader.fetchval("SELECT count(*) FROM users")
+        with fail_after(10):
+            await bootstrap_db.main()
+
+
 async def test_retired_indexes_leave_every_key_served(schema_db: DbConnection) -> None:
     # Given a fresh database.
     await bootstrap_db.main()

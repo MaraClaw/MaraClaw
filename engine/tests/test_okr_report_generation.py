@@ -31,6 +31,7 @@ from app.services.okr_collection_run import CollectionRun
 from app.services.okr_report_failure import ReportTooLongError
 from app.services.trigger_runtime import okr
 from app.services.trigger_runtime.executions import ExecutionLeaseLostError
+from im_token_cache_fakes import captured_app_log
 
 __all__ = ["pool"]
 
@@ -551,6 +552,19 @@ async def test_okr_execution_runs_for_the_period_it_is_keyed_by(
         assert args == (okr_run.tenant_id, day)
         assert kwargs == {}
     guard.assert_called()
+
+
+async def test_a_finished_okr_execution_is_logged_by_trigger_and_agent(okr_run: SimpleNamespace) -> None:
+    # Given a report trigger
+    trigger = firing("weekly_okr_report")
+    # When its execution runs
+    with captured_app_log() as log:
+        await okr.run_okr_firing(trigger, guard=Mock())
+    # Then the line names both by id
+    assert len(okr_run.calls) == 1
+    (line,) = log
+    assert trigger.name not in line
+    assert line.endswith(f"OKR firing {trigger.id} of agent {trigger.agent_id} done for 2026-11-25\n")
 
 
 @pytest.mark.parametrize(

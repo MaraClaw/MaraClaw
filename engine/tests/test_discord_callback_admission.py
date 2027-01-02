@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from tests.channel_media_fixtures import HANG_GUARD_SECONDS, REAL_CLIENT
 
 from app.services.channels import submissions
+from im_token_cache_fakes import captured_app_log
 from stream_source_fixtures import configured_rows, connection_config
 
 
@@ -186,6 +187,45 @@ async def test_connected_gateway_revokes_typing_and_error_replies_before_new_eff
     finally:
         await manager.stop_all()
         assert all(client.is_closed() for client in clients)
+
+
+async def test_a_received_message_is_logged_by_agent_and_length_without_sender_or_text(monkeypatch):
+    from app.services import discord_gateway
+
+    # Given a connected gateway and a direct message whose sender and text carry a marker.
+    manager, agent_id = discord_gateway.DiscordGatewayManager(), uuid4()
+    _ = connection_config(monkeypatch, agent_id, "discord", credential="token")
+    connected, clients = asyncio.Event(), []
+
+    async def start(client, token, *, reconnect):
+        clients.append(client)
+        connected.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(discord_gateway, "_get_discord_module", lambda: discord)
+    monkeypatch.setattr(discord.Client, "start", start)
+    monkeypatch.setattr(submissions, "accept_channel_event", AsyncMock())
+    message = SimpleNamespace(
+        id=1,
+        author=SimpleNamespace(id=1, name="marker-42"),
+        guild=None,
+        mentions=[],
+        content="text marker-42",
+        channel=SimpleNamespace(id=2, typing=nullcontext),
+        reply=AsyncMock(),
+    )
+    try:
+        await manager.start_client(agent_id, "token")
+        await asyncio.wait_for(connected.wait(), 1)
+        # When it is received.
+        with captured_app_log() as log:
+            await clients[-1].on_message(message)
+    finally:
+        await manager.stop_all()
+    # Then the one line leads to the agent and holds the length alone.
+    assert "marker-42" not in "".join(log)
+    (line,) = log
+    assert f"agent {agent_id}: 14 characters" in line
 
 
 async def test_a_row_switched_from_gateway_to_webhook_loses_its_gateway_client_on_the_next_pass(monkeypatch):

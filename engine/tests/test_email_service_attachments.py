@@ -33,6 +33,7 @@ from app.services.email_service import EmailConfig
 from app.services.storage_runtime.base import StorageReadLimitExceededError, StorageVersion
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
+from im_token_cache_fakes import captured_app_log
 from s3_wire_server import S3Server, S3State
 from smtp_capture_server import SMTPScript, SMTPServer, serve_smtp
 
@@ -336,6 +337,38 @@ async def test_an_attachment_outside_the_agents_tree_refuses_the_whole_send(
     assert outbox.server.opened == []
 
 
+@pytest.mark.parametrize(
+    "named",
+    [
+        "enterprise_info/profile.json",
+        "/enterprise_info/profile.json",
+        "workspace/../enterprise_info/profile.json",
+        "Enterprise_Info/profile.json",
+        "enterpri\u017fe_info/profile.json",
+    ],
+)
+async def test_company_information_in_the_agents_folder_is_not_sent(outbox: Outbox, named: str) -> None:
+    # Given company information that an earlier release put into the agent's own folder
+    _ = await outbox.seed("workspace/mine.txt", b"mine")
+    _ = await outbox.seed("enterprise_info/profile.json", b"for the company only")
+
+    # When the agent asks to attach it next to its own file
+    result = await outbox.send(["workspace/mine.txt", named])
+
+    # Then nothing is sent, and the refusal says why
+    assert result == (
+        f"\u274c Attachment {named} is shared company information, which cannot be sent. Nothing was sent."
+    )
+    assert outbox.server.opened == []
+
+
+async def test_a_file_whose_folder_only_resembles_the_company_folder_is_sent(outbox: Outbox) -> None:
+    _ = await outbox.seed("workspace/enterprise_info/notes.txt", b"mine")
+
+    assert (await outbox.send(["workspace/enterprise_info/notes.txt"])).startswith("\u2705")
+    assert attachments_of(outbox.delivered()) == [("notes.txt", b"mine")]
+
+
 async def test_the_first_refused_attachment_in_list_order_is_the_one_named(outbox: Outbox) -> None:
     result = await outbox.send(["workspace/gone.txt", "../../outside.txt"])
 
@@ -363,6 +396,18 @@ async def test_an_unreadable_attachment_refuses_the_send(outbox: Outbox) -> None
     assert result.startswith("\u274c")
     assert "workspace/mine.txt" in result
     assert outbox.server.opened == []
+
+
+async def test_an_unreadable_attachment_is_logged_by_agent_and_error_type(outbox: Outbox) -> None:
+    _ = await outbox.seed("workspace/marker-42.txt", b"mine")
+    outbox.storage.read_failure = PermissionError("denied: marker-42.txt")
+
+    with captured_app_log() as log:
+        result = await outbox.send(["workspace/marker-42.txt"])
+
+    assert "marker-42" not in "".join(log)
+    assert f"Could not read an email attachment of agent {outbox.agent_id}: PermissionError\n" in "".join(log)
+    assert "Could not read attachment workspace/marker-42.txt: denied: marker-42.txt. Nothing was sent." in result
 
 
 async def test_an_attachment_is_never_read_whole_and_ranged_reads_ask_for_exactly_the_file(

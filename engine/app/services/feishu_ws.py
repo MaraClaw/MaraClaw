@@ -11,6 +11,7 @@ from typing import Protocol, TypeIs
 from weakref import WeakValueDictionary
 
 from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import InvalidURI, SecurityError
 from websockets.protocol import State
 
 from app.core.domain.channels import ChannelType
@@ -53,8 +54,7 @@ def _json_object(value: object) -> JsonObject:
 
 class LarkWSClient(Protocol):
     _handle_data_frame: Callable[[EventFrame], Awaitable[None]]
-
-    async def _connect(self) -> None: ...
+    _connect: Callable[[], Awaitable[None]]
 
     async def _ping_loop(self) -> None: ...
 
@@ -270,13 +270,14 @@ class FeishuWSManager:
         if not callable(client_cls):
             logger.error("[Feishu WS] lark-oapi ws Client is unavailable")
             return
-        log_level_info: object = getattr(getattr(_lark_mod, "LogLevel", None), "INFO", None)
+        # At INFO the SDK logs its connection URL, which holds the access key and the ticket.
+        log_level: object = getattr(getattr(_lark_mod, "LogLevel", None), "WARNING", None)
         built = _construct_ws_client(
             client_cls,
             app_id,
             app_secret,
             event_handler=event_handler,
-            log_level=log_level_info,
+            log_level=log_level,
             auto_reconnect=True,
         )
         if not _is_lark_ws_client(built):
@@ -298,6 +299,17 @@ class FeishuWSManager:
             callback: object = getattr(client, name, None)
             if is_async_callback(callback):
                 setattr(client, name, callbacks.wrap(callback))
+        connect = client._connect
+
+        async def connect_without_naming_the_address() -> None:
+            """Both this manager and the SDK's reconnect log a failure, and the address holds the connection's key."""
+            try:
+                await connect()
+            except (InvalidURI, SecurityError) as error:
+                refusal = type(error).__name__
+                raise ValueError(f"the address Feishu gave for the connection was refused ({refusal})") from None
+
+        client._connect = connect_without_naming_the_address
 
         async def _run_async_client() -> None:
             attempt = 0
@@ -313,9 +325,12 @@ class FeishuWSManager:
                     except Exception as e:
                         delay = _initial_connect_delay(attempt)
                         attempt += 1
+                        # A refusal of Feishu has a code, and its text is Feishu's.
+                        code = getattr(e, "code", None)
+                        reason = e if code is None else f"{type(e).__name__} code={code}"
                         logger.warning(
                             f"[Feishu WS] Initial connect failed for agent {agent_id} "
-                            f"(attempt {attempt}, retry in {delay:.1f}s): {e}"
+                            f"(attempt {attempt}, retry in {delay:.1f}s): {reason}"
                         )
                     try:
                         await client._disconnect()

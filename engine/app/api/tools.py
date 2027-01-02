@@ -182,14 +182,21 @@ class CategoryConfigUpdate(BaseModel):
 async def _company_tool_configs(
     tools: Sequence[ToolRecord], tenant_id: uuid.UUID | None
 ) -> dict[uuid.UUID, JsonObject]:
-    """Decrypted company configuration by tool id; all built-in tools share one query."""
+    """Decrypted company configuration by tool id; all built-in tools share one query.
+
+    A row whose key does not decrypt (in plain text, or under another SECRET_KEY) comes as it is stored. Callers mask
+    it like any other, and one such row does not take the whole list down.
+    """
     builtin_configs = await get_tenant_tool_configs(tenant_id, [t for t in tools if t.source == "builtin"])
     configs: dict[uuid.UUID, JsonObject] = {}
     for t in tools:
         if t.source == "builtin":
             configs[t.id] = builtin_configs.get(t.name, {})
         else:
-            configs[t.id] = await get_tool_company_config(t, tenant_id)
+            try:
+                configs[t.id] = await get_tool_company_config(t, tenant_id)
+            except ValueError:
+                configs[t.id] = json_object_from(t.config)
     return configs
 
 
@@ -619,7 +626,7 @@ async def get_agent_tool_config(
         raise HTTPException(404, "Tool not found")
 
     schema = tool.config_schema
-    raw_global = await get_tool_company_config(tool, agent.tenant_id)
+    raw_global = (await _company_tool_configs([tool], agent.tenant_id))[tool.id]
     raw_agent = _decrypt_sensitive_fields(json_object_from(at.config if at else {}), schema)
 
     masked_global = mask_sensitive_fields(raw_global, schema)

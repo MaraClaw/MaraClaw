@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject, json_as_str, mapping_from_row
 from app.core.logging import logger
-from app.core.security import get_current_admin, get_current_user, require_role
+from app.core.security import get_current_admin, get_current_user, header_safe_key, require_role
 from app.dao.skill_dao import skill_dao, skill_file_dao
 from app.db.session import connection_ctx, optional_connection_ctx
 from app.db.types import as_jsonb
@@ -73,7 +73,8 @@ async def _get_tenant_setting(tenant_id: str | None, key: str) -> str:
                 if row is not None:
                     token = json_as_str(mapping_from_row(row.get("value")).get("token"))
                     if token not in (None, ""):
-                        return token
+                        # An HTTP client refuses a header with a line break in the key, and its error quotes the key.
+                        return header_safe_key(token)
         except Exception as error:
             logger.warning(f"[Skills] Failed to retrieve tenant setting: {error}")
     return ""

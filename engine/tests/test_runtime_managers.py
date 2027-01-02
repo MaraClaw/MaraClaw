@@ -164,7 +164,7 @@ def install_fake_lark(monkeypatch: pytest.MonkeyPatch, client: FakeLarkClient) -
         feishu_ws,
         "_lark_mod",
         SimpleNamespace(
-            LogLevel=SimpleNamespace(INFO=1),
+            LogLevel=SimpleNamespace(WARNING=1),
             EventDispatcherHandler=SimpleNamespace(builder=lambda *_: FakeEventBuilder()),
         ),
     )

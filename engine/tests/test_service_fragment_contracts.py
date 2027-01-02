@@ -22,7 +22,6 @@ from app.services.service_contracts import (
     GatewayResourceProfile,
     GoogleChatMessage,
     OpenClawGateway,
-    TeamsMessageActivity,
     TemplateMetadata,
     TemplateSeed,
     TenantToolSettings,
@@ -87,7 +86,6 @@ def test_guest_gateway_contract_rejects_an_unknown_resource_profile_or_key(resou
         (WeChatContextEntry, {"context_token": "token", "conv_id": "conversation"}),
         (TenantToolSettings, {"config": []}),
         (GoogleChatMessage, {"text": "hello", "thread": {"id": "thread"}}),
-        (TeamsMessageActivity, {"type": "event", "text": "hello", "conversation": {"id": "recipient"}}),
         (TemplateMetadata, {"name": "only-name"}),
     ],
 )

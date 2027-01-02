@@ -183,5 +183,5 @@ async def _search_x(agent_id: uuid.UUID, arguments: ToolArguments) -> str:
         )
     except Exception as error:
         err_msg = str(error) or type(error).__name__
-        logger.error("[SearchX] Error: %s", err_msg)
+        logger.error(f"[SearchX] Error for agent {agent_id}: {type(error).__name__}")
         return f"❌ X search failed: {err_msg[:400]}"

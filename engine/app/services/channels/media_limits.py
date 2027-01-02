@@ -14,7 +14,8 @@ with a note for each file left out.
 
 A file body a webhook stores is read into an owned disk spool (``spool_capped`` into ``media_spool``) and published from it,
 so it is never held in memory whole. ``read_capped`` is the bytes adapter over the same read, for small metadata responses
-and for the providers that still store bytes.
+and for the providers that still store bytes. The agent image tools (``agent_tool_exec/image_downloads.py``) read generated
+images and the replies of image providers with it too.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ import httpx
 from app.config import get_settings
 from app.core.json_types import http_header
 from app.services.channels.media_spool import ChunkSink, media_spool
+from app.services.channels.outbound_errors import raise_for_status_without_url
 from app.services.document_parser import IMAGE_EXTENSIONS, IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 
 # One event may carry many files. Charge successful and aborted reads against the largest web upload allowance.
@@ -155,13 +157,16 @@ async def spool_capped(
     await _spool_stream(response, sink, limit, budget)
 
 
-async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget | None = None) -> bytes:
+async def read_capped(
+    response: httpx.Response, limit: int, budget: MediaBudget | None = None, *, any_status: bool = False
+) -> bytes:
     """Read an open streaming response, raising ``MediaTooLargeError`` the moment decoded bytes pass ``limit``.
 
     With a ``budget`` the read is also abandoned with ``MediaDeadlineError`` once its deadline has passed, checked as each
     chunk arrives; a host that sends nothing is bounded by ``MediaBudget.window`` around the request instead.
 
-    HTTP errors (including 5xx), a 206 that no range was asked for and timeouts propagate unchanged. An unbuffered disk spool (``media_spool``) holds the body
+    HTTP errors (including 5xx; their text never names the URL, which can be a signed one), a 206 that no range was
+    asked for and timeouts propagate unchanged. An unbuffered disk spool (``media_spool``) holds the body
     until decoding finishes; all streaming generators are released before the single final allocation of at most ``limit``
     bytes. With C = min(64 KiB, (limit + 64 KiB) // 4), compressed transport yields must be at most C bytes.
     Identity yields may use min(64 KiB, 4C), since they have no decoder copies. Both bounds are checked before decoding.
@@ -172,8 +177,12 @@ async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget 
     before reading. In particular, Brotli's output-buffer limit is not an exact bound. Never fall back to HTTPX decoding.
     A compressed body whose wire ends before its stream does fails the same way, so it is never read as a shorter body;
     a body with no wire bytes at all stays an empty one.
+
+    With ``any_status`` an error status and a 206 are read like any other body and the caller judges the status itself. The
+    agent image tools ask for it, because the body of an error reply holds the provider's message. The size, encoding and
+    chunk rules are the same.
     """
-    content = _admitted_content(response, limit)
+    content = _admitted_content(response, limit, any_status=any_status)
     if content is not None:
         return content
     with media_spool() as spool:
@@ -182,12 +191,18 @@ async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget 
         return spool.source().body().read()
 
 
-def _admitted_content(response: httpx.Response, limit: int, *, partial: bool = False) -> bytes | None:
-    """Refuse an error status, an unrequested 206 or a declared oversize; the body HTTPX decoded, or None if unread."""
-    _ = response.raise_for_status()
-    if response.status_code == 206 and not partial:
-        message = "Attachment host answered 206 Partial Content to a request for the whole file"
-        raise httpx.HTTPStatusError(message, request=response.request, response=response)
+def _admitted_content(
+    response: httpx.Response, limit: int, *, partial: bool = False, any_status: bool = False
+) -> bytes | None:
+    """Refuse an error status, an unrequested 206 or a declared oversize; the body HTTPX decoded, or None if unread.
+
+    ``any_status`` leaves the first two to the caller.
+    """
+    if not any_status:
+        raise_for_status_without_url(response, "File host")
+        if response.status_code == 206 and not partial:
+            message = "The host answered 206 Partial Content to a request for the whole file"
+            raise httpx.HTTPStatusError(message, request=response.request, response=response)
     declared = http_header(response.headers, "content-length")
     if declared.isdecimal() and int(declared) > limit:
         raise MediaTooLargeError(limit)
@@ -239,7 +254,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
                 continue
             received = received or bool(raw)
             if decoder.eof:
-                raise httpx.DecodingError("Trailing attachment compressed data", request=response.request)
+                raise httpx.DecodingError("Trailing compressed data", request=response.request)
             pending = raw
             while True:
                 try:
@@ -253,7 +268,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
                     continue
                 first_attempt = False
                 if decoder.unused_data:
-                    raise httpx.DecodingError("Trailing attachment compressed data", request=response.request)
+                    raise httpx.DecodingError("Trailing compressed data", request=response.request)
                 pending = decoder.unconsumed_tail
                 output_full = len(chunk) == chunk_size
                 yield chunk
@@ -262,7 +277,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
                     break
         if received and not decoder.eof:
             # Everything decodable was already yielded and measured; the bytes it holds are an unfinished prefix.
-            raise httpx.DecodingError("Truncated attachment compressed data", request=response.request)
+            raise httpx.DecodingError("Truncated compressed data", request=response.request)
 
 
 def limit_attachments[Descriptor](descriptors: Sequence[Descriptor]) -> tuple[tuple[Descriptor, ...], int]:

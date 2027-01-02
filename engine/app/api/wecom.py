@@ -201,7 +201,7 @@ async def serve_wecom_verify_file(filename: str) -> Response:
         verify_files = config.get("wecom_verify_files")
         content = json_object_from(verify_files).get(filename) if isinstance(verify_files, dict) else None
         if isinstance(content, str):
-            logger.info(f"[WeCom Verify] Serving {filename} for tenant {provider.tenant_id}")
+            logger.info(f"[WeCom Verify] Serving a verification file for tenant {provider.tenant_id}")
             return Response(content=content, media_type="text/plain")
 
     return Response(status_code=404)
@@ -352,7 +352,7 @@ async def wecom_verify_webhook(
     # Verify signature
     expected_sig = _verify_signature(token, timestamp, nonce, echostr)
     if expected_sig != msg_signature:
-        logger.warning(f"[WeCom] Signature mismatch: expected={expected_sig}, got={msg_signature}")
+        logger.warning(f"[WeCom] Signature mismatch for agent {agent_id}")
         return Response(status_code=403)
 
     # Decrypt echostr and return plaintext
@@ -418,7 +418,7 @@ async def wecom_event_webhook(
     # Group chat ID - present when message comes from a WeCom group
     chat_id = msg_root.findtext("ChatId", "")
 
-    logger.info(f"[WeCom] Message type={msg_type}, from={from_user}, msg_id={msg_id}, chat_id={chat_id or 'N/A'}")
+    logger.info(f"[WeCom] Message for agent {agent_id}: type={msg_type}, msg_id={msg_id}, is_group={bool(chat_id)}")
 
     if msg_type == "text":
         user_text = msg_root.findtext("Content", "").strip()

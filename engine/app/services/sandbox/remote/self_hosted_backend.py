@@ -56,6 +56,7 @@ class SelfHostedBackend(BaseSandboxBackend):
             max_memory_mb=256,
             network_available=True,
             filesystem_available=True,
+            uses_work_dir=False,
         )
 
     @override

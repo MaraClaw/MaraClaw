@@ -1,8 +1,10 @@
 from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import anyio
+import httpx
 import pytest
 
 from app.config import get_settings
@@ -13,6 +15,7 @@ from app.services import gateway_report_relay as relay
 from app.services.channels.outbound_errors import ProviderDeliveryError, ProviderPermanentError
 from app.services.channels.whatsapp_window import WhatsAppReplyWindowError
 from gateway_report_relay_fakes import RelayStore
+from im_token_cache_fakes import captured_app_log
 
 
 @pytest.fixture
@@ -340,6 +343,56 @@ async def test_attempt_limit_marks_the_failing_delivery_failed_without_storing_t
     assert stored.terminal_reason == "attempts_exhausted"
     assert stored.failure_detail == "OSError"
     assert stored.terminal_at == store.now
+
+
+def _refused_with_its_url() -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://provider.invalid/send?access_token=credential-42")
+    return httpx.HTTPStatusError(
+        f"refused {request.url}", request=request, response=httpx.Response(500, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (_refused_with_its_url(), "delivery failed intent={} attempt=1: HTTPStatusError"),
+        (
+            ProviderDeliveryError(OutboundProvider.SLACK, "ratelimited"),
+            "delivery failed intent={} attempt=1: slack: ratelimited",
+        ),
+        (
+            ProviderPermanentError(OutboundProvider.SLACK, "is_archived"),
+            "permanent failure intent={}: slack: is_archived",
+        ),
+    ],
+    ids=["other", "provider", "permanent"],
+)
+async def test_a_failed_delivery_is_logged_by_error_type_or_provider_code(
+    store: RelayStore, error: Exception, message: str
+) -> None:
+    # Given a provider send that fails
+    row = store.intent("im")
+    store.send_error = error
+    # When
+    with captured_app_log() as log:
+        await relay.relay_batch(store.clock)
+    # Then the line holds the provider's code or the error's type, never the text of a foreign error
+    assert "credential-42" not in "".join(log)
+    assert f"[GatewayReportRelay] {message.format(row.id)}\n" in "".join(log)
+
+
+async def test_a_delivery_task_that_breaks_is_logged_by_its_error_type(
+    store: RelayStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a delivery that raises past its own handling
+    row = store.intent("im")
+    monkeypatch.setattr(relay, "deliver_claim", AsyncMock(side_effect=_refused_with_its_url()))
+    # When
+    with captured_app_log() as log:
+        await relay.relay_batch(store.clock)
+    # Then
+    assert "credential-42" not in "".join(log)
+    assert f"[GatewayReportRelay] delivery task failed intent={row.id}: HTTPStatusError\n" in "".join(log)
 
 
 async def test_age_limit_marks_the_failing_delivery_failed(store: RelayStore) -> None:

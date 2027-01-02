@@ -284,7 +284,7 @@ async def send_system_email(to: str, subject: str, body: str, *, tenant_id: UUID
     config = await resolve_email_config_async() if tenant_id is None else await resolve_email_config_async(tenant_id)
 
     if not config:
-        logger.warning("System email not configured, skipped sending to {recipient}", recipient=to)
+        logger.warning("System email not configured, skipped sending one, tenant_id={tenant_id}", tenant_id=tenant_id)
         return
 
     await send_with_config(config, to, subject, body)
